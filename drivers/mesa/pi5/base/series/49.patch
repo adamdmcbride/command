@@ -1,0 +1,424 @@
+diff --git a/src/gallium/drivers/v3d/emit.cpp b/src/gallium/drivers/v3d/emit.cpp
+index 6cfed3e..9234730 100644
+--- a/src/gallium/drivers/v3d/emit.cpp
++++ b/src/gallium/drivers/v3d/emit.cpp
+@@ -3,6 +3,7 @@
+ #include "util/blob.h"
+ // SPDX-License-Identifier: MIT
+ // Offline-only. Compile dynamic input shader arithmetic using Mesa's fp64 library.
++#include "screen_opts.h"
+ #include "compiler/nir/nir_builder.h"
+ #include "mesa/main/mtypes.h"
+ #include "compiler/glsl/standalone.h"
+@@ -23,10 +24,7 @@ int main(int argc, char **argv) {
+     standalone_options flags{};flags.glsl_version=450;
+     auto program=standalone_compile_shader(&flags,1,argv+1,&context);
+     CHECK(program);
+-    nir_shader_compiler_options options{};
+-#include "screen_opts.inc"
+-    options.lower_doubles_options=static_cast<nir_lower_doubles_options>(
+-        nir_lower_fp64_full_software|nir_lower_ddiv|nir_lower_dsub|nir_lower_dceil|nir_lower_dsqrt|nir_lower_drcp|nir_lower_drsq);
++    auto options = v3d_soft64_options;
+     context.screen->nir_options[MESA_SHADER_VERTEX]=&options;
+     auto lib=glsl_float64_funcs_to_nir(&context,&options);
+     CHECK(lib);
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index cea1f4f..5d47be4 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -2,6 +2,7 @@
+ # SPDX-License-Identifier: MIT
+ 
+ files_libv3d = files(
++  'screen_opts.c',
+   'soft64.cpp',
+   'patches/patch_program.cpp',
+   'patches/dispatch.cpp',
+@@ -69,7 +70,7 @@ foreach ver : v3d_versions
+ endforeach
+ 
+ v3d_math_generator = executable(
+-  'v3d_math_generator', 'emit.cpp',
++  'v3d_math_generator', 'emit.cpp', 'screen_opts.c',
+   dependencies : [idep_nir_headers, dep_clock, dep_thread, idep_getopt, idep_mesautil],
+   include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux],
+   link_with : [libglsl_standalone],
+diff --git a/src/gallium/drivers/v3d/screen_opts.c b/src/gallium/drivers/v3d/screen_opts.c
+new file mode 100644
+index 0000000..170fc2c
+--- /dev/null
++++ b/src/gallium/drivers/v3d/screen_opts.c
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: MIT
++#include "screen_opts.h"
++
++/* Immutable variants keep different revisions independent of screen order. */
++const nir_shader_compiler_options v3d_legacy_options = {
++#include "screen_opts.inc"
++    .lower_fsat = true,
++};
++
++const nir_shader_compiler_options v3d_default_options = {
++#include "screen_opts.inc"
++};
++
++/* Shared with the standalone math generator. The driver selects this variant
++ * only after checking the revision and capabilities of the actual screen.
++ */
++const nir_shader_compiler_options v3d_soft64_options = {
++#include "screen_opts.inc"
++    .lower_doubles_options =
++        nir_lower_fp64_full_software | nir_lower_ddiv | nir_lower_dsub |
++        nir_lower_dceil | nir_lower_dsqrt | nir_lower_drcp | nir_lower_drsq,
++};
+diff --git a/src/gallium/drivers/v3d/screen_opts.h b/src/gallium/drivers/v3d/screen_opts.h
+new file mode 100644
+index 0000000..fecf7b5
+--- /dev/null
++++ b/src/gallium/drivers/v3d/screen_opts.h
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "compiler/nir/nir.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++extern const nir_shader_compiler_options v3d_legacy_options;
++extern const nir_shader_compiler_options v3d_default_options;
++extern const nir_shader_compiler_options v3d_soft64_options;
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gallium/drivers/v3d/screen_opts.inc b/src/gallium/drivers/v3d/screen_opts.inc
+index 4fdde1f..0731d4d 100644
+--- a/src/gallium/drivers/v3d/screen_opts.inc
++++ b/src/gallium/drivers/v3d/screen_opts.inc
+@@ -1,56 +1,102 @@
+-// Derived from V3D Mesa 4e819fca v3d_screen_get_compiler_options (7.1).
+-  options.compact_arrays=true;
+-  options.lower_uadd_sat=true;
+-  options.lower_usub_sat=true;
+-  options.lower_iadd_sat=true;
+-  options.lower_extract_byte=true;
+-  options.lower_extract_word=true;
+-  options.lower_insert_byte=true;
+-  options.lower_insert_word=true;
+-  options.lower_bitfield_insert=true;
+-  options.lower_bitfield_extract=true;
+-  options.lower_bitfield_extract16=true;
+-  options.lower_bitfield_extract8=true;
+-  options.lower_bitfield_reverse=true;
+-  options.lower_bit_count=true;
+-  options.lower_cs_local_id_to_index=true;
+-  options.lower_ffract=true;
+-  options.lower_fmod=true;
+-  options.lower_pack_unorm_2x16=true;
+-  options.lower_pack_snorm_2x16=true;
+-  options.lower_pack_unorm_4x8=true;
+-  options.lower_pack_snorm_4x8=true;
+-  options.lower_unpack_unorm_4x8=true;
+-  options.lower_unpack_snorm_4x8=true;
+-  options.lower_pack_half_2x16=true;
+-  options.lower_unpack_half_2x16=true;
+-  options.lower_pack_32_2x16=true;
+-  options.lower_pack_32_2x16_split=true;
+-  options.lower_unpack_32_2x16_split=true;
+-  options.lower_fdiv=true;
+-  options.lower_find_lsb=true;
+-  options.lower_flrp32=true;
+-  options.lower_fpow=true;
+-  options.lower_fsqrt=true;
+-  options.lower_ifind_msb=true;
+-  options.lower_isign=true;
+-  options.lower_hadd=true;
+-  options.lower_fisnormal=true;
+-  options.lower_mul_high=true;
+-  options.lower_wpos_pntc=true;
+-  options.lower_to_scalar=true;
+-  options.lower_interpolate_at=true;
+-  options.lower_int64_options=static_cast<nir_lower_int64_options>(nir_lower_bcsel64 | nir_lower_bit_count64 | nir_lower_conv64 | nir_lower_divmod64 | nir_lower_iabs64 | nir_lower_iadd64 | nir_lower_icmp64 | nir_lower_imul_2x32_64 | nir_lower_imul64 | nir_lower_ineg64 | nir_lower_logic64 | nir_lower_minmax64 | nir_lower_shift64 | nir_lower_ufind_msb64);
+-  options.lower_fquantize2f16=true;
+-  options.lower_ufind_msb=true;
+-  options.has_fsub=true;
+-  options.has_isub=true;
+-  options.has_imul24=true;
+-  options.has_umul24=true;
+-  options.has_uclz=true;
+-  options.divergence_analysis_options=nir_divergence_multiple_workgroup_per_compute_subgroup;
+-  options.max_unroll_iterations=16;
+-  options.max_samples=4;
+-  options.force_indirect_unrolling_sampler=true;
+-  options.scalarize_ddx=true;
+-  options.max_varying_expression_cost=4;
++/*
++ * Copyright © 2014-2017 Broadcom
++ * Copyright (C) 2012 Rob Clark <robclark@freedesktop.org>
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
++ * IN THE SOFTWARE.
++ */
++
++/* Common V3D and math generator fields. Include inside the C initializer. */
++    .compact_arrays = true,
++    .lower_uadd_sat = true,
++    .lower_usub_sat = true,
++    .lower_iadd_sat = true,
++    .lower_extract_byte = true,
++    .lower_extract_word = true,
++    .lower_insert_byte = true,
++    .lower_insert_word = true,
++    .lower_bitfield_insert = true,
++    .lower_bitfield_extract = true,
++    .lower_bitfield_extract16 = true,
++    .lower_bitfield_extract8 = true,
++    .lower_bitfield_reverse = true,
++    .lower_bit_count = true,
++    .lower_cs_local_id_to_index = true,
++    .lower_ffract = true,
++    .lower_fmod = true,
++    .lower_pack_unorm_2x16 = true,
++    .lower_pack_snorm_2x16 = true,
++    .lower_unpack_unorm_2x16 = true,
++    .lower_unpack_snorm_2x16 = true,
++    .lower_pack_unorm_4x8 = true,
++    .lower_pack_snorm_4x8 = true,
++    .lower_unpack_unorm_4x8 = true,
++    .lower_unpack_snorm_4x8 = true,
++    .lower_pack_half_2x16 = true,
++    .lower_unpack_half_2x16 = true,
++    .lower_pack_32_2x16 = true,
++    .lower_pack_32_2x16_split = true,
++    .lower_unpack_32_2x16_split = true,
++    .lower_fdiv = true,
++    .lower_find_lsb = true,
++    .lower_flrp32 = true,
++    .lower_fpow = true,
++    .lower_fsqrt = true,
++    .lower_ifind_msb = true,
++    .lower_isign = true,
++    .lower_hadd = true,
++    .lower_fisnormal = true,
++    .lower_mul_high = true,
++    .lower_wpos_pntc = true,
++    .lower_to_scalar = true,
++    .lower_interpolate_at = true,
++    .lower_int64_options =
++            nir_lower_bcsel64 |
++            nir_lower_bit_count64 |
++            nir_lower_conv64 |
++            nir_lower_divmod64 |
++            nir_lower_iabs64 |
++            nir_lower_iadd64 |
++            nir_lower_icmp64 |
++            nir_lower_imul_2x32_64 |
++            nir_lower_imul64 |
++            nir_lower_ineg64 |
++            nir_lower_logic64 |
++            nir_lower_minmax64 |
++            nir_lower_shift64 |
++            nir_lower_ufind_msb64,
++    .lower_fquantize2f16 = true,
++    .lower_ufind_msb = true,
++    .has_fsub = true,
++    .has_isub = true,
++    .has_imul24 = true,
++    .has_umul24 = true,
++    .has_uclz = true,
++    .divergence_analysis_options =
++           nir_divergence_multiple_workgroup_per_compute_subgroup,
++    /* This will enable loop unrolling in the state tracker so we won't
++     * be able to selectively disable it in backend if it leads to
++     * lower thread counts or TMU spills. Choose a conservative maximum to
++     * limit register pressure impact.
++     */
++    .max_unroll_iterations = 16,
++    .max_samples = 4,
++    .force_indirect_unrolling_sampler = true,
++    .scalarize_ddx = true,
++    .max_varying_expression_cost = 4,
+diff --git a/src/gallium/drivers/v3d/soft64.cpp b/src/gallium/drivers/v3d/soft64.cpp
+index 8ee38a8..5a9a1bc 100644
+--- a/src/gallium/drivers/v3d/soft64.cpp
++++ b/src/gallium/drivers/v3d/soft64.cpp
+@@ -26,16 +26,5 @@ static nir_shader *load_math(const nir_shader_compiler_options *options)
+ 
+ extern "C" void v3d_install_soft64(pipe_screen *dev)
+ {
+-    const auto base = dev->nir_options[MESA_SHADER_VERTEX];
+-    static const auto extended = [base]{
+-        auto ops = *base;
+-        ops.lower_doubles_options = static_cast<nir_lower_doubles_options>(
+-            nir_lower_fp64_full_software | nir_lower_ddiv | nir_lower_dsub |
+-            nir_lower_dceil | nir_lower_dsqrt | nir_lower_drcp | nir_lower_drsq);
+-        return ops;
+-    }();
+-    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; ++i)
+-        if (dev->nir_options[i] == base)
+-            dev->nir_options[i] = &extended;
+     dev->load_fp64_library = load_math;
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 3f3a4c5..11f403c 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -41,6 +41,7 @@
+ 
+ #include <xf86drm.h>
+ #include "v3d_screen.h"
++#include "screen_opts.h"
+ #include "v3d_context.h"
+ #include "v3d_resource.h"
+ #include "compiler/v3d_compiler.h"
+@@ -571,105 +572,30 @@ v3d_screen_is_format_supported(struct pipe_screen *pscreen,
+         return true;
+ }
+ 
++static bool
++v3d_supports_tessellation_and_fp64(const struct v3d_screen *screen)
++{
++        return screen->devinfo.ver == 71 && screen->devinfo.rev == 10 &&
++               screen->devinfo.compat_rev == 2 &&
++               screen->has_csd && screen->has_cache_flush;
++}
++
+ static const struct nir_shader_compiler_options *
+ v3d_screen_get_compiler_options(struct pipe_screen *pscreen,
+                                 mesa_shader_stage shader)
+ {
+-        struct v3d_screen *screen = v3d_screen(pscreen);
+-        const struct v3d_device_info *devinfo = &screen->devinfo;
+-
+-        static bool initialized = false;
+-        static nir_shader_compiler_options options = {
+-                .compact_arrays = true,
+-                .lower_uadd_sat = true,
+-                .lower_usub_sat = true,
+-                .lower_iadd_sat = true,
+-                .lower_extract_byte = true,
+-                .lower_extract_word = true,
+-                .lower_insert_byte = true,
+-                .lower_insert_word = true,
+-                .lower_bitfield_insert = true,
+-                .lower_bitfield_extract = true,
+-                .lower_bitfield_extract16 = true,
+-                .lower_bitfield_extract8 = true,
+-                .lower_bitfield_reverse = true,
+-                .lower_bit_count = true,
+-                .lower_cs_local_id_to_index = true,
+-                .lower_ffract = true,
+-                .lower_fmod = true,
+-                .lower_pack_unorm_2x16 = true,
+-                .lower_pack_snorm_2x16 = true,
+-                .lower_unpack_unorm_2x16 = true,
+-                .lower_unpack_snorm_2x16 = true,
+-                .lower_pack_unorm_4x8 = true,
+-                .lower_pack_snorm_4x8 = true,
+-                .lower_unpack_unorm_4x8 = true,
+-                .lower_unpack_snorm_4x8 = true,
+-                .lower_pack_half_2x16 = true,
+-                .lower_unpack_half_2x16 = true,
+-                .lower_pack_32_2x16 = true,
+-                .lower_pack_32_2x16_split = true,
+-                .lower_unpack_32_2x16_split = true,
+-                .lower_fdiv = true,
+-                .lower_find_lsb = true,
+-                .lower_flrp32 = true,
+-                .lower_fpow = true,
+-                .lower_fsqrt = true,
+-                .lower_ifind_msb = true,
+-                .lower_isign = true,
+-                .lower_hadd = true,
+-                .lower_fisnormal = true,
+-                .lower_mul_high = true,
+-                .lower_wpos_pntc = true,
+-                .lower_to_scalar = true,
+-                .lower_interpolate_at = true,
+-                .lower_int64_options =
+-                        nir_lower_bcsel64 |
+-                        nir_lower_bit_count64 |
+-                        nir_lower_conv64 |
+-                        nir_lower_divmod64 |
+-                        nir_lower_iabs64 |
+-                        nir_lower_iadd64 |
+-                        nir_lower_icmp64 |
+-                        nir_lower_imul_2x32_64 |
+-                        nir_lower_imul64 |
+-                        nir_lower_ineg64 |
+-                        nir_lower_logic64 |
+-                        nir_lower_minmax64 |
+-                        nir_lower_shift64 |
+-                        nir_lower_ufind_msb64,
+-                .lower_fquantize2f16 = true,
+-                .lower_ufind_msb = true,
+-                .has_fsub = true,
+-                .has_isub = true,
+-                .has_imul24 = true,
+-                .has_umul24 = true,
+-                .has_uclz = true,
+-                .divergence_analysis_options =
+-                       nir_divergence_multiple_workgroup_per_compute_subgroup,
+-                /* This will enable loop unrolling in the state tracker so we won't
+-                 * be able to selectively disable it in backend if it leads to
+-                 * lower thread counts or TMU spills. Choose a conservative maximum to
+-                 * limit register pressure impact.
+-                 */
+-                .max_unroll_iterations = 16,
+-                .max_samples = 4,
+-                .force_indirect_unrolling_sampler = true,
+-                .scalarize_ddx = true,
+-                .max_varying_expression_cost = 4,
+-        };
++        const struct v3d_screen *screen = v3d_screen(pscreen);
+ 
+-        if (!initialized) {
+-                options.lower_fsat = devinfo->ver < 71;
+-                initialized = true;
+-        }
++        if (!v3d_supports_tessellation_and_fp64(screen))
++                return screen->devinfo.ver < 71 ? &v3d_legacy_options :
++                                                  &v3d_default_options;
+ 
+-        if ((shader == MESA_SHADER_TESS_CTRL || shader == MESA_SHADER_TESS_EVAL) &&
+-            devinfo->ver == 71 &&
+-            devinfo->rev == 10 && devinfo->compat_rev == 2 &&
+-            screen->has_csd && screen->has_cache_flush)
+-                return v3d_patch_control_options(&options);
+-        return &options;
++        /* Derive the per-patch indirect I/O masks from the very same arithmetic
++         * options used by the generator and the other shader stages.
++         */
++        if (shader == MESA_SHADER_TESS_CTRL || shader == MESA_SHADER_TESS_EVAL)
++                return v3d_patch_control_options(&v3d_soft64_options);
++        return &v3d_soft64_options;
+ }
+ 
+ static const uint64_t v3d_available_modifiers[] = {
+@@ -928,8 +854,7 @@ v3d_screen_create(int fd, const struct pipe_screen_config *config,
+         v3d_init_compute_caps(screen);
+         v3d_init_screen_caps(screen);
+ 
+-        if (screen->devinfo.ver == 71 && screen->devinfo.rev == 10 &&
+-            screen->devinfo.compat_rev == 2 && screen->has_csd && screen->has_cache_flush) {
++        if (v3d_supports_tessellation_and_fp64(screen)) {
+                 extern void v3d_install_soft64(struct pipe_screen *);
+                 v3d_install_soft64(pscreen);
+                 extern bool v3d_init_patch_caps(const struct pipe_screen *,

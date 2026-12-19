@@ -1,0 +1,1323 @@
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index a68276d..67f1ece 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -58,6 +58,7 @@ libv3dv_files = files(
+   'v3dv_pipeline.h',
+   'v3dv_pipeline_cache.c',
+   'v3dv_query.c',
++  'v3dv_xfb.c',
+   'v3dv_query.h',
+   'v3dv_queue.c',
+   'v3dv_uniforms.c',
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 90058c9..487f096 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -617,7 +617,8 @@ cmd_buffer_emit_end_query_cpu(struct v3dv_cmd_buffer *cmd_buffer,
+ static inline bool
+ cmd_buffer_has_pending_jobs(struct v3dv_cmd_buffer *cmd_buffer)
+ {
+-   return cmd_buffer->state.query.end.used_count > 0;
++   return cmd_buffer->state.query.end.used_count > 0 ||
++          v3dv_xfb_has_pending(cmd_buffer);
+ }
+ 
+ static void
+@@ -637,6 +638,7 @@ cmd_buffer_add_pending_jobs(struct v3dv_cmd_buffer *cmd_buffer)
+       }
+    }
+    state->query.end.used_count = 0;
++   v3dv_xfb_flush_pending(cmd_buffer);
+ }
+ 
+ void
+@@ -682,6 +684,10 @@ v3dv_cmd_buffer_finish_job(struct v3dv_cmd_buffer *cmd_buffer)
+       cmd_buffer->state.barrier.bcl_image_access = 0;
+    }
+ 
++   /* VK_EXT_transform_feedback: close the capture of this job. */
++   if (job->type == V3DV_JOB_TYPE_GPU_CL && cmd_buffer->state.pass)
++      v3dv_xfb_job_finish(cmd_buffer, job);
++
+    /* If we are finishing a job inside a render pass we have two scenarios:
+     *
+     * 1. It is a regular CL, in which case we will submit the job to the GPU,
+@@ -2966,6 +2972,10 @@ v3dv_cmd_buffer_emit_pre_draw(struct v3dv_cmd_buffer *cmd_buffer,
+    struct v3dv_job *job = cmd_buffer_pre_draw_split_job(cmd_buffer);
+    job->draw_count++;
+ 
++   /* VK_EXT_transform_feedback */
++   if (cmd_buffer->state.xfb.active || job->xfb_specs)
++      v3dv_xfb_pre_draw(cmd_buffer);
++
+    /* Track VK_KHR_buffer_device_address usage in the job */
+    struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
+    job->uses_buffer_device_address |= pipeline->uses_buffer_device_address;
+@@ -5138,6 +5148,43 @@ cmd_buffer_dispatch(struct v3dv_cmd_buffer *cmd_buffer,
+    cmd_buffer->state.job = NULL;
+ }
+ 
++/* Records a one-workgroup dispatch of a driver pipeline that reads only push
++ * constants, without touching the application's compute state. The job goes
++ * into the job list right away, so it runs before the job being recorded
++ * (if any) and after every job finished earlier. It waits for all earlier
++ * work.
++ */
++struct v3dv_job *
++v3dv_cmd_buffer_create_internal_csd(struct v3dv_cmd_buffer *cmd_buffer,
++                                    struct v3dv_pipeline *pipeline,
++                                    const void *push, uint32_t push_size)
++{
++   struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
++   struct v3dv_job *saved_job = state->job;
++   struct v3dv_pipeline *saved_pipeline = state->compute.pipeline;
++   uint32_t saved_push[MAX_PUSH_CONSTANTS_SIZE / 4];
++   memcpy(saved_push, state->push_constants_data, sizeof(saved_push));
++
++   assert(push_size <= MAX_PUSH_CONSTANTS_SIZE);
++   memcpy(state->push_constants_data, push, push_size);
++   state->compute.pipeline = pipeline;
++
++   struct v3dv_job *job =
++      cmd_buffer_create_csd_job(cmd_buffer, 0, 0, 0, 1, 1, 1, NULL, NULL);
++   if (job) {
++      job->serialize = V3DV_BARRIER_ALL;
++      list_addtail(&job->list_link, &cmd_buffer->jobs);
++   }
++
++   state->job = saved_job;
++   state->compute.pipeline = saved_pipeline;
++   memcpy(state->push_constants_data, saved_push, sizeof(saved_push));
++   state->dirty |= V3DV_CMD_DIRTY_PUSH_CONSTANTS |
++                   V3DV_CMD_DIRTY_PUSH_CONSTANTS_UBO;
++   state->dirty_push_constants_stages |= VK_SHADER_STAGE_ALL;
++   return job;
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ v3dv_CmdDispatchBase(VkCommandBuffer commandBuffer,
+                      uint32_t baseGroupX,
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 50d18b2..df99638 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -172,6 +172,14 @@ struct v3dv_job {
+     */
+    bool uses_buffer_device_address;
+ 
++   /* VK_EXT_transform_feedback (v3dv_xfb.c): the job has the buffer state
++    * of the active transform feedback, the specs packet last emitted, and
++    * the number of capturing draws so far.
++    */
++   bool xfb_loaded;
++   const void *xfb_specs;
++   uint32_t xfb_draws;
++
+    /* True if we have not identified anything that would be incompatible
+     * with double-buffer (like MSAA) or that would make double-buffer mode
+     * not efficient (like tile loads or not having any stores).
+@@ -513,6 +521,46 @@ struct v3dv_cmd_buffer_state {
+    /* Barrier state tracking */
+    struct v3dv_barrier_state barrier;
+ 
++   /* VK_EXT_transform_feedback (v3dv_xfb.c) */
++   struct v3dv_xfb_state {
++      /* Bound buffers */
++      struct {
++         struct v3dv_bo *bo;
++         uint32_t addr;   /* GPU address */
++         uint32_t size;   /* bytes */
++      } buf[4];
++      bool active;
++      /* Buffers captured by the active feedback */
++      uint8_t mask;
++      /* Sub-list with the TRANSFORM_FEEDBACK_BUFFER packets for the next
++       * capturing job, written by a compute job.
++       */
++      struct v3dv_bo *sub_bo;
++      uint32_t sub_addr;
++      /* Per command buffer offsets of the active feedback, in bytes. */
++      struct v3dv_bo *off_bo;
++      uint32_t off_addr;
++      /* Scratch memory */
++      struct v3dv_bo *scratch;
++      uint32_t scratch_used;
++      /* Counter buffers of the last End, written after its job. */
++      struct v3dv_bo *cnt_bo[4];
++      uint32_t cnt_addr[4];
++      /* Operations to run after the current job finishes. */
++      uint32_t pending_count;
++      struct v3dv_xfb_op {
++         uint32_t flags;
++         uint32_t off_addr;
++         uint32_t rec_addr;
++         uint32_t sub_addr;
++         uint32_t cnt[4];
++         uint32_t base[4];
++         uint32_t size[4];
++         uint32_t mask;
++      } pending[4];
++      struct v3dv_bo *pending_bos[4][6];
++   } xfb;
++
+    /* Secondary command buffer state */
+    struct {
+       bool occlusion_query_enable;
+@@ -589,6 +637,16 @@ struct v3dv_cmd_buffer_state {
+ #define V3DV_VIEW_COMMON_HALF 4096.0f
+ 
+ bool v3dv_cmd_buffer_uses_view_table(struct v3dv_cmd_buffer *cmd_buffer);
++
++/* VK_EXT_transform_feedback, v3dv_xfb.c */
++struct v3dv_job *
++v3dv_cmd_buffer_create_internal_csd(struct v3dv_cmd_buffer *cmd_buffer,
++                                    struct v3dv_pipeline *pipeline,
++                                    const void *push, uint32_t push_size);
++void v3dv_xfb_pre_draw(struct v3dv_cmd_buffer *cmd_buffer);
++void v3dv_xfb_job_finish(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job);
++bool v3dv_xfb_has_pending(struct v3dv_cmd_buffer *cmd_buffer);
++void v3dv_xfb_flush_pending(struct v3dv_cmd_buffer *cmd_buffer);
+ void v3dv_cmd_buffer_get_hw_viewport(struct v3dv_cmd_buffer *cmd_buffer,
+                                      float scale[3], float translate[3]);
+ uint32_t v3dv_cmd_buffer_write_view_table(struct v3dv_cmd_buffer *cmd_buffer);
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 05d1c7c..797db15 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -312,6 +312,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+ #endif
+       .EXT_texel_buffer_alignment           = true,
+       .EXT_tooling_info                     = true,
++      .EXT_transform_feedback               = true,
+       .EXT_vertex_attribute_divisor         = true,
+ #ifdef V3DV_USE_WSI_PLATFORM
+       .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(device->vk.instance, &v3dv_instance->drirc.options),
+@@ -550,8 +551,12 @@ get_features(const struct v3dv_physical_device *physical_device,
+ 
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexLast = true,
+-      /* FIXME: update when supporting EXT_transform_feedback */
+-      .transformFeedbackPreservesProvokingVertex = false,
++      /* The binner captures primitives in their vertex order. */
++      .transformFeedbackPreservesProvokingVertex = true,
++
++      /* VK_EXT_transform_feedback (v3dv_xfb.c) */
++      .transformFeedback = true,
++      .geometryStreams = false,
+ 
+       /* VK_EXT_vertex_attribute_divisor */
+       .vertexAttributeInstanceRateDivisor = true,
+@@ -1449,9 +1454,21 @@ get_device_properties(const struct v3dv_physical_device *device,
+ 
+       /* VkPhysicalDeviceProvokingVertexPropertiesEXT */
+       .provokingVertexModePerPipeline = true,
+-      /* FIXME: update when supporting EXT_transform_feedback */
++      /* Fans are captured as decomposed triangles. */
+       .transformFeedbackPreservesTriangleFanProvokingVertex = false,
+ 
++      /* VkPhysicalDeviceTransformFeedbackPropertiesEXT */
++      .maxTransformFeedbackStreams = 1,
++      .maxTransformFeedbackBuffers = 4,
++      .maxTransformFeedbackBufferSize = 1u << 30,
++      .maxTransformFeedbackStreamDataSize = 4 * V3D_MAX_FS_INPUTS,
++      .maxTransformFeedbackBufferDataSize = 4 * V3D_MAX_FS_INPUTS,
++      .maxTransformFeedbackBufferDataStride = 512,
++      .transformFeedbackQueries = false,
++      .transformFeedbackStreamsLinesTriangles = false,
++      .transformFeedbackRasterizationStreamSelect = false,
++      .transformFeedbackDraw = true,
++
+       /* VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT */
+       .maxVertexAttribDivisor = V3D_MAX_VERTEX_ATTRIB_DIVISOR,
+       .supportsNonZeroFirstInstance = true,
+diff --git a/src/broadcom/vulkan/v3dv_device.h b/src/broadcom/vulkan/v3dv_device.h
+index 0ff987b..178d1d6 100644
+--- a/src/broadcom/vulkan/v3dv_device.h
++++ b/src/broadcom/vulkan/v3dv_device.h
+@@ -374,6 +374,14 @@ struct v3dv_device {
+       VkPipeline copy_pipeline[8];
+    } queries;
+ 
++   /* VK_EXT_transform_feedback offsets (v3dv_xfb.c), made on first use under
++    * meta.mtx.
++    */
++   struct {
++      VkPipelineLayout layout;
++      VkPipeline pipeline;
++   } xfb;
++
+    struct v3dv_pipeline_cache default_pipeline_cache;
+ 
+    /* GL_SHADER_STATE_RECORD needs to specify default attribute values. The
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 2578a7b..35f7362 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -38,6 +38,7 @@
+ 
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/nir/nir_lower_blend.h"
++#include "compiler/nir/nir_xfb_info.h"
+ #include "nir/nir_serialize.h"
+ 
+ #include "util/format/u_format.h"
+@@ -1430,6 +1431,121 @@ lower_fs_color_output_locations(nir_shader *nir, const uint8_t *output_to_rt)
+    }
+ }
+ 
++/* The coordinate shader writes the captured components to the VPM after
++ * the fixed function outputs, buffer by buffer in offset order, filling
++ * gaps between outputs with an unused component: the hardware writes the
++ * values of each buffer consecutively.
++ */
++static void
++pipeline_gather_xfb_layout(struct v3dv_pipeline *pipeline, nir_shader *nir)
++{
++   memset(&pipeline->xfb_layout, 0, sizeof(pipeline->xfb_layout));
++   if (!nir->info.has_transform_feedback_varyings)
++      return;
++
++   nir_shader_gather_xfb_info(nir);
++   const nir_xfb_info *xi = nir->xfb_info;
++   if (!xi || !xi->output_count)
++      return;
++
++   struct v3dv_pipeline *p = pipeline;
++#define ADD_SEG(_b, _first, _pad, _count) do {                                \
++      if ((_count) && p->xfb_layout.num_segs < ARRAY_SIZE(p->xfb_layout.segs)) { \
++         p->xfb_layout.segs[p->xfb_layout.num_segs++] =                       \
++            (__typeof__(p->xfb_layout.segs[0])) { _b, _first, _pad, _count }; \
++      }                                                                       \
++   } while (0)
++
++   uint8_t n = 0;
++   for (unsigned b = 0; b < 4; b++) {
++      if (!(xi->buffers_written & (1u << b)))
++         continue;
++      const uint32_t stride = xi->buffers[b].stride;
++      uint32_t pos = 0;
++      /* Outputs in increasing offset order; the hardware writes the values
++       * of a buffer back to back, so gaps and the rest of the stride are
++       * filled with unused words.
++       */
++      for (;;) {
++         const nir_xfb_output_info *next = NULL;
++         for (unsigned i = 0; i < xi->output_count; i++) {
++            const nir_xfb_output_info *o = &xi->outputs[i];
++            if (o->buffer == b && o->offset >= pos &&
++                (!next || o->offset < next->offset))
++               next = o;
++         }
++         if (!next)
++            break;
++         if (next->offset > pos)
++            ADD_SEG(b, 0, 1, (next->offset - pos) / 4);
++         pos = next->offset;
++         const uint8_t first = n;
++         uint32_t c = 0;
++         u_foreach_bit(comp, next->component_mask) {
++            if (n < V3D_MAX_FS_INPUTS) {
++               p->xfb_layout.slots[n++] =
++                  v3d_slot_from_slot_and_component(next->location, comp);
++               c++;
++            }
++         }
++         ADD_SEG(b, first, 0, c);
++         pos += 4 * util_bitcount(next->component_mask);
++      }
++      if (stride > pos)
++         ADD_SEG(b, 0, 1, (stride - pos) / 4);
++      p->xfb_layout.stride[b] = stride;
++      p->xfb_layout.buffers |= 1u << b;
++   }
++#undef ADD_SEG
++   p->xfb_layout.num_slots = n;
++}
++
++/* Packs the TRANSFORM_FEEDBACK_SPECS entries for the coordinate shader:
++ * its VPM output starts with X, Y, Z, W, Xs, Ys, then point size, then the
++ * captured outputs. Padding words repeat values from the start.
++ */
++static void
++pipeline_pack_xfb_specs(struct v3dv_pipeline *pipeline,
++                        struct v3dv_descriptor_maps *maps, bool psiz)
++{
++   struct v3dv_xfb_info *xfb = &maps->xfb;
++   memset(xfb, 0, sizeof(*xfb));
++   if (!pipeline->xfb_layout.buffers)
++      return;
++
++   const uint32_t vpm_start = 6 + (psiz ? 1 : 0);
++   const uint32_t pad_max = MIN2(16, vpm_start + pipeline->xfb_layout.num_slots);
++   for (unsigned s = 0; s < pipeline->xfb_layout.num_segs; s++) {
++      const uint32_t b = pipeline->xfb_layout.segs[s].buffer;
++      const bool pad = pipeline->xfb_layout.segs[s].pad;
++      uint32_t first = pad ? 0 : vpm_start + pipeline->xfb_layout.segs[s].first;
++      uint32_t left = pipeline->xfb_layout.segs[s].count;
++      while (left && xfb->num_specs < V3DV_XFB_MAX_SPECS) {
++         const uint32_t n = MIN2(left, pad ? pad_max : 16);
++         xfb->specs[xfb->num_specs++] =
++            v3d_X((&pipeline->device->devinfo), pack_xfb_spec)(first, n, b);
++         if (!pad)
++            first += n;
++         left -= n;
++      }
++   }
++   for (unsigned b = 0; b < 4; b++)
++      xfb->stride[b] = pipeline->xfb_layout.stride[b];
++   xfb->buffers = pipeline->xfb_layout.buffers;
++}
++
++const struct v3dv_xfb_info *
++v3dv_pipeline_get_xfb(const struct v3dv_pipeline *pipeline)
++{
++   if (!pipeline || !pipeline->shared_data)
++      return NULL;
++   const enum broadcom_shader_stage s =
++      pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY_BIN] ?
++         BROADCOM_SHADER_GEOMETRY : BROADCOM_SHADER_VERTEX;
++   const struct v3dv_descriptor_maps *maps = pipeline->shared_data->maps[s];
++   return maps && maps->xfb.num_specs ? &maps->xfb : NULL;
++}
++
+ static bool
+ pipeline_wants_multi_viewport(struct v3dv_pipeline *pipeline,
+                               const struct vk_graphics_pipeline_state *state)
+@@ -1854,9 +1970,11 @@ pipeline_populate_v3d_gs_key(struct v3d_gs_key *key,
+    assert(key->base.is_last_geometry_stage);
+    if (key->is_coord) {
+       /* Output varyings in the last binning shader are only used for transform
+-       * feedback. Set to 0 as VK_EXT_transform_feedback is not supported.
++       * feedback.
+        */
+-      key->num_used_outputs = 0;
++      key->num_used_outputs = pipeline->xfb_layout.num_slots;
++      memcpy(key->used_outputs, pipeline->xfb_layout.slots,
++             sizeof(key->used_outputs[0]) * key->num_used_outputs);
+    } else {
+       struct v3dv_shader_variant *fs_variant =
+          pipeline->shared_data->variants[BROADCOM_SHADER_FRAGMENT];
+@@ -1897,10 +2015,11 @@ pipeline_populate_v3d_vs_key(struct v3d_vs_key *key,
+    if (key->is_coord) { /* Binning VS*/
+       if (key->base.is_last_geometry_stage) {
+          /* Output varyings in the last binning shader are only used for
+-          * transform feedback. Set to 0 as VK_EXT_transform_feedback is not
+-          * supported.
++          * transform feedback.
+           */
+-         key->num_used_outputs = 0;
++         key->num_used_outputs = pipeline->xfb_layout.num_slots;
++         memcpy(key->used_outputs, pipeline->xfb_layout.slots,
++                sizeof(key->used_outputs[0]) * key->num_used_outputs);
+       } else {
+          /* Linking against GS binning program */
+          assert(pipeline->stages[BROADCOM_SHADER_GEOMETRY]);
+@@ -2539,6 +2658,11 @@ pipeline_compile_vertex_shader(struct v3dv_pipeline *pipeline,
+       return vk_result;
+ 
+    pipeline_populate_v3d_vs_key(&key, pCreateInfo, p_stage_vs_bin);
++   if (key.base.is_last_geometry_stage) {
++      pipeline_pack_xfb_specs(pipeline,
++                              pipeline->shared_data->maps[BROADCOM_SHADER_VERTEX],
++                              key.per_vertex_point_size);
++   }
+    pipeline->shared_data->variants[BROADCOM_SHADER_VERTEX_BIN] =
+       pipeline_compile_shader_variant(p_stage_vs_bin, &key.base, sizeof(key),
+                                       pAllocator, &vk_result);
+@@ -2572,6 +2696,9 @@ pipeline_compile_geometry_shader(struct v3dv_pipeline *pipeline,
+       return vk_result;
+ 
+    pipeline_populate_v3d_gs_key(&key, p_stage_gs_bin);
++   pipeline_pack_xfb_specs(pipeline,
++                           pipeline->shared_data->maps[BROADCOM_SHADER_GEOMETRY],
++                           key.per_vertex_point_size);
+    pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY_BIN] =
+       pipeline_compile_shader_variant(p_stage_gs_bin, &key.base, sizeof(key),
+                                       pAllocator, &vk_result);
+@@ -3312,6 +3439,12 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+          return vk_result;
+    }
+ 
++   /* VK_EXT_transform_feedback: collect the captured outputs of the last
++    * pre-rasterization stage while its output variables are intact.
++    */
++   pipeline_gather_xfb_layout(pipeline, p_stage_gs ? p_stage_gs->nir :
++                                                     p_stage_vs->nir);
++
+    /* multiViewport: the geometry shader moves each vertex into the viewport
+     * it selects and the fragment shader drops what falls outside that
+     * viewport and its scissor (v3d_viewport.h).
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.h b/src/broadcom/vulkan/v3dv_pipeline.h
+index fbf7b98..234fbec 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.h
++++ b/src/broadcom/vulkan/v3dv_pipeline.h
+@@ -307,11 +307,24 @@ void v3dv_viewport_compute_xform(const VkViewport *viewport,
+                                  float scale[3],
+                                  float translate[3]);
+ 
++/* VK_EXT_transform_feedback: the TRANSFORM_FEEDBACK_SPECS of the last
++ * pre-rasterization stage. Kept with the descriptor maps so the pipeline
++ * cache stores it.
++ */
++#define V3DV_XFB_MAX_SPECS 16
++struct v3dv_xfb_info {
++   uint8_t num_specs;
++   uint8_t buffers;   /* mask of the buffers written */
++   uint16_t specs[V3DV_XFB_MAX_SPECS];
++   uint16_t stride[4];
++};
++
+ struct v3dv_descriptor_maps {
+    struct v3dv_descriptor_map ubo_map;
+    struct v3dv_descriptor_map ssbo_map;
+    struct v3dv_descriptor_map sampler_map;
+    struct v3dv_descriptor_map texture_map;
++   struct v3dv_xfb_info xfb;
+ };
+ 
+ /* The structure represents data shared between different objects, like the
+@@ -387,6 +400,24 @@ struct v3dv_pipeline {
+    /* Set at compile time when the multiViewport emulation is in use. */
+    bool multi_viewport;
+ 
++   /* Compile time only: the coordinate shader outputs written to transform
++    * feedback, buffer by buffer.
++    */
++   struct {
++      uint8_t num_slots;
++      uint8_t num_segs;
++      uint16_t stride[4];
++      uint8_t buffers;
++      /* Consecutive words of one buffer: coordinate shader outputs from
++       * slot "first", or padding when "pad" is set.
++       */
++      struct {
++         uint8_t buffer, first, pad;
++         uint16_t count;
++      } segs[3 * V3DV_XFB_MAX_SPECS];
++      struct v3d_varying_slot slots[V3D_MAX_FS_INPUTS];
++   } xfb_layout;
++
+    /* Spilling memory requirements */
+    struct {
+       struct v3dv_bo *bo;
+@@ -626,6 +657,9 @@ v3dv_create_compute_pipeline_from_nir(struct v3dv_device *device,
+                                       VkPipelineLayout pipeline_layout,
+                                       VkPipeline *pipeline);
+ 
++/* The transform feedback specs of a graphics pipeline, or NULL. */
++const struct v3dv_xfb_info *v3dv_pipeline_get_xfb(const struct v3dv_pipeline *pipeline);
++
+ float
+ v3dv_get_aa_line_width(struct v3dv_pipeline *pipeline,
+                        struct v3dv_cmd_buffer *buffer);
+diff --git a/src/broadcom/vulkan/v3dv_query.c b/src/broadcom/vulkan/v3dv_query.c
+index e290da8..24d5752 100644
+--- a/src/broadcom/vulkan/v3dv_query.c
++++ b/src/broadcom/vulkan/v3dv_query.c
+@@ -1848,4 +1848,34 @@ void
+ v3dv_query_free_resources(struct v3dv_device *device)
+ {
+    destroy_query_pipelines(device);
++
++   VkDevice _device = v3dv_device_to_handle(device);
++   if (device->xfb.pipeline)
++      v3dv_DestroyPipeline(_device, device->xfb.pipeline, &device->vk.alloc);
++   if (device->xfb.layout)
++      v3dv_DestroyPipelineLayout(_device, device->xfb.layout, &device->vk.alloc);
++   device->xfb.pipeline = VK_NULL_HANDLE;
++   device->xfb.layout = VK_NULL_HANDLE;
++}
++
++/* VK_EXT_transform_feedback: only vertex stream 0 exists. */
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer,
++                             VkQueryPool queryPool,
++                             uint32_t query,
++                             VkQueryControlFlags flags,
++                             uint32_t index)
++{
++   assert(index == 0);
++   v3dv_CmdBeginQuery(commandBuffer, queryPool, query, flags);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer,
++                           VkQueryPool queryPool,
++                           uint32_t query,
++                           uint32_t index)
++{
++   assert(index == 0);
++   v3dv_CmdEndQuery(commandBuffer, queryPool, query);
+ }
+diff --git a/src/broadcom/vulkan/v3dv_xfb.c b/src/broadcom/vulkan/v3dv_xfb.c
+new file mode 100644
+index 0000000..bd3ba68
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_xfb.c
+@@ -0,0 +1,648 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
++ * IN THE SOFTWARE.
++ */
++
++/* VK_EXT_transform_feedback.
++ *
++ * The coordinate shader of the last pre-rasterization stage writes the
++ * captured outputs and the binner stores them with the hardware transform
++ * feedback block (TRANSFORM_FEEDBACK_SPECS / _BUFFER), as the GL driver does.
++ *
++ * Vulkan needs the capture offsets on the GPU: counter buffers are read at
++ * Begin and written at End, and capture continues across the jobs a render
++ * pass is split into. The driver keeps the offsets of the active capture in
++ * a small per command buffer array. Each capturing job:
++ *
++ *  - branches to a sub-list with the TRANSFORM_FEEDBACK_BUFFER packets, which
++ *    a one-invocation compute job wrote before the job from the offsets;
++ *  - zeroes the hardware counts (PRIMITIVE_COUNTS_FEEDBACK op 1);
++ *  - stores the words written to each buffer at its end (FLUSH_AND_COUNT,
++ *    then op 1 again) into a record, which a compute job after the job adds
++ *    to the offsets.
++ *
++ * Only the documented counts (dwords 0-3: words written to buffers 0-3) are
++ * used. Limits: one vertex stream, no transform feedback queries, no capture
++ * inside secondary command buffers that continue a render pass.
++ */
++
++#include "v3dv_cmd_buffer.h"
++#include "v3dv_device.h"
++#include "v3dv_image.h"
++#include "v3dv_pipeline.h"
++#include "v3dv_version_dispatch.h"
++#include "v3dv_entrypoints.h"
++#include "compiler/nir/nir_builder.h"
++
++#define XFB_INIT  (1u << 0)
++#define XFB_ACCUM (1u << 1)
++#define XFB_EMIT  (1u << 2)
++#define XFB_STORE (1u << 3)
++#define XFB_DRAW  (1u << 4)
++
++#define XFB_SCRATCH_SIZE 16384
++
++/* NOP NOP NOP TF_BUFFER(9 bytes) so that both packet words are aligned */
++#define XFB_SLOT_SIZE 12
++
++static nir_def *
++load_word(nir_builder *b, nir_def *addr)
++{
++   return nir_load_global(b, 1, 32, nir_vec2(b, addr, nir_imm_int(b, 0)),
++                          .align_mul = 4);
++}
++
++static void
++store_word(nir_builder *b, nir_def *addr, nir_def *value)
++{
++   nir_store_global(b, value, nir_vec2(b, addr, nir_imm_int(b, 0)),
++                    .align_mul = 4, .write_mask = 0x1);
++}
++
++static nir_def *
++push_word(nir_builder *b, uint32_t offset)
++{
++   return nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
++                                 .base = offset, .range = 4);
++}
++
++static nir_def *
++flag(nir_builder *b, nir_def *flags, uint32_t bit)
++{
++   return nir_ine_imm(b, nir_iand_imm(b, flags, bit), 0);
++}
++
++static nir_shader *
++get_xfb_cs(const nir_shader_compiler_options *options)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
++                                                  "v3dv xfb offsets cs");
++   b.shader->info.workgroup_size[0] = 1;
++   b.shader->info.workgroup_size[1] = 1;
++   b.shader->info.workgroup_size[2] = 1;
++
++   nir_def *flags = push_word(&b, offsetof(struct v3dv_xfb_op, flags));
++   nir_def *off_addr = push_word(&b, offsetof(struct v3dv_xfb_op, off_addr));
++   nir_def *rec_addr = push_word(&b, offsetof(struct v3dv_xfb_op, rec_addr));
++   nir_def *sub_addr = push_word(&b, offsetof(struct v3dv_xfb_op, sub_addr));
++   nir_def *mask = push_word(&b, offsetof(struct v3dv_xfb_op, mask));
++
++   nir_push_if(&b, flag(&b, flags, XFB_DRAW));
++   {
++      /* VkDrawIndirectCommand for vkCmdDrawIndirectByteCountEXT */
++      nir_def *cnt = load_word(&b, push_word(&b, offsetof(struct v3dv_xfb_op, cnt[0])));
++      nir_def *start = push_word(&b, offsetof(struct v3dv_xfb_op, base[0]));
++      nir_def *stride = push_word(&b, offsetof(struct v3dv_xfb_op, size[0]));
++      nir_def *bytes = nir_bcsel(&b, nir_uge(&b, cnt, start),
++                                 nir_isub(&b, cnt, start), nir_imm_int(&b, 0));
++      nir_def *count = nir_udiv(&b, bytes, nir_umax(&b, stride, nir_imm_int(&b, 1)));
++      store_word(&b, sub_addr, count);
++      store_word(&b, nir_iadd_imm(&b, sub_addr, 4),
++                 push_word(&b, offsetof(struct v3dv_xfb_op, base[1])));
++      store_word(&b, nir_iadd_imm(&b, sub_addr, 8), nir_imm_int(&b, 0));
++      store_word(&b, nir_iadd_imm(&b, sub_addr, 12),
++                 push_word(&b, offsetof(struct v3dv_xfb_op, base[2])));
++   }
++   nir_push_else(&b, NULL);
++   {
++      for (unsigned i = 0; i < 4; i++) {
++         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, mask, 1u << i), 0));
++         {
++            nir_def *cnt = push_word(&b, offsetof(struct v3dv_xfb_op, cnt[i]));
++            nir_def *off_i = nir_iadd_imm(&b, off_addr, 4 * i);
++
++            /* INIT: from the counter buffer, or zero */
++            nir_push_if(&b, flag(&b, flags, XFB_INIT));
++            nir_push_if(&b, nir_ine_imm(&b, cnt, 0));
++            nir_def *from_cnt = load_word(&b, cnt);
++            nir_pop_if(&b, NULL);
++            nir_def *init = nir_if_phi(&b, from_cnt, nir_imm_int(&b, 0));
++            nir_push_else(&b, NULL);
++            nir_def *kept = load_word(&b, off_i);
++            nir_pop_if(&b, NULL);
++            nir_def *o = nir_if_phi(&b, init, kept);
++
++            /* ACCUM: add the words the last job wrote */
++            nir_push_if(&b, flag(&b, flags, XFB_ACCUM));
++            nir_def *words = load_word(&b, nir_iadd_imm(&b, rec_addr, 4 * i));
++            nir_def *sum = nir_iadd(&b, o, nir_ishl_imm(&b, words, 2));
++            nir_pop_if(&b, NULL);
++            o = nir_if_phi(&b, sum, o);
++
++            store_word(&b, off_i, o);
++
++            /* EMIT: the TRANSFORM_FEEDBACK_BUFFER packet words */
++            nir_push_if(&b, flag(&b, flags, XFB_EMIT));
++            {
++               nir_def *size = push_word(&b, offsetof(struct v3dv_xfb_op, size[i]));
++               nir_def *base = push_word(&b, offsetof(struct v3dv_xfb_op, base[i]));
++               nir_def *rem = nir_bcsel(&b, nir_ult(&b, o, size),
++                                        nir_isub(&b, size, o), nir_imm_int(&b, 0));
++               nir_def *w1 = nir_ior_imm(&b, nir_iand_imm(&b, rem, ~3u), i);
++               nir_def *slot = nir_iadd_imm(&b, sub_addr, XFB_SLOT_SIZE * i);
++               store_word(&b, nir_iadd_imm(&b, slot, 4), w1);
++               store_word(&b, nir_iadd_imm(&b, slot, 8), nir_iadd(&b, base, o));
++            }
++            nir_pop_if(&b, NULL);
++
++            /* STORE: the counter buffer */
++            nir_push_if(&b, nir_iand(&b, flag(&b, flags, XFB_STORE),
++                                     nir_ine_imm(&b, cnt, 0)));
++            store_word(&b, cnt, o);
++            nir_pop_if(&b, NULL);
++         }
++         nir_pop_if(&b, NULL);
++      }
++   }
++   nir_pop_if(&b, NULL);
++
++   return b.shader;
++}
++
++static struct v3dv_pipeline *
++get_xfb_pipeline(struct v3dv_device *device)
++{
++   mtx_lock(&device->meta.mtx);
++   if (!device->xfb.layout) {
++      VkPipelineLayoutCreateInfo info = {
++         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++         .pushConstantRangeCount = 1,
++         .pPushConstantRanges = &(VkPushConstantRange) {
++            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct v3dv_xfb_op) },
++      };
++      if (v3dv_CreatePipelineLayout(v3dv_device_to_handle(device), &info,
++                                    &device->vk.alloc,
++                                    &device->xfb.layout) != VK_SUCCESS) {
++         device->xfb.layout = VK_NULL_HANDLE;
++      }
++   }
++   if (device->xfb.layout && !device->xfb.pipeline) {
++      nir_shader *nir =
++         get_xfb_cs(v3dv_pipeline_get_nir_options(&device->devinfo));
++      VkPipeline pipeline;
++      if (v3dv_create_compute_pipeline_from_nir(device, nir, device->xfb.layout,
++                                                &pipeline) == VK_SUCCESS) {
++         device->xfb.pipeline = pipeline;
++      }
++      ralloc_free(nir);
++   }
++   mtx_unlock(&device->meta.mtx);
++   return device->xfb.pipeline ?
++      v3dv_pipeline_from_handle(device->xfb.pipeline) : NULL;
++}
++
++/* Allocates driver memory that lives as long as the command buffer. */
++static uint32_t
++xfb_alloc(struct v3dv_cmd_buffer *cmd_buffer, uint32_t size, uint32_t alignment,
++          struct v3dv_bo **bo_out, void **map_out)
++{
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++   uint32_t offset = align(xfb->scratch_used, alignment);
++   if (!xfb->scratch || offset + size > xfb->scratch->size) {
++      struct v3dv_bo *bo =
++         v3dv_bo_alloc(cmd_buffer->device, XFB_SCRATCH_SIZE, "xfb", true,
++                       VK_OBJECT_TYPE_COMMAND_BUFFER,
++                       vk_object_to_u64_handle(&cmd_buffer->vk.base));
++      if (!bo || !v3dv_bo_map(cmd_buffer->device, bo, bo->size)) {
++         if (bo)
++            v3dv_bo_free(cmd_buffer->device, bo, 0);
++         v3dv_flag_oom(cmd_buffer, NULL);
++         return 0;
++      }
++      v3dv_cmd_buffer_add_private_obj(cmd_buffer, (uintptr_t) bo,
++                                      v3dv_cmd_buffer_destroy_bo_cb);
++      xfb->scratch = bo;
++      offset = 0;
++   }
++   xfb->scratch_used = offset + size;
++   *bo_out = xfb->scratch;
++   if (map_out)
++      *map_out = (uint8_t *) xfb->scratch->map + offset;
++   return xfb->scratch->offset + offset;
++}
++
++/* Prepares the sub-list of TRANSFORM_FEEDBACK_BUFFER packets that the next
++ * capturing job branches to: NOP filled slots with the packet headers, ended
++ * by RETURN. The compute job fills in the packet words.
++ */
++static bool
++xfb_new_sublist(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++   uint8_t *map;
++   uint32_t addr = xfb_alloc(cmd_buffer, 4 * XFB_SLOT_SIZE + 4, 16,
++                             &xfb->sub_bo, (void **) &map);
++   if (!addr)
++      return false;
++   /* NOP = 1, TRANSFORM_FEEDBACK_BUFFER = 73, RETURN_FROM_SUB_LIST = 18 */
++   memset(map, 1, 4 * XFB_SLOT_SIZE + 4);
++   for (unsigned i = 0; i < 4; i++) {
++      if (xfb->mask & (1u << i)) {
++         map[XFB_SLOT_SIZE * i + 3] = 73;
++         memset(map + XFB_SLOT_SIZE * i + 4, 0, 8);
++      }
++   }
++   map[4 * XFB_SLOT_SIZE] = 18;
++   xfb->sub_addr = addr;
++   return true;
++}
++
++static void
++xfb_fill_op(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_xfb_op *op,
++            uint32_t flags)
++{
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++   memset(op, 0, sizeof(*op));
++   op->flags = flags;
++   op->off_addr = xfb->off_addr;
++   op->sub_addr = xfb->sub_addr;
++   op->mask = xfb->mask;
++   for (unsigned i = 0; i < 4; i++) {
++      op->base[i] = xfb->buf[i].addr;
++      op->size[i] = xfb->buf[i].size;
++   }
++}
++
++static void
++xfb_run_op(struct v3dv_cmd_buffer *cmd_buffer, const struct v3dv_xfb_op *op,
++           struct v3dv_bo *const *bos, uint32_t bo_count)
++{
++   struct v3dv_pipeline *pipeline = get_xfb_pipeline(cmd_buffer->device);
++   if (!pipeline) {
++      v3dv_flag_oom(cmd_buffer, NULL);
++      return;
++   }
++   struct v3dv_job *job =
++      v3dv_cmd_buffer_create_internal_csd(cmd_buffer, pipeline, op, sizeof(*op));
++   if (!job)
++      return;
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++   if (xfb->off_bo)
++      v3dv_job_add_bo(job, xfb->off_bo);
++   if (xfb->sub_bo)
++      v3dv_job_add_bo(job, xfb->sub_bo);
++   for (uint32_t i = 0; i < bo_count; i++) {
++      if (bos[i])
++         v3dv_job_add_bo(job, bos[i]);
++   }
++}
++
++static void
++xfb_add_pending(struct v3dv_cmd_buffer *cmd_buffer, const struct v3dv_xfb_op *op,
++                struct v3dv_bo *const *bos)
++{
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++   if (xfb->pending_count == ARRAY_SIZE(xfb->pending)) {
++      /* Cannot happen: at most an End and a job end per job */
++      assert(!"too many pending transform feedback operations");
++      return;
++   }
++   xfb->pending[xfb->pending_count] = *op;
++   memcpy(xfb->pending_bos[xfb->pending_count], bos,
++          sizeof(xfb->pending_bos[0]));
++   xfb->pending_count++;
++}
++
++bool
++v3dv_xfb_has_pending(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   return cmd_buffer->state.xfb.pending_count > 0;
++}
++
++void
++v3dv_xfb_flush_pending(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++   const uint32_t count = xfb->pending_count;
++   xfb->pending_count = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      xfb_run_op(cmd_buffer, &xfb->pending[i], xfb->pending_bos[i],
++                 ARRAY_SIZE(xfb->pending_bos[i]));
++   }
++}
++
++/* Splits the render pass job so that GPU work recorded so far completes
++ * before what follows reads its results.
++ */
++static void
++xfb_split_job(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   if (!cmd_buffer->state.job || !cmd_buffer->state.pass)
++      return;
++   v3dv_cmd_buffer_finish_job(cmd_buffer);
++   v3dv_cmd_buffer_subpass_resume(cmd_buffer, cmd_buffer->state.subpass_idx);
++}
++
++/* Stores the counts of the current job into a new record and returns the
++ * ACCUM operation for after the job.
++ */
++static bool
++xfb_close_job(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job,
++              struct v3dv_bo **rec_bo, uint32_t *rec_addr)
++{
++   const struct v3d_device_info *devinfo = &cmd_buffer->device->devinfo;
++   *rec_addr = xfb_alloc(cmd_buffer, 32, 32, rec_bo, NULL);
++   if (!*rec_addr)
++      return false;
++   v3dv_job_add_bo(job, *rec_bo);
++   v3d_X(devinfo, cmd_buffer_emit_xfb_flush)(cmd_buffer);
++   v3d_X(devinfo, cmd_buffer_emit_xfb_state_op)(cmd_buffer, 1, *rec_bo,
++                                                *rec_addr - (*rec_bo)->offset);
++   job->xfb_draws = 0;
++   return true;
++}
++
++static void
++xfb_disable_specs(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job)
++{
++   if (!job->xfb_specs)
++      return;
++   const struct v3d_device_info *devinfo = &cmd_buffer->device->devinfo;
++   if (job->xfb_draws)
++      v3d_X(devinfo, cmd_buffer_emit_xfb_flush)(cmd_buffer);
++   v3d_X(devinfo, cmd_buffer_emit_xfb_specs)(cmd_buffer, NULL);
++   job->xfb_specs = NULL;
++   job->xfb_draws = 0;
++}
++
++void
++v3dv_xfb_job_finish(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job)
++{
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++   assert(job == cmd_buffer->state.job);
++
++   if (job->suspending)
++      return;
++
++   if (xfb->active && job->xfb_loaded) {
++      struct v3dv_bo *rec_bo;
++      uint32_t rec_addr;
++      if (!xfb_close_job(cmd_buffer, job, &rec_bo, &rec_addr))
++         return;
++      xfb_disable_specs(cmd_buffer, job);
++      /* After the job: add its counts and write the packets of the next */
++      if (!xfb_new_sublist(cmd_buffer))
++         return;
++      struct v3dv_xfb_op op;
++      xfb_fill_op(cmd_buffer, &op, XFB_ACCUM | XFB_EMIT);
++      op.rec_addr = rec_addr;
++      struct v3dv_bo *bos[6] = { rec_bo };
++      xfb_add_pending(cmd_buffer, &op, bos);
++   } else {
++      xfb_disable_specs(cmd_buffer, job);
++   }
++}
++
++void
++v3dv_xfb_pre_draw(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++   struct v3dv_job *job = cmd_buffer->state.job;
++   const struct v3d_device_info *devinfo = &cmd_buffer->device->devinfo;
++   const struct v3dv_xfb_info *want =
++      xfb->active ? v3dv_pipeline_get_xfb(cmd_buffer->state.gfx.pipeline) : NULL;
++
++   /* A flush is required between a capturing draw and the next specs
++    * packet, or the GPU may hang (GL driver).
++    */
++   if (job->xfb_draws) {
++      v3d_X(devinfo, cmd_buffer_emit_xfb_flush)(cmd_buffer);
++      job->xfb_draws = 0;
++   }
++
++   if (xfb->active && !job->xfb_loaded &&
++       job->type == V3DV_JOB_TYPE_GPU_CL) {
++      /* Wait for the compute job that wrote the packets */
++      job->serialize |= V3DV_BARRIER_COMPUTE_BIT;
++      job->needs_bcl_sync = true;
++      v3dv_job_add_bo(job, xfb->sub_bo);
++      for (unsigned i = 0; i < 4; i++) {
++         if (xfb->buf[i].bo)
++            v3dv_job_add_bo(job, xfb->buf[i].bo);
++      }
++      v3d_X(devinfo, cmd_buffer_emit_branch_sub)(cmd_buffer, xfb->sub_bo,
++                                                 xfb->sub_addr - xfb->sub_bo->offset);
++      struct v3dv_bo *dummy_bo;
++      uint32_t dummy = xfb_alloc(cmd_buffer, 32, 32, &dummy_bo, NULL);
++      if (!dummy)
++         return;
++      v3dv_job_add_bo(job, dummy_bo);
++      v3d_X(devinfo, cmd_buffer_emit_xfb_state_op)(cmd_buffer, 1, dummy_bo,
++                                                   dummy - dummy_bo->offset);
++      job->xfb_loaded = true;
++   }
++
++   if (!job->xfb_loaded)
++      want = NULL;
++
++   if (want != job->xfb_specs) {
++      v3d_X(devinfo, cmd_buffer_emit_xfb_specs)(cmd_buffer, want);
++      job->xfb_specs = want;
++   }
++   if (want)
++      job->xfb_draws++;
++}
++
++static void
++xfb_buffer_range(struct v3dv_buffer *buffer, VkDeviceSize offset,
++                 VkDeviceSize size, uint32_t *addr, uint32_t *bytes)
++{
++   if (size == VK_WHOLE_SIZE)
++      size = buffer->size - offset;
++   *addr = buffer->mem->bo->offset + buffer->mem_offset + offset;
++   *bytes = size;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer commandBuffer,
++                                        uint32_t firstBinding,
++                                        uint32_t bindingCount,
++                                        const VkBuffer *pBuffers,
++                                        const VkDeviceSize *pOffsets,
++                                        const VkDeviceSize *pSizes)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++
++   for (uint32_t i = 0; i < bindingCount; i++) {
++      const uint32_t b = firstBinding + i;
++      assert(b < 4);
++      V3DV_FROM_HANDLE(v3dv_buffer, buffer, pBuffers[i]);
++      xfb->buf[b].bo = buffer->mem->bo;
++      xfb_buffer_range(buffer, pOffsets[i],
++                       pSizes ? pSizes[i] : VK_WHOLE_SIZE,
++                       &xfb->buf[b].addr, &xfb->buf[b].size);
++   }
++}
++
++static void
++xfb_counter(struct v3dv_buffer *buffer, VkDeviceSize offset,
++            struct v3dv_bo **bo, uint32_t *addr)
++{
++   if (!buffer) {
++      *bo = NULL;
++      *addr = 0;
++      return;
++   }
++   *bo = buffer->mem->bo;
++   *addr = buffer->mem->bo->offset + buffer->mem_offset + offset;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
++                                  uint32_t firstCounterBuffer,
++                                  uint32_t counterBufferCount,
++                                  const VkBuffer *pCounterBuffers,
++                                  const VkDeviceSize *pCounterBufferOffsets)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++   assert(!xfb->active);
++
++   /* Results of an earlier capture in this job are only known after it. */
++   if (xfb->pending_count ||
++       (cmd_buffer->state.job && cmd_buffer->state.job->xfb_loaded))
++      xfb_split_job(cmd_buffer);
++
++   if (!xfb->off_bo) {
++      xfb->off_addr = xfb_alloc(cmd_buffer, 16, 16, &xfb->off_bo, NULL);
++      if (!xfb->off_addr)
++         return;
++   }
++
++   xfb->mask = 0;
++   for (unsigned i = 0; i < 4; i++) {
++      if (xfb->buf[i].bo)
++         xfb->mask |= 1u << i;
++   }
++
++   if (!xfb_new_sublist(cmd_buffer))
++      return;
++
++   struct v3dv_xfb_op op;
++   xfb_fill_op(cmd_buffer, &op, XFB_INIT | XFB_EMIT);
++   struct v3dv_bo *bos[6] = { 0 };
++   for (uint32_t i = 0; pCounterBuffers && i < counterBufferCount; i++) {
++      const uint32_t b = firstCounterBuffer + i;
++      V3DV_FROM_HANDLE(v3dv_buffer, buffer, pCounterBuffers[i]);
++      xfb_counter(buffer, pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0,
++                  &bos[b], &op.cnt[b]);
++   }
++   /* Runs before the current job, which loads the packets at its first
++    * capturing draw.
++    */
++   xfb_run_op(cmd_buffer, &op, bos, 4);
++   xfb->active = true;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdEndTransformFeedbackEXT(VkCommandBuffer commandBuffer,
++                                uint32_t firstCounterBuffer,
++                                uint32_t counterBufferCount,
++                                const VkBuffer *pCounterBuffers,
++                                const VkDeviceSize *pCounterBufferOffsets)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++   struct v3dv_job *job = cmd_buffer->state.job;
++   assert(xfb->active);
++
++   struct v3dv_xfb_op op;
++   xfb_fill_op(cmd_buffer, &op, XFB_STORE);
++   struct v3dv_bo *bos[6] = { 0 };
++   for (uint32_t i = 0; pCounterBuffers && i < counterBufferCount; i++) {
++      const uint32_t b = firstCounterBuffer + i;
++      V3DV_FROM_HANDLE(v3dv_buffer, buffer, pCounterBuffers[i]);
++      xfb_counter(buffer, pCounterBufferOffsets ? pCounterBufferOffsets[i] : 0,
++                  &bos[b], &op.cnt[b]);
++   }
++
++   if (job && job->xfb_loaded) {
++      if (!xfb_close_job(cmd_buffer, job, &bos[4], &op.rec_addr))
++         return;
++      xfb_disable_specs(cmd_buffer, job);
++      op.flags |= XFB_ACCUM;
++      xfb->active = false;
++      /* The job keeps xfb_loaded: a new Begin in it splits it. */
++      xfb_add_pending(cmd_buffer, &op, bos);
++   } else {
++      /* Nothing captured since the offsets were last written: store them
++       * now, before the current job.
++       */
++      xfb->active = false;
++      xfb_run_op(cmd_buffer, &op, bos, 6);
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
++                                 uint32_t instanceCount,
++                                 uint32_t firstInstance,
++                                 VkBuffer counterBuffer,
++                                 VkDeviceSize counterBufferOffset,
++                                 uint32_t counterOffset,
++                                 uint32_t vertexStride)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   V3DV_FROM_HANDLE(v3dv_buffer, counter, counterBuffer);
++   struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++
++   /* The counter may be written by work recorded in the current job. */
++   if (xfb->pending_count || (cmd_buffer->state.job &&
++                              cmd_buffer->state.job->xfb_loaded))
++      xfb_split_job(cmd_buffer);
++
++   struct v3dv_bo *cmd_bo;
++   uint32_t cmd_addr = xfb_alloc(cmd_buffer, 16, 16, &cmd_bo, NULL);
++   if (!cmd_addr)
++      return;
++
++   struct v3dv_xfb_op op = { 0 };
++   op.flags = XFB_DRAW;
++   op.sub_addr = cmd_addr;
++   struct v3dv_bo *bos[6] = { cmd_bo };
++   xfb_counter(counter, counterBufferOffset, &bos[1], &op.cnt[0]);
++   op.base[0] = counterOffset;
++   op.size[0] = vertexStride;
++   op.base[1] = instanceCount;
++   op.base[2] = firstInstance;
++   xfb_run_op(cmd_buffer, &op, bos, 2);
++
++   if (cmd_buffer->state.job) {
++      cmd_buffer->state.job->serialize |= V3DV_BARRIER_COMPUTE_BIT;
++      cmd_buffer->state.job->needs_bcl_sync = true;
++   }
++
++   /* Draw from the command the compute job wrote */
++   struct v3dv_device_memory mem = { .bo = cmd_bo };
++   struct v3dv_buffer buffer = {
++      .base.type = VK_OBJECT_TYPE_BUFFER,
++      .size = 16,
++      .mem = &mem,
++      .mem_offset = 0,
++   };
++   v3dv_CmdDrawIndirect(commandBuffer, v3dv_buffer_to_handle(&buffer),
++                        cmd_addr - cmd_bo->offset, 1, 16);
++   if (cmd_buffer->state.job) {
++      cmd_buffer->state.job->serialize |= V3DV_BARRIER_COMPUTE_BIT;
++      cmd_buffer->state.job->needs_bcl_sync = true;
++   }
++}
+diff --git a/src/broadcom/vulkan/v3dvx_cmd_buffer.c b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+index ccd4e98..840774f 100644
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -3329,3 +3329,62 @@ v3dX(cmd_buffer_prepare_suspend_job_for_submit)(struct v3dv_job *job)
+ 
+    return clone;
+ }
++
++/* VK_EXT_transform_feedback (see v3dv_xfb.c) */
++
++void
++v3dX(cmd_buffer_emit_xfb_specs)(struct v3dv_cmd_buffer *cmd_buffer,
++                                const struct v3dv_xfb_info *xfb)
++{
++   struct v3dv_job *job = cmd_buffer->state.job;
++   const uint32_t n = xfb ? xfb->num_specs : 0;
++   v3dv_cl_ensure_space_with_branch(&job->bcl,
++                                    cl_packet_length(TRANSFORM_FEEDBACK_SPECS) +
++                                    2 * n);
++   v3dv_return_if_oom(cmd_buffer, NULL);
++   cl_emit(&job->bcl, TRANSFORM_FEEDBACK_SPECS, tfe) {
++      tfe.number_of_16_bit_output_data_specs_following = n;
++      tfe.enable = n > 0;
++   }
++   for (uint32_t i = 0; i < n; i++)
++      cl_emit_prepacked(&job->bcl, &xfb->specs[i]);
++}
++
++void
++v3dX(cmd_buffer_emit_xfb_state_op)(struct v3dv_cmd_buffer *cmd_buffer,
++                                   uint32_t op, struct v3dv_bo *bo,
++                                   uint32_t offset)
++{
++   struct v3dv_job *job = cmd_buffer->state.job;
++   v3dv_cl_ensure_space_with_branch(&job->bcl,
++                                    cl_packet_length(PRIMITIVE_COUNTS_FEEDBACK));
++   v3dv_return_if_oom(cmd_buffer, NULL);
++   cl_emit(&job->bcl, PRIMITIVE_COUNTS_FEEDBACK, counter) {
++      counter.address = v3dv_cl_address(bo, offset);
++      counter.read_write_64byte = false;
++      counter.op = op;
++   }
++}
++
++void
++v3dX(cmd_buffer_emit_xfb_flush)(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_job *job = cmd_buffer->state.job;
++   v3dv_cl_ensure_space_with_branch(&job->bcl,
++                                    cl_packet_length(TRANSFORM_FEEDBACK_FLUSH_AND_COUNT));
++   v3dv_return_if_oom(cmd_buffer, NULL);
++   cl_emit(&job->bcl, TRANSFORM_FEEDBACK_FLUSH_AND_COUNT, flush);
++}
++
++void
++v3dX(cmd_buffer_emit_branch_sub)(struct v3dv_cmd_buffer *cmd_buffer,
++                                 struct v3dv_bo *bo, uint32_t offset)
++{
++   struct v3dv_job *job = cmd_buffer->state.job;
++   v3dv_cl_ensure_space_with_branch(&job->bcl,
++                                    cl_packet_length(BRANCH_TO_SUB_LIST));
++   v3dv_return_if_oom(cmd_buffer, NULL);
++   cl_emit(&job->bcl, BRANCH_TO_SUB_LIST, branch) {
++      branch.address = v3dv_cl_address(bo, offset);
++   }
++}
+diff --git a/src/broadcom/vulkan/v3dvx_pipeline.c b/src/broadcom/vulkan/v3dvx_pipeline.c
+index f4859da..45ed3a8 100644
+--- a/src/broadcom/vulkan/v3dvx_pipeline.c
++++ b/src/broadcom/vulkan/v3dvx_pipeline.c
+@@ -780,3 +780,16 @@ v3dX(create_default_attribute_values)(struct v3dv_device *device,
+ 
+    return bo;
+ }
++
++uint16_t
++v3dX(pack_xfb_spec)(uint32_t first, uint32_t count, uint32_t buffer)
++{
++   struct V3DX(TRANSFORM_FEEDBACK_OUTPUT_DATA_SPEC) unpacked = {
++      .first_shaded_vertex_value_to_output = first,
++      .number_of_consecutive_vertex_values_to_output_as_32_bit_values = count,
++      .output_buffer_to_write_to = buffer,
++   };
++   uint16_t packed;
++   V3DX(TRANSFORM_FEEDBACK_OUTPUT_DATA_SPEC_pack)(NULL, (uint8_t *)&packed, &unpacked);
++   return packed;
++}
+diff --git a/src/broadcom/vulkan/v3dvx_private.h b/src/broadcom/vulkan/v3dvx_private.h
+index b64b3b7..d2d190a 100644
+--- a/src/broadcom/vulkan/v3dvx_private.h
++++ b/src/broadcom/vulkan/v3dvx_private.h
+@@ -48,6 +48,23 @@ v3dX(cmd_buffer_emit_render_pass_rcl)(struct v3dv_cmd_buffer *cmd_buffer);
+ void
+ v3dX(cmd_buffer_emit_viewport)(struct v3dv_cmd_buffer *cmd_buffer);
+ 
++/* VK_EXT_transform_feedback */
++struct v3dv_xfb_info;
++uint16_t
++v3dX(pack_xfb_spec)(uint32_t first, uint32_t count, uint32_t buffer);
++void
++v3dX(cmd_buffer_emit_xfb_specs)(struct v3dv_cmd_buffer *cmd_buffer,
++                                const struct v3dv_xfb_info *xfb);
++void
++v3dX(cmd_buffer_emit_xfb_state_op)(struct v3dv_cmd_buffer *cmd_buffer,
++                                   uint32_t op, struct v3dv_bo *bo,
++                                   uint32_t offset);
++void
++v3dX(cmd_buffer_emit_xfb_flush)(struct v3dv_cmd_buffer *cmd_buffer);
++void
++v3dX(cmd_buffer_emit_branch_sub)(struct v3dv_cmd_buffer *cmd_buffer,
++                                 struct v3dv_bo *bo, uint32_t offset);
++
+ void
+ v3dX(cmd_buffer_emit_stencil)(struct v3dv_cmd_buffer *cmd_buffer);
+ 

@@ -1,0 +1,121 @@
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 816a04f..dc45668 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -85,4 +85,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
+ }
+
++static void
++kk_encoder_update_debug(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder);
++
+ /* Ends Metal command buffer recording and returns allocator to pool for reuse */
+ static void
+@@ -115,8 +118,15 @@ end_recording(struct kk_cmd_buffer *cmd, bool flush_ts_resolves)
+                                   MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+       } else {
+-         /* Start a new compute encoder which will flush the pending barrier. */
+-         cmd->barrier.pending.after = chained_stages_after;
+-         cmd->barrier.pending.before = enabled_stages;
+-         cs_get_compute(cmd);
++         /* This final encoder has no dispatches. Keep the full chained
++          * dependency, without binding resources or building a consumer map. */
++         cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
++         cmd->ts_in_compute = false;
++         kk_encoder_update_debug(cmd, cmd->metal.compute);
++         mtl_barrier_after_queue_stages(cmd->metal.compute,
++                                        chained_stages_after & enabled_stages,
++                                        enabled_stages,
++                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++         cmd->barrier.pending.after = 0u;
++         cmd->barrier.pending.before = 0u;
+       }
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index ce34b6e..4c21316 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -90,18 +90,4 @@ kk_cmd_buffer_has_work(struct kk_cmd_buffer *cmd)
+ }
+
+-static void
+-kk_queue_commit(struct kk_queue *queue, struct kk_cmd_buffer *cmd,
+-                mtl_feedback_handler_callback callback, void *user_data)
+-{
+-   assert(kk_cmd_buffer_has_work(cmd));
+-
+-   mtl_commit_options *options = mtl_new_commit_options();
+-   mtl_commit_options_add_feedback_handler(options, callback, user_data);
+-
+-   mtl_command_queue_commit(queue->mtl_handle, &cmd->metal.cmd_buf, 1u,
+-                            options);
+-   mtl_release(options);
+-}
+-
+ static VkResult
+ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+@@ -161,5 +147,11 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+
+    queue->commits_in_flight++;
+-   kk_queue_commit(queue, rerecord, rerecord_commit_callback, commit);
++   /* Replays own their storage until this particular commit finishes. */
++   mtl_commit_options *options = mtl_new_commit_options();
++   mtl_commit_options_add_feedback_handler(options, rerecord_commit_callback,
++                                           commit);
++   mtl_command_queue_commit(queue->mtl_handle, &rerecord->metal.cmd_buf, 1u,
++                            options);
++   mtl_release(options);
+
+    mtx_unlock(&queue->mutex);
+@@ -214,5 +206,26 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+             return result;
+       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
+-         kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
++         /* A single Metal commit preserves array order. Never move work
++          * across a drawable, replay, or Vulkan submit boundary. Mark each
++          * entry before inspecting the next in case a handle repeats. */
++         mtl_command_buffer *batch[16] = {cmd_buffer->metal.cmd_buf};
++         uint32_t count = 1;
++         if (!cmd_buffer->drawable && !cmd_buffer->studio_direct) {
++            cmd_buffer->submitted = true;
++            while (count < ARRAY_SIZE(batch) &&
++                   i + 1 < submit->command_buffer_count) {
++               struct kk_cmd_buffer *next =
++                  container_of(submit->command_buffers[i + 1],
++                               struct kk_cmd_buffer, vk);
++               if (next->submitted || next->drawable || next->studio_direct ||
++                   !kk_cmd_buffer_has_work(next))
++                  break;
++               batch[count++] = next->metal.cmd_buf;
++               next->submitted = true;
++               i++;
++            }
++         }
++         mtl_command_queue_commit(queue->mtl_handle, batch, count,
++                                  queue->commit_options);
+          /* Only the immediate, single-queue path opts in. Recording alone
+           * does not promise that a buffer will ever be submitted. */
+@@ -308,4 +321,8 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+                                        dev->residency_set.handle);
+
++   /* Normal submissions share one immutable device-loss callback. */
++   queue->commit_options = mtl_new_commit_options();
++   mtl_commit_options_add_feedback_handler(queue->commit_options,
++                                           commit_callback, dev);
+    queue->vk.driver_submit = kk_queue_submit;
+
+@@ -321,4 +338,5 @@ kk_queue_finish(struct kk_device *dev, struct kk_queue *queue)
+    mtl_command_queue_remove_residency_set(queue->mtl_handle,
+                                           dev->residency_set.handle);
++   mtl_release(queue->commit_options);
+    mtl_release(queue->mtl_handle);
+
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+index 8b616d4..9506bda 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -29,4 +29,5 @@ struct kk_queue {
+    } studio;
+    struct mtl_command_queue *mtl_handle;
++   mtl_commit_options *commit_options;
+
+    /* Resources for command buffer re-recording. These are required for

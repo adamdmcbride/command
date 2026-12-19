@@ -1,0 +1,1515 @@
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 6e6e6b14c99..eeca939111f 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -32,6 +32,7 @@
+ #include "util/perf/cpu_trace.h"
+ #include "util/u_pack_color.h"
+ #include "vk_common_entrypoints.h"
++#include "vk_descriptor_update_template.h"
+ #include "vk_util.h"
+ 
+ #define V3D_VERSION 42
+@@ -2036,6 +2037,14 @@ v3dv_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, primary, commandBuffer);
+ 
+    if (primary->state.pass != NULL) {
++      /* A barrier recorded in the render pass instance (e.g. a local read
++       * self-dependency we can't handle in the tile buffer) finishes the
++       * current job: restart it before branching to the secondaries.
++       */
++      if (!primary->state.job) {
++         v3dv_cmd_buffer_subpass_resume(primary, primary->state.subpass_idx);
++         v3dv_return_if_oom(primary, NULL);
++      }
+       v3d_X((&primary->device->devinfo), cmd_buffer_execute_inside_pass)
+          (primary, commandBufferCount, pCommandBuffers);
+    } else {
+@@ -3975,6 +3984,12 @@ v3dv_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
+       V3DV_FROM_HANDLE(v3dv_descriptor_set, set, pDescriptorSets[i]);
+       uint32_t index = firstSet + i;
+ 
++      /* Binding a regular descriptor set to this set number disturbs any
++       * descriptors previously pushed to the same set number, so drop our
++       * accumulation tracking for it (a subsequent push must start fresh).
++       */
++      cmd_buffer->push_descriptor.sets[index] = NULL;
++
+       descriptor_state->valid |= (1u << index);
+       if (descriptor_state->descriptor_sets[index] != set) {
+          descriptor_state->descriptor_sets[index] = set;
+@@ -4013,6 +4028,308 @@ v3dv_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
+    }
+ }
+ 
++/* VK_KHR_push_descriptor:
++ *
++ * We implement push descriptors by allocating an internal descriptor set
++ * with the pushed descriptor set layout from a per-command buffer descriptor
++ * pool that grows on demand, writing the pushed descriptors into it with the
++ * regular descriptor update code, and then binding it to the command buffer
++ * descriptor state exactly like vkCmdBindDescriptorSets would.
++ *
++ * Because a new internal set is allocated on every push, descriptor state
++ * consumed by previously recorded draws/dispatches is never modified, as
++ * required by the spec. The pools backing these sets are registered as
++ * private objects of the command buffer, so they are destroyed when the
++ * command buffer is reset or destroyed, mirroring the lifecycle of the
++ * meta operation descriptor pools (see create_blit_descriptor_pool).
++ */
++static VkResult
++cmd_buffer_create_push_descriptor_pool(struct v3dv_cmd_buffer *cmd_buffer,
++                                       const struct v3dv_descriptor_set_layout *set_layout)
++{
++   struct v3dv_device *device = cmd_buffer->device;
++
++   /* We size the pool BO in units of the largest descriptor size (that of a
++    * combined image sampler) so the pool can accommodate sets with any
++    * combination of descriptor types by requesting that many descriptors of
++    * VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER type.
++    */
++   const uint32_t max_desc_bo_size =
++      v3d_X((&device->devinfo), max_descriptor_bo_size)();
++
++   /* Worst-case descriptor units required by a single set with the layout
++    * being pushed now, considering both its BO footprint (which accounts for
++    * multi-planar formats through the binding plane strides baked in
++    * set_layout->bo_size) and its host descriptor count. This guarantees
++    * that a freshly created pool always fits at least the set that
++    * triggered its creation.
++    */
++   const uint32_t set_units =
++      MAX2(DIV_ROUND_UP(set_layout->bo_size, max_desc_bo_size),
++           MAX2(set_layout->descriptor_count, 1));
++
++   /* If this is not the first pool we create for this command buffer
++    * size it based on the size of the currently exhausted pool.
++    */
++   uint32_t max_sets = 16;
++   if (cmd_buffer->push_descriptor.dspool != VK_NULL_HANDLE) {
++      struct v3dv_descriptor_pool *exhausted_pool =
++         v3dv_descriptor_pool_from_handle(cmd_buffer->push_descriptor.dspool);
++      max_sets = MIN2(exhausted_pool->max_entry_count * 2, 1024);
++   }
++
++   /* Create the descriptor pool */
++   cmd_buffer->push_descriptor.dspool = VK_NULL_HANDLE;
++   VkDescriptorPoolSize pool_size = {
++      .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
++      .descriptorCount = max_sets * set_units,
++   };
++   VkDescriptorPoolCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
++      .maxSets = max_sets,
++      .poolSizeCount = 1,
++      .pPoolSizes = &pool_size,
++      .flags = 0,
++   };
++   VkResult result =
++      v3dv_CreateDescriptorPool(v3dv_device_to_handle(device),
++                                &info,
++                                &device->vk.alloc,
++                                &cmd_buffer->push_descriptor.dspool);
++
++   if (result == VK_SUCCESS) {
++      assert(cmd_buffer->push_descriptor.dspool != VK_NULL_HANDLE);
++      const VkDescriptorPool _pool = cmd_buffer->push_descriptor.dspool;
++
++      v3dv_cmd_buffer_add_private_obj(
++         cmd_buffer, (uintptr_t) _pool,
++         (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyDescriptorPool);
++
++      struct v3dv_descriptor_pool *pool =
++         v3dv_descriptor_pool_from_handle(_pool);
++      pool->is_driver_internal = true;
++   }
++
++   return result;
++}
++
++static struct v3dv_descriptor_set *
++cmd_buffer_allocate_push_descriptor_set(struct v3dv_cmd_buffer *cmd_buffer,
++                                        struct v3dv_descriptor_set_layout *set_layout,
++                                        uint32_t set_index)
++{
++   VkDevice _device = v3dv_device_to_handle(cmd_buffer->device);
++   VkResult result;
++
++   assert(set_index < MAX_SETS);
++
++   /* Make sure we have a descriptor pool */
++   if (cmd_buffer->push_descriptor.dspool == VK_NULL_HANDLE) {
++      result = cmd_buffer_create_push_descriptor_pool(cmd_buffer, set_layout);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
++   assert(cmd_buffer->push_descriptor.dspool != VK_NULL_HANDLE);
++
++   /* Allocate descriptor set */
++   VkDescriptorSetLayout layout_handle =
++      v3dv_descriptor_set_layout_to_handle(set_layout);
++   VkDescriptorSet set_handle = VK_NULL_HANDLE;
++   VkDescriptorSetAllocateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
++      .descriptorPool = cmd_buffer->push_descriptor.dspool,
++      .descriptorSetCount = 1,
++      .pSetLayouts = &layout_handle,
++   };
++   result = v3dv_AllocateDescriptorSets(_device, &info, &set_handle);
++
++   /* If we ran out of pool space, grow the pool and try again */
++   if (result == VK_ERROR_OUT_OF_POOL_MEMORY) {
++      result = cmd_buffer_create_push_descriptor_pool(cmd_buffer, set_layout);
++      if (result == VK_SUCCESS) {
++         info.descriptorPool = cmd_buffer->push_descriptor.dspool;
++         result = v3dv_AllocateDescriptorSets(_device, &info, &set_handle);
++      }
++   }
++
++   if (result != VK_SUCCESS)
++      goto fail;
++
++   struct v3dv_descriptor_set *set =
++      v3dv_descriptor_set_from_handle(set_handle);
++
++   /* Accumulate previously pushed descriptors: vkCmdPushDescriptorSet updates
++    * the pushed set and its contents persist across successive pushes to the
++    * same set number until disturbed by binding a regular descriptor set (see
++    * the Vulkan spec, "Push Descriptor Updates" and "Pipeline Layout
++    * Compatibility"). Since we allocate a fresh set (with a fresh region in the
++    * pool BO) for every push so that already-recorded draws keep referencing
++    * stable HW state, we must copy the contents accumulated by the previous
++    * push for this set index into the new set before the caller applies the
++    * new writes on top. We only do this when the previous push used the same
++    * set layout (identical flattened layout, so descriptor indices and BO
++    * offsets match); otherwise the previous contents are disturbed and we
++    * start fresh.
++    */
++   struct v3dv_descriptor_set *prev = cmd_buffer->push_descriptor.sets[set_index];
++   if (prev && prev->layout == set_layout) {
++      memcpy(set->descriptors, prev->descriptors,
++             set_layout->descriptor_count * sizeof(struct v3dv_descriptor));
++
++      if (set_layout->bo_size > 0) {
++         assert(set->pool->bo && set->pool->bo->map);
++         assert(prev->pool->bo && prev->pool->bo->map);
++         memcpy((uint8_t *) set->pool->bo->map + set->base_offset,
++                (uint8_t *) prev->pool->bo->map + prev->base_offset,
++                set_layout->bo_size);
++      }
++   }
++
++   cmd_buffer->push_descriptor.sets[set_index] = set;
++
++   return set;
++
++fail:
++   v3dv_flag_oom(cmd_buffer, NULL);
++   return NULL;
++}
++
++/* Binds a pushed descriptor set to the command buffer state for the given
++ * pipeline bind point, mirroring what v3dv_CmdBindDescriptorSets does for
++ * regular descriptor sets. Note that unlike regular binds, pushed sets are
++ * always freshly allocated, so the descriptor state always changes and we
++ * flag it dirty unconditionally. Push descriptor set layouts can't include
++ * dynamic buffers, so there is no dynamic offset state to update.
++ */
++static void
++cmd_buffer_bind_push_descriptor_set(struct v3dv_cmd_buffer *cmd_buffer,
++                                    VkPipelineBindPoint pipeline_bind_point,
++                                    struct v3dv_descriptor_set *set,
++                                    uint32_t set_index)
++{
++   assert(set_index < MAX_SETS);
++   assert(set->layout->dynamic_offset_count == 0);
++
++   const bool is_compute =
++      pipeline_bind_point == VK_PIPELINE_BIND_POINT_COMPUTE;
++
++   struct v3dv_descriptor_state *descriptor_state = is_compute ?
++      &cmd_buffer->state.compute.descriptor_state :
++      &cmd_buffer->state.gfx.descriptor_state;
++
++   descriptor_state->valid |= (1u << set_index);
++   descriptor_state->descriptor_sets[set_index] = set;
++
++   /* Check if we are sampling from a linear 2D image. This is not supported
++    * in hardware, but may be required for some applications so we will
++    * transparently convert to tiled at the expense of performance.
++    */
++   handle_sample_from_linear_image(cmd_buffer, set, is_compute);
++
++   if (!is_compute) {
++      cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DESCRIPTOR_SETS;
++      cmd_buffer->state.dirty_descriptor_stages |=
++         set->layout->shader_stages & VK_SHADER_STAGE_ALL_GRAPHICS;
++   } else {
++      cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_COMPUTE_DESCRIPTOR_SETS;
++      cmd_buffer->state.dirty_descriptor_stages |= VK_SHADER_STAGE_COMPUTE_BIT;
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
++                              const VkPushDescriptorSetInfoKHR *pPushDescriptorSetInfo)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   V3DV_FROM_HANDLE(v3dv_pipeline_layout, layout,
++                    pPushDescriptorSetInfo->layout);
++
++   const uint32_t set_index = pPushDescriptorSetInfo->set;
++   assert(set_index < MAX_SETS);
++   assert(set_index < layout->num_sets);
++
++   struct v3dv_descriptor_set_layout *set_layout =
++      layout->set[set_index].layout;
++   assert(set_layout->flags &
++          VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
++
++   struct v3dv_descriptor_set *set =
++      cmd_buffer_allocate_push_descriptor_set(cmd_buffer, set_layout, set_index);
++   if (!set)
++      return;
++
++   /* Write the pushed descriptors into the new set. We reuse the regular
++    * descriptor update path, redirecting each write to the internal set
++    * (VkWriteDescriptorSet::dstSet is required to be ignored for push
++    * descriptors).
++    */
++   const uint32_t write_count = pPushDescriptorSetInfo->descriptorWriteCount;
++   STACK_ARRAY(VkWriteDescriptorSet, writes, write_count);
++   for (uint32_t i = 0; i < write_count; i++) {
++      writes[i] = pPushDescriptorSetInfo->pDescriptorWrites[i];
++      writes[i].dstSet = v3dv_descriptor_set_to_handle(set);
++   }
++
++   v3dv_UpdateDescriptorSets(v3dv_device_to_handle(cmd_buffer->device),
++                             write_count, writes, 0, NULL);
++
++   STACK_ARRAY_FINISH(writes);
++
++   /* Bind the new set to all bind points selected by stageFlags */
++   if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
++      cmd_buffer_bind_push_descriptor_set(cmd_buffer,
++                                          VK_PIPELINE_BIND_POINT_GRAPHICS,
++                                          set, set_index);
++   }
++
++   if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
++      cmd_buffer_bind_push_descriptor_set(cmd_buffer,
++                                          VK_PIPELINE_BIND_POINT_COMPUTE,
++                                          set, set_index);
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdPushDescriptorSetWithTemplate2KHR(
++   VkCommandBuffer commandBuffer,
++   const VkPushDescriptorSetWithTemplateInfoKHR *pPushDescriptorSetWithTemplateInfo)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   VK_FROM_HANDLE(vk_descriptor_update_template, template,
++                  pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate);
++   V3DV_FROM_HANDLE(v3dv_pipeline_layout, layout,
++                    pPushDescriptorSetWithTemplateInfo->layout);
++
++   assert(template->type ==
++          VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR);
++
++   const uint32_t set_index = pPushDescriptorSetWithTemplateInfo->set;
++   assert(set_index < MAX_SETS);
++   assert(set_index < layout->num_sets);
++
++   struct v3dv_descriptor_set_layout *set_layout =
++      layout->set[set_index].layout;
++   assert(set_layout->flags &
++          VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT);
++
++   struct v3dv_descriptor_set *set =
++      cmd_buffer_allocate_push_descriptor_set(cmd_buffer, set_layout, set_index);
++   if (!set)
++      return;
++
++   /* Write the pushed descriptors into the new set reusing the regular
++    * template update path.
++    */
++   v3dv_UpdateDescriptorSetWithTemplate(
++      v3dv_device_to_handle(cmd_buffer->device),
++      v3dv_descriptor_set_to_handle(set),
++      pPushDescriptorSetWithTemplateInfo->descriptorUpdateTemplate,
++      pPushDescriptorSetWithTemplateInfo->pData);
++
++   cmd_buffer_bind_push_descriptor_set(cmd_buffer, template->bind_point,
++                                       set, set_index);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ v3dv_CmdPushConstants(VkCommandBuffer commandBuffer,
+                       VkPipelineLayout layout,
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index b2135a8b644..7f0511bafba 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -658,6 +658,41 @@ struct v3dv_cmd_buffer {
+       } tfu_fill;
+    } meta;
+ 
++   /* Per-command buffer resources for VK_KHR_push_descriptor.
++    *
++    * This is the current descriptor pool from which we allocate the internal
++    * descriptor sets backing vkCmdPushDescriptorSet(2)(KHR). It grows on
++    * demand: when it is exhausted we simply create a new, larger pool. All
++    * these pools are registered as private objects of the command buffer so
++    * they are destroyed when the command buffer is reset or destroyed (the
++    * same lifecycle as the meta descriptor pools above), which guarantees
++    * that pushed descriptor sets live for as long as any job recorded in the
++    * command buffer may reference them.
++    */
++   struct {
++      VkDescriptorPool dspool;
++
++      /* The currently active pushed descriptor set for each set index.
++       *
++       * Per the Vulkan spec, the descriptors set by vkCmdPushDescriptorSet
++       * persist and accumulate across multiple push calls to the same set
++       * number until they are disturbed (e.g. a regular vkCmdBindDescriptorSets
++       * to that set number). Applications are allowed to perform partial
++       * pushes that only update a subset of the bindings while relying on
++       * previously pushed bindings remaining valid.
++       *
++       * Because v3dv bakes descriptor state (texture/sampler HW state relocs)
++       * into the command list at draw-record time, we cannot mutate a pushed
++       * set in place once a draw has referenced it. Instead, every push
++       * allocates a fresh internal set (with its own region in the pool BO) and
++       * copies the previously accumulated contents forward before applying the
++       * new writes. These pointers track the last set pushed to each set index
++       * so we can source that copy-forward, and are invalidated (set to NULL)
++       * when a regular descriptor set is bound to the same set number.
++       */
++      struct v3dv_descriptor_set *sets[MAX_SETS];
++   } push_descriptor;
++
+    /* List of jobs in the command buffer. For primary command buffers it
+     * represents the jobs we want to submit to the GPU. For secondary command
+     * buffers it represents jobs that will be merged into a primary command
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.c b/src/broadcom/vulkan/v3dv_descriptor_set.c
+index e24f2d8af8c..f69d7f4622d 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -655,6 +655,16 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+ 
+    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+ 
++   /* VK_KHR_push_descriptor: we support layouts created with
++    * VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT. There is nothing
++    * special to do here at layout creation time: the flag is stored in
++    * set_layout->flags and descriptor sets with these layouts are allocated
++    * internally, from a per-command buffer descriptor pool, when descriptors
++    * are pushed to a command buffer (see v3dv_CmdPushDescriptorSet2KHR).
++    */
++   ASSERTED const bool push_descriptor_layout =
++      pCreateInfo->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
++
+    uint32_t num_bindings = 0;
+    uint32_t immutable_sampler_count = 0;
+ 
+@@ -828,6 +838,15 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+ 
+    vk_destroy_sorted_bindings(&device->vk, pAllocator, sorted);
+ 
++   /* From the Vulkan spec, push descriptor set layouts can not include dynamic
++    * buffers or inline uniform blocks and can not exceed maxPushDescriptors.
++    * Enforcing this is the application responsibility, we just sanity-check
++    * it on debug builds.
++    */
++   assert(!push_descriptor_layout ||
++          (dynamic_offset_count == 0 &&
++           descriptor_count <= MAX_PUSH_DESCRIPTORS));
++
+    set_layout->descriptor_count = descriptor_count;
+    set_layout->dynamic_offset_count = dynamic_offset_count;
+ 
+@@ -973,6 +992,26 @@ descriptor_set_create(struct v3dv_device *device,
+       }
+    }
+ 
++   /* Defensive hardening: initialize the descriptor type of every slot from
++    * the layout. Descriptor sets are otherwise zero-initialized, so an
++    * unwritten slot reports type 0 (VK_DESCRIPTOR_TYPE_SAMPLER), which makes
++    * the recorded descriptor state ambiguous if a shader ever reads a slot
++    * that was never written (which is undefined behavior per the Vulkan spec).
++    * This does not by itself make sampling an unwritten slot valid (the
++    * image_view/buffer_view pointers are still NULL), but keeps the stored
++    * descriptor type consistent with the layout for anything that inspects it.
++    */
++   for (uint32_t b = 0; b < layout->binding_count; b++) {
++      const struct v3dv_descriptor_set_binding_layout *bl = &layout->binding[b];
++      /* Inline uniform blocks encode their byte size in array_size but only
++       * occupy a single descriptor slot, so clamp to one entry for them.
++       */
++      uint32_t slots = bl->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ?
++                       1 : bl->array_size;
++      for (uint32_t i = 0; i < slots; i++)
++         set->descriptors[bl->descriptor_index + i].type = bl->type;
++   }
++
+    v3dv_descriptor_set_layout_ref(layout);
+    list_addtail(&set->pool_link, &pool->set_list);
+ 
+@@ -1270,14 +1309,25 @@ v3dv_UpdateDescriptorSets(VkDevice  _device,
+             break;
+          }
+          case VK_DESCRIPTOR_TYPE_SAMPLER: {
+-            /* If we are here we shouldn't be modifying an immutable sampler */
+-            assert(!binding_layout->immutable_samplers_offset);
+-            const VkDescriptorImageInfo *image_info = writeset->pImageInfo + j;
+-            V3DV_FROM_HANDLE(v3dv_sampler, sampler, image_info->sampler);
++            /* If the binding uses immutable samplers, the sampler handle in
++             * the write is ignored per the Vulkan spec: the immutable sampler
++             * was already baked into the set's BO at set-creation time (see
++             * the immutable-sampler copy in descriptor_set_create). A regular
++             * descriptor set never reaches this path because the spec forbids
++             * the app from writing the sampler of an immutable-sampler binding,
++             * but push descriptor sets funnel the app's writes through
++             * v3dv_UpdateDescriptorSets, where such a write is legal and must
++             * be a no-op for the sampler. Skip overwriting it (and don't deref
++             * the ignored, possibly VK_NULL_HANDLE, sampler handle).
++             */
++            if (!binding_layout->immutable_samplers_offset) {
++               const VkDescriptorImageInfo *image_info = writeset->pImageInfo + j;
++               V3DV_FROM_HANDLE(v3dv_sampler, sampler, image_info->sampler);
+ 
+-            write_image_descriptor(device, descriptor, writeset->descriptorType,
+-                                   set, binding_layout, NULL, sampler,
+-                                   writeset->dstArrayElement + j);
++               write_image_descriptor(device, descriptor, writeset->descriptorType,
++                                      set, binding_layout, NULL, sampler,
++                                      writeset->dstArrayElement + j);
++            }
+ 
+             break;
+          }
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index c2c7047e0e4..8272d1fff71 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -83,7 +83,7 @@
+ #define V3D_VERSION 42
+ #include "v3dv_format_table.h"
+ 
+-#define V3DV_API_VERSION VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION)
++#define V3DV_API_VERSION VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION)
+ 
+ #ifdef ANDROID_STRICT
+ #if ANDROID_API_LEVEL <= 32
+@@ -181,6 +181,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_descriptor_update_template       = true,
+       .KHR_depth_stencil_resolve            = true,
+       .KHR_dynamic_rendering                = true,
++      .KHR_dynamic_rendering_local_read     = true,
+       .KHR_external_fence                   = true,
+       .KHR_external_fence_fd                = true,
+       .KHR_external_memory                  = true,
+@@ -189,6 +190,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_external_semaphore_fd            = true,
+       .KHR_format_feature_flags2            = true,
+       .KHR_get_memory_requirements2         = true,
++      .KHR_global_priority                  = true,
+       .KHR_image_format_list                = true,
+       .KHR_imageless_framebuffer            = true,
+       .KHR_index_type_uint8                 = true,
+@@ -208,10 +210,12 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_map_memory2                      = true,
+       .KHR_multiview                        = true,
+       .KHR_pipeline_executable_properties   = true,
++      .KHR_push_descriptor                  = true,
+       .KHR_separate_depth_stencil_layouts   = true,
+       .KHR_shader_expect_assume             = true,
+       .KHR_shader_float16_int8              = device->devinfo.ver >= 71,
+       .KHR_shader_float_controls            = true,
++      .KHR_shader_float_controls2           = true,
+       .KHR_shader_maximal_reconvergence     = true,
+       .KHR_shader_non_semantic_info         = true,
+       .KHR_shader_quad_control              = device->devinfo.ver >= 71,
+@@ -273,6 +277,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .EXT_physical_device_drm              = true,
+       .EXT_pipeline_creation_cache_control  = true,
+       .EXT_pipeline_creation_feedback       = true,
++      .EXT_pipeline_protected_access        = true,
+       .EXT_pipeline_robustness              = true,
+       .EXT_rasterization_order_attachment_access = true,
+       .EXT_robustness2                      = true,
+@@ -364,14 +369,14 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .shaderStorageImageMultisample = false,
+       .shaderStorageImageReadWithoutFormat = true,
+       .shaderStorageImageWriteWithoutFormat = false,
+-      /* Next four features are not actually implemented yet; advertise them
+-       * only under V3D_WEBGPU_OVERRIDE=1 so Dawn/WebGPU setups can claim they
+-       * are available. Debug build will assert if feature is really used.
++      /* Dynamically indexed descriptor arrays are expanded per element by
++       * the pipeline lowering (lower_dynamic_deref_indexing() and
++       * lower_dynamic_buffer_access() in v3dv_pipeline.c).
+        */
+-      .shaderUniformBufferArrayDynamicIndexing = webgpu,
+-      .shaderSampledImageArrayDynamicIndexing = webgpu,
+-      .shaderStorageBufferArrayDynamicIndexing = webgpu,
+-      .shaderStorageImageArrayDynamicIndexing = webgpu,
++      .shaderUniformBufferArrayDynamicIndexing = true,
++      .shaderSampledImageArrayDynamicIndexing = true,
++      .shaderStorageBufferArrayDynamicIndexing = true,
++      .shaderStorageImageArrayDynamicIndexing = true,
+       .shaderClipDistance = true,
+       .shaderCullDistance = false,
+       .shaderFloat16 = physical_device->devinfo.ver >= 71,
+@@ -402,7 +407,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .multiviewTessellationShader = false,
+       .variablePointersStorageBuffer = true,
+       /* FIXME: this needs support for non-constant index on UBO/SSBO */
+-      .variablePointers = false,
++      .variablePointers = true,
+       .protectedMemory = false,
+       .samplerYcbcrConversion = true,
+       .shaderDrawParameters = false,
+@@ -594,9 +599,32 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* VK_KHR_dynamic_rendering */
+       .dynamicRendering = true,
+ 
++      .shaderUniformTexelBufferArrayDynamicIndexing = true,
++      .shaderStorageTexelBufferArrayDynamicIndexing = true,
++
+       /* VK_KHR_maintenance5 */
+       .maintenance5 = true,
+ 
++      /* VK_KHR_push_descriptor (feature added on promotion to Vulkan 1.4) */
++      .pushDescriptor = true,
++
++      /* VK_KHR_global_priority: we only expose MEDIUM, but the query must
++       * be supported.
++       */
++      .globalPriorityQuery = true,
++
++      /* VK_KHR_shader_float_controls2 */
++      .shaderFloatControls2 = true,
++
++      /* VK_KHR_dynamic_rendering_local_read */
++      .dynamicRenderingLocalRead = true,
++
++      /* VK_EXT_pipeline_protected_access: protectedMemory is not supported,
++       * so the pipeline flags it adds can only ever be unprotected; the CTS
++       * (info.device_mandatory_features) requires the feature regardless.
++       */
++      .pipelineProtectedAccess = true,
++
+       /* VK_KHR_unified_layouts */
+       .unifiedImageLayouts = true,
+       .unifiedImageLayoutsVideo = false,
+@@ -1005,7 +1033,10 @@ get_device_properties(const struct v3dv_physical_device *device,
+     */
+    const uint32_t max_varying_components = webgpu ? 16 * 4 + 8 : 16 * 4;
+ 
+-   const uint32_t max_per_stage_resources = 128;
++   /* Vulkan 1.4 requires 200; the individual per-stage limits sum to far
++    * less, so this is not a hardware cap.
++    */
++   const uint32_t max_per_stage_resources = 200;
+ 
+    const float v3d_point_line_granularity = 2.0f / (1 << V3D_COORD_SHIFT);
+    /* With V3D_WEBGPU_OVERRIDE=1 advertise the minimal dawn required dimension
+@@ -1023,8 +1054,13 @@ get_device_properties(const struct v3dv_physical_device *device,
+     * dimensions; the error in job_compute_frame_tiling() will fire if we
+     * ever actually render above the HW limit.
+     */
+-   const uint32_t max_image_dim = webgpu ? 16384u : max_fb_size;
+-   const uint32_t max_image_2d_dim = webgpu ? 8192u : max_fb_size;
++   /* Vulkan 1.4 requires maxImageDimension1D/2D/Cube >= 8192 even though the
++    * framebuffer limit is lower (7680): Vulkan 1.4 itself only requires
++    * maxFramebufferWidth/Height >= 7680. Images that can be attachments are
++    * clamped to the framebuffer size in vkGetPhysicalDeviceImageFormatProperties.
++    */
++   const uint32_t max_image_dim = webgpu ? 16384u : MAX2(8192u, max_fb_size);
++   const uint32_t max_image_2d_dim = 8192u;
+ 
+    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
+    const VkSampleCountFlags supported_sample_counts =
+@@ -1098,16 +1134,19 @@ get_device_properties(const struct v3dv_physical_device *device,
+ 
+       .maxDescriptorSetSamplers =
+           V3DV_SUPPORTED_SHADER_STAGES * V3D_MAX_TEXTURE_SAMPLERS,
++      /* Vulkan 1.4 minimums (90/96/144) exceed stages * per-stage limits, but
++       * the per-stage limits are what actually bound a descriptor set layout.
++       */
+       .maxDescriptorSetUniformBuffers =
+-          V3DV_SUPPORTED_SHADER_STAGES * MAX_UNIFORM_BUFFERS,
++          MAX2(90, V3DV_SUPPORTED_SHADER_STAGES * MAX_UNIFORM_BUFFERS),
+       .maxDescriptorSetUniformBuffersDynamic = MAX_DYNAMIC_UNIFORM_BUFFERS,
+       .maxDescriptorSetStorageBuffers =
+-          V3DV_SUPPORTED_SHADER_STAGES * MAX_STORAGE_BUFFERS,
++          MAX2(96, V3DV_SUPPORTED_SHADER_STAGES * MAX_STORAGE_BUFFERS),
+       .maxDescriptorSetStorageBuffersDynamic = MAX_DYNAMIC_STORAGE_BUFFERS,
+       .maxDescriptorSetSampledImages =
+           V3DV_SUPPORTED_SHADER_STAGES * MAX_SAMPLED_IMAGES,
+       .maxDescriptorSetStorageImages =
+-          V3DV_SUPPORTED_SHADER_STAGES * MAX_STORAGE_IMAGES,
++          MAX2(144, V3DV_SUPPORTED_SHADER_STAGES * MAX_STORAGE_IMAGES),
+       .maxDescriptorSetInputAttachments = MAX_INPUT_ATTACHMENTS,
+ 
+       /* Vertex limits */
+@@ -1203,7 +1242,7 @@ get_device_properties(const struct v3dv_physical_device *device,
+       .pointSizeGranularity                     = v3d_point_line_granularity,
+       .lineWidthGranularity                     = v3d_point_line_granularity,
+       .strictLines                              = true,
+-      .standardSampleLocations                  = false,
++      .standardSampleLocations                  = true,
+       .optimalBufferCopyOffsetAlignment         = 32,
+       .optimalBufferCopyRowPitchAlignment       = 32,
+       .nonCoherentAtomSize                      = V3D_NON_COHERENT_ATOM_SIZE,
+@@ -1384,6 +1423,14 @@ get_device_properties(const struct v3dv_physical_device *device,
+       /* VkPhysicalDeviceLineRasterizationPropertiesEXT */
+       .lineSubPixelPrecisionBits = V3D_COORD_SHIFT,
+ 
++      /* VkPhysicalDevicePushDescriptorPropertiesKHR */
++      .maxPushDescriptors = MAX_PUSH_DESCRIPTORS,
++
++      /* VkPhysicalDeviceDynamicRenderingLocalReadPropertiesKHR */
++      /* Depth/stencil can't be read back from the TLB */
++      .dynamicRenderingLocalReadDepthStencilAttachments = false,
++      .dynamicRenderingLocalReadMultisampledAttachments = true,
++
+       /* VkPhysicalDevicePipelineRobustnessPropertiesEXT */
+       .defaultRobustnessStorageBuffers =
+             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT,
+@@ -1903,8 +1950,21 @@ v3dv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
+    vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p) {
+       p->queueFamilyProperties = v3dv_queue_family_properties;
+ 
+-      vk_foreach_struct(sType, s, p->pNext) {
+-         vk_debug_ignored_stype(sType);
++      vk_foreach_struct(sType, ext, p->pNext) {
++         switch (sType) {
++         case VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES: {
++            VkQueueFamilyGlobalPriorityProperties *props = (void *)ext;
++            /* The v3d kernel driver schedules all contexts at normal
++             * priority, so MEDIUM is the only level we can honour.
++             */
++            props->priorityCount = 1;
++            props->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
++            break;
++         }
++         default:
++            vk_debug_ignored_stype(sType);
++            break;
++         }
+       }
+    }
+ }
+@@ -2154,6 +2214,15 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
+       assert(pCreateInfo->pQueueCreateInfos[i].queueCount <= V3DV_MAX_QUEUES);
+       if (pCreateInfo->pQueueCreateInfos[i].flags != 0)
+          return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
++      /* VK_KHR_global_priority: only MEDIUM is advertised for our queue
++       * family, so any other level cannot be honoured.
++       */
++      const VkDeviceQueueGlobalPriorityCreateInfo *prio_info =
++         vk_find_struct_const(pCreateInfo->pQueueCreateInfos[i].pNext,
++                              DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO);
++      if (prio_info &&
++          prio_info->globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM)
++         return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
+       total_queues += pCreateInfo->pQueueCreateInfos[i].queueCount;
+    }
+    assert(total_queues <= V3DV_MAX_QUEUES);
+diff --git a/src/broadcom/vulkan/v3dv_formats.c b/src/broadcom/vulkan/v3dv_formats.c
+index 69419327a81..10e7ede71ed 100644
+--- a/src/broadcom/vulkan/v3dv_formats.c
++++ b/src/broadcom/vulkan/v3dv_formats.c
+@@ -561,12 +561,18 @@ get_image_format_properties(
+     * ever actually render above the HW limit.
+     */
+    const bool webgpu = v3dv_webgpu_override_enabled();
++   const uint32_t hw_fb_size = physical_device->devinfo.max_framebuffer_size;
++   /* Vulkan 1.4 requires maxImageDimension >= 8192 for every usage; the
++    * render area of a framebuffer is still bounded by maxFramebufferWidth
++    * (7680), which is a limit of the rendered region, not of the image.
++    */
+    const uint32_t max_image_dim =
+-      webgpu ? 16384u : physical_device->devinfo.max_framebuffer_size;
+-   const uint32_t max_image_2d_dim =
+-      webgpu ? 8192u : physical_device->devinfo.max_framebuffer_size;
+-   const uint32_t max_image_mip = webgpu ? 15 : V3D_MAX_MIP_LEVELS;
+-   const uint32_t max_image_2d_mip = webgpu ? 14 : V3D_MAX_MIP_LEVELS;
++      webgpu ? 16384u : MAX2(8192u, hw_fb_size);
++   const uint32_t max_image_2d_dim = 8192u;
++
++   /* A full mip pyramid of the largest allowed dimension */
++   const uint32_t max_image_mip = util_logbase2(max_image_dim) + 1;
++   const uint32_t max_image_2d_mip = util_logbase2(max_image_2d_dim) + 1;
+ 
+    switch (info->type) {
+    case VK_IMAGE_TYPE_1D:
+diff --git a/src/broadcom/vulkan/v3dv_image.c b/src/broadcom/vulkan/v3dv_image.c
+index a61f99595ee..62565eb1260 100644
+--- a/src/broadcom/vulkan/v3dv_image.c
++++ b/src/broadcom/vulkan/v3dv_image.c
+@@ -552,27 +552,6 @@ create_image(struct v3dv_device *device,
+    VkResult result;
+    struct v3dv_image *image = NULL;
+ 
+-   /* With V3D_WEBGPU_OVERRIDE=1 we advertise maxImageDimension2D=8192
+-    * (and larger limits for 1D/3D/Cube), but the real HW rendering
+-    * limit is V3D_MAX_FRAMEBUFFER_DIMENSION (7680 on RPi5, 4096 on
+-    * RPi4). Storage/sampled images above that limit work fine (TMU
+-    * supports up to 16384), but framebuffer attachments will fail.
+-    * Only warn for images that could be used as render targets.
+-    */
+-   const uint32_t max_hw_fb_size = device->devinfo.max_framebuffer_size;
+-   const bool is_attachment = pCreateInfo->usage &
+-      (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+-       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+-   if (is_attachment &&
+-       (pCreateInfo->extent.width > max_hw_fb_size ||
+-        pCreateInfo->extent.height > max_hw_fb_size)) {
+-      mesa_loge("V3D_WEBGPU_OVERRIDE: vkCreateImage %ux%u with attachment "
+-                "usage exceeds real HW framebuffer limit %ux%u",
+-                pCreateInfo->extent.width,
+-                pCreateInfo->extent.height,
+-                max_hw_fb_size, max_hw_fb_size);
+-   }
+-
+    image = vk_image_create(&device->vk, pCreateInfo, pAllocator, sizeof(*image));
+    if (image == NULL)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+diff --git a/src/broadcom/vulkan/v3dv_limits.h b/src/broadcom/vulkan/v3dv_limits.h
+index 8be626ba460..5dfd211f96d 100644
+--- a/src/broadcom/vulkan/v3dv_limits.h
++++ b/src/broadcom/vulkan/v3dv_limits.h
+@@ -45,6 +45,13 @@
+ 
+ #define MAX_SETS 16
+ 
++/* Maximum number of descriptors that can be pushed to a descriptor set
++ * with vkCmdPushDescriptorSet (VK_KHR_push_descriptor). 32 is the minimum
++ * required by the extension and the de-facto standard value advertised by
++ * most implementations.
++ */
++#define MAX_PUSH_DESCRIPTORS 32
++
+ #define MAX_PUSH_CONSTANTS_SIZE 256
+ 
+ #define MAX_SAMPLED_IMAGES 16
+diff --git a/src/broadcom/vulkan/v3dv_pass.c b/src/broadcom/vulkan/v3dv_pass.c
+index 28836c40dcf..3d9027bf586 100644
+--- a/src/broadcom/vulkan/v3dv_pass.c
++++ b/src/broadcom/vulkan/v3dv_pass.c
+@@ -787,6 +787,14 @@ v3dv_setup_dynamic_render_pass(struct v3dv_cmd_buffer *cmd_buffer,
+       setup_dynamic_attachment(device, att, att_info, false, false);
+       subpass->color_attachments[i] = a++;
+ 
++      /* VK_KHR_dynamic_rendering_local_read: barriers between draws that
++       * write a color attachment and read it back as an input attachment are
++       * framebuffer-local; the shaders read it through the tile buffer.
++       */
++      if (att_info->imageLayout == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ ||
++          att_info->imageLayout == VK_IMAGE_LAYOUT_GENERAL)
++         subpass->has_tlb_color_input_self_dependency = true;
++
+       if (att_info->resolveMode != VK_RESOLVE_MODE_NONE) {
+          struct v3dv_render_pass_attachment *resolve_att = &pass->attachments[a];
+          setup_dynamic_attachment(device, resolve_att, att_info, false, true);
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index dbe8088b2bb..9775e3afe4f 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -559,10 +559,227 @@ descriptor_map_add(struct v3dv_descriptor_map *map,
+    return index;
+ }
+ 
++/* Vulkan 1.4 requires the shader*ArrayDynamicIndexing features. The V3D TMU
++ * and the uniform stream need the texture/image/buffer slot at compile time,
++ * so an access with a dynamic array index is expanded into one access per
++ * array element, guarded by an equality test on the (dynamically uniform)
++ * index.
++ */
++struct dyn_index_range {
++   const nir_def *def;
++   unsigned base;
++   unsigned count;
++};
++
++static nir_deref_instr *
++find_dynamic_array_deref(nir_deref_instr *deref)
++{
++   for (nir_deref_instr *d = deref; d && d->deref_type != nir_deref_type_var;
++        d = nir_deref_instr_parent(d)) {
++      if (d->deref_type == nir_deref_type_array && !nir_src_is_const(d->arr.index))
++         return d;
++   }
++   return NULL;
++}
++
++/* Rebuild the deref chain of "deref" replacing the dynamic array index of
++ * "dyn" with the constant "value".
++ */
++static nir_deref_instr *
++rebuild_deref_with_const_index(nir_builder *b, nir_deref_instr *deref,
++                               nir_deref_instr *dyn, unsigned value)
++{
++   if (deref->deref_type == nir_deref_type_var)
++      return deref;
++
++   nir_deref_instr *parent =
++      rebuild_deref_with_const_index(b, nir_deref_instr_parent(deref), dyn, value);
++
++   if (deref == dyn)
++      return nir_build_deref_array_imm(b, parent, value);
++
++   assert(deref->deref_type == nir_deref_type_array);
++   return nir_build_deref_array(b, parent, deref->arr.index.ssa);
++}
++
++static nir_src *
++instr_get_src(nir_instr *instr, int which)
++{
++   if (instr->type == nir_instr_type_tex)
++      return &nir_instr_as_tex(instr)->src[which].src;
++   return &nir_instr_as_intrinsic(instr)->src[which];
++}
++
++/* Expands instruction "instr" once per value of the index "idx" (a scalar
++ * in [0, count)). "fixup" patches the clone for element i.
++ */
++typedef nir_def *(*dyn_fixup_cb)(nir_builder *b, unsigned i, void *data);
++
++static void
++expand_dynamic_access(nir_builder *b, nir_instr *instr, nir_def *idx,
++                      unsigned count, nir_def *old_def, int src_idx,
++                      int src_idx2, const uint32_t *values,
++                      dyn_fixup_cb fixup, void *data)
++{
++   /* "values" lists the exact values "idx" may take; otherwise idx is an
++    * array index in [0, count) that we clamp.
++    */
++   if (!values)
++      idx = nir_umin(b, idx, nir_imm_int(b, count - 1));
++
++   /* Must dominate every arm, so create it before the first branch */
++   nir_def *result = old_def ?
++      nir_undef(b, old_def->num_components, old_def->bit_size) : NULL;
++   for (unsigned i = 0; i < count; i++) {
++      const uint32_t value = values ? values[i] : i;
++      nir_push_if(b, nir_ieq_imm(b, idx, value));
++      /* Build the per-element source first, then insert the clone and point
++       * it there (a detached instruction has no use lists to rewrite).
++       */
++      nir_def *element_src = fixup(b, value, data);
++      nir_instr *clone = nir_instr_clone(b->shader, instr);
++      nir_builder_instr_insert(b, clone);
++      nir_src_rewrite(instr_get_src(clone, src_idx), element_src);
++      if (src_idx2 >= 0)
++         nir_src_rewrite(instr_get_src(clone, src_idx2), element_src);
++
++      nir_def *cdef = NULL;
++      if (old_def) {
++         cdef = clone->type == nir_instr_type_tex ?
++            &nir_instr_as_tex(clone)->def :
++            &nir_instr_as_intrinsic(clone)->def;
++      }
++      nir_pop_if(b, NULL);
++
++      if (cdef) {
++         result = nir_if_phi(b, cdef, result);
++      }
++   }
++
++   if (old_def)
++      nir_def_rewrite_uses(old_def, result);
++   nir_instr_remove(instr);
++}
++
++struct deref_fixup_data {
++   int src_idx;
++   nir_deref_instr *deref;
++   nir_deref_instr *dyn;
++};
++
++static nir_def *
++fixup_deref_src(nir_builder *b, unsigned i, void *_data)
++{
++   struct deref_fixup_data *data = _data;
++   return &rebuild_deref_with_const_index(b, data->deref, data->dyn, i)->def;
++}
++
++static bool
++expand_dynamic_deref_src(nir_builder *b, nir_instr *instr, int src_idx,
++                         int src_idx2, nir_def *old_def)
++{
++   nir_deref_instr *deref = nir_src_as_deref(*instr_get_src(instr, src_idx));
++   if (!deref)
++      return false;
++   nir_deref_instr *dyn = find_dynamic_array_deref(deref);
++   if (!dyn)
++      return false;
++
++   unsigned count = glsl_get_length(nir_deref_instr_parent(dyn)->type);
++   struct deref_fixup_data data = { src_idx, deref, dyn };
++   expand_dynamic_access(b, instr, dyn->arr.index.ssa, count, old_def,
++                         src_idx, src_idx2, NULL, fixup_deref_src, &data);
++   return true;
++}
++
++static bool
++lower_dynamic_deref_indexing_instr(nir_builder *b, nir_instr *instr, void *data)
++{
++   b->cursor = nir_before_instr(instr);
++
++   if (instr->type == nir_instr_type_tex) {
++      nir_tex_instr *tex = nir_instr_as_tex(instr);
++      int src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++      int ssrc = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
++      /* A combined image sampler uses one deref for both: expand it once */
++      int both = (src >= 0 && ssrc >= 0 &&
++                  tex->src[src].src.ssa == tex->src[ssrc].src.ssa) ? ssrc : -1;
++      if (src >= 0 && expand_dynamic_deref_src(b, instr, src, both, &tex->def))
++         return true;
++      if (ssrc >= 0 && expand_dynamic_deref_src(b, instr, ssrc, -1, &tex->def))
++         return true;
++      return false;
++   }
++
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   switch (intr->intrinsic) {
++   case nir_intrinsic_image_deref_load:
++   case nir_intrinsic_image_deref_atomic:
++   case nir_intrinsic_image_deref_atomic_swap:
++   case nir_intrinsic_image_deref_size:
++   case nir_intrinsic_image_deref_samples:
++      return expand_dynamic_deref_src(b, instr, 0, -1, &intr->def);
++   case nir_intrinsic_image_deref_store:
++      return expand_dynamic_deref_src(b, instr, 0, -1, NULL);
++   default:
++      return false;
++   }
++}
++
++static bool
++lower_dynamic_deref_indexing(nir_shader *nir)
++{
++   /* Clones created by an expansion may still have another dynamic source
++    * (e.g. separate texture and sampler arrays): iterate to a fixed point.
++    */
++   bool progress = false;
++   for (unsigned i = 0; i < 4; i++) {
++      if (!nir_shader_instructions_pass(nir, lower_dynamic_deref_indexing_instr,
++                                        nir_metadata_none, NULL))
++         break;
++      progress = true;
++   }
++   return progress;
++}
++
++/* Appends "count" fresh, contiguous entries for the array elements of a
++ * buffer binding that is accessed with a dynamic index. Returns the slot of
++ * element 0.
++ */
++static unsigned
++descriptor_map_add_range(struct v3dv_descriptor_map *map, int set, int binding,
++                         unsigned array_size, unsigned start_index)
++{
++   unsigned base = MAX2(map->num_desc, start_index);
++   if (base + array_size > DESCRIPTOR_MAP_SIZE) {
++      mesa_loge("v3dv: descriptor map too small for a dynamically indexed "
++                "descriptor array of %u elements", array_size);
++      array_size = base < DESCRIPTOR_MAP_SIZE ? DESCRIPTOR_MAP_SIZE - base : 0;
++      if (array_size == 0)
++         return DESCRIPTOR_MAP_SIZE - 1;
++   }
++   for (unsigned i = 0; i < array_size; i++) {
++      map->used[base + i] = true;
++      map->set[base + i] = set;
++      map->binding[base + i] = binding;
++      map->array_index[base + i] = i;
++      map->array_size[base + i] = array_size;
++      map->sampler_is_32b[base + i] = true;
++      map->plane[base + i] = 0;
++   }
++   map->num_desc = base + array_size;
++   return base;
++}
++
+ struct lower_pipeline_layout_state {
+    struct v3dv_pipeline *pipeline;
+    const struct v3dv_pipeline_layout *layout;
+    bool needs_default_sampler_state;
++   struct dyn_index_range dyn_ranges[32];
++   unsigned num_dyn_ranges;
+ };
+ 
+ 
+@@ -649,10 +866,26 @@ lower_vulkan_resource_index(nir_builder *b,
+                                      b->shader->info.stage, false);
+ 
+       if (!const_val) {
+-         mesa_loge("V3D_WEBGPU_OVERRIDE: Dawn shader uses dynamic descriptor "
+-                   "indexing (type=%d) which is not implemented — expect "
+-                   "corruption", binding_layout->type);
+-         UNREACHABLE("non-constant vulkan_resource_index array index");
++         /* Dynamically indexed array of buffers: give every element its own
++          * contiguous slot; the buffer accesses using this index are expanded
++          * per element by lower_dynamic_buffer_access().
++          */
++         uint32_t dyn_start = 0;
++         if (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
++             binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
++            dyn_start = MAX_INLINE_UNIFORM_BUFFERS;
++         unsigned count = binding_layout->array_size;
++         unsigned base = descriptor_map_add_range(descriptor_map, set, binding,
++                                                  count, dyn_start);
++         nir_def *clamped = nir_umin(b, instr->src[0].ssa,
++                                     nir_imm_int(b, MAX2(count, 1) - 1));
++         nir_def *slot = nir_iadd_imm(b, clamped, base);
++         if (state->num_dyn_ranges < ARRAY_SIZE(state->dyn_ranges)) {
++            state->dyn_ranges[state->num_dyn_ranges++] =
++               (struct dyn_index_range) { slot, base, count };
++         }
++         nir_def_replace(&instr->def, nir_vec2(b, slot, nir_imm_int(b, 0)));
++         return;
+       }
+ 
+       /* At compile-time we will need to know if we are processing a UBO load
+@@ -916,6 +1149,89 @@ lower_image_deref(nir_builder *b,
+    nir_rewrite_image_intrinsic(instr, index, nir_image_intrinsic_type_default);
+ }
+ 
++static nir_def *
++fixup_buffer_index(nir_builder *b, unsigned value, void *_data)
++{
++   return nir_imm_int(b, value);
++}
++
++/* Collects the constants a buffer index can take through selects and phis
++ * (variablePointers: OpSelect/OpPhi between pointers to different buffers).
++ */
++static bool
++collect_const_leaves(nir_scalar s, uint32_t *vals, unsigned *n, unsigned depth)
++{
++   if (depth > 6)
++      return false;
++   s = nir_scalar_resolved(s.def, s.comp);
++   if (nir_scalar_is_const(s)) {
++      uint32_t v = nir_scalar_as_uint(s);
++      /* The null pointer has index 0xffffffff: it is never dereferenced
++       * validly, so it does not need an element of its own.
++       */
++      if (v == UINT32_MAX)
++         return true;
++      for (unsigned i = 0; i < *n; i++) {
++         if (vals[i] == v)
++            return true;
++      }
++      if (*n >= 16)
++         return false;
++      vals[(*n)++] = v;
++      return true;
++   }
++   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel) {
++      return collect_const_leaves(nir_scalar_chase_alu_src(s, 1), vals, n, depth + 1) &&
++             collect_const_leaves(nir_scalar_chase_alu_src(s, 2), vals, n, depth + 1);
++   }
++   if (nir_def_instr(s.def)->type == nir_instr_type_phi) {
++      nir_phi_instr *phi = nir_instr_as_phi(nir_def_instr(s.def));
++      nir_foreach_phi_src(src, phi) {
++         if (!collect_const_leaves(nir_get_scalar(src->src.ssa, s.comp), vals, n,
++                                   depth + 1))
++            return false;
++      }
++      return true;
++   }
++   return false;
++}
++
++/* Expands a UBO/SSBO access whose buffer index is a dynamic array index into
++ * one access per element of the array (see lower_vulkan_resource_index()).
++ */
++static bool
++lower_dynamic_buffer_access(nir_builder *b, nir_intrinsic_instr *instr,
++                            struct lower_pipeline_layout_state *state)
++{
++   int src_idx = instr->intrinsic == nir_intrinsic_store_ssbo ? 1 : 0;
++   if (nir_src_is_const(instr->src[src_idx]))
++      return false;
++
++   nir_scalar s = nir_scalar_resolved(instr->src[src_idx].ssa, 0);
++   const struct dyn_index_range *range = NULL;
++   for (unsigned i = 0; i < state->num_dyn_ranges; i++) {
++      if (state->dyn_ranges[i].def == s.def) {
++         range = &state->dyn_ranges[i];
++         break;
++      }
++   }
++   nir_def *old_def = nir_intrinsic_infos[instr->intrinsic].has_dest ?
++      &instr->def : NULL;
++   uint32_t values[16];
++   unsigned count = 0;
++   if (range) {
++      for (unsigned i = 0; i < range->count && i < ARRAY_SIZE(values); i++)
++         values[count++] = range->base + i;
++   } else if (!collect_const_leaves(s, values, &count, 0) || count == 0) {
++      return false;
++   }
++
++   expand_dynamic_access(b, &instr->instr, instr->src[src_idx].ssa, count,
++                         old_def, src_idx, -1, values, fixup_buffer_index,
++                         NULL);
++   return true;
++}
++
+ static bool
+ lower_intrinsic(nir_builder *b,
+                 nir_intrinsic_instr *instr,
+@@ -947,6 +1263,14 @@ lower_intrinsic(nir_builder *b,
+       lower_image_deref(b, instr, state);
+       return true;
+ 
++   case nir_intrinsic_load_ubo:
++   case nir_intrinsic_load_ssbo:
++   case nir_intrinsic_store_ssbo:
++   case nir_intrinsic_ssbo_atomic:
++   case nir_intrinsic_ssbo_atomic_swap:
++   case nir_intrinsic_get_ssbo_size:
++      return lower_dynamic_buffer_access(b, instr, state);
++
+    default:
+       return false;
+    }
+@@ -989,8 +1313,9 @@ lower_pipeline_layout_info(nir_shader *shader,
+       .needs_default_sampler_state = false,
+    };
+ 
++   /* Dynamic buffer indexing expands accesses into control flow */
+    progress = nir_shader_instructions_pass(shader, lower_pipeline_layout_cb,
+-                                           nir_metadata_control_flow,
++                                           nir_metadata_none,
+                                            &state);
+ 
+    *needs_default_sampler_state = state.needs_default_sampler_state;
+@@ -1025,11 +1350,53 @@ v3d_nir_lower_point_coord(nir_shader *s)
+                                        nir_metadata_control_flow, NULL);
+ }
+ 
++/* VK_KHR_dynamic_rendering_local_read: VkRenderingAttachmentLocationInfo
++ * says that the color attachment "c" is written by the shader output
++ * location "cal[c]". Our backend writes output location N to render target N,
++ * so rewrite the locations to the attachment indices. Outputs that no
++ * attachment consumes are demoted to temporaries (their writes are discarded).
++ */
++static void
++lower_fs_color_output_locations(nir_shader *nir, const uint8_t *output_to_rt)
++{
++   bool identity = true;
++   for (unsigned i = 0; i < 8; i++)
++      identity &= output_to_rt[i] == i;
++   if (identity)
++      return;
++
++   bool progress = false;
++   nir_foreach_shader_out_variable(var, nir) {
++      if (var->data.location < FRAG_RESULT_DATA0 ||
++          var->data.location >= FRAG_RESULT_DATA0 + 8)
++         continue;
++      /* Dual-source outputs always go to render target 0. */
++      if (var->data.index != 0)
++         continue;
++
++      const unsigned loc = var->data.location - FRAG_RESULT_DATA0;
++      const uint8_t rt = output_to_rt[loc];
++      if (rt == UINT8_MAX) {
++         var->data.mode = nir_var_shader_temp;
++         var->data.location = 0;
++      } else {
++         var->data.location = FRAG_RESULT_DATA0 + rt;
++      }
++      progress = true;
++   }
++
++   if (progress) {
++      nir_fixup_deref_modes(nir);
++      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_temp, NULL);
++   }
++}
++
+ static void
+-lower_fs_io(nir_shader *nir)
++lower_fs_io(nir_shader *nir, const uint8_t *color_output_to_rt)
+ {
+    /* Our backend doesn't handle array fragment shader outputs */
+    NIR_PASS(_, nir, nir_lower_io_array_vars_to_elements_no_indirects, false);
++   lower_fs_color_output_locations(nir, color_output_to_rt);
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
+ 
+    nir_assign_io_var_locations(nir, nir_var_shader_in);
+@@ -1890,6 +2257,9 @@ pipeline_lower_nir(struct v3dv_pipeline *pipeline,
+    index = descriptor_map_add(&maps->sampler_map, -2, -2, -2, 0, 0, true, 0);
+    assert(index == V3DV_NO_SAMPLER_32BIT_IDX);
+ 
++   /* Expand dynamically indexed texture/image arrays */
++   NIR_PASS(_, p_stage->nir, lower_dynamic_deref_indexing);
++
+    /* Apply the actual pipeline layout to UBOs, SSBOs, and textures */
+    bool needs_default_sampler_state = false;
+    NIR_PASS(_, p_stage->nir, lower_pipeline_layout_info, pipeline, layout,
+@@ -2081,6 +2451,62 @@ pipeline_compile_fragment_shader(struct v3dv_pipeline *pipeline,
+    return vk_result;
+ }
+ 
++static void
++pipeline_setup_attachment_maps(struct v3dv_pipeline *pipeline,
++                               const VkGraphicsPipelineCreateInfo *pCreateInfo,
++                               const struct vk_graphics_pipeline_state *state)
++{
++   struct vk_render_pass_state *ri = &pipeline->rendering_info;
++
++   struct v3dv_render_pass *pass =
++      v3dv_render_pass_from_handle(pCreateInfo->renderPass);
++   for (unsigned i = 0; i < 8; i++)
++      pipeline->color_output_to_rt[i] = i;
++   if (pass) {
++      const struct v3dv_subpass *subpass = &pass->subpasses[pCreateInfo->subpass];
++      memcpy(pipeline->tlb_input_attachment_location,
++             subpass->tlb_input_attachment_location,
++             sizeof(pipeline->tlb_input_attachment_location));
++   } else {
++      memset(pipeline->tlb_input_attachment_location, UINT8_MAX,
++             sizeof(pipeline->tlb_input_attachment_location));
++
++      /* Dynamic rendering (VK_KHR_dynamic_rendering_local_read): input
++       * attachment index "i" reads the color attachment "c" that
++       * VkRenderingInputAttachmentIndexInfo maps to it (identity by
++       * default) through the tile buffer, and shader output locations
++       * follow VkRenderingAttachmentLocationInfo. Pipelines that opt into
++       * attachment feedback loops keep sampling the attachment instead.
++       */
++      const bool feedback_loop = (pipeline->flags &
++         (VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT |
++          VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)) != 0;
++      const struct vk_input_attachment_location_state *ial = state->ial;
++      const struct vk_color_attachment_location_state *cal = state->cal;
++
++      for (uint32_t c = 0; c < ri->color_attachment_count &&
++                           c < MESA_VK_MAX_COLOR_ATTACHMENTS; c++) {
++         if (ri->color_attachment_formats[c] == VK_FORMAT_UNDEFINED)
++            continue;
++
++         const uint32_t input = ial ? ial->color_map[c] : c;
++         if (!feedback_loop && input < MAX_INPUT_ATTACHMENTS)
++            pipeline->tlb_input_attachment_location[input] = FRAG_RESULT_DATA0 + c;
++      }
++
++      if (cal) {
++         memset(pipeline->color_output_to_rt, UINT8_MAX,
++                sizeof(pipeline->color_output_to_rt));
++         for (uint32_t c = 0; c < ri->color_attachment_count &&
++                              c < MESA_VK_MAX_COLOR_ATTACHMENTS; c++) {
++            const uint32_t loc = cal->color_map[c];
++            if (loc < 8 && ri->color_attachment_formats[c] != VK_FORMAT_UNDEFINED)
++               pipeline->color_output_to_rt[loc] = c;
++         }
++      }
++   }
++}
++
+ static void
+ pipeline_populate_graphics_key(struct v3dv_pipeline *pipeline,
+                                struct v3dv_pipeline_key *key,
+@@ -2121,19 +2547,12 @@ pipeline_populate_graphics_key(struct v3dv_pipeline *pipeline,
+ 
+    key->software_blend = pipeline->blend.use_software;
+ 
+-   struct v3dv_render_pass *pass =
+-      v3dv_render_pass_from_handle(pCreateInfo->renderPass);
+-   if (pass) {
+-      const struct v3dv_subpass *subpass = &pass->subpasses[pCreateInfo->subpass];
+-      memcpy(key->tlb_input_attachment_location,
+-             subpass->tlb_input_attachment_location,
+-             sizeof(key->tlb_input_attachment_location));
+-   } else {
+-      memset(key->tlb_input_attachment_location, UINT8_MAX,
+-             sizeof(key->tlb_input_attachment_location));
+-   }
+-
+    struct vk_render_pass_state *ri = &pipeline->rendering_info;
++   memcpy(key->tlb_input_attachment_location,
++          pipeline->tlb_input_attachment_location,
++          sizeof(key->tlb_input_attachment_location));
++   memcpy(key->color_output_to_rt, pipeline->color_output_to_rt,
++          sizeof(key->color_output_to_rt));
+    for (uint32_t i = 0; i < ri->color_attachment_count; i++) {
+       if (ri->color_attachment_formats[i] == VK_FORMAT_UNDEFINED)
+          continue;
+@@ -2657,6 +3076,8 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+          return vk_result;
+    }
+ 
++   pipeline_setup_attachment_maps(pipeline, pCreateInfo, state);
++
+    /* First we try to get the variants from the pipeline cache (unless we are
+     * required to capture internal representations, since in that case we need
+     * compile).
+@@ -2744,9 +3165,16 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+    if (pass) {
+       struct v3dv_subpass *subpass = &pass->subpasses[pCreateInfo->subpass];
+       NIR_PASS(_, p_stage_fs->nir, lower_tlb_input_attachments, subpass);
++   } else {
++      struct v3dv_subpass dynamic_subpass = { 0 };
++      memcpy(dynamic_subpass.tlb_input_attachment_location,
++             pipeline->tlb_input_attachment_location,
++             sizeof(dynamic_subpass.tlb_input_attachment_location));
++      NIR_PASS(_, p_stage_fs->nir, lower_tlb_input_attachments,
++               &dynamic_subpass);
+    }
+    pipeline_lower_nir(pipeline, p_stage_fs, pipeline->layout);
+-   lower_fs_io(p_stage_fs->nir);
++   lower_fs_io(p_stage_fs->nir, pipeline->color_output_to_rt);
+ 
+    if (p_stage_gs) {
+       pipeline_lower_nir(pipeline, p_stage_gs, pipeline->layout);
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.h b/src/broadcom/vulkan/v3dv_pipeline.h
+index 385638a0f6a..07f775da098 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.h
++++ b/src/broadcom/vulkan/v3dv_pipeline.h
+@@ -52,6 +52,10 @@ struct v3dv_pipeline_key {
+    bool software_blend;
+    uint8_t cbufs;
+    uint8_t tlb_input_attachment_location[MAX_INPUT_ATTACHMENTS];
++   /* VK_KHR_dynamic_rendering_local_read: shader color output location ->
++    * render target (UINT8_MAX if the output is not attached to anything).
++    */
++   uint8_t color_output_to_rt[8];
+    struct {
+       enum pipe_format format;
+       uint8_t swizzle[4];
+@@ -347,6 +351,12 @@ struct v3dv_pipeline {
+ 
+    /* For VK_KHR_dynamic_rendering */
+    struct vk_render_pass_state rendering_info;
++
++   /* Local-read attachment maps derived at pipeline creation (see
++    * pipeline_populate_graphics_key).
++    */
++   uint8_t color_output_to_rt[8];
++   uint8_t tlb_input_attachment_location[MAX_INPUT_ATTACHMENTS];
+    struct vk_multiview_state multiview_info;
+ 
+    /* Flags for whether optional pipeline stages are present, for convenience */
+diff --git a/src/broadcom/vulkan/v3dv_pipeline_cache.c b/src/broadcom/vulkan/v3dv_pipeline_cache.c
+index 580b2f2c635..7edba9d681e 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline_cache.c
++++ b/src/broadcom/vulkan/v3dv_pipeline_cache.c
+@@ -551,9 +551,16 @@ shader_variant_create_from_blob(struct v3dv_device *device,
+ 
+    enum broadcom_shader_stage stage = blob_read_uint32(blob);
+ 
++   if (blob->overrun || stage >= BROADCOM_SHADER_STAGES)
++      return NULL;
++
+    uint32_t prog_data_size = blob_read_uint32(blob);
+-   /* FIXME: as we include the stage perhaps we can avoid prog_data_size? */
+-   assert(prog_data_size == v3d_prog_data_size(broadcom_shader_stage_to_gl(stage)));
++   /* The blob comes from disk and may have been written by another build:
++    * reject entries whose layout doesn't match instead of trusting them.
++    */
++   if (blob->overrun ||
++       prog_data_size != v3d_prog_data_size(broadcom_shader_stage_to_gl(stage)))
++      return NULL;
+ 
+    const void *prog_data = blob_read_bytes(blob, prog_data_size);
+    if (blob->overrun)
+@@ -610,7 +617,10 @@ v3dv_pipeline_shared_data_create_from_blob(struct v3dv_pipeline_cache *cache,
+       const struct v3dv_descriptor_maps *current_maps =
+          blob_read_bytes(blob, sizeof(struct v3dv_descriptor_maps));
+ 
+-      if (blob->overrun)
++      /* The blob comes from disk: never trust the stage index, and never
++       * overwrite (and leak) a map that was already loaded.
++       */
++      if (blob->overrun || stage >= BROADCOM_SHADER_STAGES || maps[stage])
+          goto fail;
+ 
+       maps[stage] = vk_zalloc2(&cache->device->vk.alloc, NULL,
+@@ -632,8 +642,12 @@ v3dv_pipeline_shared_data_create_from_blob(struct v3dv_pipeline_cache *cache,
+ 
+    for (uint8_t count = 0; count < variant_count; count++) {
+       uint8_t stage = blob_read_uint8(blob);
++      if (blob->overrun || stage >= BROADCOM_SHADER_STAGES || variants[stage])
++         goto fail;
+       struct v3dv_shader_variant *variant =
+          shader_variant_create_from_blob(cache->device, blob);
++      if (!variant)
++         goto fail;
+       variants[stage] = variant;
+    }
+ 
+@@ -655,8 +669,15 @@ v3dv_pipeline_shared_data_create_from_blob(struct v3dv_pipeline_cache *cache,
+ 
+ fail:
+    for (int i = 0; i < BROADCOM_SHADER_STAGES; i++) {
+-      if (maps[i])
+-         vk_free2(&cache->device->vk.alloc, NULL, maps[i]);
++      if (maps[i]) {
++         /* Render and binning stages share one map: free it only once. */
++         struct v3dv_descriptor_maps *m = maps[i];
++         for (int j = i; j < BROADCOM_SHADER_STAGES; j++) {
++            if (maps[j] == m)
++               maps[j] = NULL;
++         }
++         vk_free2(&cache->device->vk.alloc, NULL, m);
++      }
+       if (variants[i])
+          v3dv_shader_variant_destroy(cache->device, variants[i]);
+    }
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index 710db5dfad9..926e85cfac8 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -168,6 +168,14 @@ write_tmu_p0(struct v3dv_cmd_buffer *cmd_buffer,
+                                                    pipeline->layout,
+                                                    texture_idx);
+ 
++   /* Elements of a descriptor array we expanded for dynamic indexing may be
++    * unwritten if the shader never selects them.
++    */
++   if (!state_reloc.bo) {
++      cl_aligned_u32(uniforms, 0);
++      return;
++   }
++
+    cl_aligned_u32(uniforms, state_reloc.bo->offset +
+                             state_reloc.offset +
+                             v3d_unit_data_get_offset(data));
+@@ -217,6 +225,11 @@ write_tmu_p1(struct v3dv_cmd_buffer *cmd_buffer,
+                                         sampler->unnormalized_coordinates);
+    }
+ 
++   if (!sampler_state_reloc.bo) {
++      cl_aligned_u32(uniforms, 0);
++      return;
++   }
++
+    cl_aligned_u32(uniforms, sampler_state_reloc.bo->offset +
+                             sampler_state_reloc.offset +
+                             p1_packed);
+@@ -286,6 +299,12 @@ write_ubo_ssbo_uniforms(struct v3dv_cmd_buffer *cmd_buffer,
+          index = data;
+       }
+ 
++      /* Null/unresolved pointer (variablePointers): nothing to bind. */
++      if (index >= map->num_desc) {
++         cl_aligned_u32(uniforms, 0);
++         return;
++      }
++
+       struct v3dv_descriptor *descriptor =
+          v3dv_descriptor_map_get_descriptor(descriptor_state, map,
+                                             pipeline->layout,

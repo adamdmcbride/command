@@ -1,0 +1,114 @@
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index 8cca0f2..99c74fc 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -78,6 +78,7 @@ libv3dv_files = files(
+   'v3dv_video_mem.cpp',
+   'v3dv_userptr.cpp',
+   'v3dv_query_stats_secondary.cpp',
++  'v3dv_primcount_probe.cpp',
+   'v3dv_video_priv.h',
+   'v3dv_version_dispatch.h',
+   'v3dv_wsi.c',
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 964b162..bff89aa 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -704,6 +704,18 @@ v3dv_cmd_buffer_finish_job(struct v3dv_cmd_buffer *cmd_buffer)
+    if (job->type == V3DV_JOB_TYPE_GPU_CL && cmd_buffer->state.pass) {
+       v3dv_cond_job_finish(cmd_buffer, job);
+       v3dv_xfb_job_finish(cmd_buffer, job);
++
++      /* DEBUG PROBE (v3dv_primcount_probe.cpp) */
++      extern bool v3dv_primcount_probe_slot(struct v3dv_device *, struct v3dv_job *,
++                                            struct v3dv_bo **, uint32_t *);
++      struct v3dv_bo *pbo;
++      uint32_t poff;
++      if (!job->suspending &&
++          v3dv_primcount_probe_slot(cmd_buffer->device, job, &pbo, &poff)) {
++         const struct v3d_device_info *pdi = &cmd_buffer->device->devinfo;
++         v3d_X(pdi, cmd_buffer_emit_xfb_state_op)(cmd_buffer, 0, pbo, poff);
++         v3d_X(pdi, cmd_buffer_emit_xfb_state_op)(cmd_buffer, 1, pbo, poff + 32);
++      }
+    }
+ 
+    /* If we are finishing a job inside a render pass we have two scenarios:
+diff --git a/src/broadcom/vulkan/v3dv_primcount_probe.cpp b/src/broadcom/vulkan/v3dv_primcount_probe.cpp
+new file mode 100644
+index 0000000..a9d21af
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_primcount_probe.cpp
+@@ -0,0 +1,73 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/* DEBUG PROBE, not part of the series. With V3DV_PRIMCOUNT_PROBE set, every
++ * render pass job ends with PRIMITIVE_COUNTS_FEEDBACK op 0 (store) and op 1
++ * (store and zero) into a 64-byte slot of a probe BO; all slots are printed
++ * at exit as "PRIMCOUNT job N op0 w0..w7 | op1 w0..w7". Used to find which
++ * dword is "primitives generated" for GS, tessellation, restart and
++ * rasterizer discard.
++ */
++
++#include "v3dv_cmd_buffer.h"
++#include "v3dv_device.h"
++extern "C" {
++#include "v3dv_bo.h"
++}
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++static struct v3dv_bo *probe_bo;
++static unsigned probe_next;
++static std::mutex probe_mutex;
++
++static void
++probe_dump(void)
++{
++   if (!probe_bo)
++      return;
++   const uint32_t *w = (const uint32_t *)probe_bo->map;
++   for (unsigned s = 0; s < probe_next; s++) {
++      const uint32_t *a = w + s * 16;
++      fprintf(stderr, "PRIMCOUNT job %u op0", s);
++      for (unsigned i = 0; i < 8; i++)
++         fprintf(stderr, " %u", a[i]);
++      fprintf(stderr, " | op1");
++      for (unsigned i = 0; i < 8; i++)
++         fprintf(stderr, " %u", a[8 + i]);
++      fprintf(stderr, "\n");
++   }
++}
++
++extern "C" bool
++v3dv_primcount_probe_slot(struct v3dv_device *device, struct v3dv_job *job,
++                          struct v3dv_bo **bo, uint32_t *offset)
++{
++   static const bool on = getenv("V3DV_PRIMCOUNT_PROBE") != nullptr;
++   if (!on)
++      return false;
++   std::lock_guard<std::mutex> lock(probe_mutex);
++   if (!probe_bo) {
++      struct v3dv_bo *b = v3dv_bo_alloc(device, 65536, "primcount probe", true,
++                                         VK_OBJECT_TYPE_DEVICE, 0);
++      if (!b)
++         return false;
++      if (!v3dv_bo_map(device, b, 65536)) {
++         v3dv_bo_free(device, b, 0);
++         return false;
++      }
++      memset(b->map, 0xee, 65536);
++      probe_bo = b;
++      atexit(probe_dump);
++   }
++   if (probe_next >= 65536 / 64)
++      return false;
++   *bo = probe_bo;
++   *offset = probe_next++ * 64;
++   v3dv_job_add_bo(job, probe_bo);
++   return true;
++}

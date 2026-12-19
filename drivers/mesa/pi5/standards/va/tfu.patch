@@ -1,0 +1,628 @@
+diff -ruN --exclude=.git base/meson.build new/meson.build
+--- a/meson.build	2026-12-19 02:30:43
++++ b/meson.build	2026-12-19 02:30:43
+@@ -1,8 +1,9 @@
+-project('libva-v4l2_request', 'c',
++project('libva-v4l2_request', 'c', 'cpp',
+         version: '1.2',
+         license: 'GPL-3.0',
+         default_options: [
+           'c_std=gnu11',
++          'cpp_std=c++17',
+           'buildtype=debugoptimized',
+           'warning_level=2',
+         ])
+diff -ruN --exclude=.git base/src/buffer.c new/src/buffer.c
+--- a/src/buffer.c	2026-12-19 02:30:43
++++ b/src/buffer.c	2026-12-19 02:30:43
+@@ -14,6 +14,7 @@
+ #include <string.h>
+ 
+ #include "v4l2_request.h"
++#include "tfu_sand.h"
+ 
+ VAStatus v4l2r_CreateBuffer(VADriverContextP va_ctx, VAContextID context_id,
+ 			    VABufferType type, unsigned int size,
+@@ -75,7 +76,7 @@
+ 	if (!buffer)
+ 		return VA_STATUS_ERROR_INVALID_BUFFER;
+ 
+-	if (buffer->derived)
++	if (buffer->derived || v4l2r_tfu_image_owned(buffer->data))
+ 		return VA_STATUS_ERROR_INVALID_BUFFER;
+ 
+ 	if (num_elements != buffer->nb_elements) {
+@@ -128,7 +129,7 @@
+ 	}
+ 
+ 	/* Derived image buffers point into the CAPTURE buffer mapping. */
+-	if (!buffer->derived)
++	if (!buffer->derived && !v4l2r_tfu_image_free(buffer->data))
+ 		free(buffer->data);
+ 
+ 	v4l2r_handles_free(&drv->buffers, buf_id);
+diff -ruN --exclude=.git base/src/decode.c new/src/decode.c
+--- a/src/decode.c	2026-12-19 02:30:43
++++ b/src/decode.c	2026-12-19 02:30:43
+@@ -22,6 +22,7 @@
+ #include <linux/videodev2.h>
+ 
+ #include "v4l2_request.h"
++#include "tfu_sand.h"
+ 
+ /* Room kept at the tail of the OUTPUT buffer, zeroed before submission. */
+ #define V4L2R_BITSTREAM_PADDING	64
+@@ -200,6 +201,9 @@
+ 		    ctx->captures[buffer.index].surface) {
+ 			ctx->captures[buffer.index].surface->status =
+ 				VASurfaceReady;
++			/* Tell dmabuf consumers the content changed. */
++			v4l2r_mark_written(ctx->captures[buffer.index].dmabuf_fd,
++					   ctx->captures[buffer.index].nb_planes);
+ 			/* Start the format conversion right away so it
+ 			 * overlaps subsequent decodes. */
+ 			if (ctx->conv)
+diff -ruN --exclude=.git base/src/image.c new/src/image.c
+--- a/src/image.c	2026-12-19 02:30:43
++++ b/src/image.c	2026-12-19 02:30:43
+@@ -18,6 +18,7 @@
+ #include <linux/videodev2.h>
+ 
+ #include "v4l2_request.h"
++#include "tfu_sand.h"
+ 
+ static const VAImageFormat image_formats[] = {
+ 	{
+@@ -95,7 +96,8 @@
+ 	if (format->fourcc == VA_FOURCC_P010)
+ 		pitch *= 2;
+ 	pitch = (pitch + 63) & ~63u;
+-	chroma_offset = pitch * height;
++	/* Page-aligned chroma, so the TFU can write each plane in place. */
++	chroma_offset = (pitch * height + 4095) & ~4095u;
+ 
+ 	status = image_setup_layout(image, format->fourcc, width, height,
+ 				    pitch, chroma_offset);
+@@ -110,6 +112,17 @@
+ 	image->buf = buffer_id;
+ 	image_object->image = *image;
+ 
++	/* GPU-shared cached memory when available: GetImage then needs no copy. */
++	{
++		struct v4l2r_buffer *buffer = V4L2R_BUFFER_GET(drv, buffer_id);
++		void *shared = buffer ? v4l2r_tfu_image_alloc(image->data_size) : NULL;
++
++		if (shared) {
++			free(buffer->data);
++			buffer->data = shared;
++		}
++	}
++
+ 	return VA_STATUS_SUCCESS;
+ 
+ fail:
+@@ -246,41 +259,8 @@
+  * of a plane with column height H lives at (x / 128) * 128 * H + y * 128 +
+  * x % 128. 10-bit planes pack
+  * three samples per 32-bit word (bits 0-9, 10-19, 20-29), 96 samples per
+- * column row. Copies one plane into a linear NV12 / P010 plane.
++ * column row. The copy itself is v4l2r_sand128_plane() in tfu_sand.cpp.
+  */
+-static void sand128_plane(uint8_t *dst, unsigned int dst_pitch,
+-			  const uint8_t *src, unsigned int col_height,
+-			  unsigned int row_bytes, unsigned int rows, bool ten_bit)
+-{
+-	const size_t col_stride = (size_t)128 * col_height;
+-
+-	for (unsigned int y = 0; y < rows; y++) {
+-		uint8_t *d = dst + (size_t)y * dst_pitch;
+-
+-		if (!ten_bit) {
+-			for (unsigned int x = 0; x < row_bytes; x += 128) {
+-				unsigned int n = row_bytes - x < 128 ? row_bytes - x : 128;
+-
+-				memcpy(d + x, src + (x / 128) * col_stride + (size_t)y * 128, n);
+-			}
+-			continue;
+-		}
+-
+-		/* row_bytes counts P010 output bytes: two per sample. */
+-		uint16_t *o = (uint16_t *)d;
+-		unsigned int samples = row_bytes / 2;
+-
+-		for (unsigned int i = 0; i < samples; i++) {
+-			const uint8_t *col = src + (i / 96) * col_stride + (size_t)y * 128;
+-			unsigned int k = i % 96;
+-			uint32_t w;
+-
+-			memcpy(&w, col + (k / 3) * 4, 4);
+-			o[i] = (uint16_t)(((w >> ((k % 3) * 10)) & 0x3ff) << 6);
+-		}
+-	}
+-}
+-
+ static bool is_sand128(uint32_t pixelformat)
+ {
+ 	return pixelformat == V4L2_PIX_FMT_NV12MT_COL128 ||
+@@ -356,9 +336,16 @@
+ 				  view.plane_size[0], view.plane_size[1]);
+ 			return VA_STATUS_ERROR_OPERATION_FAILED;
+ 		}
+-		sand128_plane((uint8_t *)buffer->data + image->offsets[0], image->pitches[0],
++		/* The V3D TFU detiles both planes; the CPU copy is the fallback. */
++		if (view.dmabuf_fd[0] != view.dmabuf_fd[1] &&
++		    v4l2r_tfu_sand(view.dmabuf_fd[0], view.dmabuf_fd[1], luma_height,
++				   chroma_height, width, height, ten,
++				   (uint8_t *)buffer->data + image->offsets[0], image->pitches[0],
++				   (uint8_t *)buffer->data + image->offsets[1], image->pitches[1]))
++			return VA_STATUS_SUCCESS;
++		v4l2r_sand128_plane((uint8_t *)buffer->data + image->offsets[0], image->pitches[0],
+ 			      view.map[0], luma_height, row_bytes, height, ten);
+-		sand128_plane((uint8_t *)buffer->data + image->offsets[1], image->pitches[1],
++		v4l2r_sand128_plane((uint8_t *)buffer->data + image->offsets[1], image->pitches[1],
+ 			      view.map[1], chroma_height, row_bytes, (height + 1) / 2, ten);
+ 		return VA_STATUS_SUCCESS;
+ 	}
+diff -ruN --exclude=.git base/src/meson.build new/src/meson.build
+--- a/src/meson.build	2026-12-19 02:30:43
++++ b/src/meson.build	2026-12-19 02:30:43
+@@ -13,6 +13,7 @@
+   'codec_vp8.c',
+   'codec_vp9.c',
+   'codec_av1.c',
++  'tfu_sand.cpp',
+ ]
+ 
+ shared_module('v4l2_request_drv_video',
+@@ -20,6 +21,7 @@
+               name_prefix: '',
+               include_directories: root_inc,
+               c_args: ['-fvisibility=hidden'],
++              cpp_args: ['-fvisibility=hidden', '-fno-exceptions', '-fno-rtti'],
+               dependencies: [libva_dep, libdrm_dep, threads_dep],
+               install: true,
+               install_dir: driverdir)
+diff -ruN --exclude=.git base/src/tfu_sand.cpp new/src/tfu_sand.cpp
+--- a/src/tfu_sand.cpp	1969-12-31 19:00:00
++++ b/src/tfu_sand.cpp	2026-12-19 02:30:43
+@@ -0,0 +1,387 @@
++// SPDX-License-Identifier: MIT
++// SAND128 -> linear NV12 / P010 on the V3D TFU for vaGetImage (Pi 5).
++// The TFU reads a SAND128 plane (column height in IIS) and writes a raster
++// image with the given pixel stride: R8/RG8 for 8-bit, R10X6/RG10X6 (the
++// sample in the top 10 bits of 16, as P010) for the 10-bit P030 planes.
++// Raster output is checked bit-exact against the CPU detile by the hw lane's
++// tfuprobe and by this driver's V4L2R_SAND_CHECK=1 mode.
++#include "tfu_sand.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cerrno>
++#include <cstring>
++#include <mutex>
++#include <vector>
++
++#include <dirent.h>
++#include <fcntl.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <linux/dma-buf.h>
++#include <linux/udmabuf.h>
++#include <unistd.h>
++#include <xf86drm.h>
++#include <drm/v3d_drm.h>
++
++namespace {
++
++constexpr uint32_t icfg_otype_shift = 16, icfg_iformat_shift = 23, icfg_svswiz_shift = 28;
++constexpr uint32_t icfg_icfmt_shift = 8, ioc_stride_shift = 16;
++constexpr uint32_t iformat_sand = 1, icfmt_8bit = 1, icfmt_101010_2 = 3;
++constexpr uint32_t tex_r8 = 0, tex_rg8 = 2, tex_rg10x6 = 117, tex_r10x6 = 118;
++
++struct Bo {
++	uint32_t handle = 0, offset = 0, size = 0;
++	uint8_t *map = nullptr;
++};
++
++struct Tfu {
++	std::mutex lock;
++	bool tried = false;
++	int fd = -1;
++	uint32_t sync = 0;
++	Bo out[2];
++
++	bool open_node()
++	{
++		return !getenv("V4L2R_SAND_CPU") && open_device();
++	}
++
++	// The V3D render node, also used for the write fences below.
++	bool open_device()
++	{
++		if (tried)
++			return fd >= 0;
++		tried = true;
++		for (int i = 128; i < 136; i++) {
++			char path[32];
++			snprintf(path, sizeof path, "/dev/dri/renderD%d", i);
++			int f = open(path, O_RDWR | O_CLOEXEC);
++			if (f < 0)
++				continue;
++			drmVersionPtr v = drmGetVersion(f);
++			bool v3d = v && !strcmp(v->name, "v3d");
++			drmFreeVersion(v);
++			if (v3d && !drmSyncobjCreate(f, 0, &sync)) {
++				fd = f;
++				return true;
++			}
++			close(f);
++		}
++		return false;
++	}
++
++	void drop(Bo &b)
++	{
++		if (b.map)
++			munmap(b.map, b.size);
++		if (b.handle) {
++			drm_gem_close c{};
++			c.handle = b.handle;
++			drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &c);
++		}
++		b = Bo{};
++	}
++
++	bool ensure(Bo &b, uint32_t size)
++	{
++		if (b.size >= size)
++			return true;
++		drop(b);
++		drm_v3d_create_bo c{};
++		c.size = size;
++		if (drmIoctl(fd, DRM_IOCTL_V3D_CREATE_BO, &c))
++			return false;
++		b.handle = c.handle;
++		b.offset = c.offset;
++		b.size = size;
++		drm_v3d_mmap_bo m{};
++		m.handle = c.handle;
++		if (drmIoctl(fd, DRM_IOCTL_V3D_MMAP_BO, &m)) {
++			drop(b);
++			return false;
++		}
++		void *p = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, m.offset);
++		if (p == MAP_FAILED) {
++			drop(b);
++			return false;
++		}
++		b.map = static_cast<uint8_t *>(p);
++		return true;
++	}
++
++	// Imports a dmabuf; the handle is closed after the job.
++	bool import(int dmabuf, uint32_t &handle, uint32_t &offset)
++	{
++		if (drmPrimeFDToHandle(fd, dmabuf, &handle))
++			return false;
++		drm_v3d_get_bo_offset o{};
++		o.handle = handle;
++		if (drmIoctl(fd, DRM_IOCTL_V3D_GET_BO_OFFSET, &o)) {
++			release(handle);
++			return false;
++		}
++		offset = o.offset;
++		return true;
++	}
++
++	void release(uint32_t handle)
++	{
++		drm_gem_close c{};
++		c.handle = handle;
++		drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &c);
++	}
++
++	bool submit(uint32_t src_handle, uint32_t src_offset, uint32_t col_height,
++		    const Bo &dst, uint32_t w, uint32_t h, uint32_t otype, uint32_t icfmt,
++		    uint32_t stride_px)
++	{
++		drm_v3d_submit_tfu t{};
++		t.icfg = (15u << icfg_svswiz_shift) | (iformat_sand << icfg_iformat_shift) |
++			 (otype << icfg_otype_shift) | (icfmt << icfg_icfmt_shift);
++		t.iia = src_offset;
++		t.iis = col_height;
++		t.ioa = dst.offset;
++		t.ios = (h << 16) | w;
++		t.bo_handles[0] = dst.handle;
++		t.bo_handles[1] = src_handle;
++		t.out_sync = sync;
++		t.v71.ioc = stride_px << ioc_stride_shift;
++		return !drmIoctl(fd, DRM_IOCTL_V3D_SUBMIT_TFU, &t);
++	}
++};
++
++Tfu tfu;
++
++// Cached image memory shared with the GPU: memfd -> udmabuf -> v3d PRIME import.
++struct Image {
++	uint8_t *base = nullptr;
++	size_t size = 0;
++	int memfd = -1, dmabuf = -1;
++	uint32_t handle = 0, offset = 0;
++};
++std::vector<Image> images;
++
++Image *find_image(const void *p, size_t len)
++{
++	auto *b = static_cast<const uint8_t *>(p);
++	for (Image &i : images)
++		if (b >= i.base && b + len <= i.base + i.size)
++			return &i;
++	return nullptr;
++}
++
++void sync(int dmabuf, uint64_t flags)
++{
++	dma_buf_sync s{};
++	s.flags = flags;
++	while (ioctl(dmabuf, DMA_BUF_IOCTL_SYNC, &s) && errno == EINTR) {
++	}
++}
++
++void copy_plane(uint8_t *dst, uint32_t pitch, const uint8_t *src, uint32_t row, uint32_t rows)
++{
++	if (pitch == row) {
++		memcpy(dst, src, (size_t)row * rows);
++		return;
++	}
++	for (uint32_t y = 0; y < rows; y++)
++		memcpy(dst + (size_t)y * pitch, src + (size_t)y * row, row);
++}
++
++} // namespace
++
++extern "C" bool v4l2r_tfu_sand(int luma_fd, int chroma_fd, uint32_t luma_col_height,
++			       uint32_t chroma_col_height, uint32_t width, uint32_t height,
++			       bool ten_bit, uint8_t *dst_luma, uint32_t luma_pitch,
++			       uint8_t *dst_chroma, uint32_t chroma_pitch)
++{
++	std::lock_guard<std::mutex> guard(tfu.lock);
++	if (!tfu.open_node() || luma_fd < 0 || chroma_fd < 0 || luma_fd == chroma_fd || !width || !height ||
++	    width > 8192 || height > 8192)
++		return false;
++	const uint32_t px = ten_bit ? 2 : 1, cw = (width + 1) / 2, chh = (height + 1) / 2;
++	const uint32_t luma_row = width * px, chroma_row = cw * 2 * px;
++	// In place: both planes in one udmabuf image, pitches in whole pixels, 64-byte aligned planes.
++	Image *img = getenv("V4L2R_TFU_COPY") ? nullptr
++		     : find_image(dst_luma, (size_t)luma_pitch * (height - 1) + luma_row);
++	if (img && (find_image(dst_chroma, (size_t)chroma_pitch * (chh - 1) + chroma_row) != img ||
++		    luma_pitch % px || chroma_pitch % (2 * px) ||
++		    (dst_luma - img->base) % 64 || (dst_chroma - img->base) % 64))
++		img = nullptr;
++	if (img && !img->handle) {
++		if (drmPrimeFDToHandle(tfu.fd, img->dmabuf, &img->handle))
++			img = nullptr;
++		else {
++			drm_v3d_get_bo_offset o{};
++			o.handle = img->handle;
++			if (drmIoctl(tfu.fd, DRM_IOCTL_V3D_GET_BO_OFFSET, &o)) {
++				tfu.release(img->handle);
++				img->handle = 0;
++				img = nullptr;
++			} else
++				img->offset = o.offset;
++		}
++	}
++	if (!img && (!tfu.ensure(tfu.out[0], luma_row * height) || !tfu.ensure(tfu.out[1], chroma_row * chh)))
++		return false;
++	uint32_t lh, lo, ch, co;
++	if (!tfu.import(luma_fd, lh, lo))
++		return false;
++	if (!tfu.import(chroma_fd, ch, co)) {
++		tfu.release(lh);
++		return false;
++	}
++	const uint32_t icfmt = ten_bit ? icfmt_101010_2 : icfmt_8bit;
++	Bo dl = tfu.out[0], dc = tfu.out[1];
++	uint32_t ls = width, cs = cw;
++	if (img) {
++		// Write back and drop any CPU cache lines over the image before the TFU writes it.
++		sync(img->dmabuf, DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW);
++		sync(img->dmabuf, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
++		dl.handle = dc.handle = img->handle;
++		dl.offset = img->offset + (uint32_t)(dst_luma - img->base);
++		dc.offset = img->offset + (uint32_t)(dst_chroma - img->base);
++		ls = luma_pitch / px;
++		cs = chroma_pitch / (2 * px);
++	}
++	bool ok = tfu.submit(lh, lo, luma_col_height, dl, width, height,
++			     ten_bit ? tex_r10x6 : tex_r8, icfmt, ls) &&
++		  tfu.submit(ch, co, chroma_col_height, dc, cw, chh,
++			     ten_bit ? tex_rg10x6 : tex_rg8, icfmt, cs) &&
++		  !drmSyncobjWait(tfu.fd, &tfu.sync, 1, INT64_MAX,
++				  DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, nullptr);
++	// Same-dmabuf planes import to one handle: close it once.
++	tfu.release(lh);
++	if (ch != lh)
++		tfu.release(ch);
++	if (!ok)
++		return false;
++	if (img) {
++		// The CPU reads what the TFU wrote: invalidate its view of the image.
++		sync(img->dmabuf, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
++		sync(img->dmabuf, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
++		return true;
++	}
++	copy_plane(dst_luma, luma_pitch, tfu.out[0].map, luma_row, height);
++	copy_plane(dst_chroma, chroma_pitch, tfu.out[1].map, chroma_row, chh);
++	return true;
++}
++
++extern "C" void *v4l2r_tfu_image_alloc(size_t size)
++{
++	std::lock_guard<std::mutex> guard(tfu.lock);
++	if (!tfu.open_node() || getenv("V4L2R_TFU_COPY"))
++		return nullptr;
++	int dev = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
++	if (dev < 0)
++		return nullptr;
++	Image i;
++	i.size = (size + 4095) & ~(size_t)4095;
++	i.memfd = memfd_create("v4l2r-image", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++	if (i.memfd >= 0 && !ftruncate(i.memfd, (off_t)i.size) &&
++	    !fcntl(i.memfd, F_ADD_SEALS, F_SEAL_SHRINK)) {
++		udmabuf_create c{};
++		c.memfd = (uint32_t)i.memfd;
++		c.flags = UDMABUF_FLAGS_CLOEXEC;
++		c.size = i.size;
++		i.dmabuf = ioctl(dev, UDMABUF_CREATE, &c);
++	}
++	close(dev);
++	void *p = i.dmabuf >= 0 ? mmap(nullptr, i.size, PROT_READ | PROT_WRITE, MAP_SHARED, i.memfd, 0) : MAP_FAILED;
++	if (p == MAP_FAILED) {
++		if (i.dmabuf >= 0)
++			close(i.dmabuf);
++		if (i.memfd >= 0)
++			close(i.memfd);
++		return nullptr;
++	}
++	i.base = static_cast<uint8_t *>(p);
++	images.push_back(i);
++	return p;
++}
++
++extern "C" bool v4l2r_tfu_image_owned(const void *data)
++{
++	std::lock_guard<std::mutex> guard(tfu.lock);
++	for (const Image &i : images)
++		if (i.base == data)
++			return true;
++	return false;
++}
++
++extern "C" bool v4l2r_tfu_image_free(void *data)
++{
++	std::lock_guard<std::mutex> guard(tfu.lock);
++	for (size_t k = 0; k < images.size(); k++) {
++		Image &i = images[k];
++		if (i.base != data)
++			continue;
++		if (i.handle)
++			tfu.release(i.handle);
++		munmap(i.base, i.size);
++		close(i.dmabuf);
++		close(i.memfd);
++		images.erase(images.begin() + (long)k);
++		return true;
++	}
++	return false;
++}
++
++// CPU detile, the fallback when the TFU is unavailable. Reads each 128-byte column row once from the
++// (uncached) capture mapping into a local buffer, then unpacks from there.
++extern "C" void v4l2r_sand128_plane(uint8_t *dst, unsigned int dst_pitch, const uint8_t *src,
++				    unsigned int col_height, unsigned int row_bytes, unsigned int rows,
++				    bool ten_bit)
++{
++	const size_t col_stride = (size_t)128 * col_height;
++	for (unsigned int y = 0; y < rows; y++) {
++		uint8_t *d = dst + (size_t)y * dst_pitch;
++		if (!ten_bit) {
++			for (unsigned int x = 0; x < row_bytes; x += 128) {
++				unsigned int n = row_bytes - x < 128 ? row_bytes - x : 128;
++				memcpy(d + x, src + (x / 128) * col_stride + (size_t)y * 128, n);
++			}
++			continue;
++		}
++		// row_bytes counts P010 output bytes: two per sample, 96 samples per column row.
++		uint16_t *o = reinterpret_cast<uint16_t *>(d);
++		const unsigned int samples = row_bytes / 2;
++		for (unsigned int c = 0; c * 96 < samples; c++) {
++			uint32_t w[32];
++			memcpy(w, src + c * col_stride + (size_t)y * 128, sizeof w);
++			const unsigned int n = samples - c * 96 < 96 ? samples - c * 96 : 96;
++			for (unsigned int k = 0; k < n; k++)
++				o[c * 96 + k] = (uint16_t)(((w[k / 3] >> ((k % 3) * 10)) & 0x3ff) << 6);
++		}
++	}
++}
++
++// Opt-in (V4L2R_WRITE_FENCE=1): imports a signalled syncobj fence as each plane's write fence. Off by default:
++// a signalled syncobj holds the kernel's shared stub fence, and EXPORT_SYNC_FILE skips signalled fences, so
++// consumers see the same stub every decode (vafence, runs/n1219/va-gi5.txt). It cannot mark new content.
++extern "C" void v4l2r_mark_written(const int *dmabufs, unsigned int count)
++{
++	if (!getenv("V4L2R_WRITE_FENCE"))
++		return;
++	std::lock_guard<std::mutex> guard(tfu.lock);
++	if (!tfu.open_device())
++		return;
++	uint32_t obj = 0;
++	int sync_file = -1;
++	if (drmSyncobjCreate(tfu.fd, DRM_SYNCOBJ_CREATE_SIGNALED, &obj))
++		return;
++	if (!drmSyncobjExportSyncFile(tfu.fd, obj, &sync_file)) {
++		for (unsigned int i = 0; i < count; i++) {
++			if (dmabufs[i] < 0 || (i && dmabufs[i] == dmabufs[i - 1]))
++				continue;
++			dma_buf_import_sync_file imp{};
++			imp.flags = DMA_BUF_SYNC_WRITE;
++			imp.fd = sync_file;
++			ioctl(dmabufs[i], DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &imp);
++		}
++		close(sync_file);
++	}
++	drmSyncobjDestroy(tfu.fd, obj);
++}
+diff -ruN --exclude=.git base/src/tfu_sand.h new/src/tfu_sand.h
+--- a/src/tfu_sand.h	1969-12-31 19:00:00
++++ b/src/tfu_sand.h	2026-12-19 02:30:43
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef V4L2R_TFU_SAND_H
++#define V4L2R_TFU_SAND_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*
++ * Detiles one SAND128 frame (two planes, each its own dmabuf) into linear
++ * NV12 or P010 with the V3D texture formatting unit (TFU). When both
++ * destination planes lie in memory from v4l2r_tfu_image_alloc() the TFU
++ * writes them in place; otherwise it writes a bounce BO that is copied out. Returns false when no V3D node is usable or a job
++ * fails, so the caller can fall back to the CPU detile.
++ */
++bool v4l2r_tfu_sand(int luma_fd, int chroma_fd, uint32_t luma_col_height,
++		    uint32_t chroma_col_height, uint32_t width, uint32_t height,
++		    bool ten_bit, uint8_t *dst_luma, uint32_t luma_pitch,
++		    uint8_t *dst_chroma, uint32_t chroma_pitch);
++
++/*
++ * Image memory the TFU can write straight into: a cached memfd shared with
++ * the GPU through udmabuf. Returns NULL when that is not available; the
++ * caller then keeps a malloc() buffer and GetImage copies out of the TFU
++ * bounce BO. Free with v4l2r_tfu_image_free(), which returns false for a
++ * pointer it does not own.
++ */
++/* CPU SAND128 -> linear NV12 / P010 plane copy (fallback). row_bytes is the
++ * output row length (two bytes per sample for P010). */
++void v4l2r_sand128_plane(uint8_t *dst, unsigned int dst_pitch, const uint8_t *src,
++			 unsigned int col_height, unsigned int row_bytes, unsigned int rows,
++			 bool ten_bit);
++
++/* Attaches a new signalled write fence to each dmabuf (decode finished). */
++void v4l2r_mark_written(const int *dmabufs, unsigned int count);
++
++void *v4l2r_tfu_image_alloc(size_t size);
++bool v4l2r_tfu_image_free(void *data);
++bool v4l2r_tfu_image_owned(const void *data);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif

@@ -1,0 +1,67 @@
+# M5 Max path tracing with a deeper hierarchy
+
+17 December 2026 · [Measurements](../../../../work/ray-query-1217/mac94/timings.tsv) · [Interactive lighting comparison](../../../../work/ray-query-1217/mac94/matched-flip.html) · [Earlier approach](mac-msb.md)
+
+## Final same-library comparison
+
+The [last exclusive M5 series](../../../../work/ray-query-1217/mac94/ordered-pr147.tsv) uses the same layer binary for the fastest Command path and for the forwarded Apple hardware path. It includes a fresh level 0 control, two profiles per path and two independent image captures per optimized or hardware path. The [game runs](../../../../work/ray-query-1217/mac94/pr147.command) used the same assets, renderer, resolution and quality settings described below. [Benchmark log](../../../../work/ray-query-1217/mac94/m5/log/pr147.log) · [Per-pass profiles](../../../../work/ray-query-1217/mac94/profiles.tsv) · [Rebuilt binaries](../../../../work/ray-query-1217/mac94/rebuilt.sha256)
+
+| Traversal path | Median FPS, four runs | Direct ms | First indirect ms |
+| --- | ---: | ---: | ---: |
+| Earlier Command | 142.04 | 1.225 | 3.487 |
+| Command with both improvements | 153.96 | 1.021 | 2.852 |
+| Apple hardware | 205.04 | 0.535 | 0.847 |
+
+Command improved whole-game FPS by **8.4%** and reduced indirect time by **18.2%**. Apple retained the lead. Command was **24.9% below Apple** in FPS and the indirect pass took 3.37 times as long. Profiling adds overhead. Use the unprofiled rows for whole-game comparisons.
+
+[Full-frame LDR FLIP](../../../../work/ray-query-1217/mac94/matched-flip/score.tsv) averaged **0.009728** over 14 Apple versus Command pairs. Seven Apple repeat pairs averaged 0.009133 and seven Command repeats averaged 0.008995. [The repeated difference test](../../../../work/ray-query-1217/mac94/matched-flip/coverage.tsv) found **156** positions at 0.10 or above and **17** at 0.20 or above with quiet repeats. The [bright point](../../../../work/ray-query-1217/mac94/matched-flip/spot.tsv) still measured 0.27449 and 0.27426. At wait 210 both self comparisons exceeded 0.04. Neither a speed win over Apple nor visual equivalence was established.
+
+[Compare the original images and FLIP maps](../../../../work/ray-query-1217/mac94/matched-flip.html) from both launches at all seven positions. The [report generator](../../../../work/ray-query-1217/mac94/compare.cpp) verifies each image pair and map's recorded mean against the scored table. Open the HTML from the evidence directory to retain its local image paths.
+
+## What changed
+
+The opt-in `COMMAND_QUERY_SAH_LEVELS` setting gives the surface area heuristic more room to separate large groups of triangles. The builder uses the existing balanced heap and a power-of-two capacity. On a bottom-level structure with at least 4,096 primitives and `PREFER_FAST_TRACE`, level 1 doubles that capacity and level 2 quadruples it. Expansion stops at 1,048,576 slots and never shrinks a larger tree. With the option enabled, the ordering kernel also scores splits down to eight slots. Level 0 is the existing default. The driver never selects a path by application, scene or shader name.
+
+The [sizing function](sah_capacity.h) runs both for size queries and for actual builds. [Tests](check_sah_capacity.cpp) check monotonicity through 8,388,608 primitives at each setting. The extra allocation is significant. With a 64-byte box and 48 bytes of construction workspace per slot, the first 21,188-primitive BLAS grows from 32,768 to 131,072 slots, adding 10.5 MiB. The triangle payload stays unchanged. Leave this option disabled on memory-constrained systems until measuring peak allocation.
+
+## First stage in the full application
+
+Quake II RTX 1.8.1 supplies the path tracer. Both paths use the same game, assets, Command Vulkan layer and KosmicKrisp Mesa ICD on the Apple M5 Max. The Apple path forwards queries to hardware. The Command path executes the builder and software traversal on the GPU. These results compare traversal implementations inside a game, with all the other frame costs included.
+
+The [launch script](../../../../work/ray-query-1217/mac94/pr138.command) runs the 631-frame q2demo1 at 960×540 internal resolution and 1280×720 output, one indirect bounce, caustics on, dynamic resolution and VSync off. Timings alternate paths in an exclusive GPU turn, with no profiling or screenshots. Each profile comes from a separate launch. The timing and image checks use the original game binary. [Run order and hashes](../../../../work/ray-query-1217/mac94/ordered-pr138.tsv) · [Settings](../../../../work/ray-query-1217/mac94/m5/log/ctfinal1/args) · [Pass times](../../../../work/ray-query-1217/mac94/profiles.tsv)
+
+| Path | Median FPS over 4 runs | Direct pass ms | First indirect pass ms |
+| --- | ---: | ---: | ---: |
+| Command MSB stack, level 0 | 142.15 | 1.286 | 3.678 |
+| Command MSB stack, level 2 | 153.25 | 1.010 | 2.845 |
+| Apple hardware | 204.64 | 0.534 | 0.845 |
+
+Level 2 gained 7.8% FPS and remained 25.1% below Apple. Pass times are averages of two profile means, each covering 575 samples. The indirect reduction was 22.6% in this series. Treat the exact magnitude cautiously. A [second series with the earlier build](../../../../work/ray-query-1217/mac94/ordered-pr135.tsv) gave 142.05 to 153.40 FPS and 2.774 to 2.440 ms indirect. Keep profile timing separate from whole-game FPS. The development run pr130 had an invalid bin-key calculation and was excluded. The corrected screen was pr134.
+
+## Skipping branches that contain a single leaf
+
+An additional opt-in, `COMMAND_QUERY_SINGLETON_LEAVES=ON`, lets an ordered node refer directly to its sole descendant primitive when all siblings along the skipped path are empty. It reads completed child links from the preceding build dispatch and preserves the original heap for deferred traversal. The [layout check](leaf_shortcut.h) permits exactly one matching child, disallows internal or instance shortcuts and verifies lower links in the original heap. Use this only with expanded heaps.
+
+In a [second controlled run](../../../../work/ray-query-1217/mac94/ordered-pr145.tsv), four timings each, the level 2 control reached **153.03 FPS** and the shortcut reached **154.02 FPS**, an additional 0.65%. Apple reached **204.64 FPS**, including a slow first run of 168.13. The corresponding indirect pass times were 2.463, 2.420 and 0.846 ms. The [first short screen](../../../../work/ray-query-1217/mac94/ordered-pr142.tsv) showed the same direction. The gain is small. The two stages used separate benchmarks and must not be treated as one paired series.
+
+The [geometry probes](../../../../work/ray-query-1217/mac94/m5/log/gates144/results) passed all 20 combinations. For the [replay](../../../../work/ray-query-1217/mac94/m5/log/pr146.log), two fresh captures contained 16,774 shortcuts each. [Expanding the links](../../../../work/ray-query-1217/mac94/expand_heap.cpp) only changed the hierarchy. Traversal returned byte-identical answers for all **6,703,763 rays** across [wait 59](../../../../work/ray-query-1217/mac94/m5/log/csonesnap59/replay.sha256) and [wait 60](../../../../work/ray-query-1217/mac94/m5/log/csonesnap60/replay.sha256). The same inputs against Metal had zero closest-hit identity changes but [83](../../../../work/ray-query-1217/mac94/m5/log/csonesnap59/apple.txt) and [69](../../../../work/ray-query-1217/mac94/m5/log/csonesnap60/apple.txt) visibility differences at zero distance.
+
+[Repeated image measurements](../../../../work/ray-query-1217/mac94/skip-flip/score.tsv) for this fastest build averaged **0.010411** across paths, **0.008997** between Apple repeats and **0.010394** between Command repeats. There were [153 repeated locations](../../../../work/ray-query-1217/mac94/skip-flip/coverage.tsv) at or above 0.10 that stayed below 0.01 in both controls, including 16 at or above 0.20. The [bright point](../../../../work/ray-query-1217/mac94/skip-flip/spot.tsv) remained. Both Command [image launches](../../../../work/ray-query-1217/mac94/ordered-pr143.tsv) used the tested library with digest beginning `a91b12ca`. These numbers do not establish a quality win.
+
+## Lighting and repeatability for the level 2 control
+
+[Two launches per path](../../../../work/ray-query-1217/mac94/ordered-pr139.tsv) captured waits 60, 120, 210, 300, 400, 500 and 600 in normal playback. [LDR FLIP](../../../../work/ray-query-1217/mac94/quality.tsv) uses 67.02 pixels per degree and every output pixel. No crop, exposure matching, registration or frame rejection. The 14 mixed pairs averaged 0.009853. Apple repeats averaged 0.009088 and Command repeats averaged 0.009238. The mean alone does not establish equivalent lighting.
+
+[Repeated differences](../../../../work/ray-query-1217/mac94/final-flip/coverage.tsv) count a location only if both mixed pairs are at least 0.10 FLIP and both same-path pairs are below 0.01. There were 147 such locations among 6,451,200 sampled positions, including 14 at or above 0.20. The [bright point at (757, 200)](../../../../work/ray-query-1217/mac94/final-flip/spot.tsv) scored 0.27427 and 0.27431. Wait 210 is noisy even within a single path. All samples are retained.
+
+A separate [diagnostic capture](../../../../work/ray-query-1217/mac94/m5/log/cssnapshot60/apple.txt) at wait 60 compared 3,351,131 identical requests against Metal hardware. There were no closest-hit identity changes and 69 visibility differences, all at zero distance on terminate-first rays. An [independent double-precision comparison](../../../../work/ray-query-1217/mac94/oracle.txt) had zero visibility changes and one tied closest-hit identity change. Order-dependent terminate-first identities are counted separately. The [Vulkan ray traversal specification](https://docs.vulkan.org/spec/latest/chapters/raytraversal.html) describes the sensitivity of self-intersections at a near-zero starting distance. This finding alone does not locate the first difference in the accumulated lighting history.
+
+* Projected depth with a strict lower bound reduced the [bright point](../../../../work/ray-query-1217/mac94/raydot-flip/spot.tsv) to about 0.0055 but lost genuine surface hits in the [origin-plane test](../../../../work/ray-query-1217/mac94/m5/log/gates141/results). Rejected. The retained implementation passed all 20 combinations of count, mask, grazing, shared edge and exact origin. The [hardware probes](../../../../work/ray-query-1217/mac94/m5/log/boundary/) also show different rounding on angled rays. No global distance bias was applied.
+* An [alternate interior depth calculation](../../../../work/ray-query-1217/mac94/m5/log/cqr98/results.tsv) improved exact depths from 691,809 to 857,004 among 1,341,556 common results. It did not improve full-frame FLIP in playback. The earlier wait-59 [history investigation](mac-msb.md) found different light directions before tracing one affected shadow ray. Preserve the individual controls when testing future work.
+* The mixed proof and image run pr136 failed the ordered image check by design. The clean image run above is independent. The first probe launch lacked a loader path inside the timeout wrapper. The [rerun](../../../../work/ray-query-1217/mac94/gates141.command) set that path inside the wrapper and completed the checks.
+
+## Rebuild and resume
+
+Use the pinned [native setup](README.md) with `COMMAND_QUERY_MSB_STACK=ON`, `COMMAND_QUERY_SAH_LEVELS=2`, `COMMAND_QUERY_VULKAN_REPLAY=ON`, and `BUILD_TESTING=ON`. Add `COMMAND_QUERY_SINGLETON_LEAVES=ON` for the fastest candidate. Both settings must match when generating and consuming prepared headers. [Mismatched preparation](../../../../work/ray-query-1217/mac94/badlevel.log) and [shortcuts without expanded heaps](../../../../work/ray-query-1217/mac94/badshortcut.log) fail configuration. The [default build](../../../../work/ray-query-1217/mac94/clean.tests), [level 2 build](../../../../work/ray-query-1217/mac94/verifyfinal.tests) and [shortcut build](../../../../work/ray-query-1217/mac94/release94.tests) passed 94 local tests each. These are build and translation checks, separate from physical execution. Both optimized libraries [rebuild byte for byte](../../../../work/ray-query-1217/mac94/rebuilt.sha256). For the original control use level 0 with shortcuts off. The direct probe takes a compiled test module and the required PCI vendor and device. On this M5 the selector was `106b:0064`. For the full comparison use the [combined order](../../../../work/ray-query-1217/mac94/ordered-pr147.tsv). For the incremental comparison use [the shortcut timing order](../../../../work/ray-query-1217/mac94/ordered-pr145.tsv) and [the image order](../../../../work/ray-query-1217/mac94/ordered-pr143.tsv). To reproduce the earlier comparison re-run [the timing order](../../../../work/ray-query-1217/mac94/ordered-pr138.tsv) and [the image order](../../../../work/ray-query-1217/mac94/ordered-pr139.tsv) separately using `check-mac-vulkan log --ordered-series <tag> <ordered job names>`. [Timing aggregation](../../../../work/ray-query-1217/mac94/timings.cpp) and [FLIP aggregation](../../../../work/ray-query-1217/mac94/quality.cpp) are retained with the receipts.
+
+Keep the candidate opt-in. A future change must preserve the origin and shared-edge contacts and improve repeated image differences across the sequence. Compare the first divergent light-sampling inputs over consecutive frames before modifying intersection tolerances. No Pi measurements are implied.

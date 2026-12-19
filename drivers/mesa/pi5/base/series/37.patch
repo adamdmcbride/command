@@ -1,0 +1,506 @@
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "route.hpp"
+ #include "scatter.hpp"
+-#include "geometry_stage.hpp"
++#include "primitive_ids.hpp"
+ #include "vertex.hpp"
+ #include "forward.hpp"
+ #include "scratch.hpp"
+@@ -15,6 +15,8 @@
+ #include <cstdint>
+ #include <limits>
+ 
++extern "C" bool v3d_patch_uses_id(const nir_shader *s){return mesh::ids::uses(s);}
++
+ extern "C" void v3d_patch_end_count(patch_state *s,patch_counter *q) {
+     if(s->generated==q)s->generated=nullptr;
+ }
+@@ -204,7 +206,8 @@
+     Views private_data{};
+     pipe_shader_buffer input[PATCH_BUFFERS]{};
+     pipe_sampler_view *read[2]{};
+-    void *cs[3]{}, *vs{}, *ve{}, *sampler{};
++    pipe_resource *carry{};
++    void *cs[4]{}, *vs{}, *ve{}, *sampler{};
+     Domain domain{};
+     unsigned input_count{};
+     unsigned stride[PIPE_MAX_SO_BUFFERS]{};
+@@ -219,7 +222,7 @@
+         if(sampler) ctx->delete_sampler_state(ctx,sampler);
+     }
+     patch_result setup(pipe_context *c,const patch_state &st,control::Grid grid,
+-                       const patch_bindings &saved,Constants &used,nir_shader *orig,const Fetch &fetch,pipe_resource *index,Scratch &scratch,feedback::Scatter &scatter) {
++                       const patch_bindings &saved,Constants &used,nir_shader *orig,const Fetch &fetch,pipe_resource *index,Scratch &scratch,feedback::Scatter &scatter,ids::Numbering &ids) {
+         ctx=c;g=grid;input_count=fetch.slots;
+         auto dev=c->screen;
+         auto pre=fetch.lower(orig,g);
+@@ -265,6 +268,14 @@
+         cs[0]=compile(pre);
+         cs[1]=compile(program->controls);
+         cs[2]=compile(program->generate);
++        if(g.id_slot){
++            const unsigned width=points?1:domain==Domain::Isoline?2:3;
++            auto kernel=mesh::ids::prefix(dev->nir_options[MESA_SHADER_COMPUTE],g,width);
++            if(!kernel||!ids.carry)return PATCH_BAD_STAGE;
++            cs[3]=compile(kernel);
++            if(!cs[3])return PATCH_COMPILE;
++            carry=ids.carry;
++        }
+         pipe_shader_state desc{};
+         if(!feedback::describe(*program->vertices,desc.stream_output,true)||
+            (!saved.geometry&&!feedback::targets(saved,desc.stream_output)))return PATCH_BAD_BINDING;
+@@ -298,6 +309,10 @@
+             pipe_grid_info info{};
+             info.block[0]=lanes;info.block[1]=info.block[2]=1;
+             info.grid[0]=rows;info.grid[1]=g.instances;info.grid[2]=1;
++            if(stage==3){
++                info.work_dim=1;
++                info.grid[0]=info.grid[1]=1;
++            }
+             ctx->bind_compute_state(ctx,cs[stage]);
+             ctx->set_shader_buffers(ctx,MESA_SHADER_COMPUTE,0,count,buffers,mask);
+             ctx->launch_grid(ctx,&info);
+@@ -320,6 +335,11 @@
+         if(saved.generated)mesh[4]={saved.generated->buffer,0,8};
+         restore.compute.bind(MESA_SHADER_COMPUTE,{});
+         dispatch(2,64,mesh,saved.generated?5:4,saved.generated?29:13);
++        if(carry){
++            pipe_shader_buffer list[]={v[4],v[1],v[2],{carry,0,4}};
++            list[0].buffer_size=20*rows*g.instances;
++            dispatch(3,1,list,4,12);
++        }
+         Constants::bind(ctx,saved,MESA_SHADER_TESS_EVAL,MESA_SHADER_VERTEX,used.mask[MESA_SHADER_TESS_EVAL]);
+         ctx->bind_vs_state(ctx,vs);
+         ctx->bind_vertex_elements_state(ctx,ve);
+@@ -356,8 +376,11 @@
+     if (b.unsupported || !b.source || !b.vs || !b.ve ||
+         b.elements>PATCH_ATTRIBUTES || b.vb_count>PIPE_MAX_ATTRIBS)
+         return PATCH_BAD_BINDING;
++    ids::Numbering ids;
+     if(b.geometry){
+-        if(!state.evaluation||!geometry::compatible(*state.evaluation,*b.geometry))return PATCH_BAD_STAGE;
++        if(!state.evaluation)return PATCH_BAD_STAGE;
++        auto result=ids.prepare(ctx,b,*state.evaluation);
++        if(result!=PATCH_OK)return result;
+         if(!geometry::capture(b))return PATCH_BAD_BINDING;
+         // GL_PRIMITIVES_GENERATED counts the last active stage. Gallium
+         // counts GS output, so do not add the tessellator's input there.
+@@ -466,6 +489,7 @@
+         auto instances=std::min(draws-instance,std::max(1u,per_batch/patches));
+         for(unsigned patch=0;patch<patches;patch+=per_batch) {
+             control::Grid grid{state.width,unsigned(width),std::min(per_batch,patches-patch),instances,slots,patch,instance};
++            grid.id_slot=ids.slot;
+             grid.restart=split||cmd||paged;
+             grid.window=paged;
+             grid.commands=cmd!=nullptr;
+@@ -473,7 +497,7 @@
+             grid.inputs=source->info.outputs_written;
+             grid.mask=VARYING_BIT_POS|(draw.control->info.outputs_written&control::Grid::generic);
+             if(pos>=count) return PATCH_CAPACITY;
+-            auto status=batches[pos++].setup(ctx,draw,grid,b,used,source.get(),f,idx,scratch,scatter);
++            auto status=batches[pos++].setup(ctx,draw,grid,b,used,source.get(),f,idx,scratch,scatter,ids);
+             if(status!=PATCH_OK) return status;
+         }
+         instance+=instances;
+@@ -493,6 +517,7 @@
+     // Window and restart preparation append a table binding to f.slots.
+     // Use the final range even when the generated counter is absent.
+     Restore restore(ctx,b,used,std::max(f.slots,mesh_slots));
++    ids.bind(b);
+     if(paged){
+         for(uint64_t page=0;page<pages;++page){
+             if(page)scratch.before_reuse(ctx,b);
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -30,6 +30,8 @@
+     void *vs, *cs, *ve;
+     struct nir_shader *source;
+     const struct nir_shader *geometry;
++    const struct nir_shader *original_gs;
++    void *bound_gs;
+     const struct pipe_stream_output_info *geometry_output;
+     struct pipe_vertex_element input[PATCH_ATTRIBUTES];
+     unsigned elements, vb_count;
+@@ -52,6 +54,7 @@
+     enum patch_result last;
+     uint64_t calls, batches, patches, dispatched, indirect;
+ };
++bool v3d_patch_uses_id(const struct nir_shader *);
+ void v3d_patch_begin_count(struct patch_state *,struct patch_counter *);
+ void v3d_patch_end_count(struct patch_state *,struct patch_counter *);
+ void v3d_patch_drop_count(struct patch_state *,struct patch_counter *);
+--- a/src/gallium/drivers/v3d/patches/mesh.hpp
++++ b/src/gallium/drivers/v3d/patches/mesh.hpp
+@@ -19,6 +19,7 @@
+     nir_builder *b=&B;
+     Spacing spacing;
+     bool clockwise,points;
++    bool number_primitives=false;
+     unsigned count_divisor=0;
+     D patch,lane,vertex_base,index_base,command;
+     explicit Generator(const nir_shader_compiler_options *opts,Spacing mode,bool cw,bool point_mode):
+@@ -42,14 +43,20 @@
+                        .write_mask=unsigned((1<<value->num_components)-1),
+                        .access=ACCESS_NON_READABLE,.align_mul=4);
+     }
++    // The low 17 bits address 16 private coordinate regions. A separate
++    // vertex ID per primitive survives post-transform vertex caching.
++    D tagged(D vertex,D ordinal){
++        return number_primitives?nir_ior(b,vertex,nir_ishl_imm(b,ordinal,17)):vertex;
++    }
+     void xy(D index,D u,D v){
+         store(0,scale(plus(vertex_base,index),2),nir_vec2(b,u,v));
+-        if(points)store(2,plus(index_base,index),plus(vertex_base,index));
++        if(points)store(2,plus(index_base,index),tagged(plus(vertex_base,index),index));
+     }
+     void tri(D number,D x,D y,D z){
+         if(points)return;
+         D at=plus(index_base,scale(number,3));
+-        D a=plus(vertex_base,x), d=plus(vertex_base,y), e=plus(vertex_base,z);
++        D a=tagged(plus(vertex_base,x),number),d=tagged(plus(vertex_base,y),number),
++          e=tagged(plus(vertex_base,z),number);
+         store(2,at,clockwise?nir_vec3(b,a,e,d):nir_vec3(b,a,d,e));
+     }
+     template<class F> void each(D count,F emit){
+@@ -196,7 +203,7 @@
+             xy(i,coordinate(u,x),coordinate({rows,nullptr},y));
+             if(points)return;
+             auto segment=nir_push_if(b,nir_ult(b,x,u.n));
+-            auto j=plus(i,vertex_base);
++            auto j=tagged(plus(i,vertex_base),sub(i,y));
+             store(2,plus(index_base,scale(sub(i,y),2)),nir_vec2(b,j,inc(j)));
+             nir_pop_if(b,segment);
+         });
+@@ -273,6 +280,7 @@
+     }
+ 
+     nir_shader *make(control::Grid g,Domain domain,bool counted=false){
++        number_primitives=g.id_slot!=0;
+         if(counted){
+             b->shader->info.num_ssbos=5;
+             count_divisor=points?1:domain==Domain::Isoline?2:3;
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -23,6 +23,8 @@
+     bool restart=false,commands=false,window=false;
+     bool stored_ids()const{return commands||window;}
+     unsigned draw_base=0;
++    // Nonzero only for a GS that observes the input primitive number.
++    unsigned id_slot=0;
+     uint32_t input_stride() const { return 16*util_bitcount64(inputs); }
+     uint32_t input_offset(unsigned slot) const {
+         return 16*util_bitcount64(inputs&((UINT64_C(1)<<slot)-1));
+@@ -79,6 +81,11 @@
+         auto writer=nir_push_if(&b,nir_ieq_imm(&b,lane,0));
+         auto local=nir_iadd(&b,x,nir_imul_imm(&b,nir_channel(&b,group,1),g.patches));
+         auto offset=nir_imul_imm(&b,local,g.stride());
++        if(g.id_slot&&g.stored_ids()){
++            // Padding at the end of a decoder page must not reset a carry.
++            nir_store_ssbo(&b,c(UINT32_MAX),c(1),nir_iadd_imm(&b,offset,g.stride()-8),
++                           .write_mask=1,.access=ACCESS_NON_READABLE,.align_mul=4);
++        }
+         nir_store_ssbo(&b,nir_imm_zero(&b,4,32),c(1),offset,.write_mask=15,
+                        .access=ACCESS_NON_READABLE,.align_mul=4);
+         nir_store_ssbo(&b,nir_imm_zero(&b,2,32),c(1),nir_iadd_imm(&b,offset,16),.write_mask=3,
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -115,6 +115,12 @@
+     auto b=nir_builder_create(impl);
+     b.cursor=nir_before_impl(impl);
+     auto raw=nir_load_vertex_id(&b);
++    if(g.id_slot){
++        if(patches>16||g.id_slot<VARYING_SLOT_VAR0||g.id_slot>=64||
++           (tes->info.outputs_written&BITFIELD64_BIT(g.id_slot)))return reject();
++        raw=nir_iand_imm(&b,raw,0x1ffff);
++        s->info.next_stage=MESA_SHADER_GEOMETRY;
++    }
+     auto valid=nir_ult(&b,raw,nir_imm_int(&b,patches*pitch));
+     auto index=nir_bcsel(&b,valid,raw,nir_imm_int(&b,0));
+     auto patch=nir_ushr_imm(&b,index,13);
+@@ -196,8 +202,26 @@
+     nir_opt_dce(s);
+     nir_unlower_io_to_vars(s,false);
+     if(s->num_inputs || !s->num_outputs || s->info.io_lowered)return reject();
++    uint64_t expected=tes->info.outputs_written;
++    if(g.id_slot){
++        // Prefixes are stored in the final full texel of each XY region.
++        // Use an existing RGBA32UI buffer view and no additional sampler.
++        auto output=nir_variable_create(s,nir_var_shader_out,glsl_uint_type(),"patch_primitive");
++        output->data.location=g.id_slot;
++        output->data.driver_location=s->num_outputs++;
++        output->data.interpolation=INTERP_MODE_FLAT;
++        auto v=nir_builder_at(nir_before_impl(impl));
++        auto packed=nir_load_vertex_id(&v);
++        auto row=nir_iand_imm(&v,nir_ushr_imm(&v,packed,13),15);
++        auto bounded=nir_umin(&v,row,nir_imm_int(&v,patches-1));
++        auto at=nir_iadd_imm(&v,nir_imul_imm(&v,bounded,pitch/2),pitch/2-1);
++        auto base=nir_channel(&v,fetch(&v,0,at),0);
++        nir_store_var(&v,output,nir_iadd(&v,base,nir_ushr_imm(&v,packed,17)),1);
++        nir_progress(true,impl,nir_metadata_control_flow);
++        expected|=BITFIELD64_BIT(g.id_slot);
++    }
+     nir_shader_gather_info(s,impl);
+-    if(s->info.outputs_written!=tes->info.outputs_written)return reject();
++    if(s->info.outputs_written!=expected)return reject();
+     mesh::collect_textures(s);
+     return s;
+ }
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/primitive_ids.hpp
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "geometry_stage.hpp"
++#include "stages.hpp"
++#include "util/u_inlines.h"
++
++namespace mesh::ids {
++// Each patch owns 8192 XY pairs. Even a level-64 grid, including its
++// perimeter, leaves room for a separate 16-byte prefix at the very end.
++static_assert(coord_stride==8192 && 16u*coord_stride==(1u<<17));
++static_assert(4*max_level+(max_level-1)*(max_level-1)<=coord_stride-2);
++static_assert(max_level*(max_level+1)<=coord_stride-2);
++// A quad can generate 8192 triangles. Even with the largest coordinate
++// offset the packed ID stays nonnegative and clear of the restart token.
++static_assert(index_stride==6*max_level*max_level);
++static_assert(index_stride/3<=8192 && max_level*max_level<=8192);
++static_assert(((8191u<<17)|0x1ffffu)<INT32_MAX);
++
++inline bool reads_id(const nir_intrinsic_instr *op){
++    if(op->intrinsic==nir_intrinsic_load_primitive_id)return true;
++    if(op->intrinsic!=nir_intrinsic_load_deref)return false;
++    auto *d=nir_src_as_deref(op->src[0]);
++    auto *v=nir_deref_instr_get_variable(d);
++    if(!v)return false;
++    return (v->data.mode==nir_var_system_value&&v->data.location==SYSTEM_VALUE_PRIMITIVE_ID)||
++           (v->data.mode==nir_var_shader_in&&v->data.location==VARYING_SLOT_PRIMITIVE_ID);
++}
++inline bool uses(const nir_shader *s){
++    if(!s||s->info.stage!=MESA_SHADER_GEOMETRY)return false;
++    if(BITSET_TEST(s->info.system_values_read,SYSTEM_VALUE_PRIMITIVE_ID)||
++       s->info.inputs_read&VARYING_BIT_PRIMITIVE_ID)return true;
++    nir_foreach_function_impl(fn,s)nir_foreach_block(block,fn)nir_foreach_instr(ins,block){
++        if(ins->type==nir_instr_type_intrinsic&&reads_id(nir_instr_as_intrinsic(ins)))
++            return true;
++    }
++    return false;
++}
++inline unsigned free_slot(const nir_shader &tes,const nir_shader &gs){
++    const uint64_t free=control::Grid::generic&~(tes.info.outputs_written|gs.info.inputs_read);
++    return free?unsigned(ffsll(free)-1):0;
++}
++inline Program variant(const nir_shader &orig,unsigned slot){
++    if(orig.info.stage!=MESA_SHADER_GEOMETRY||orig.info.io_lowered||
++       slot<VARYING_SLOT_VAR0||slot>=64||!orig.info.gs.vertices_in||
++       orig.info.gs.vertices_in>3||(orig.info.inputs_read&BITFIELD64_BIT(slot)))return {};
++    Program p(nir_shader_clone(nullptr,&orig));
++    auto s=p.get();
++    if(!s)return {};
++    auto impl=nir_shader_get_entrypoint(s);
++    auto type=glsl_array_type(glsl_uint_type(),s->info.gs.vertices_in,0);
++    auto input=nir_variable_create(s,nir_var_shader_in,type,"patch_primitive");
++    input->data.location=slot;
++    input->data.driver_location=s->num_inputs++;
++    input->data.interpolation=INTERP_MODE_FLAT;
++    auto b=nir_builder_at(nir_before_impl(impl));
++    auto id=nir_load_deref(&b,nir_build_deref_array_imm(&b,nir_build_deref_var(&b,input),0));
++    bool changed=false;
++    nir_foreach_function_impl(fn,s){
++        if(fn!=impl)return {};
++        nir_foreach_block(block,fn)nir_foreach_instr_safe(ins,block){
++            if(ins->type!=nir_instr_type_intrinsic)continue;
++            auto op=nir_instr_as_intrinsic(ins);
++            if(!reads_id(op))continue;
++            if(op->def.num_components!=1||op->def.bit_size!=32)return {};
++            nir_def_rewrite_uses(&op->def,id);
++            nir_instr_remove(ins);
++            changed=true;
++        }
++    }
++    if(!changed)return {};
++    nir_progress(true,impl,nir_metadata_control_flow);
++    nir_opt_dce(s);
++    nir_remove_dead_variables(s,nir_var_shader_in|nir_var_system_value,nullptr);
++    nir_shader_gather_info(s,impl);
++    if(uses(s)||!(s->info.inputs_read&BITFIELD64_BIT(slot))||
++       s->info.outputs_written!=orig.info.outputs_written)return {};
++    return p;
++}
++
++// A single invocation orders up to 16 completed patch commands. It carries
++// the exclusive sum across batches. A new instance starts at patch zero,
++// including when its first patch produces no output. Inactive padding rows
++// have a separate marker. Nothing is inferred from GPU execution order.
++inline Program prefix(const nir_shader_compiler_options *opts,const control::Grid &g,unsigned width){
++    if(g.id_slot<VARYING_SLOT_VAR0||g.id_slot>=64||!width||width>3||!g.patches||!g.instances||
++       uint64_t(g.patches)*g.instances>16)return {};
++    auto b=nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,opts,"patch_id_prefix");
++    auto c=[&](unsigned v){return nir_imm_int(&b,v);};
++    auto &info=b.shader->info;
++    info.num_ssbos=4;
++    info.workgroup_size[0]=info.workgroup_size[1]=info.workgroup_size[2]=1;
++    auto row=nir_local_variable_create(b.impl,glsl_uint_type(),"row");
++    auto sum=nir_local_variable_create(b.impl,glsl_uint_type(),"sum");
++    nir_store_var(&b,row,c(0),1);
++    auto saved=nir_load_ssbo(&b,1,32,c(3),c(0),.align_mul=4);
++    nir_store_var(&b,sum,saved,1);
++    auto sizes=nir_get_ssbo_size(&b,32,c(0));
++    auto length=nir_umin(&b,nir_udiv_imm(&b,sizes,20),c(g.patches*g.instances));
++    auto loop=nir_push_loop(&b);
++    auto i=nir_load_var(&b,row);
++    nir_break_if(&b,nir_uge(&b,i,length));
++    auto count=nir_load_ssbo(&b,1,32,c(0),nir_imul_imm(&b,i,20),
++                             .access=ACCESS_NON_WRITEABLE,.align_mul=4);
++    nir_def *patch;
++    if(g.stored_ids()){
++        auto at=nir_iadd_imm(&b,nir_imul_imm(&b,i,g.stride()),g.stride()-8);
++        patch=nir_load_ssbo(&b,1,32,c(1),at,.access=ACCESS_NON_WRITEABLE,.align_mul=4);
++    }else{
++        patch=nir_iadd_imm(&b,nir_umod(&b,i,c(g.patches)),g.first_patch);
++    }
++    auto base=nir_bcsel(&b,nir_ieq_imm(&b,patch,0),c(0),nir_load_var(&b,sum));
++    auto offset=nir_iadd_imm(&b,nir_imul_imm(&b,i,coord_stride*8),coord_stride*8-16);
++    nir_store_ssbo(&b,base,c(2),offset,.write_mask=1,.access=ACCESS_NON_READABLE,.align_mul=4);
++    auto next=nir_iadd(&b,base,nir_udiv_imm(&b,count,width));
++    nir_store_var(&b,sum,next,1);
++    nir_store_var(&b,row,nir_iadd_imm(&b,i,1),1);
++    nir_pop_loop(&b,loop);
++    nir_store_ssbo(&b,nir_load_var(&b,sum),c(3),c(0),.write_mask=1,.align_mul=4);
++    nir_lower_vars_to_ssa(b.shader);
++    nir_opt_dce(b.shader);
++    nir_shader_gather_info(b.shader,b.impl);
++    return Program(b.shader);
++}
++
++struct Numbering {
++    pipe_context *ctx{};
++    pipe_resource *carry{};
++    void *gs{},*restore{};
++    unsigned slot{};
++    Numbering()=default;
++    Numbering(const Numbering&)=delete;
++    Numbering& operator=(const Numbering&)=delete;
++    ~Numbering(){
++        if(restore)ctx->bind_gs_state(ctx,restore);
++        if(gs)ctx->delete_gs_state(ctx,gs);
++        pipe_resource_reference(&carry,nullptr);
++    }
++    patch_result prepare(pipe_context *c,const patch_bindings &b,const nir_shader &tes){
++        if(!b.geometry||!c||!c->screen)return PATCH_BAD_BINDING;
++        if(!uses(b.geometry)&&!uses(b.original_gs))return geometry::compatible(tes,*b.geometry)?PATCH_OK:PATCH_BAD_STAGE;
++        if(!b.bound_gs||!b.original_gs||!b.geometry_output||
++           !c->bind_gs_state||!c->create_gs_state||!c->delete_gs_state||
++           !c->buffer_map||!c->buffer_unmap)return PATCH_BAD_BINDING;
++        ctx=c;
++        auto dev=c->screen;
++        slot=free_slot(tes,*b.original_gs);
++        if(!slot)return PATCH_CAPACITY;
++        Program program=variant(*b.original_gs,slot);
++        if(!program||!geometry::compatible(tes,*program,slot))return PATCH_BAD_STAGE;
++        if(util_bitcount64(tes.info.outputs_written)+1u>dev->shader_caps[MESA_SHADER_VERTEX].max_outputs||
++           program->num_inputs>dev->shader_caps[MESA_SHADER_GEOMETRY].max_inputs||
++           dev->caps.max_shader_buffer_size<4)return PATCH_CAPACITY;
++        carry=pipe_buffer_create(dev,PIPE_BIND_SHADER_BUFFER,PIPE_USAGE_DEFAULT,4);
++        if(!carry)return PATCH_ALLOC;
++        pipe_transfer *transfer=nullptr;
++        auto clear=static_cast<uint32_t*>(pipe_buffer_map_range(c,carry,0,4,PIPE_MAP_WRITE,&transfer));
++        if(!clear)return PATCH_ALLOC;
++        *clear=0;
++        pipe_buffer_unmap(c,transfer);
++        pipe_shader_state desc{};
++        desc.stream_output=*b.geometry_output;
++        desc.type=PIPE_SHADER_IR_NIR;
++        desc.ir.nir=program.release();
++        gs=c->create_gs_state(c,&desc);
++        return gs?PATCH_OK:PATCH_COMPILE;
++    }
++    void bind(const patch_bindings &b){
++        if(gs){
++            restore=b.bound_gs;
++            ctx->bind_gs_state(ctx,gs);
++        }
++    }
++};
++}
+--- a/src/gallium/drivers/v3d/patches/geometry_stage.hpp
++++ b/src/gallium/drivers/v3d/patches/geometry_stage.hpp
+@@ -4,14 +4,18 @@
+ 
+ namespace mesh::geometry {
+ // The evaluation shader becomes a real VS. The linked GS remains bound
+-// through all indirect draws. They split the application's primitive-ID
+-// space, so reject consumers that need its unsplit numbering.
+-inline bool compatible(const nir_shader &tes,const nir_shader &gs) {
++// through all indirect draws. ID consumers use a private lowered variant.
++// Even the variant must be free of native primitive ID reads.
++inline bool compatible(const nir_shader &tes,const nir_shader &gs,unsigned slot=0) {
++    if(slot&&(slot<VARYING_SLOT_VAR0||slot>=64||
++              (tes.info.outputs_written&BITFIELD64_BIT(slot))||
++              !(gs.info.inputs_read&BITFIELD64_BIT(slot))))return false;
++    const auto linked=tes.info.outputs_written|(slot?BITFIELD64_BIT(slot):0);
+     const auto &s=gs.info;
+     const auto &t=tes.info;
+     if(t.stage!=MESA_SHADER_TESS_EVAL||s.stage!=MESA_SHADER_GEOMETRY||
+        tes.xfb_info||s.gs.active_stream_mask>1||
+-       s.num_ssbos||s.num_images||s.num_abos||s.inputs_read&~t.outputs_written||
++       s.num_ssbos||s.num_images||s.num_abos||s.inputs_read&~linked||
+        s.inputs_read&VARYING_BIT_PRIMITIVE_ID||
+        BITSET_TEST(s.system_values_read,SYSTEM_VALUE_PRIMITIVE_ID)||
+        !s.gs.invocations||s.gs.invocations>32||!s.gs.vertices_out)return false;
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -541,6 +541,8 @@
+                 const struct v3d_uncompiled_shader *gs = v->prog.bind_gs;
+                 if (gs) {
+                         b->geometry = gs->base.ir.nir;
++                        b->bound_gs = v->prog.bind_gs;
++                        b->original_gs = gs->patch_gs;
+                         b->geometry_output = &gs->base.stream_output;
+                         /* Retire the current GS job while its counter source
+                          * is still selected, before another program can bind. */
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -248,6 +248,7 @@
+ 
+         uint64_t command_image_mask;
+         uint32_t command_geometry_stride;
++        struct nir_shader *patch_gs;
+         /* For caching */
+         unsigned char blake3[BLAKE3_KEY_LEN];
+ };
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -455,6 +455,14 @@
+ v3d_shader_state_create(struct pipe_context *pctx,
+                         const struct pipe_shader_state *cso)
+ {
++        /* Keep a pre-lowering copy only for geometry programs needing a
++         * private primitive number. The original program stays unchanged. */
++        struct nir_shader *saved = NULL;
++        if (cso->type == PIPE_SHADER_IR_NIR && v3d_patch_uses_id(cso->ir.nir)) {
++                saved = nir_shader_clone(NULL, cso->ir.nir);
++                if (!saved)
++                        return NULL;
++        }
+         struct v3d_uncompiled_shader *so =
+                 v3d_uncompiled_shader_create(pctx,
+                                              cso->type,
+@@ -462,8 +470,14 @@
+                                               (void *)cso->tokens :
+                                               cso->ir.nir));
+ 
+-        if (!so)
++        if (!so) {
++                ralloc_free(saved);
+                 return NULL;
++        }
++        if (saved) {
++                ralloc_steal(so->base.ir.nir, saved);
++                so->patch_gs = saved;
++        }
+         if (cso->stream_output.num_outputs &&
+             so->base.ir.nir->info.stage == MESA_SHADER_GEOMETRY)
+                 so->base.stream_output = cso->stream_output;

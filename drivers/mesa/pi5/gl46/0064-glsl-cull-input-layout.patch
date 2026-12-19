@@ -1,0 +1,122 @@
+nir, glsl: inputs keep the previous stage's clip/cull distance layout
+
+nir_merge_clip_cull_distance_vars() places the cull distances of a stage's
+inputs after its input gl_ClipDistance array. When the stage never reads
+gl_ClipDistance, that input has already been removed as dead, so the cull
+distances were placed at element 0 while the previous stage writes them
+after its clip distances. A geometry shader that copies gl_in[].
+gl_CullDistance[] without reading gl_ClipDistance then read clip distance 0
+as cull distance 0 and cull distance 0 as cull distance 1 (found by the
+lane probe: cull.gs.tri.d1_all_negative; the vertex shader no longer read
+the input that held cull distance 1). The same applies to tessellation and
+fragment inputs.
+
+The GLSL linker now passes the previous linked stage's clip distance array
+size (nir_merge_clip_cull_distance_vars_linked()). Separate programs, where
+the previous stage is not known at link time, keep the old rule.
+
+diff --git a/src/compiler/glsl/gl_nir_linker.c b/src/compiler/glsl/gl_nir_linker.c
+index 0d81999..84dc6ad 100644
+--- a/src/compiler/glsl/gl_nir_linker.c
++++ b/src/compiler/glsl/gl_nir_linker.c
+@@ -1558,8 +1558,15 @@ prelink_lowering(const struct pipe_screen *screen,
+          NIR_PASS(_, nir, nir_lower_tess_level_array_vars_to_vec);
+       }
+ 
+-      /* Combine clip and cull outputs into one array. */
+-      NIR_PASS(_, nir, nir_merge_clip_cull_distance_vars);
++      /* Combine clip and cull outputs into one array. Inputs take the
++       * layout of the previous linked stage's outputs (gathered above in
++       * its own iteration), even if this stage removed an unread
++       * gl_ClipDistance input.
++       */
++      const int input_clip_size = i > 0 ?
++         linked_shader[i - 1]->Program->nir->info.clip_distance_array_size : -1;
++      NIR_PASS(_, nir, nir_merge_clip_cull_distance_vars_linked,
++               input_clip_size);
+    }
+ 
+    return true;
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index 404d13c..d55fdd5 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -6865,6 +6865,8 @@ bool nir_lower_clip_fs(nir_shader *shader, unsigned ucp_enables,
+ 
+ bool nir_lower_clip_cull_distance_to_vec4s(nir_shader *shader);
+ bool nir_merge_clip_cull_distance_vars(nir_shader *nir);
++bool nir_merge_clip_cull_distance_vars_linked(nir_shader *nir,
++                                              int input_clip_array_size);
+ bool nir_lower_clip_disable(nir_shader *shader, unsigned clip_plane_enable);
+ 
+ bool nir_lower_frexp(nir_shader *nir);
+diff --git a/src/compiler/nir/nir_clip_cull_distance_io_utils.c b/src/compiler/nir/nir_clip_cull_distance_io_utils.c
+index 79555c2..378a657 100644
+--- a/src/compiler/nir/nir_clip_cull_distance_io_utils.c
++++ b/src/compiler/nir/nir_clip_cull_distance_io_utils.c
+@@ -443,7 +443,8 @@ nir_lower_clip_cull_distance_to_vec4s(nir_shader *shader)
+ }
+ 
+ static bool
+-combine_clip_cull(nir_shader *nir, nir_variable_mode mode)
++combine_clip_cull(nir_shader *nir, nir_variable_mode mode,
++                  int clip_size_override)
+ {
+    nir_variable *cull = NULL;
+    nir_variable *clip = NULL;
+@@ -466,7 +467,14 @@ combine_clip_cull(nir_shader *nir, nir_variable_mode mode)
+       clip->data.how_declared = nir_var_hidden;
+ 
+    if (cull) {
+-      const unsigned clip_array_size = get_unwrapped_array_length(nir, clip);
++      /* Inputs follow the previous stage's layout when it is known: an
++       * input gl_ClipDistance that this stage never reads may have been
++       * removed already, and the cull distances must still start after
++       * the clip distances that the previous stage writes.
++       */
++      const unsigned clip_array_size =
++         clip_size_override >= 0 ? (unsigned)clip_size_override :
++                                   get_unwrapped_array_length(nir, clip);
+ 
+       cull->data.how_declared = nir_var_hidden;
+       cull->data.location = VARYING_SLOT_CLIP_DIST0 + clip_array_size / 4;
+@@ -476,18 +484,23 @@ combine_clip_cull(nir_shader *nir, nir_variable_mode mode)
+    return true;
+ }
+ 
++/* input_clip_array_size: the clip distance array size that the previous
++ * stage writes, or -1 if unknown (then the input variables decide).
++ */
+ bool
+-nir_merge_clip_cull_distance_vars(nir_shader *nir)
++nir_merge_clip_cull_distance_vars_linked(nir_shader *nir,
++                                         int input_clip_array_size)
+ {
+    bool progress = false;
+ 
+    if (nir->info.stage <= MESA_SHADER_GEOMETRY ||
+        nir->info.stage == MESA_SHADER_MESH)
+-      progress |= combine_clip_cull(nir, nir_var_shader_out);
++      progress |= combine_clip_cull(nir, nir_var_shader_out, -1);
+ 
+    if (nir->info.stage > MESA_SHADER_VERTEX &&
+        nir->info.stage <= MESA_SHADER_FRAGMENT)
+-      progress |= combine_clip_cull(nir, nir_var_shader_in);
++      progress |= combine_clip_cull(nir, nir_var_shader_in,
++                                    input_clip_array_size);
+ 
+    nir_foreach_function_impl(impl, nir) {
+       nir_progress(progress, impl,
+@@ -497,6 +510,12 @@ nir_merge_clip_cull_distance_vars(nir_shader *nir)
+    return progress;
+ }
+ 
++bool
++nir_merge_clip_cull_distance_vars(nir_shader *nir)
++{
++   return nir_merge_clip_cull_distance_vars_linked(nir, -1);
++}
++
+ /* This initializes shader_info::clip/cull_distance_array_size for the first
+  * time. This should be called before any lowering.
+  */

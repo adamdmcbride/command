@@ -1,0 +1,124 @@
+diff --git a/src/gallium/drivers/v3d/v3d_point.cpp b/src/gallium/drivers/v3d/v3d_point.cpp
+index afcce39..0145c11 100644
+--- a/src/gallium/drivers/v3d/v3d_point.cpp
++++ b/src/gallium/drivers/v3d/v3d_point.cpp
+@@ -228,8 +228,9 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+         return POINT_DENY;
+     if (!linear)
+         return shape;
+-    auto supported = [](unsigned wrap) {
+-        return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE || wrap == PIPE_TEX_WRAP_REPEAT;
++    auto supported = [rect](unsigned wrap) {
++        return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE || wrap == PIPE_TEX_WRAP_REPEAT ||
++               (rect && wrap == PIPE_TEX_WRAP_MIRROR_REPEAT);
+     };
+     if (!sampler || !supported(sampler->wrap_s) || !supported(sampler->wrap_t))
+         return POINT_DENY;
+@@ -266,6 +267,8 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+                   sampler->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE)))
+         return POINT_DENY;
+     return static_cast<v3d_point_mode>(shape | POINT_LINEAR | extra |
++        (sampler->wrap_s == PIPE_TEX_WRAP_MIRROR_REPEAT ? POINT_MIRROR_S : 0) |
++        (sampler->wrap_t == PIPE_TEX_WRAP_MIRROR_REPEAT ? POINT_MIRROR_T : 0) |
+         (sampler->wrap_s == PIPE_TEX_WRAP_REPEAT ? POINT_REPEAT_S : 0) |
+         (sampler->wrap_t == PIPE_TEX_WRAP_REPEAT ? POINT_REPEAT_T : 0));
+ }
+@@ -309,12 +312,22 @@ struct Axis {
+     nir_def *low, *high, *weight;
+ };
+ 
++// Reflection changes direction at integral UVs. Avoid converting large
++// texture periods to integers. Only a bounded local texel is converted.
++static nir_def *
++odd_period(nir_builder *b, nir_def *uv)
++{
++    auto *half = nir_fmul_imm(b, nir_fabs(b, uv), 0.5f);
++    return nir_fge(b, nir_ffract(b, half), nir_imm_float(b, 0.5f));
++}
++
+ static Axis
+-axis(nir_builder *b, nir_def *uv, int extent, bool repeat)
++axis(nir_builder *b, nir_def *uv, int extent, bool repeat, bool mirror)
+ {
+     // Normalize before converting to integers. Even a rounded endpoint
+     // must stay in range after folding the two neighbors separately.
+-    auto *u = repeat ? nir_ffract(b,uv) : nir_fsat(b,uv);
++    auto *u = mirror ? nir_ffract(b,nir_fabs(b,uv)) :
++              repeat ? nir_ffract(b,uv) : nir_fsat(b,uv);
+     auto *z = nir_fadd_imm(b,nir_fmul_imm(b,u,float(extent)),-0.5f);
+     auto *base = nir_ffloor(b,z);
+     auto *i = nir_f2i32(b,base);
+@@ -323,6 +336,11 @@ axis(nir_builder *b, nir_def *uv, int extent, bool repeat)
+     auto *last = nir_imm_int(b,extent-1);
+     auto *lo = nir_bcsel(b,nir_ilt(b,i,zero),repeat?last:zero,i);
+     auto *hi = nir_bcsel(b,nir_ige(b,j,nir_imm_int(b,extent)),repeat?zero:last,j);
++    if (mirror) {
++        auto *flip = odd_period(b,uv);
++        lo = nir_bcsel(b,flip,nir_isub(b,last,lo),lo);
++        hi = nir_bcsel(b,flip,nir_isub(b,last,hi),hi);
++    }
+     return {lo,hi,nir_fsub(b,z,base)};
+ }
+ 
+@@ -330,14 +348,23 @@ axis(nir_builder *b, nir_def *uv, int extent, bool repeat)
+ // sign through floor. A negative fraction very close to zero otherwise
+ // rounds to one before the multiplication and selects the wrong texel.
+ static nir_def *
+-nearest_axis(nir_builder *b, nir_def *uv, nir_def *size, bool repeat, bool rect = false)
++nearest_axis(nir_builder *b, nir_def *uv, nir_def *size, bool repeat, bool rect = false,
++             bool mirror = false)
+ {
+     auto *last = nir_iadd_imm(b, size, -1);
+     auto *extent = nir_u2f32(b, size);
+-    if (repeat) {
++    if (repeat || mirror) {
+         auto *f = nir_ffract(b, nir_fabs(b, uv));
+         auto *signed_f = nir_bcsel(b, nir_flt(b, uv, nir_imm_float(b,0)), nir_fneg(b,f), f);
+         auto *cell = nir_f2i32(b, nir_ffloor(b, nir_fmul(b, signed_f, extent)));
++        if (mirror) {
++            // For negative exact texel boundaries floor(-x) must precede
++            // reflection. The mirror of a negative i is -1-i.
++            auto *mapped = nir_bcsel(b, nir_ilt(b,cell,nir_imm_int(b,0)),
++                                     nir_inot(b,cell), cell);
++            mapped = nir_umin(b,mapped,last);
++            return nir_bcsel(b,odd_period(b,uv),nir_isub(b,last,mapped),mapped);
++        }
+         if (rect)
+             return nir_bcsel(b,nir_ilt(b,cell,nir_imm_int(b,0)),nir_iadd(b,cell,size),cell);
+         return nir_iand(b, cell, last); // Power-of-two chain only.
+@@ -402,8 +429,8 @@ filtered_2d_or_cube(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode
+         return nir_fadd(b,a,nir_fmul(b,nir_fsub(b,d,a),f));
+     };
+     auto linear_base = [&]() {
+-        Axis x = axis(b, nir_channel(b,uv,0), extent ? extent & 65535 : layout == POINT_TALL ? 65 : 16384, mode & POINT_REPEAT_S);
+-        Axis y = axis(b, nir_channel(b,uv,1), extent ? extent >> 16 : layout == POINT_WIDE ? 65 : 16384, mode & POINT_REPEAT_T);
++        Axis x = axis(b, nir_channel(b,uv,0), extent ? extent & 65535 : layout == POINT_TALL ? 65 : 16384, mode & POINT_REPEAT_S, mode & POINT_MIRROR_S);
++        Axis y = axis(b, nir_channel(b,uv,1), extent ? extent >> 16 : layout == POINT_WIDE ? 65 : 16384, mode & POINT_REPEAT_T, mode & POINT_MIRROR_T);
+         auto *p00 = tap(x.low,y.low);
+         auto *p10 = tap(x.high,y.low);
+         auto *p01 = tap(x.low,y.high);
+@@ -467,8 +494,8 @@ filtered_2d_or_cube(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode
+         return;
+     }
+     auto *base = extent && (mode & POINT_MIN_NEAREST)
+-        ? tap(nearest_axis(b,nir_channel(b,uv,0),nir_imm_int(b,extent & 65535),mode & POINT_REPEAT_S,true),
+-              nearest_axis(b,nir_channel(b,uv,1),nir_imm_int(b,extent >> 16),mode & POINT_REPEAT_T,true))
++        ? tap(nearest_axis(b,nir_channel(b,uv,0),nir_imm_int(b,extent & 65535),mode & POINT_REPEAT_S,true,mode & POINT_MIRROR_S),
++              nearest_axis(b,nir_channel(b,uv,1),nir_imm_int(b,extent >> 16),mode & POINT_REPEAT_T,true,mode & POINT_MIRROR_T))
+         : linear_base();
+     nir_def_rewrite_uses(&t->def,base);
+     nir_instr_remove(&t->instr);
+diff --git a/src/gallium/drivers/v3d/v3d_point.h b/src/gallium/drivers/v3d/v3d_point.h
+index 111ee51..eea22ac 100644
+--- a/src/gallium/drivers/v3d/v3d_point.h
++++ b/src/gallium/drivers/v3d/v3d_point.h
+@@ -13,7 +13,8 @@ enum v3d_point_mode { POINT_NORMAL, POINT_WIDE, POINT_TALL, POINT_DENY,
+                       POINT_SQUARE = 32, POINT_CUBE = 64, POINT_TAIL = 128,
+                       POINT_CHAIN = POINT_SQUARE | POINT_TAIL,
+                       POINT_MIN_NEAREST = 256, POINT_MAG_NEAREST = 512,
+-                      POINT_MIP_NEAREST = 1024, POINT_RECT = 2048 };
++                      POINT_MIP_NEAREST = 1024, POINT_RECT = 2048,
++                      POINT_MIRROR_S = 4096, POINT_MIRROR_T = 8192 };
+ 
+ // Native level 0 is logical level 1. It always uses the minification
+ // filter, even when the rebased TMU request has a zero LOD.

@@ -1,0 +1,78 @@
+--- a/src/broadcom/vulkan/v3dv_pipeline_cache.c
++++ b/src/broadcom/vulkan/v3dv_pipeline_cache.c
+@@ -987,7 +1003,7 @@
+    }
+ 
+    struct v3dv_physical_device *pdevice = device->pdevice;
+-   VkResult result = VK_INCOMPLETE;
++   VkResult result = VK_SUCCESS;
+ 
+    pipeline_cache_lock(cache);
+ 
+@@ -998,12 +1014,17 @@
+       .device_id = v3dv_physical_device_device_id(pdevice),
+    };
+    memcpy(header.uuid, pdevice->pipeline_cache_uuid, VK_UUID_SIZE);
+-   blob_write_bytes(&blob, &header, sizeof(header));
++   if (!blob_write_bytes(&blob, &header, sizeof(header))) {
++      *pDataSize = 0;
++      result = VK_INCOMPLETE;
++      goto done;
++   }
+ 
+    uint32_t nir_count = 0;
+    intptr_t nir_count_offset = blob_reserve_uint32(&blob);
+    if (nir_count_offset < 0) {
+-      *pDataSize = 0;
++      *pDataSize = sizeof(header);
++      result = VK_INCOMPLETE;
+       goto done;
+    }
+ 
+@@ -1018,8 +1039,12 @@
+          blob_write_bytes(&blob, snir->data, snir->size);
+ 
+          if (blob.out_of_memory) {
++            /* Discard the unfinished NIR record; its count and the following
++             * pipeline count must still be written. */
+             blob.size = save_size;
+-            goto done;
++            blob.out_of_memory = false;
++            result = VK_INCOMPLETE;
++            break;
+          }
+ 
+          nir_count++;
+@@ -1030,7 +1055,9 @@
+    uint32_t count = 0;
+    intptr_t count_offset = blob_reserve_uint32(&blob);
+    if (count_offset < 0) {
+-      *pDataSize = 0;
++      /* A header without private data is a valid empty pipeline cache. */
++      *pDataSize = sizeof(header);
++      result = VK_INCOMPLETE;
+       goto done;
+    }
+ 
+@@ -1040,9 +1067,10 @@
+ 
+          size_t save_size = blob.size;
+          if (!v3dv_pipeline_shared_data_write_to_blob(cache_entry, &blob)) {
+-            /* If it fails reset to the previous size and bail */
++            /* Preserve completed records and finalize the count below. */
+             blob.size = save_size;
+-            goto done;
++            result = VK_INCOMPLETE;
++            break;
+          }
+ 
+          count++;
+@@ -1052,8 +1080,6 @@
+    blob_overwrite_uint32(&blob, count_offset, count);
+ 
+    *pDataSize = blob.size;
+-
+-   result = VK_SUCCESS;
+ 
+    if (debug_cache) {
+       assert(count <= cache->stats.count);

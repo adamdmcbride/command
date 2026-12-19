@@ -1,0 +1,141 @@
+diff --git a/src/gallium/auxiliary/util/u_draw.c b/src/gallium/auxiliary/util/u_draw.c
+index 1c9e806..ad79d23 100644
+--- a/src/gallium/auxiliary/util/u_draw.c
++++ b/src/gallium/auxiliary/util/u_draw.c
+@@ -131,7 +131,8 @@ util_draw_indirect_read(struct pipe_context *pipe,
+                         const struct pipe_draw_indirect_info *indirect,
+                         unsigned *num_draws)
+ {
+-   struct pipe_transfer *transfer;
++   *num_draws = 0;
++   struct pipe_transfer *transfer = NULL;
+    uint32_t *params;
+    struct u_indirect_params *draws;
+    unsigned num_params = info_in->index_size ? 5 : 4;
+@@ -141,12 +142,15 @@ util_draw_indirect_read(struct pipe_context *pipe,
+ 
+    uint32_t draw_count = indirect->draw_count;
+    if (indirect->indirect_draw_count) {
+-      struct pipe_transfer *dc_transfer;
++      if ((uint64_t)indirect->indirect_draw_count_offset + 4 >
++          indirect->indirect_draw_count->width0)
++         return NULL;
++      struct pipe_transfer *dc_transfer = NULL;
+       uint32_t *dc_param = pipe_buffer_map_range(pipe,
+                                                  indirect->indirect_draw_count,
+                                                  indirect->indirect_draw_count_offset,
+                                                  4, PIPE_MAP_READ, &dc_transfer);
+-      if (!dc_transfer) {
++      if (!dc_param || !dc_transfer) {
+          debug_printf("%s: failed to map indirect draw count buffer\n", __func__);
+          return NULL;
+       }
+@@ -154,7 +158,6 @@ util_draw_indirect_read(struct pipe_context *pipe,
+       pipe_buffer_unmap(pipe, dc_transfer);
+    }
+    if (!draw_count) {
+-      *num_draws = draw_count;
+       return NULL;
+    }
+    uint64_t bytes = (uint64_t)(draw_count - 1) * indirect->stride +
+@@ -172,7 +175,7 @@ util_draw_indirect_read(struct pipe_context *pipe,
+                                   map_size,
+                                   PIPE_MAP_READ,
+                                   &transfer);
+-   if (!transfer) {
++   if (!params || !transfer) {
+       debug_printf("%s: failed to map indirect buffer\n", __func__);
+       free(draws);
+       return NULL;
+@@ -203,7 +206,7 @@ util_draw_indirect(struct pipe_context *pipe,
+                    const struct pipe_draw_indirect_info *indirect)
+ {
+    struct pipe_draw_info info;
+-   struct pipe_transfer *transfer;
++   struct pipe_transfer *transfer = NULL;
+    uint32_t *params;
+    unsigned num_params = info_in->index_size ? 5 : 4;
+ 
+@@ -215,12 +218,15 @@ util_draw_indirect(struct pipe_context *pipe,
+    uint32_t draw_count = indirect->draw_count;
+ 
+    if (indirect->indirect_draw_count) {
+-      struct pipe_transfer *dc_transfer;
++      if ((uint64_t)indirect->indirect_draw_count_offset + 4 >
++          indirect->indirect_draw_count->width0)
++         return;
++      struct pipe_transfer *dc_transfer = NULL;
+       uint32_t *dc_param = pipe_buffer_map_range(pipe,
+                                                  indirect->indirect_draw_count,
+                                                  indirect->indirect_draw_count_offset,
+                                                  4, PIPE_MAP_READ, &dc_transfer);
+-      if (!dc_transfer) {
++      if (!dc_param || !dc_transfer) {
+          debug_printf("%s: failed to map indirect draw count buffer\n", __func__);
+          return;
+       }
+@@ -244,7 +250,7 @@ util_draw_indirect(struct pipe_context *pipe,
+                             (unsigned)bytes,
+                             PIPE_MAP_READ,
+                             &transfer);
+-   if (!transfer) {
++   if (!params || !transfer) {
+       debug_printf("%s: failed to map indirect buffer\n", __func__);
+       return;
+    }
+diff --git a/src/gallium/auxiliary/util/u_vbuf.c b/src/gallium/auxiliary/util/u_vbuf.c
+index c1ccd5a..0b4f9d6 100644
+--- a/src/gallium/auxiliary/util/u_vbuf.c
++++ b/src/gallium/auxiliary/util/u_vbuf.c
+@@ -1502,9 +1502,18 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
+ 
+          /* Get the number of draws. */
+          if (indirect->indirect_draw_count) {
+-            pipe_buffer_read(pipe, indirect->indirect_draw_count,
+-                             indirect->indirect_draw_count_offset,
+-                             4, &draw_count);
++            unsigned offset = indirect->indirect_draw_count_offset;
++            struct pipe_resource *param = indirect->indirect_draw_count;
++            if ((uint64_t)offset + sizeof(draw_count) > param->width0)
++               return;
++            struct pipe_transfer *transfer = NULL;
++            const void *map = pipe_buffer_map_range(pipe, param, offset,
++                                                     sizeof(draw_count),
++                                                     PIPE_MAP_READ, &transfer);
++            if (!map || !transfer)
++               return;
++            memcpy(&draw_count, map, sizeof(draw_count));
++            pipe_buffer_unmap(pipe, transfer);
+             draw_count = MIN2(draw_count, indirect->draw_count);
+          } else {
+             draw_count = indirect->draw_count;
+@@ -1525,8 +1534,16 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
+          /* Read the used buffer range only once, because the read can be
+           * uncached.
+           */
+-         pipe_buffer_read(pipe, indirect->buffer, indirect->offset, data_size,
+-                          data);
++         struct pipe_transfer *cmd_transfer = NULL;
++         const void *commands =
++            pipe_buffer_map_range(pipe, indirect->buffer, indirect->offset,
++                                  data_size, PIPE_MAP_READ, &cmd_transfer);
++         if (!commands || !cmd_transfer) {
++            free(data);
++            return;
++         }
++         memcpy(data, commands, data_size);
++         pipe_buffer_unmap(pipe, cmd_transfer);
+ 
+          if (info->index_size) {
+             /* Indexed multidraw. */
+@@ -1584,6 +1601,10 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
+             } else {
+                indices = (uint8_t*)pipe_buffer_map(pipe, info->index.resource,
+                                                    PIPE_MAP_READ, &transfer);
++               if (!indices || !transfer) {
++                  free(data);
++                  return;
++               }
+             }
+ 
+             for (unsigned i = 0; i < draw_count; i++) {

@@ -1,0 +1,208 @@
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 63ec0f8..9d3c5ef 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -103,6 +103,7 @@ void v3d_job_add_bo(struct v3d_job *job, struct v3d_bo *bo);
+ #define V3D_DIRTY_SSBO                (1ull << 44)
+ #define V3D_DIRTY_DRAW_ID             (1ull << 45)
+ #define V3D_DIRTY_GL_BASE_VERTEX      (1ull << 46)
++#define V3D_DIRTY_VIEW_INDEX          (1ull << 47)
+ 
+ #define V3D_MAX_FS_INPUTS 64
+ 
+@@ -880,6 +881,8 @@ struct v3d_context {
+ 
+         struct util_dynarray global_buffers;
+         unsigned command_base_vertex;
++        /* OVR_multiview: the view drawn now (QUNIFORM_VIEW_INDEX). */
++        unsigned view_index;
+         /** @} */
+ };
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 0e76537..c057807 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -331,6 +331,11 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+          */
+         caps->image_atomic_float_add = true;
+         caps->atomic_float_minmax = true;
++        /* OVR_multiview and OVR_multiview2: each view is drawn in turn with
++         * a passthrough GS that writes gl_Layer = gl_ViewID_OVR
++         * (v3d_vs_layer.c), as v3dv does for Vulkan multiview.
++         */
++        caps->multiview = 2;
+         /* EXT_window_rectangles: fragment shader test (v3d_program.c). */
+         caps->max_window_rectangles = PIPE_MAX_WINDOW_RECTANGLES;
+         caps->query_pipeline_statistics = true;
+diff --git a/src/gallium/drivers/v3d/v3d_uniforms.c b/src/gallium/drivers/v3d/v3d_uniforms.c
+index b406022..285f1cd 100644
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -279,6 +279,9 @@ v3d_write_uniforms(struct v3d_context *v3d, struct v3d_job *job,
+                 case QUNIFORM_DRAW_ID:
+                         cl_aligned_u32(&uniforms, v3d->command_draw_id);
+                         break;
++                case QUNIFORM_VIEW_INDEX:
++                        cl_aligned_u32(&uniforms, v3d->view_index);
++                        break;
+                 case QUNIFORM_CONSTANT:
+                         cl_aligned_u32(&uniforms, data);
+                         break;
+@@ -533,6 +536,9 @@ v3d_set_shader_uniform_dirty_flags(struct v3d_compiled_shader *shader)
+                 case QUNIFORM_DRAW_ID:
+                         dirty |= V3D_DIRTY_DRAW_ID;
+                         break;
++                case QUNIFORM_VIEW_INDEX:
++                        dirty |= V3D_DIRTY_VIEW_INDEX;
++                        break;
+                 case QUNIFORM_CONSTANT:
+                         break;
+                 case QUNIFORM_UNIFORM:
+diff --git a/src/gallium/drivers/v3d/v3d_vs_layer.c b/src/gallium/drivers/v3d/v3d_vs_layer.c
+index ac46d9c..5546f12 100644
+--- a/src/gallium/drivers/v3d/v3d_vs_layer.c
++++ b/src/gallium/drivers/v3d/v3d_vs_layer.c
+@@ -13,6 +13,12 @@
+  * nir_create_passthrough_gs, as Asahi and zink use) that also forwards each
+  * vertex's layer. The VS stores both to the VPM as ordinary GS inputs
+  * (v3d_nir_lower_io.c). The GS is made once per VS and input primitive.
++ *
++ * OVR_multiview uses the same GS, writing gl_Layer = gl_ViewID_OVR (a
++ * uniform) instead of forwarding a layer, and the draw runs once per view in
++ * the framebuffer's view mask, as v3dv's multiview broadcast GS does. The
++ * extension forbids GS, tessellation and active transform feedback with a
++ * multiview framebuffer, so the VS is always the last pre-raster stage.
+  */
+ 
+ #include "v3d_context.h"
+@@ -21,15 +27,19 @@
+ 
+ struct v3d_layer_gs {
+         void *gs[MESA_PRIM_COUNT];
++        void *view_gs[MESA_PRIM_COUNT];
+ };
+ 
+ static void
+-forward_layer(nir_shader *gs, enum mesa_prim prim)
++forward_layer(nir_shader *gs, enum mesa_prim prim, bool view)
+ {
+-        nir_variable *in = nir_create_variable_with_location(
+-                gs, nir_var_shader_in, VARYING_SLOT_LAYER,
+-                glsl_array_type(glsl_int_type(), mesa_vertices_per_prim(prim), 0));
+-        in->data.interpolation = INTERP_MODE_FLAT;
++        nir_variable *in = NULL;
++        if (!view) {
++                in = nir_create_variable_with_location(
++                        gs, nir_var_shader_in, VARYING_SLOT_LAYER,
++                        glsl_array_type(glsl_int_type(), mesa_vertices_per_prim(prim), 0));
++                in->data.interpolation = INTERP_MODE_FLAT;
++        }
+         nir_variable *out = nir_create_variable_with_location(
+                 gs, nir_var_shader_out, VARYING_SLOT_LAYER, glsl_int_type());
+         out->data.interpolation = INTERP_MODE_FLAT;
+@@ -51,17 +61,22 @@ forward_layer(nir_shader *gs, enum mesa_prim prim)
+                             nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_emit_vertex)
+                                 continue;
+                         b.cursor = nir_before_instr(instr);
+-                        nir_store_var(&b, out, nir_load_array_var_imm(&b, in, start + k * step), 1);
++                        nir_store_var(&b, out, view ? nir_load_view_index(&b) :
++                                      nir_load_array_var_imm(&b, in, start + k * step), 1);
+                         k++;
+                 }
+         }
+         nir_progress(true, impl, nir_metadata_none);
+         gs->info.outputs_written |= VARYING_BIT_LAYER;
+-        gs->info.inputs_read |= VARYING_BIT_LAYER;
++        if (view)
++                BITSET_SET(gs->info.system_values_read, SYSTEM_VALUE_VIEW_INDEX);
++        else
++                gs->info.inputs_read |= VARYING_BIT_LAYER;
+ }
+ 
+ static void *
+-layer_gs(struct v3d_context *v3d, struct v3d_uncompiled_shader *vs, enum mesa_prim prim)
++layer_gs(struct v3d_context *v3d, struct v3d_uncompiled_shader *vs, enum mesa_prim prim,
++         bool view)
+ {
+         struct v3d_layer_gs *cache = vs->layer_gs;
+         if (!cache) {
+@@ -69,23 +84,24 @@ layer_gs(struct v3d_context *v3d, struct v3d_uncompiled_shader *vs, enum mesa_pr
+                 if (!cache)
+                         return NULL;
+         }
+-        if (cache->gs[prim])
+-                return cache->gs[prim];
++        void **slot = view ? &cache->view_gs[prim] : &cache->gs[prim];
++        if (*slot)
++                return *slot;
+ 
+         const nir_shader *src = vs->base.ir.nir;
+         nir_shader *gs = nir_create_passthrough_gs(src->options, src, prim, prim,
+                                                    false, false, false);
+         if (!gs)
+                 return NULL;
+-        if (src->info.outputs_written & VARYING_BIT_LAYER)
+-                forward_layer(gs, prim);
++        if (view || (src->info.outputs_written & VARYING_BIT_LAYER))
++                forward_layer(gs, prim, view);
+         struct pipe_shader_state state = {
+                 .type = PIPE_SHADER_IR_NIR,
+                 .ir.nir = gs,
+                 .stream_output = vs->base.stream_output,
+         };
+-        cache->gs[prim] = v3d->base.create_gs_state(&v3d->base, &state);
+-        return cache->gs[prim];
++        *slot = v3d->base.create_gs_state(&v3d->base, &state);
++        return *slot;
+ }
+ 
+ bool
+@@ -94,8 +110,9 @@ v3d_vs_layer_needed(struct v3d_context *v3d, const struct pipe_draw_info *info)
+         struct v3d_uncompiled_shader *vs = v3d->prog.bind_vs;
+         return vs && !v3d->prog.bind_gs && !v3d->patches.evaluation &&
+                info->mode != MESA_PRIM_PATCHES &&
+-               (vs->base.ir.nir->info.outputs_written &
+-                (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT));
++               (v3d->framebuffer.viewmask ||
++                (vs->base.ir.nir->info.outputs_written &
++                 (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)));
+ }
+ 
+ void
+@@ -107,13 +124,24 @@ v3d_vs_layer_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
+ {
+         struct pipe_context *pctx = &v3d->base;
+         const enum mesa_prim prim = u_decomposed_prim(info->mode);
+-        void *gs = layer_gs(v3d, v3d->prog.bind_vs, prim);
++        const uint8_t views = v3d->framebuffer.viewmask;
++        void *gs = layer_gs(v3d, v3d->prog.bind_vs, prim, views != 0);
+         if (!gs) {
+                 mesa_loge("v3d: no passthrough GS for VS gl_Layer/gl_ViewportIndex");
+                 return;
+         }
+         pctx->bind_gs_state(pctx, gs);
+-        forward(pctx, info, drawid_offset, indirect, draws, num_draws);
++        if (views) {
++                u_foreach_bit(view, views) {
++                        v3d->view_index = view;
++                        v3d->dirty |= V3D_DIRTY_VIEW_INDEX;
++                        forward(pctx, info, drawid_offset, indirect, draws, num_draws);
++                }
++                v3d->view_index = 0;
++                v3d->dirty |= V3D_DIRTY_VIEW_INDEX;
++        } else {
++                forward(pctx, info, drawid_offset, indirect, draws, num_draws);
++        }
+         pctx->bind_gs_state(pctx, NULL);
+ }
+ 
+@@ -126,6 +154,8 @@ v3d_vs_layer_free(struct v3d_context *v3d, struct v3d_uncompiled_shader *vs)
+         for (unsigned i = 0; i < MESA_PRIM_COUNT; i++) {
+                 if (cache->gs[i])
+                         v3d->base.delete_gs_state(&v3d->base, cache->gs[i]);
++                if (cache->view_gs[i])
++                        v3d->base.delete_gs_state(&v3d->base, cache->view_gs[i]);
+         }
+         free(cache);
+         vs->layer_gs = NULL;

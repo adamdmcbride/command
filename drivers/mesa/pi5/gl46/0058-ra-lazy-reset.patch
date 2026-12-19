@@ -1,0 +1,157 @@
+util/ra: O(1) edge removal in ra_reset_node_interference
+
+Removing a node from each neighbour list was a linear search per neighbour,
+39% of the inverse(dmat4) compile on V3D. Removal now clears the bit and
+q_total, marks the neighbour list dirty, and dirty lists are compacted
+(entries whose bit is clear dropped) before an edge is added to them and
+once at the start of ra_allocate(). Spill benefit skips stale entries.
+Needs 0057 (64-bit bit index): compaction trusts ra_test_adjacency_bit().
+Tests: tests/ra_stress.c, tests/ra_big.c.
+
+diff --git a/src/util/register_allocate.c b/src/util/register_allocate.c
+index 369b7ab..964f813 100644
+--- a/src/util/register_allocate.c
++++ b/src/util/register_allocate.c
+@@ -537,6 +537,32 @@ ra_clear_adjacency_bit(struct ra_graph *g, unsigned n1, unsigned n2)
+    BITSET_CLEAR(g->adjacency, index);
+ }
+ 
++/* Drop stale entries (adjacency bit clear) from the list of node n. */
++static void
++ra_compact_adjacency(struct ra_graph *g, unsigned int n)
++{
++   struct ra_list *adj = &g->nodes[n].adjacency;
++   unsigned int out = 0;
++   for (unsigned i = 0; i < adj->size; i++) {
++      unsigned int n2 = adj->elems[i];
++      if (ra_test_adjacency_bit(g, n, n2))
++         adj->elems[out++] = n2;
++   }
++   adj->size = out;
++   BITSET_CLEAR(g->adj_dirty, n);
++}
++
++static void
++ra_compact_all_adjacency(struct ra_graph *g)
++{
++   if (!g->any_adj_dirty)
++      return;
++   unsigned int n;
++   BITSET_FOREACH_SET(n, g->adj_dirty, g->count)
++      ra_compact_adjacency(g, n);
++   g->any_adj_dirty = false;
++}
++
+ static void
+ ra_add_node_adjacency(struct ra_graph *g, unsigned int n1, unsigned int n2)
+ {
+@@ -558,20 +584,16 @@ static void
+ ra_node_remove_adjacency(struct ra_graph *g, unsigned int n1, unsigned int n2)
+ {
+    assert(n1 != n2);
++   assert(ra_test_adjacency_bit(g, n1, n2));
+    ra_clear_adjacency_bit(g, n1, n2);
+ 
+    int n1_class = g->nodes[n1].class;
+    int n2_class = g->nodes[n2].class;
+    g->nodes[n1].q_total -= g->regs->classes[n1_class]->q[n2_class];
+ 
+-   struct ra_list *adj = &g->nodes[n1].adjacency;
+-   for (unsigned i = 0; i < adj->size; i++) {
+-      if (adj->elems[i] == n2) {
+-         adj->elems[i] = adj->elems[adj->size - 1];
+-         adj->size--;
+-         break;
+-      }
+-   }
++   /* n2 stays in the list of n1 as a stale entry until n1 is compacted. */
++   BITSET_SET(g->adj_dirty, n1);
++   g->any_adj_dirty = true;
+ }
+ 
+ static void
+@@ -587,6 +609,8 @@ ra_realloc_interference_graph(struct ra_graph *g, unsigned int alloc)
+    alloc = align(alloc, BITSET_WORDBITS);
+    g->nodes = rerzalloc(g, g->nodes, struct ra_node, g->alloc, alloc);
+    g->nodes_extra = rerzalloc(g, g->nodes_extra, struct ra_node_extra, g->alloc, alloc);
++   g->adj_dirty = rerzalloc(g, g->adj_dirty, BITSET_WORD,
++                            BITSET_WORDS(g->alloc), BITSET_WORDS(alloc));
+    g->adjacency = rerzalloc(g, g->adjacency, BITSET_WORD,
+                             BITSET_WORDS(ra_get_num_adjacency_bits(g->alloc)),
+                             BITSET_WORDS(ra_get_num_adjacency_bits(alloc)));
+@@ -677,6 +701,14 @@ ra_add_node_interference(struct ra_graph *g,
+ {
+    assert(n1 < g->count && n2 < g->count);
+    if (n1 != n2 && !ra_test_adjacency_bit(g, n1, n2)) {
++      /* A dirty list may still hold a stale entry for this edge from an
++       * earlier reset. Compact both lists while the bit is still clear, so
++       * the stale entry is dropped and the edge is never listed twice.
++       */
++      if (BITSET_TEST(g->adj_dirty, n1))
++         ra_compact_adjacency(g, n1);
++      if (BITSET_TEST(g->adj_dirty, n2))
++         ra_compact_adjacency(g, n2);
+       ra_set_adjacency_bit(g, n1, n2);
+       ra_add_node_adjacency(g, n1, n2);
+       ra_add_node_adjacency(g, n2, n1);
+@@ -688,10 +720,17 @@ ra_reset_node_interference(struct ra_graph *g, unsigned int n)
+ {
+    struct ra_list *adj = &g->nodes[n].adjacency;
+ 
+-   for (unsigned i = 0; i < adj->size; i++)
+-      ra_node_remove_adjacency(g, adj->elems[i], n);
++   /* The list of n may hold stale entries; only live edges (bit set) are
++    * removed from the neighbour side. Each removal is O(1).
++    */
++   for (unsigned i = 0; i < adj->size; i++) {
++      unsigned int n2 = adj->elems[i];
++      if (ra_test_adjacency_bit(g, n, n2))
++         ra_node_remove_adjacency(g, n2, n);
++   }
+ 
+    adj->size = 0;
++   BITSET_CLEAR(g->adj_dirty, n);
+ }
+ 
+ static void
+@@ -1023,6 +1062,7 @@ ra_select(struct ra_graph *g)
+ bool
+ ra_allocate(struct ra_graph *g)
+ {
++   ra_compact_all_adjacency(g);
+    ra_simplify(g);
+    return ra_select(g);
+ }
+@@ -1067,8 +1107,11 @@ ra_get_spill_benefit(struct ra_graph *g, unsigned int n)
+     * but takes classes into account.
+     */
+    struct ra_list *adj = &g->nodes[n].adjacency;
++   const bool dirty = BITSET_TEST(g->adj_dirty, n);
+    for (unsigned i = 0; i < adj->size; i++) {
+       unsigned int n2 = adj->elems[i];
++      if (dirty && !ra_test_adjacency_bit(g, n, n2))
++         continue;
+       unsigned int n2_class = g->nodes[n2].class;
+       benefit += ((float)g->regs->classes[n_class]->q[n2_class] /
+                   g->regs->classes[n_class]->p);
+diff --git a/src/util/register_allocate_internal.h b/src/util/register_allocate_internal.h
+index e830651..b1f84a3 100644
+--- a/src/util/register_allocate_internal.h
++++ b/src/util/register_allocate_internal.h
+@@ -146,6 +146,16 @@ struct ra_graph {
+    struct ra_node_extra *nodes_extra;
+ 
+    BITSET_WORD *adjacency;
++
++   /* Nodes whose adjacency list may hold stale entries: edges removed by
++    * ra_reset_node_interference() whose adjacency bit is already clear.
++    * Removal is O(1) (bit + q_total); lists are compacted lazily, before an
++    * append to that list and once at the start of ra_allocate(). A dirty list
++    * never holds a duplicate of a live edge.
++    */
++   BITSET_WORD *adj_dirty;
++   bool any_adj_dirty;
++
+    unsigned int count; /**< count of nodes. */
+ 
+    unsigned int alloc; /**< count of nodes allocated. */

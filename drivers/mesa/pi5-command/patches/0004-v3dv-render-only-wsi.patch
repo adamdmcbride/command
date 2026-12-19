@@ -1,0 +1,38 @@
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -2471,8 +2471,7 @@
+ static void
+ device_free(struct v3dv_device *device, struct v3dv_device_memory *mem)
+ {
+-   /* If this memory allocation was for WSI, then we need to use the
+-    * display device to free the allocated dumb BO.
++   /* Only display-backed WSI allocations own a dumb BO.
+     */
+    if (mem->is_for_wsi) {
+       device_free_wsi_dumb(device->pdevice->display_fd, mem->bo->dumb_handle);
+@@ -2579,17 +2578,20 @@
+                      struct v3dv_device_memory *mem,
+                      VkDeviceSize size)
+ {
+-   /* In the simulator we can get away with a regular allocation since both
+-    * allocation and rendering happen in the same DRM render node. On actual
+-    * hardware we need to allocate our winsys BOs on the vc4 display device
+-    * and import them into v3d.
++   /* The simulator uses a single render device.
+     */
+ #if USE_V3D_SIMULATOR
+       return device_alloc(device, mem, size);
+ #else
+    VkResult result;
+    struct v3dv_physical_device *pdevice = device->pdevice;
+-   assert(pdevice->display_fd != -1);
++   /* With no display device, headless presentation and compositing on
++    * the render GPU use ordinary V3D storage. Leave is_for_wsi clear so
++    * destruction follows the same allocation path. With a display device
++    * keep allocating on vc4, including its scanout constraints and errors.
++    */
++   if (pdevice->display_fd < 0)
++      return device_alloc(device, mem, size);
+ 
+    mem->is_for_wsi = true;
+ 

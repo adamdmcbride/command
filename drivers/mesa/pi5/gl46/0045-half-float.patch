@@ -1,0 +1,89 @@
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 542b3c5..7bab796 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -835,6 +835,57 @@ lower_compute_implicit_lod(nir_builder *b, nir_tex_instr *tex, void *data)
+         return true;
+ }
+ 
++/* AMD_gpu_shader_half_float: 16-bit shader inputs and outputs. The VPM and
++ * the varyings move 32-bit words, so a 16-bit load reads the 32-bit value
++ * and converts it, and a 16-bit store converts to 32 bits first.
++ */
++static nir_def *
++convert_io(nir_builder *b, nir_def *v, nir_alu_type type, unsigned bits)
++{
++        switch (nir_alu_type_get_base_type(type)) {
++        case nir_type_float:
++                return nir_f2fN(b, v, bits);
++        case nir_type_int:
++                return nir_i2iN(b, v, bits);
++        default:
++                return nir_u2uN(b, v, bits);
++        }
++}
++
++static bool
++widen_16bit_io(nir_builder *b, nir_intrinsic_instr *in, void *data)
++{
++        switch (in->intrinsic) {
++        case nir_intrinsic_load_input:
++        case nir_intrinsic_load_interpolated_input:
++        case nir_intrinsic_load_per_vertex_input:
++        case nir_intrinsic_load_input_vertex: {
++                if (in->def.bit_size != 16)
++                        return false;
++                nir_alu_type t = nir_intrinsic_dest_type(in);
++                b->cursor = nir_after_instr(&in->instr);
++                in->def.bit_size = 32;
++                nir_intrinsic_set_dest_type(in, nir_alu_type_get_base_type(t) | 32);
++                nir_def *v = convert_io(b, &in->def, t, 16);
++                nir_def_rewrite_uses_after(&in->def, v);
++                return true;
++        }
++        case nir_intrinsic_store_output:
++        case nir_intrinsic_store_per_vertex_output: {
++                nir_def *v = in->src[0].ssa;
++                if (v->bit_size != 16)
++                        return false;
++                nir_alu_type t = nir_intrinsic_src_type(in);
++                b->cursor = nir_before_instr(&in->instr);
++                nir_src_rewrite(&in->src[0], convert_io(b, v, t, 32));
++                nir_intrinsic_set_src_type(in, nir_alu_type_get_base_type(t) | 32);
++                return true;
++        }
++        default:
++                return false;
++        }
++}
++
+ static void
+ v3d_lower_nir(struct v3d_compile *c)
+ {
+@@ -2115,6 +2166,9 @@ v3d_attempt_compile(struct v3d_compile *c)
+                 break;
+         }
+ 
++        NIR_PASS(_, c->s, nir_shader_intrinsics_pass, widen_16bit_io,
++                 nir_metadata_control_flow, NULL);
++
+         v3d_lower_nir(c);
+ 
+         switch (c->s->info.stage) {
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 34c3484..ed025a6 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -347,6 +347,12 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->viewport_swizzle = true;
+         /* NV_compute_shader_derivatives: FDX/FDY across quads of lanes. */
+         caps->compute_shader_derivatives = true;
++        /* AMD_gpu_shader_half_float: V3D 7.1 has 16-bit float add, mul,
++         * min and max; the compiler widens every other 16-bit operation,
++         * and 16-bit inputs and outputs, to 32 bits. Precision lowering of
++         * mediump stays off (the per-stage fp16 caps stay false).
++         */
++        caps->fp16 = screen->devinfo.ver >= 71;
+         /* EXT_window_rectangles: fragment shader test (v3d_program.c). */
+         caps->max_window_rectangles = PIPE_MAX_WINDOW_RECTANGLES;
+         caps->query_pipeline_statistics = true;

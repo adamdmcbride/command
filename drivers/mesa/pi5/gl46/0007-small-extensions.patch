@@ -1,0 +1,271 @@
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 7481297..97de13d 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -796,6 +796,19 @@ lower_bit_size_cb(const nir_instr *instr, void *_data)
+         }
+ }
+ 
++/* EXT_shader_samples_identical allows false whenever the samples are not
++ * known to be identical; V3D has no compression metadata to consult.
++ */
++static bool
++lower_samples_identical(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++        if (tex->op != nir_texop_samples_identical)
++                return false;
++        b->cursor = nir_before_instr(&tex->instr);
++        nir_def_replace(&tex->def, nir_imm_false(b));
++        return true;
++}
++
+ static void
+ v3d_lower_nir(struct v3d_compile *c)
+ {
+@@ -812,6 +825,8 @@ v3d_lower_nir(struct v3d_compile *c)
+         tex_options.lower_tex_packing_cb = lower_tex_packing_cb;
+         tex_options.lower_tex_packing_data = c;
+ 
++        NIR_PASS(_, c->s, nir_shader_tex_pass, lower_samples_identical,
++                 nir_metadata_control_flow, NULL);
+         NIR_PASS(_, c->s, nir_lower_tex, &tex_options);
+         NIR_PASS(_, c->s, nir_lower_system_values);
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_blit.c b/src/gallium/drivers/v3d/v3d_blit.c
+index 9ba7605..b886b72 100644
+--- a/src/gallium/drivers/v3d/v3d_blit.c
++++ b/src/gallium/drivers/v3d/v3d_blit.c
+@@ -1274,8 +1274,8 @@ v3d_sand30_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
+ /* Optimal hardware path for blitting pixels.
+  * Scaling, format conversion, up- and downsampling (resolve) are allowed.
+  */
+-void
+-v3d_blit(struct pipe_context *pctx, const struct pipe_blit_info *blit_info)
++static void
++v3d_blit_inner(struct pipe_context *pctx, const struct pipe_blit_info *blit_info)
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
+         struct pipe_blit_info info = *blit_info;
+@@ -1307,3 +1307,14 @@ v3d_blit(struct pipe_context *pctx, const struct pipe_blit_info *blit_info)
+         v3d_flush_jobs_writing_resource(v3d, info.dst.resource,
+                                         V3D_FLUSH_DEFAULT, false);
+ }
++
++void
++v3d_blit(struct pipe_context *pctx, const struct pipe_blit_info *blit_info)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        if (v3d_blackhole(v3d))
++                return;
++        v3d->noop_bypass++;
++        v3d_blit_inner(pctx, blit_info);
++        v3d->noop_bypass--;
++}
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index f88411b..78ad87c 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -430,6 +430,26 @@ v3d_render_condition_check(struct v3d_context *v3d)
+ static const struct pipe_stream_output_info *
+ v3d_linked_capture(struct pipe_context *, struct patch_bindings *);
+ 
++static void
++v3d_set_frontend_noop(struct pipe_context *pctx, bool enable)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        /* Work recorded before the switch keeps its meaning. */
++        v3d_flush(pctx);
++        v3d->frontend_noop = enable;
++}
++
++/* GREMEDY_string_marker: markers are for capture tools; nothing in the
++ * command stream consumes them. Log them under V3D_DEBUG=perf.
++ */
++static void
++v3d_emit_string_marker(struct pipe_context *pctx, const char *string, int len)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        (void)v3d;
++        perf_debug("marker: %.*s\n", len, string);
++}
++
+ struct pipe_context *
+ v3d_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
+ {
+@@ -461,6 +481,8 @@ v3d_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
+         pctx->flush = v3d_pipe_flush;
+         pctx->memory_barrier = v3d_memory_barrier;
+         pctx->set_debug_callback = u_default_set_debug_callback;
++        pctx->set_frontend_noop = v3d_set_frontend_noop;
++        pctx->emit_string_marker = v3d_emit_string_marker;
+         pctx->invalidate_resource = v3d_invalidate_resource;
+         pctx->get_sample_position = v3d_get_sample_position;
+         pctx->texture_barrier = v3d_texture_barrier;
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 2d6f240..8955255 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -767,6 +767,12 @@ struct v3d_context {
+          * pass being recorded.
+          */
+         uint8_t tf_stream;
++        /* INTEL_blackhole_render: API draws, clears, blits and dispatches
++         * are dropped while set, except work issued inside a blit that was
++         * allowed (noop_bypass).
++         */
++        bool frontend_noop;
++        unsigned noop_bypass;
+         struct v3d_feedback_totals stream_feedback[V3D_MAX_VERTEX_STREAMS];
+         uint32_t stream_tf_prims[V3D_MAX_VERTEX_STREAMS];
+         uint32_t stream_prims_generated[V3D_MAX_VERTEX_STREAMS];
+@@ -864,6 +870,12 @@ v3d_stream_output_target(struct pipe_stream_output_target *ptarget)
+         return (struct v3d_stream_output_target *)ptarget;
+ }
+ 
++static inline bool
++v3d_blackhole(const struct v3d_context *v3d)
++{
++        return v3d->frontend_noop && !v3d->noop_bypass;
++}
++
+ static inline struct v3d_feedback_totals *
+ v3d_stream_feedback(struct v3d_context *v3d, unsigned stream)
+ {
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index 33cf3a7..2c49702 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -1148,7 +1148,10 @@ v3d_update_shadow_texture(struct pipe_context *pctx,
+                         },
+                         .mask = util_format_get_mask(orig->base.format),
+                 };
++                /* Shadow upkeep is not API rendering (blackhole). */
++                v3d_context(pctx)->noop_bypass++;
+                 pctx->blit(pctx, &info);
++                v3d_context(pctx)->noop_bypass--;
+         }
+ 
+         shadow->writes = orig->writes;
+@@ -1191,7 +1194,9 @@ v3d_flush_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
+                 blit.mask = util_format_get_mask(blit.src.format);
+                 blit.filter = PIPE_TEX_FILTER_NEAREST;
+ 
++                v3d_context(pctx)->noop_bypass++;
+                 v3d_blit(pctx, &blit);
++                v3d_context(pctx)->noop_bypass--;
+ 
+                 rsc->base.bind = new_rsc->base.bind;
+                 /* Swap the BOs */
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 5afa8f0..568783f 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -48,6 +48,20 @@
+ #include "compiler/v3d_compiler.h"
+ #include "drm-uapi/drm_fourcc.h"
+ 
++/* BOs live in system memory: report it as both device and staging memory,
++ * in KiB, as the UMA drivers do.
++ */
++static void
++v3d_query_memory_info(struct pipe_screen *pscreen, struct pipe_memory_info *info)
++{
++        uint64_t total = 0, avail = 0;
++        memset(info, 0, sizeof(*info));
++        if (os_get_total_physical_memory(&total))
++                info->total_device_memory = info->total_staging_memory = total >> 10;
++        if (os_get_available_system_memory(&avail))
++                info->avail_device_memory = info->avail_staging_memory = avail >> 10;
++}
++
+ const char *
+ v3d_screen_get_name(struct pipe_screen *pscreen)
+ {
+@@ -271,6 +285,14 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->fs_face_is_integer_sysval = true;
+         caps->tgsi_texcoord = true;
+         caps->texture_mirror_clamp_to_edge = true;
++        /* INTEL_blackhole_render, GREMEDY_string_marker, ATI_meminfo and
++         * NVX_gpu_memory_info (v3d_context.c, v3d_query_memory_info).
++         */
++        caps->frontend_noop = true;
++        caps->string_marker = true;
++        caps->query_memory_info = true;
++        /* textureSamplesIdenticalEXT may report false (v3d_nir_lower_ext.c). */
++        caps->shader_samples_identical = true;
+         caps->sampler_view_target = true;
+         caps->anisotropic_filter = true;
+         caps->copy_between_compressed_and_plain_formats = true;
+@@ -868,6 +890,7 @@ v3d_screen_create(int fd, const struct pipe_screen_config *config,
+ #endif
+ 
+         pscreen->get_name = v3d_screen_get_name;
++        pscreen->query_memory_info = v3d_query_memory_info;
+         pscreen->get_vendor = v3d_screen_get_vendor;
+         pscreen->get_device_vendor = v3d_screen_get_vendor;
+ #ifdef ENABLE_SHADER_CACHE
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 2fa7ed6..f826b3e 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1252,6 +1252,8 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                 return;
+ 
+         struct v3d_context *v3d = v3d_context(pctx);
++        if (v3d_blackhole(v3d))
++                return;
+ 
+ #if V3D_VERSION == 71
+         if (v3d->framebuffer.width > V3D_MAX_FRAMEBUFFER_SIZE(71) ||
+@@ -1856,6 +1858,8 @@ static void
+ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
++        if (v3d_blackhole(v3d))
++                return;
+         struct v3d_screen *screen = v3d->screen;
+         unsigned i;
+ 
+@@ -2521,6 +2525,8 @@ v3d_clear(struct pipe_context *pctx, unsigned buffers,
+           const union pipe_color_union *color, double depth, unsigned stencil)
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
++        if (v3d_blackhole(v3d))
++                return;
+ #if V3D_VERSION == 71
+         if (v3d->framebuffer.width > V3D_MAX_FRAMEBUFFER_SIZE(71) ||
+             v3d->framebuffer.height > V3D_MAX_FRAMEBUFFER_SIZE(71)) {
+@@ -2558,6 +2564,8 @@ v3d_clear_render_target(struct pipe_context *pctx, struct pipe_surface *ps,
+                         bool render_condition_enabled)
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
++        if (v3d_blackhole(v3d))
++                return;
+ 
+         if (render_condition_enabled && !v3d_render_condition_check(v3d))
+                 return;
+@@ -2575,6 +2583,8 @@ v3d_clear_depth_stencil(struct pipe_context *pctx, struct pipe_surface *ps,
+                         bool render_condition_enabled)
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
++        if (v3d_blackhole(v3d))
++                return;
+ 
+         if (render_condition_enabled && !v3d_render_condition_check(v3d))
+                 return;
+diff --git a/src/gallium/drivers/v3d/v3dx_format_table.c b/src/gallium/drivers/v3d/v3dx_format_table.c
+index 2348fa1..34f31d5 100644
+--- a/src/gallium/drivers/v3d/v3dx_format_table.c
++++ b/src/gallium/drivers/v3d/v3dx_format_table.c
+@@ -82,8 +82,11 @@ static const struct v3d_format format_table[] = {
+         FORMAT(B5G6R5_UNORM,      BGR565,       RGB565,      SWIZ_XYZ1, 16, 0, true),
+ 
+         FORMAT(R8_UNORM,          R8,           R8,          SWIZ_X001, 16, 0, true),
++        /* EXT_texture_sRGB_R8: the TMU decodes sRGB for any format (transfer_func). */
++        FORMAT(R8_SRGB,           NO,           R8,          SWIZ_X001, 16, 0, true),
+         FORMAT(R8_SNORM,          NO,           R8_SNORM,    SWIZ_X001, 16, 0, true),
+         FORMAT(R8G8_UNORM,        RG8,          RG8,         SWIZ_XY01, 16, 0, true),
++        FORMAT(R8G8_SRGB,         NO,           RG8,         SWIZ_XY01, 16, 0, true),
+         FORMAT(R8G8_SNORM,        NO,           RG8_SNORM,   SWIZ_XY01, 16, 0, true),
+ 
+         FORMAT(R16_UNORM,         R16UI,        R16,         SWIZ_X001, 32, 1, true),

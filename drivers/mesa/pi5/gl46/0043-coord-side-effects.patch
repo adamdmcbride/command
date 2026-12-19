@@ -1,0 +1,73 @@
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 3d13ed4..a0bdeae 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2002,6 +2002,56 @@ intrinsic_try_skip_helpers(nir_intrinsic_instr *intr, UNUSED void *data)
+         }
+ }
+ 
++/* The binning (coordinate) variant of a vertex or geometry shader runs every
++ * vertex again. Storage writes and atomics there would happen twice (atomic
++ * counters would count twice), so the variant drops those whose results
++ * nothing it still computes needs: stores, and atomics with unused results,
++ * until none is left. One that feeds the position stays.
++ */
++static bool
++drop_coord_side_effect(nir_builder *b, nir_intrinsic_instr *in, void *data)
++{
++        switch (in->intrinsic) {
++        case nir_intrinsic_store_ssbo:
++        case nir_intrinsic_store_global:
++        case nir_intrinsic_image_store:
++        case nir_intrinsic_image_deref_store:
++        case nir_intrinsic_bindless_image_store:
++                nir_instr_remove(&in->instr);
++                return true;
++        case nir_intrinsic_ssbo_atomic:
++        case nir_intrinsic_ssbo_atomic_swap:
++        case nir_intrinsic_global_atomic:
++        case nir_intrinsic_global_atomic_swap:
++        case nir_intrinsic_image_atomic:
++        case nir_intrinsic_image_atomic_swap:
++        case nir_intrinsic_image_deref_atomic:
++        case nir_intrinsic_image_deref_atomic_swap:
++        case nir_intrinsic_bindless_image_atomic:
++        case nir_intrinsic_bindless_image_atomic_swap:
++                if (!nir_def_is_unused(&in->def))
++                        return false;
++                nir_instr_remove(&in->instr);
++                return true;
++        default:
++                return false;
++        }
++}
++
++static bool
++v3d_nir_drop_coord_side_effects(nir_shader *s)
++{
++        bool any = false, progress;
++        do {
++                progress = nir_shader_intrinsics_pass(s, drop_coord_side_effect,
++                                                      nir_metadata_control_flow, NULL);
++                if (progress)
++                        nir_opt_dce(s);
++                any |= progress;
++        } while (progress);
++        return any;
++}
++
+ static void
+ v3d_attempt_compile(struct v3d_compile *c)
+ {
+@@ -2052,6 +2102,11 @@ v3d_attempt_compile(struct v3d_compile *c)
+         }
+ 
+         NIR_PASS(_, c->s, v3d_nir_lower_io, c);
++        if ((c->s->info.stage == MESA_SHADER_VERTEX && c->vs_key->is_coord) ||
++            (c->s->info.stage == MESA_SHADER_GEOMETRY && c->gs_key->is_coord)) {
++                NIR_PASS(_, c->s, nir_opt_dce);
++                NIR_PASS(_, c->s, v3d_nir_drop_coord_side_effects);
++        }
+         NIR_PASS(_, c->s, v3d_nir_lower_txf_ms);
+         NIR_PASS(_, c->s, v3d_nir_lower_txf_buffer_rgb32,
+                  c->key->sampler_buffer_rgb32);

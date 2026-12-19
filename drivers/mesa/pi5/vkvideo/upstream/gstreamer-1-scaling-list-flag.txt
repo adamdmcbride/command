@@ -1,0 +1,35 @@
+DRAFT, NOT SENT — and most likely NOT NEEDED: already fixed upstream.
+For GStreamer (gitlab.freedesktop.org/gstreamer/gstreamer). Written by the Pi 5 Vulkan Video
+lane, 2026-12-19.
+
+Bug: vulkanh265dec in GStreamer 1.28.1 (the version on Command OS r26) fills
+StdVideoH265SpsFlags.sps_scaling_list_data_present_flag from the wrong parser field:
+
+    ext/vulkan/vkh265dec.c (1.28.1, line 1000):
+      .sps_scaling_list_data_present_flag = sps->scaling_list_enabled_flag,
+
+A stream with scaling_list_enabled_flag=1 and sps_scaling_list_data_present_flag=0 means
+"use the default lists" (x265 --scaling-list default does this). For such a stream, the
+driver is told that the SPS carries lists. GstH265SPS.scaling_list was never parsed (the
+parser puts the default lists in the PPS instead), so it is all zeros. Under H.265 7.4.5
+every coefficient must be > 0, so the frames decode wrongly.
+
+Seen on: Mesa V3DV + rpi-hevc-dec (Raspberry Pi 5). The driver trace for the x265 default-list
+clip showed:
+    V3DV_VIDEO_TRACE scaling src=sps sps_en=1 sps_data=1 pps_data=0 8x8[0]=0,0,0,0,0,0,0,0..0 dc16=8
+The bitstream says sps_scaling_list_data_present_flag = 0 (ffmpeg -bsf:v trace_headers).
+All 30 frames differed from the software decode.
+
+Upstream status: fixed by "vulkanh265dec: use sps_scaling_list_data_present_flag from the
+SPS". The fix is 1cc8ad2b on main and df8287e0 on the 1.28 branch, both dated 2026-10-16,
+after 1.28.1. The fix reaches us when Command OS ships a GStreamer that has it (1.28.2 or later).
+A report is needed only if a distribution keeps 1.28.1. In that case, ask the distribution for
+the backport.
+
+Workaround in our driver: when the chosen scaling list contains a zero coefficient, which is
+invalid in any coded list, V3DV falls back to the SPS lists and then to the default lists. The
+same clip then decodes bit-exactly with GStreamer 1.28.1 (r6/r8 on the Pi).
+
+Second issue (still in GStreamer main, 613e5489 of vkh265dec.c, fetched 2026-12-19): the order
+of the coefficients. It is described in gstreamer-scaling-list-order.txt and does need a
+report.

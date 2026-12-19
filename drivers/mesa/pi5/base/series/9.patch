@@ -1,0 +1,69 @@
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 04a24f7..fcbf0f4 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -25,7 +25,29 @@ nir_shader *normalize(nir_shader *s) {
+     nir_lower_vars_to_ssa(s);
+     nir_opt_deref(s);
+     nir_lower_system_values(s);
+-    nir_lower_io(s,nir_var_shader_in|nir_var_shader_out,glsl_count_attribute_slots,nir_lower_io_options(0));
++    if(!s->info.io_lowered&&s->info.stage==MESA_SHADER_TESS_CTRL) {
++        // In non-compact mode generic array lowering advances the semantic
++        // location for each factor. Outer and inner each occupy ONE slot.
++        bool arrays=false,vectors=false;
++        nir_foreach_variable_with_modes(var,s,nir_var_shader_out) {
++            const int slot=var->data.location;
++            if(slot!=VARYING_SLOT_TESS_LEVEL_OUTER&&slot!=VARYING_SLOT_TESS_LEVEL_INNER)continue;
++            const auto length=slot==VARYING_SLOT_TESS_LEVEL_OUTER?4u:2u;
++            auto type=var->type;
++            if(glsl_type_is_array(type)&&glsl_get_length(type)==length&&
++               glsl_get_array_element(type)==glsl_float_type()) arrays=true;
++            else if(type==glsl_vector_type(GLSL_TYPE_FLOAT,length)) vectors=true;
++            else { ralloc_free(s);return nullptr; }
++        }
++        if(arrays&&vectors){ralloc_free(s);return nullptr;}
++        if(arrays)nir_lower_tess_level_array_vars_to_vec(s);
++    }
++    if(!s->info.io_lowered)
++        nir_lower_io(s,nir_var_shader_in|nir_var_shader_out,glsl_count_attribute_slots,nir_lower_io_options(0));
++    // Unlowering packed GL outputs creates padding lanes with undefined
++    // values. Split masked control writes so only live lanes reach the SSBO.
++    if(s->info.stage==MESA_SHADER_TESS_CTRL)
++        nir_lower_io_to_scalar(s,nir_var_shader_out,nullptr,nullptr);
+     for (unsigned i=0;i<8;i++) {
+         bool p=nir_opt_copy_prop(s);
+         p|=nir_opt_constant_folding(s);
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index ad3300a..55fdc78 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -21,12 +21,13 @@ static bool supported(nir_intrinsic_instr *o,const Grid &g){
+     const auto sem=nir_intrinsic_io_semantics(o);
+     auto slot=sem.location;
+     auto &offset=o->src[o->intrinsic==nir_intrinsic_load_input?0:1];
+-    if(!nir_src_is_const(offset)||nir_src_as_uint(offset)||sem.num_slots!=1||nir_intrinsic_component(o))
++    if(!nir_src_is_const(offset)||nir_src_as_uint(offset)||sem.num_slots!=1)
+         return false;
+     if(o->intrinsic==nir_intrinsic_store_output)
+-        return slot==VARYING_SLOT_POS&&o->src[0].ssa->num_components==4&&o->src[0].ssa->bit_size==32&&
++        return !nir_intrinsic_component(o)&&slot==VARYING_SLOT_POS&&o->src[0].ssa->num_components==4&&o->src[0].ssa->bit_size==32&&
+                nir_intrinsic_write_mask(o)==15;
+-    if(o->def.bit_size!=32||o->def.num_components!=4)return false;
++    if(o->def.bit_size!=32||!o->def.num_components||
++       nir_intrinsic_component(o)+o->def.num_components>4)return false;
+     if(o->intrinsic==nir_intrinsic_load_input)
+         return slot>=VARYING_SLOT_PATCH0&&slot<VARYING_SLOT_PATCH0+g.patch_slots;
+     return (slot==VARYING_SLOT_POS||slot==VARYING_SLOT_VAR0)&&
+@@ -111,7 +112,11 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+             auto hi=fetch(&b,1,nir_iadd(&b,q,nir_b2i32(&b,shifted)));
+             auto joined=nir_vec4(&b,nir_channel(&b,lo,2),nir_channel(&b,lo,3),
+                                  nir_channel(&b,hi,0),nir_channel(&b,hi,1));
+-            v=nir_bcsel(&b,shifted,joined,lo);
++            // The GL linker may pack scalars and subvectors within a slot.
++            // Swizzle only after recovering the full, possibly split, slot.
++            auto slot=nir_bcsel(&b,shifted,joined,lo);
++            const unsigned mask=((1u<<op->def.num_components)-1u)<<nir_intrinsic_component(op);
++            v=nir_channels(&b,slot,mask);
+             break;
+         }
+         case nir_intrinsic_store_output:{

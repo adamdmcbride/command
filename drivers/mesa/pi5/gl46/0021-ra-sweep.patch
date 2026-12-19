@@ -1,0 +1,104 @@
+diff --git a/src/broadcom/compiler/vir_live_variables.c b/src/broadcom/compiler/vir_live_variables.c
+index e1cdfc6..72382d8 100644
+--- a/src/broadcom/compiler/vir_live_variables.c
++++ b/src/broadcom/compiler/vir_live_variables.c
+@@ -372,7 +372,12 @@ vir_live_variables_defin_defout_dataflow(struct v3d_compile *c, int bitset_words
+ {
+         bool cont = false;
+ 
+-        vir_for_each_block_rev(block, c) {
++        /* defin/defout flow forward (block to successors), so walk the
++         * blocks in program order: an acyclic program then settles in one
++         * pass plus a check pass, where the reverse walk needed one pass per
++         * block of depth (blocks^2 * temps for software fp64 shaders).
++         */
++        vir_for_each_block(block, c) {
+                 /* Propagate defin/defout down the successors to produce the
+                  * union of blocks with a reachable (partial) definition of
+                  * the var.
+diff --git a/src/broadcom/compiler/vir_register_allocate.c b/src/broadcom/compiler/vir_register_allocate.c
+index e7924a6..8864924 100644
+--- a/src/broadcom/compiler/vir_register_allocate.c
++++ b/src/broadcom/compiler/vir_register_allocate.c
+@@ -21,6 +21,8 @@
+  * IN THE SOFTWARE.
+  */
+ 
++#include <stdlib.h>
++#include <string.h>
+ #include "util/ralloc.h"
+ #include "util/register_allocate.h"
+ #include "common/v3d_device_info.h"
+@@ -688,6 +690,28 @@ interferes(int32_t t0_start, int32_t t0_end, int32_t t1_start, int32_t t1_end)
+         return !(t0_start >= t1_end || t1_start >= t0_end);
+ }
+ 
++/* Sorts temp indices by interval start (ties by index), with a counting
++ * sort over instruction positions: starts are bounded by the program size.
++ */
++static void
++sort_temps_by_start(struct v3d_compile *c, uint32_t *temps, uint32_t count)
++{
++        int32_t max_start = 0;
++        for (uint32_t k = 0; k < count; k++)
++                max_start = MAX2(max_start, c->temp_start[temps[k]]);
++        uint32_t *pos = calloc(max_start + 2, sizeof(*pos));
++        uint32_t *out = malloc(count * sizeof(*out));
++        for (uint32_t k = 0; k < count; k++)
++                pos[c->temp_start[temps[k]] + 1]++;
++        for (int32_t s = 0; s <= max_start; s++)
++                pos[s + 1] += pos[s];
++        for (uint32_t k = 0; k < count; k++)
++                out[pos[c->temp_start[temps[k]]]++] = temps[k];
++        memcpy(temps, out, count * sizeof(*out));
++        free(out);
++        free(pos);
++}
++
+ /* Spill graph update:
+  *
+  * - Spill rewriting preserves the CFG and the relative order of unspilled
+@@ -1671,15 +1695,32 @@ v3d_register_allocate(struct v3d_compile *c)
+                                   choose_reg_class_for_temp(c, i));
+         }
+ 
+-        /* Add register interferences based on liveness data */
++        /* Add register interferences based on liveness data. Sweep the
++         * temps in order of interval start: once a later temp starts at or
++         * after temp i's end, no temp after it can overlap temp i, so the
++         * work is the number of edges rather than temps^2 (which dominated
++         * compile time for software fp64 shaders with 100k+ temps). The
++         * edge set is the same as the all-pairs test, and the allocator's
++         * result does not depend on the order edges are added in.
++         */
++        uint32_t *by_start = malloc(c->num_temps * sizeof(*by_start));
++        uint32_t num_live = 0;
+         for (uint32_t i = 0; i < c->num_temps; i++) {
+                 /* And while we are here, let's also flag nodes for
+                  * unused temps.
+                  */
+                 if (c->temp_start[i] > c->temp_end[i])
+                         c->nodes.info[temp_to_node(c, i)].unused = true;
+-
+-                for (uint32_t j = i + 1; j < c->num_temps; j++) {
++                else
++                        by_start[num_live++] = i;
++        }
++        sort_temps_by_start(c, by_start, num_live);
++        for (uint32_t a = 0; a < num_live; a++) {
++                const uint32_t i = by_start[a];
++                for (uint32_t b = a + 1; b < num_live; b++) {
++                        const uint32_t j = by_start[b];
++                        if (c->temp_start[j] >= c->temp_end[i])
++                                break;
+                         if (interferes(c->temp_start[i], c->temp_end[i],
+                                        c->temp_start[j], c->temp_end[j])) {
+                                 ra_add_node_interference(c->g,
+@@ -1688,6 +1729,7 @@ v3d_register_allocate(struct v3d_compile *c)
+                         }
+                 }
+         }
++        free(by_start);
+ 
+         /* Debug option to force a bit of TMU spilling, for running
+          * across conformance tests to make sure that spilling works.

@@ -1,0 +1,230 @@
+diff --git a/src/mesa/state_tracker/command_bc_batch.hpp b/src/mesa/state_tracker/command_bc_batch.hpp
+index 3af6fec..3d3b0f9 100644
+--- a/src/mesa/state_tracker/command_bc_batch.hpp
++++ b/src/mesa/state_tracker/command_bc_batch.hpp
+@@ -15,6 +15,29 @@ static_assert((max_blocks + 3) / 4 <= 65535);
+ struct Box {
+   unsigned x, y, width, height, layer, depth;
+ };
++// Bound the entire operation before mapping source slices. The heap is
++// the screen's advertised UMA budget, not a measurement of free memory.
++// Include the minimum decoded region and all requested snapshot, packet
++// and descriptor bytes. Excludes driver padding and resident source data.
++struct Footprint {
++  uint64_t packets, payload, snapshot, temporary, decoded;
++  bool fits(uint64_t heap) const {
++    return packets && temporary <= heap && decoded <= heap - temporary;
++  }
++};
++inline Footprint footprint(unsigned w, unsigned h, unsigned d, bool snapshot,
++                           bool wide, unsigned packetBytes, unsigned sliceBytes) {
++  if (!w || !h || !d || w > 16384 || h > 16384 || d > 65535)
++    return {};
++  const unsigned pitch = (w + 3) / 4, rows = (h + 3) / 4;
++  const unsigned step = max_blocks / pitch;
++  const uint64_t count = uint64_t((rows + step - 1) / step) * d;
++  const uint64_t data = uint64_t(16) * pitch * rows * d;
++  const uint64_t extra = snapshot ? data : 0;
++  const uint64_t cost = data + extra + count * (uint64_t(header) + packetBytes)
++                        + uint64_t(d) * sliceBytes;
++  return {count, data, extra, cost, uint64_t(w) * h * d * (wide ? 8 : 4)};
++}
+ struct Layout {
+   size_t stride, layer_stride;
+ };
+diff --git a/src/mesa/state_tracker/st_command_bc.cpp b/src/mesa/state_tracker/st_command_bc.cpp
+index d5d209d..65634b2 100644
+--- a/src/mesa/state_tracker/st_command_bc.cpp
++++ b/src/mesa/state_tracker/st_command_bc.cpp
+@@ -169,6 +169,10 @@ bool command_bc_batch(struct st_context *st, pipe_resource *dst, unsigned level,
+                       const pipe_box *box, unsigned kind, const void *data,
+                       size_t stride, size_t slice, size_t available,
+                       void *shadow, size_t out_stride, size_t out_slice) {
++  if (!box || !command_bc::footprint(box->width, box->height, box->depth,
++                                     false, kind != 0, sizeof(Transfer::Packet),
++                                     0).fits(uint64_t(st->screen->caps.video_memory) << 20))
++    return false;
+   Staged update;
+   if (!stage(update, st, dst, level, box, kind, data, stride, slice, available,
+              shadow, out_stride, out_slice))
+@@ -204,9 +208,6 @@ bool command_bc_input_fits(const pipe_box *b,
+       store->CopyBytesPerRow, store->CopyRowsPerSlice, store->CopySlices);
+ }
+ 
+-// Copy all source blocks before touching the destination. An image and
+-// its views may name the same compressed backing, even across mip or
+-// slice aliases. There is no destination write map to unwind on error.
+ bool command_bc_copy_target(gl_context *ctx, const gl_texture_image *dst) {
+   return dst && _mesa_is_format_bptc(dst->TexFormat) &&
+          command_bc_active(st_context(ctx));
+@@ -214,6 +215,51 @@ bool command_bc_copy_target(gl_context *ctx, const gl_texture_image *dst) {
+ static gl_texture_image *face(gl_texture_image *img, unsigned i) {
+   return img->TexObject->Image[img->Face + i][img->Level];
+ }
++namespace {
++// Only BPTC shadow reads can remain mapped across submission. Keep the
++// images and slice indices, never pointers into a reallocatable transfer array.
++struct ReadMaps {
++  struct st_context *st;
++  gl_texture_image *src;
++  bool cube;
++  unsigned first, count = 0;
++  ~ReadMaps() {
++    while (count) {
++      const unsigned i = --count;
++      st_UnmapTextureImage(st->ctx, cube ? face(src, i) : src,
++                           cube ? 0 : first + i);
++    }
++  }
++};
++
++// Two views can point into the same backing through different names. Use
++// the resolved layer ranges, and fall back to a full snapshot whenever
++// overlapping layer ranges might affect publication. Check every face.
++bool disjoint(gl_texture_image *src, gl_texture_image *dst, bool sc, bool dc,
++              unsigned first, unsigned layer, unsigned depth) {
++  if (!src || !_mesa_is_format_bptc(src->TexFormat))
++    return false;
++  const uint64_t z = uint64_t(src->TexObject->Attrib.MinLayer) +
++                     src->Face + (sc ? 0 : first);
++  if (z + depth > 65535)
++    return false;
++  for (unsigned i = 0; i < (sc ? depth : 1); ++i) {
++    auto *a = sc ? face(src, i) : src;
++    for (unsigned j = 0; j < (dc ? depth : 1); ++j) {
++      auto *b = dc ? face(dst, j) : dst;
++      if (!a || !b || !a->compressed_data || !b->compressed_data ||
++          (sc && a->Face != src->Face + i) || (dc && b->Face != dst->Face + j))
++        return false;
++      if (a->compressed_data->ptr == b->compressed_data->ptr &&
++          (a->Width2 != b->Width2 || a->Height2 != b->Height2 ||
++           (z < layer + depth && layer < z + depth)))
++        return false;
++    }
++  }
++  return true;
++}
++} // namespace
++
+ bool command_bc_copy(struct st_context *st, gl_texture_image *src,
+                      pipe_resource *res, const pipe_box *b,
+                      gl_texture_image *dst, unsigned level, int x, int y,
+@@ -254,24 +300,45 @@ bool command_bc_copy(struct st_context *st, gl_texture_image *src,
+       size_t(b->depth) > SIZE_MAX / slice)
+     return false;
+ 
+-  const size_t bytes = slice * b->depth;
+-  std::unique_ptr<uint8_t[]> blocks(new (std::nothrow) uint8_t[bytes]);
+-  if (!blocks)
++  const unsigned kind = dst->TexFormat == MESA_FORMAT_BPTC_RGB_SIGNED_FLOAT ? 2
++                        : dst->TexFormat == MESA_FORMAT_BPTC_RGB_UNSIGNED_FLOAT
++                            ? 1
++                            : 0;
++  const size_t pitch = _mesa_format_row_stride(dst->TexFormat, dst->Width2);
++  const size_t plane = ((dst->Height2 + 3) / 4) * pitch;
++  const unsigned depth = b->depth;
++  const bool borrow = disjoint(src, dst, sourceCube, targetCube, b->z, layer, depth);
++  const auto cost = command_bc::footprint(width, height, depth, !borrow,
++                                           kind != 0, sizeof(Transfer::Packet),
++                                           sizeof(Staged));
++  const uint64_t heap = uint64_t(st->screen->caps.video_memory) << 20;
++  if (!cost.fits(heap))
+     return false;
+-  for (int i = 0; i < b->depth; ++i) {
++
++  std::unique_ptr<uint8_t[]> blocks;
++  if (!borrow) {
++    blocks.reset(new (std::nothrow) uint8_t[slice * depth]);
++    if (!blocks)
++      return false;
++  }
++  ReadMaps reads{st, src, sourceCube, unsigned(b->z)};
++  std::unique_ptr<Staged[]> work(new (std::nothrow) Staged[depth]);
++  if (!work)
++    return false;
++  for (unsigned i = 0; i < depth; ++i) {
+     uint8_t *data = nullptr;
+     int stride = 0;
+     pipe_transfer *transfer = nullptr;
+-    auto *image = sourceCube ? face(src, i) : src;
++    auto *origin = sourceCube ? face(src, i) : src;
+     if (src &&
+-        (!image || !image->pt || image->TexFormat != src->TexFormat ||
+-         image->Width2 != src->Width2 || image->Height2 != src->Height2 ||
+-         (_mesa_is_format_bptc(image->TexFormat) &&
+-          (!image->compressed_data || !image->compressed_data->ptr))))
++        (!origin || !origin->pt || origin->TexFormat != src->TexFormat ||
++         origin->Width2 != src->Width2 || origin->Height2 != src->Height2 ||
++         (_mesa_is_format_bptc(origin->TexFormat) &&
++          (!origin->compressed_data || !origin->compressed_data->ptr))))
+       return false;
+     const unsigned z = sourceCube ? 0 : b->z + i;
+-    if (image) {
+-      st_MapTextureImage(st->ctx, image, z, b->x, b->y, b->width, b->height,
++    if (origin) {
++      st_MapTextureImage(st->ctx, origin, z, b->x, b->y, b->width, b->height,
+                          GL_MAP_READ_BIT, &data, &stride);
+     } else {
+       data = static_cast<uint8_t *>(
+@@ -283,26 +350,24 @@ bool command_bc_copy(struct st_context *st, gl_texture_image *src,
+     if (!data)
+       return false;
+     const bool valid = stride > 0 && size_t(stride) >= row;
+-    if (valid)
+-      for (size_t j = 0; j < rows; ++j)
+-        std::memcpy(blocks.get() + i * slice + j * row, data + j * stride, row);
+-    if (image)
+-      st_UnmapTextureImage(st->ctx, image, z);
+-    else
+-      pipe_texture_unmap(st->pipe, transfer);
++    const uint8_t *source = data;
++    if (borrow) {
++      ++reads.count;
++    } else {
++      uint8_t *packed = blocks.get() + i * slice;
++      if (valid)
++        for (size_t j = 0; j < rows; ++j)
++          std::memcpy(packed + j * row, data + j * stride, row);
++      if (origin)
++        st_UnmapTextureImage(st->ctx, origin, z);
++      else
++        pipe_texture_unmap(st->pipe, transfer);
++      source = packed;
++    }
+     if (!valid)
+       return false;
+-  }
+-
+-  const unsigned kind = dst->TexFormat == MESA_FORMAT_BPTC_RGB_SIGNED_FLOAT ? 2
+-                        : dst->TexFormat == MESA_FORMAT_BPTC_RGB_UNSIGNED_FLOAT
+-                            ? 1
+-                            : 0;
+-  const size_t pitch = _mesa_format_row_stride(dst->TexFormat, dst->Width2);
+-  const size_t plane = ((dst->Height2 + 3) / 4) * pitch;
+-  Staged work[MAX_FACES];
+-  const unsigned count = targetCube ? b->depth : 1;
+-  for (unsigned i = 0; i < count; ++i) {
++    const size_t input = borrow ? size_t(stride) : row;
++    const size_t span = (rows - 1) * input + row;
+     auto *image = targetCube ? face(dst, i) : dst;
+     if (!image || !image->pt || !image->compressed_data ||
+         !image->compressed_data->ptr || image->TexFormat != dst->TexFormat ||
+@@ -310,15 +375,15 @@ bool command_bc_copy(struct st_context *st, gl_texture_image *src,
+       return false;
+     const size_t offset = (layer + i) * plane + (y / 4) * pitch + (x / 4) * 16;
+     pipe_box target;
+-    u_box_3d(x, y, layer + i, width, height, targetCube ? 1 : b->depth,
++    u_box_3d(x, y, layer + i, width, height, 1,
+              &target);
+     const unsigned lod =
+         targetCube ? st_texture_image_resource_level(image) : level;
+     if (!stage(work[i], st, image->pt, lod, &target, kind,
+-               blocks.get() + i * slice, row, slice, bytes - i * slice,
++               source, input, span, span,
+                image->compressed_data->ptr + offset, pitch, plane))
+       return false;
+   }
+-  commit(work, count);
++  commit(work.get(), depth);
+   return true;
+ }

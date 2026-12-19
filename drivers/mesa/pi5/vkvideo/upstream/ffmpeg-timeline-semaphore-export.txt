@@ -1,0 +1,60 @@
+DRAFT, NOT SENT. For FFmpeg (ffmpeg-devel mailing list or code.ffmpeg.org issue tracker).
+Written by the Pi 5 Vulkan Video lane, 2026-12-19. Still present in FFmpeg master at
+8538c65284 (2026-12-06); seen with n8.0.1.
+
+Subject: hwcontext_vulkan: exportable timeline semaphores created after a binary-only
+         export query
+
+Summary
+-------
+vulkan_device_init() asks whether OPAQUE_FD (OPAQUE_WIN32 on Windows) semaphores are
+exportable with vkGetPhysicalDeviceExternalSemaphoreProperties(), passing a
+VkPhysicalDeviceExternalSemaphoreInfo with no pNext. Without a VkSemaphoreTypeCreateInfo in
+pNext, that query answers for *binary* semaphores (Vulkan 1.2, "VkPhysicalDevice
+ExternalSemaphoreInfo"). create_frame() then uses the answer to chain
+VkExportSemaphoreCreateInfo onto every frame's *timeline* semaphore.
+
+On a driver where binary semaphores can be exported but timeline semaphores cannot, every
+vkCreateSemaphore for a frame fails with VK_ERROR_INVALID_EXTERNAL_HANDLE. The Vulkan hwaccel
+then fails, and ffmpeg quietly falls back to software decoding.
+
+Where (libavutil/hwcontext_vulkan.c, n8.0.1)
+------------------------------------------
+- Around line 1900: ext_sem_props_info is set up with handleType only, and the result goes into
+  p->ext_sem_props_opaque.
+- Around line 2580, create_frame(): sem_type_info is TIMELINE, and ext_sem_info_opaque is
+  linked when p->ext_sem_props_opaque reports EXPORTABLE.
+
+Hit on
+------
+Mesa V3DV (Raspberry Pi 5). The v3d kernel driver does not set DRIVER_SYNCOBJ_TIMELINE, so
+Mesa emulates timeline semaphores (vk_sync_timeline), and those cannot be exported. Binary
+syncobjs export fine. Any driver that uses Mesa's emulated timelines behaves the same way.
+
+Log with -hwaccel vulkan:
+    Failed to create semaphore: VK_ERROR_INVALID_EXTERNAL_HANDLE
+and then the software decode runs (about 3.3 CPU cores for 1080p HEVC instead of about 0.4).
+
+Suggested fix
+-------------
+Chain a VkSemaphoreTypeCreateInfo { .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE } into
+ext_sem_props_info.pNext, so the query matches the semaphores FFmpeg creates:
+
+    VkSemaphoreTypeCreateInfo ext_sem_type = {
+        .sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+    };
+    ext_sem_props_info = (VkPhysicalDeviceExternalSemaphoreInfo) {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+        .pNext = &ext_sem_type,
+    };
+
+With the fix, drivers that cannot export timelines report no EXPORTABLE bit, FFmpeg creates
+unexportable timelines, and the Vulkan hwaccel works. Only frame export to another API
+(CUDA or DRM interop) needs exportable semaphores, and that path can check the bit as it
+does now.
+
+Workaround in our driver (not upstream Mesa): v3dv_CreateSemaphore drops the export request
+from a timeline semaphore that the device cannot export, and warns once. With that, ffmpeg
+-hwaccel vulkan decodes bit-exactly on the Pi 5: 1080p HEVC 8-bit at 309 fps with 0.40 CPU
+cores, and 4K60 8-bit at 95 fps.

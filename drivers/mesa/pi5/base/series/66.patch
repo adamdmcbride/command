@@ -1,0 +1,120 @@
+diff --git a/src/gallium/drivers/v3d/v3d_point.cpp b/src/gallium/drivers/v3d/v3d_point.cpp
+index 4b5f5a7..1ec4a4c 100644
+--- a/src/gallium/drivers/v3d/v3d_point.cpp
++++ b/src/gallium/drivers/v3d/v3d_point.cpp
+@@ -145,7 +145,13 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+             continue;
+         }
+         int level = nir_tex_instr_src_index(t, nir_tex_src_lod);
+-        if (level < 0 || (!(tail && t->op==nir_texop_txl) &&
++        const bool chain_index = chain && s->info.stage == MESA_SHADER_FRAGMENT &&
++                                 (t->op == nir_texop_txf || t->op == nir_texop_txs);
++        if (chain_index && level >= 0 &&
++            (t->src[level].src.ssa->bit_size != 32 ||
++             t->src[level].src.ssa->num_components != 1))
++            return POINT_DENY;
++        if (level < 0 || (!chain_index && !(tail && t->op==nir_texop_txl) &&
+             (!nir_src_is_const(t->src[level].src) || nir_src_as_uint(t->src[level].src) != 0)))
+             return POINT_DENY;
+         // Finalization may append an explicit zero LOD to query_levels.
+@@ -155,7 +161,7 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+                       t->src[level].src.ssa->num_components != 1))
+             return POINT_DENY;
+         int c = nir_tex_instr_src_index(t, nir_tex_src_coord);
+-        if ((cube || tail) && t->op != nir_texop_txl)
++        if ((cube || tail) && t->op != nir_texop_txl && !chain_index)
+             return POINT_DENY;
+         if ((t->op != nir_texop_txf && t->op != nir_texop_txl) || c < 0 || t->num_srcs != 2 || t->coord_components != (cube?3:2) ||
+             t->src[c].src.ssa->bit_size != 32 || t->src[c].src.ssa->num_components != (cube?3:2) ||
+@@ -275,6 +281,26 @@ nearest_axis(nir_builder *b, nir_def *uv, nir_def *size, bool repeat)
+     return nir_bcsel(b, nir_ult(b, i, size), i, last);
+ }
+ 
++static nir_def *
++base_fetch(nir_builder *b, nir_def *u, nir_def *v, bool tall, nir_def *face, unsigned mode)
++{
++    auto *q = nir_tex_instr_create(b->shader,2);
++    q->op = nir_texop_txf;
++    if ((mode & POINT_CHAIN) == POINT_CHAIN)
++        q->texture_index = 1;
++    q->sampler_dim = GLSL_SAMPLER_DIM_2D;
++    q->is_array = true;
++    q->coord_components = 3;
++    q->dest_type = nir_type_float32;
++    q->src[0].src_type = nir_tex_src_coord;
++    q->src[0].src = nir_src_for_ssa(physical(b,u,v,tall,face));
++    q->src[1].src_type = nir_tex_src_lod;
++    q->src[1].src = nir_src_for_ssa(nir_imm_int(b,0));
++    nir_def_init(&q->instr,&q->def,4,32);
++    nir_builder_instr_insert(b,&q->instr);
++    return &q->def;
++}
++
+ static void
+ filtered_2d_or_cube(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode, bool tall)
+ {
+@@ -305,21 +331,7 @@ filtered_2d_or_cube(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode
+     // These are integer array reads. The original hardware sampler
+     // cannot combine taps across two UIF columns or an 8192-row split.
+     auto tap = [&](nir_def *u,nir_def *v) {
+-        auto *q = nir_tex_instr_create(b->shader,2);
+-        q->op = nir_texop_txf;
+-        if ((mode & POINT_CHAIN) == POINT_CHAIN)
+-            q->texture_index = 1;
+-        q->sampler_dim = GLSL_SAMPLER_DIM_2D;
+-        q->is_array = true;
+-        q->coord_components = 3;
+-        q->dest_type = nir_type_float32;
+-        q->src[0].src_type = nir_tex_src_coord;
+-        q->src[0].src = nir_src_for_ssa(physical(b,u,v,tall,face));
+-        q->src[1].src_type = nir_tex_src_lod;
+-        q->src[1].src = nir_src_for_ssa(nir_imm_int(b,0));
+-        nir_def_init(&q->instr,&q->def,4,32);
+-        nir_builder_instr_insert(b,&q->instr);
+-        return &q->def;
++        return base_fetch(b,u,v,tall,face,mode);
+     };
+     auto mix = [&](nir_def *a,nir_def *d,nir_def *f) {
+         return nir_fadd(b,a,nir_fmul(b,nir_fsub(b,d,a),f));
+@@ -411,6 +423,32 @@ lower(nir_builder *b, nir_tex_instr *t, void *state)
+     }
+     auto *x = nir_channel(b, coord.ssa, 0);
+     auto *y = nir_channel(b, coord.ssa, 1);
++    if ((mode & POINT_CHAIN) == POINT_CHAIN) {
++        // TXS still uses the logical size uniforms. TXF takes an integer
++        // mip and must never inherit the current sampler's LOD/filtering.
++        auto &level = t->src[nir_tex_instr_src_index(t,nir_tex_src_lod)].src;
++        auto *zero = nir_imm_int(b,0);
++        auto *valid = nir_ult_imm(b,level.ssa,15);
++        auto *d = nir_bcsel(b,valid,level.ssa,zero);
++        auto *size = nir_ushr(b,nir_imm_int(b,16384),d);
++        auto *in = nir_iand(b,valid,nir_iand(b,nir_ult(b,x,size),nir_ult(b,y,size)));
++        auto *at_base = nir_ieq_imm(b,d,0);
++        auto *use_tail = nir_iand(b,in,nir_inot(b,at_base));
++        // Select safe addresses for both speculative loads. A valid base
++        // coordinate such as 16383 is outside every level of the tail.
++        auto *base = base_fetch(b,nir_bcsel(b,in,x,zero),nir_bcsel(b,in,y,zero),
++                                true,nullptr,mode);
++        auto *tail_coord = nir_vec2(b,nir_bcsel(b,use_tail,x,zero),nir_bcsel(b,use_tail,y,zero));
++        auto *tail_lod = nir_bcsel(b,use_tail,nir_iadd_imm(b,d,-1),zero);
++        nir_src_rewrite(&coord,tail_coord);
++        nir_src_rewrite(&level,tail_lod);
++        BITSET_SET(b->shader->info.textures_used,1);
++        b->cursor = nir_after_instr(&t->instr);
++        auto *value = nir_bcsel(b,at_base,base,&t->def);
++        auto *result = nir_bcsel(b,in,value,nir_imm_zero(b,4,32));
++        nir_def_rewrite_uses_after(&t->def,result);
++        return true;
++    }
+     // An unsigned bound check rejects negative coordinates too. Redirect
+     // invalid accesses before the fetch and mask the returned value.
+     auto *ok = nir_iand(b, nir_ult_imm(b,x,(mode&3)==POINT_TALL ? 65 : 16384),
+@@ -463,7 +501,7 @@ v3d_point_digest(unsigned char *key, v3d_point_mode mode)
+ {
+     blake3_hasher h;
+     _mesa_blake3_init(&h);
+-    constexpr char version[] = "v3d-71-point-fragment-filters-v9";
++    constexpr char version[] = "v3d-71-point-fragment-fetch-v10";
+     _mesa_blake3_update(&h,version,sizeof version);
+     _mesa_blake3_update(&h,key,BLAKE3_KEY_LEN);
+     _mesa_blake3_update(&h,&mode,sizeof mode);

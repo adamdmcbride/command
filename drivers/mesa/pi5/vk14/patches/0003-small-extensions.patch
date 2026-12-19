@@ -1,0 +1,104 @@
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 82726ec..a187470 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -191,6 +191,18 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_format_feature_flags2            = true,
+       .KHR_get_memory_requirements2         = true,
+       .KHR_global_priority                  = true,
++      .KHR_calibrated_timestamps            = true,
++      .EXT_calibrated_timestamps            = true,
++      .EXT_global_priority                  = true,
++      .EXT_global_priority_query            = true,
++      .EXT_memory_priority                  = true,
++      .EXT_pageable_device_local_memory     = true,
++      .EXT_shader_replicated_composites     = true,
++      .EXT_zero_initialize_device_memory    = true,
++      .AMD_shader_trinary_minmax            = true,
++      .GOOGLE_decorate_string               = true,
++      .GOOGLE_hlsl_functionality1           = true,
++      .GOOGLE_user_type                     = true,
+       .KHR_image_format_list                = true,
+       .KHR_imageless_framebuffer            = true,
+       .KHR_index_type_uint8                 = true,
+@@ -651,6 +663,21 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* VK_KHR_shader_maximal_reconvergence */
+       .shaderMaximalReconvergence = true,
+ 
++      /* VK_EXT_shader_replicated_composites (handled by spirv_to_nir) */
++      .shaderReplicatedComposites = true,
++
++      /* VK_EXT_zero_initialize_device_memory: device memory is never taken
++       * from the BO cache (only private driver BOs are), so every allocation
++       * comes zeroed from the kernel.
++       */
++      .zeroInitializeDeviceMemory = true,
++
++      /* VK_EXT_memory_priority, VK_EXT_pageable_device_local_memory: the
++       * V3D kernel driver has no residency priorities; both are hints.
++       */
++      .memoryPriority = true,
++      .pageableDeviceLocalMemory = true,
++
+       /* VK_KHR_shader_subgroup_uniform_control_flow: implied by maximal
+        * reconvergence, which V3D's per-lane condition masks already give.
+        */
+@@ -831,6 +858,8 @@ v3dv_physical_device_free_disk_cache(struct v3dv_physical_device *device)
+ #endif
+ }
+ 
++static VkResult v3dv_device_get_timestamp(struct vk_device *vk_device, uint64_t *timestamp);
++
+ static void
+ physical_device_finish(struct v3dv_physical_device *device)
+ {
+@@ -2312,6 +2341,12 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (device->devinfo.has_reset_counter)
+       device->vk.check_status = v3dv_device_check_status;
+ 
++   /* Timestamp queries are written by the kernel's CPU job with
++    * ktime_get_ns(), so the device time domain is CLOCK_MONOTONIC in
++    * nanoseconds (VK_KHR_calibrated_timestamps).
++    */
++   device->vk.get_timestamp = v3dv_device_get_timestamp;
++
+    if (device->vk.enabled_features.robustBufferAccess)
+       perf_debug("Device created with Robust Buffer Access enabled.\n");
+ 
+@@ -2455,6 +2490,23 @@ v3dv_DestroyDevice(VkDevice _device,
+    vk_free2(&device->vk.alloc, pAllocator, device);
+ }
+ 
++static VkResult
++v3dv_device_get_timestamp(struct vk_device *vk_device, uint64_t *timestamp)
++{
++   struct timespec ts;
++   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
++      return VK_ERROR_DEVICE_LOST;
++   *timestamp = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_SetDeviceMemoryPriorityEXT(VkDevice device, VkDeviceMemory memory,
++                                float priority)
++{
++   /* VK_EXT_pageable_device_local_memory: no residency control in v3d. */
++}
++
+ static VkResult
+ device_alloc(struct v3dv_device *device,
+              struct v3dv_device_memory *mem,
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index e18007e..fac569a 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -156,6 +156,8 @@ static const struct spirv_to_nir_options default_spirv_options =  {
+    .phys_ssbo_addr_format = nir_address_format_2x32bit_global,
+    .push_const_addr_format = nir_address_format_logical,
+    .shared_addr_format = nir_address_format_32bit_offset,
++   /* VK_AMD_shader_trinary_minmax: lowered to min/max pairs by vtn */
++   .amd_trinary_minmax = true,
+ };
+ 
+ const nir_shader_compiler_options *

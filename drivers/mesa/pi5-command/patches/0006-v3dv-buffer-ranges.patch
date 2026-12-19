@@ -1,0 +1,331 @@
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -745,22 +745,27 @@
+    return progress;
+ }
+ 
+-/* Appends "count" fresh, contiguous entries for the array elements of a
+- * buffer binding that is accessed with a dynamic index. Returns the slot of
+- * element 0.
++/* Reserve all elements on first use, even for a constant first index.
++ * Subsequent resource_index instructions for this binding must return
++ * the same slots. Each stage has separate UBO and SSBO maps.
+  */
+ static unsigned
+ descriptor_map_add_range(struct v3dv_descriptor_map *map, int set, int binding,
+                          unsigned array_size, unsigned start_index)
+ {
+-   unsigned base = MAX2(map->num_desc, start_index);
+-   if (base + array_size > DESCRIPTOR_MAP_SIZE) {
+-      mesa_loge("v3dv: descriptor map too small for a dynamically indexed "
+-                "descriptor array of %u elements", array_size);
+-      array_size = base < DESCRIPTOR_MAP_SIZE ? DESCRIPTOR_MAP_SIZE - base : 0;
+-      if (array_size == 0)
+-         return DESCRIPTOR_MAP_SIZE - 1;
++   for (unsigned i = start_index; i < map->num_desc; i++) {
++      if (map->used[i] && map->set[i] == set && map->binding[i] == binding) {
++         assert(map->array_index[i] == 0);
++         assert(map->array_size[i] == (int)array_size);
++         return i;
++      }
+    }
++
++   const unsigned base = MAX2(map->num_desc, start_index);
++   if (!array_size || base >= DESCRIPTOR_MAP_SIZE ||
++       array_size > DESCRIPTOR_MAP_SIZE - base)
++      return UINT32_MAX;
++
+    for (unsigned i = 0; i < array_size; i++) {
+       map->used[base + i] = true;
+       map->set[base + i] = set;
+@@ -778,8 +783,8 @@
+    struct v3dv_pipeline *pipeline;
+    const struct v3dv_pipeline_layout *layout;
+    bool needs_default_sampler_state;
+-   struct dyn_index_range dyn_ranges[32];
+-   unsigned num_dyn_ranges;
++   struct util_dynarray dyn_ranges;
++   VkResult *result;
+ };
+ 
+ 
+@@ -865,50 +870,40 @@
+          pipeline_get_descriptor_map(state->pipeline, binding_layout->type,
+                                      b->shader->info.stage, false);
+ 
+-      if (!const_val) {
+-         /* Dynamically indexed array of buffers: give every element its own
+-          * contiguous slot; the buffer accesses using this index are expanded
+-          * per element by lower_dynamic_buffer_access().
+-          */
+-         uint32_t dyn_start = 0;
+-         if (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+-             binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+-            dyn_start = MAX_INLINE_UNIFORM_BUFFERS;
+-         unsigned count = binding_layout->array_size;
+-         unsigned base = descriptor_map_add_range(descriptor_map, set, binding,
+-                                                  count, dyn_start);
+-         nir_def *clamped = nir_umin(b, instr->src[0].ssa,
+-                                     nir_imm_int(b, MAX2(count, 1) - 1));
+-         nir_def *slot = nir_iadd_imm(b, clamped, base);
+-         if (state->num_dyn_ranges < ARRAY_SIZE(state->dyn_ranges)) {
+-            state->dyn_ranges[state->num_dyn_ranges++] =
+-               (struct dyn_index_range) { slot, base, count };
+-         }
+-         nir_def_replace(&instr->def, nir_vec2(b, slot, nir_imm_int(b, 0)));
++      /* Inline uniform block array_size is a byte count. The backend
++       * identifies these blocks by the reserved low UBO slots.
++       */
++      if (binding_layout->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
++         index = descriptor_map_add(descriptor_map, set, binding, 0,
++                                    binding_layout->array_size, 0, true, 0);
++         break;
++      }
++
++      const bool ubo = binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
++                       binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
++      const unsigned count = binding_layout->array_size;
++      const unsigned base = descriptor_map_add_range(descriptor_map, set, binding,
++                                                      count, ubo ? MAX_INLINE_UNIFORM_BUFFERS : 0);
++      if (base == UINT32_MAX) {
++         *state->result = VK_ERROR_UNKNOWN;
+          return;
+       }
+ 
+-      /* At compile-time we will need to know if we are processing a UBO load
+-       * for an inline or a regular UBO so we can handle inline loads like
+-       * push constants. At the level of NIR level however, the inline
+-       * information is gone, so we rely on the index to make this distinction.
+-       * Particularly, we reserve indices 1..MAX_INLINE_UNIFORM_BUFFERS for
+-       * inline buffers. This means that at the descriptor map level
+-       * we store inline buffers at slots 0..MAX_INLINE_UNIFORM_BUFFERS - 1,
+-       * and regular UBOs at indices starting from MAX_INLINE_UNIFORM_BUFFERS.
+-       */
+-      uint32_t start_index = 0;
+-      if (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+-          binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+-         start_index += MAX_INLINE_UNIFORM_BUFFERS;
++      if (!const_val && count > 1) {
++         struct dyn_index_range *range =
++            util_dynarray_grow(&state->dyn_ranges, struct dyn_index_range, 1);
++         if (!range) {
++            *state->result = VK_ERROR_OUT_OF_HOST_MEMORY;
++            return;
++         }
++         nir_def *clamped = nir_umin(b, instr->src[0].ssa, nir_imm_int(b, count - 1));
++         nir_def *slot = nir_iadd_imm(b, clamped, base);
++         *range = (struct dyn_index_range) { slot, base, count };
++         nir_def_replace(&instr->def, nir_vec2(b, slot, nir_imm_int(b, 0)));
++         return;
+       }
+ 
+-      index = descriptor_map_add(descriptor_map, set, binding,
+-                                 const_val->u32,
+-                                 binding_layout->array_size,
+-                                 start_index,
+-                                 true /* sampler_is_32b: doesn't really apply for this case */,
+-                                 0);
++      index = base + (const_val ? MIN2(const_val->u32, count - 1) : 0);
+       break;
+    }
+ 
+@@ -1155,39 +1150,52 @@
+    return nir_imm_int(b, value);
+ }
+ 
+-/* Collects the constants a buffer index can take through selects and phis
+- * (variablePointers: OpSelect/OpPhi between pointers to different buffers).
++/* Collect possible slots, including selections between a constant and a
++ * dynamically indexed pointer. Bound the result by slots, not by SSA uses.
+  */
+ static bool
+-collect_const_leaves(nir_scalar s, uint32_t *vals, unsigned *n, unsigned depth)
++collect_const_leaves(nir_scalar s, struct util_dynarray *ranges,
++                     uint32_t *vals, unsigned *n, unsigned depth)
+ {
+    if (depth > 6)
+       return false;
+    s = nir_scalar_resolved(s.def, s.comp);
++   unsigned base = 0, count = 0;
+    if (nir_scalar_is_const(s)) {
+-      uint32_t v = nir_scalar_as_uint(s);
+-      /* The null pointer has index 0xffffffff: it is never dereferenced
+-       * validly, so it does not need an element of its own.
+-       */
+-      if (v == UINT32_MAX)
++      base = nir_scalar_as_uint(s);
++      if (base == UINT32_MAX)
+          return true;
+-      for (unsigned i = 0; i < *n; i++) {
+-         if (vals[i] == v)
+-            return true;
++      count = 1;
++   } else {
++      util_dynarray_foreach(ranges, struct dyn_index_range, range) {
++         if (range->def == s.def) {
++            base = range->base;
++            count = range->count;
++            break;
++         }
+       }
+-      if (*n >= 16)
+-         return false;
+-      vals[(*n)++] = v;
++   }
++   if (count) {
++      for (unsigned i = 0; i < count; i++) {
++         unsigned j = 0;
++         while (j < *n && vals[j] != base + i)
++            j++;
++         if (j == *n) {
++            if (*n == DESCRIPTOR_MAP_SIZE)
++               return false;
++            vals[(*n)++] = base + i;
++         }
++      }
+       return true;
+    }
+    if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel) {
+-      return collect_const_leaves(nir_scalar_chase_alu_src(s, 1), vals, n, depth + 1) &&
+-             collect_const_leaves(nir_scalar_chase_alu_src(s, 2), vals, n, depth + 1);
++      return collect_const_leaves(nir_scalar_chase_alu_src(s, 1), ranges, vals, n, depth + 1) &&
++             collect_const_leaves(nir_scalar_chase_alu_src(s, 2), ranges, vals, n, depth + 1);
+    }
+    if (nir_def_instr(s.def)->type == nir_instr_type_phi) {
+       nir_phi_instr *phi = nir_instr_as_phi(nir_def_instr(s.def));
+       nir_foreach_phi_src(src, phi) {
+-         if (!collect_const_leaves(nir_get_scalar(src->src.ssa, s.comp), vals, n,
++         if (!collect_const_leaves(nir_get_scalar(src->src.ssa, s.comp), ranges, vals, n,
+                                    depth + 1))
+             return false;
+       }
+@@ -1208,24 +1216,13 @@
+       return false;
+ 
+    nir_scalar s = nir_scalar_resolved(instr->src[src_idx].ssa, 0);
+-   const struct dyn_index_range *range = NULL;
+-   for (unsigned i = 0; i < state->num_dyn_ranges; i++) {
+-      if (state->dyn_ranges[i].def == s.def) {
+-         range = &state->dyn_ranges[i];
+-         break;
+-      }
+-   }
+-   nir_def *old_def = nir_intrinsic_infos[instr->intrinsic].has_dest ?
+-      &instr->def : NULL;
+-   uint32_t values[16];
++   uint32_t values[DESCRIPTOR_MAP_SIZE];
+    unsigned count = 0;
+-   if (range) {
+-      for (unsigned i = 0; i < range->count && i < ARRAY_SIZE(values); i++)
+-         values[count++] = range->base + i;
+-   } else if (!collect_const_leaves(s, values, &count, 0) || count == 0) {
++   if (!collect_const_leaves(s, &state->dyn_ranges, values, &count, 0) || !count)
+       return false;
+-   }
+ 
++   nir_def *old_def = nir_intrinsic_infos[instr->intrinsic].has_dest ?
++      &instr->def : NULL;
+    expand_dynamic_access(b, &instr->instr, instr->src[src_idx].ssa, count,
+                          old_def, src_idx, -1, values, fixup_buffer_index,
+                          NULL);
+@@ -1283,6 +1280,8 @@
+ {
+    bool progress = false;
+    struct lower_pipeline_layout_state *state = _state;
++   if (*state->result != VK_SUCCESS)
++      return false;
+ 
+    b->cursor = nir_before_instr(instr);
+    switch (instr->type) {
+@@ -1303,7 +1302,7 @@
+ lower_pipeline_layout_info(nir_shader *shader,
+                            struct v3dv_pipeline *pipeline,
+                            const struct v3dv_pipeline_layout *layout,
+-                           bool *needs_default_sampler_state)
++                           bool *needs_default_sampler_state, VkResult *result)
+ {
+    bool progress = false;
+ 
+@@ -1311,13 +1310,16 @@
+       .pipeline = pipeline,
+       .layout = layout,
+       .needs_default_sampler_state = false,
++      .result = result,
+    };
++   util_dynarray_init(&state.dyn_ranges, NULL);
+ 
+    /* Dynamic buffer indexing expands accesses into control flow */
+    progress = nir_shader_instructions_pass(shader, lower_pipeline_layout_cb,
+                                            nir_metadata_none,
+                                            &state);
+ 
++   util_dynarray_fini(&state.dyn_ranges);
+    *needs_default_sampler_state = state.needs_default_sampler_state;
+ 
+    return progress;
+@@ -2225,7 +2227,7 @@
+    }
+ }
+ 
+-static void
++static VkResult
+ pipeline_lower_nir(struct v3dv_pipeline *pipeline,
+                    struct v3dv_pipeline_stage *p_stage,
+                    struct v3dv_pipeline_layout *layout)
+@@ -2262,8 +2264,11 @@
+ 
+    /* Apply the actual pipeline layout to UBOs, SSBOs, and textures */
+    bool needs_default_sampler_state = false;
++   VkResult result = VK_SUCCESS;
+    NIR_PASS(_, p_stage->nir, lower_pipeline_layout_info, pipeline, layout,
+-            &needs_default_sampler_state);
++            &needs_default_sampler_state, &result);
++   if (result != VK_SUCCESS)
++      return result;
+ 
+    /* If in the end we didn't need to use the default sampler states and the
+     * shader doesn't need any other samplers, get rid of them so we can
+@@ -2274,6 +2279,7 @@
+       maps->sampler_map.num_desc = 0;
+ 
+    p_stage->feedback.duration += os_time_get_nano() - stage_start;
++   return VK_SUCCESS;
+ }
+ 
+ /**
+@@ -3178,15 +3184,21 @@
+       NIR_PASS(_, p_stage_fs->nir, lower_tlb_input_attachments,
+                &dynamic_subpass);
+    }
+-   pipeline_lower_nir(pipeline, p_stage_fs, pipeline->layout);
++   vk_result = pipeline_lower_nir(pipeline, p_stage_fs, pipeline->layout);
++   if (vk_result != VK_SUCCESS)
++      return vk_result;
+    lower_fs_io(p_stage_fs->nir, pipeline->color_output_to_rt);
+ 
+    if (p_stage_gs) {
+-      pipeline_lower_nir(pipeline, p_stage_gs, pipeline->layout);
++      vk_result = pipeline_lower_nir(pipeline, p_stage_gs, pipeline->layout);
++      if (vk_result != VK_SUCCESS)
++         return vk_result;
+       lower_gs_io(p_stage_gs->nir);
+    }
+ 
+-   pipeline_lower_nir(pipeline, p_stage_vs, pipeline->layout);
++   vk_result = pipeline_lower_nir(pipeline, p_stage_vs, pipeline->layout);
++   if (vk_result != VK_SUCCESS)
++      return vk_result;
+    lower_vs_io(p_stage_vs->nir);
+ 
+    /* Compiling to vir */
+@@ -3846,7 +3858,9 @@
+       return result;
+ 
+    v3d_optimize_nir(NULL, p_stage->nir);
+-   pipeline_lower_nir(pipeline, p_stage, pipeline->layout);
++   result = pipeline_lower_nir(pipeline, p_stage, pipeline->layout);
++   if (result != VK_SUCCESS)
++      return result;
+    lower_compute(p_stage->nir);
+ 
+    struct v3d_key key;

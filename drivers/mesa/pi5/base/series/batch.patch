@@ -1,0 +1,155 @@
+--- a/src/gallium/drivers/v3d/v3d_count.cpp
++++ b/src/gallium/drivers/v3d/v3d_count.cpp
+@@ -4,35 +4,56 @@
+ #include "util/u_inlines.h"
+ #include <cstdint>
+ #include <cstring>
++#include <memory>
++#include <new>
+ 
+ // Private GL path. Keep the original hardware fetch and gl_VertexID.
+ // In an indexed indirect command the fourth word is the signed bias.
+ // The same word in a non-indexed command is the base instance, never a bias.
+-bool v3d_shader_base_vertex(pipe_context *ctx, const pipe_draw_info *info,
+-                            const pipe_draw_indirect_info *indirect,
+-                            const pipe_draw_start_count_bias *draw, unsigned *bits)
++bool v3d_submit_bias_batch(pipe_context *ctx, const pipe_draw_info *info, unsigned first_id,
++                           const pipe_draw_indirect_info *resolved,
++                           const pipe_draw_start_count_bias *draw, v3d_bias_submit_fn submit)
+ {
+    static_assert(sizeof(unsigned) == sizeof(uint32_t));
+-   if (!info->index_size) {
+-      *bits = 0;
+-      return true;
+-   }
+-   if (!indirect || !indirect->buffer) {
+-      *bits = static_cast<uint32_t>(draw->index_bias);
+-      return true;
+-   }
+-   const uint64_t end = uint64_t(indirect->offset) + 5 * sizeof(uint32_t);
+-   if (indirect->draw_count != 1 || indirect->indirect_draw_count ||
+-       indirect->count_from_stream_output || (indirect->offset & 3) ||
+-       end > indirect->buffer->width0 || end > INT32_MAX)
++   const unsigned count = resolved->draw_count;
++   const unsigned step = resolved->stride;
++   if (!info->index_size || !resolved->buffer || resolved->indirect_draw_count ||
++       resolved->count_from_stream_output || ((resolved->offset | step) & 3) ||
++       !count || count > INT32_MAX || count - 1 > UINT32_MAX - first_id)
+       return false;
++   // The entire last record, including baseInstance, must fit. The monotone
++   // range covers padded and overlapping records and bounds every narrowing.
++   const uint64_t tail = uint64_t(count - 1) * step;
++   const uint64_t end = uint64_t(resolved->offset) + tail + 20;
++   if (end > resolved->buffer->width0 || end > INT32_MAX)
++      return false;
++
++   // Gallium stride zero reuses one record. The GL frontend already expands
++   // tightly packed stride-zero calls. Avoid allocating for a single bias.
++   const unsigned words = step ? count : 1;
++   uint32_t single;
++   std::unique_ptr<uint32_t[]> storage(words > 1 ? new (std::nothrow) uint32_t[words] : nullptr);
++   auto *bits = words > 1 ? storage.get() : &single;
++   if (!bits)
++      return false;
+    pipe_transfer *transfer = nullptr;
+-   const void *p = pipe_buffer_map_range(ctx, indirect->buffer, indirect->offset + 12,
+-                                         sizeof(uint32_t), PIPE_MAP_READ, &transfer);
++   const void *p = pipe_buffer_map_range(ctx, resolved->buffer, resolved->offset + 12,
++                                         unsigned(tail + 4), PIPE_MAP_READ, &transfer);
+    if (!p || !transfer)
+       return false;
+-   std::memcpy(bits, p, sizeof(uint32_t));
++   for (unsigned i = 0; i < words; ++i)
++      std::memcpy(bits + i, static_cast<const uint8_t *>(p) + i * step, sizeof(uint32_t));
+    pipe_buffer_unmap(ctx, transfer);
++
++   // No more maps or allocations for bias delivery beyond this point.
++   // Retain the original GPU command buffer and the ordinal of empty draws.
++   pipe_draw_indirect_info one = *resolved;
++   one.draw_count = 1;
++   one.stride = 20;
++   for (unsigned i = 0; i < count; ++i) {
++      one.offset = resolved->offset + i * step;
++      submit(ctx, info, first_id + i, &one, draw, bits[step ? i : 0]);
++   }
+    return true;
+ }
+ 
+@@ -62,7 +83,8 @@
+    uint32_t count = in->draw_count;
+    if (auto *param = in->indirect_draw_count; param && count) {
+       unsigned offset = in->indirect_draw_count_offset;
+-      if ((offset & 3) || uint64_t(offset) + 4 > param->width0)
++      if ((offset & 3) || uint64_t(offset) + 4 > param->width0 ||
++          uint64_t(offset) + 4 > INT32_MAX)
+          return false;
+       pipe_transfer *transfer = nullptr;
+       const void *data = pipe_buffer_map_range(ctx, param, offset, 4, PIPE_MAP_READ, &transfer);
+--- a/src/gallium/drivers/v3d/v3d_count.h
++++ b/src/gallium/drivers/v3d/v3d_count.h
+@@ -8,9 +8,12 @@
+ struct pipe_draw_info;
+ struct pipe_draw_indirect_info;
+ struct pipe_draw_start_count_bias;
+-bool v3d_shader_base_vertex(struct pipe_context *, const struct pipe_draw_info *,
+-                            const struct pipe_draw_indirect_info *,
+-                            const struct pipe_draw_start_count_bias *, unsigned *);
++typedef void (*v3d_bias_submit_fn)(struct pipe_context *, const struct pipe_draw_info *,
++                                   unsigned, const struct pipe_draw_indirect_info *,
++                                   const struct pipe_draw_start_count_bias *, unsigned);
++bool v3d_submit_bias_batch(struct pipe_context *, const struct pipe_draw_info *, unsigned,
++                           const struct pipe_draw_indirect_info *,
++                           const struct pipe_draw_start_count_bias *, v3d_bias_submit_fn);
+ bool v3d_split_draw_id(bool reads_id, unsigned records, unsigned stride);
+ bool v3d_update_draw_id(unsigned *current, unsigned next);
+ bool v3d_resolve_count(struct pipe_context *, const struct pipe_draw_info *,
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1154,6 +1154,10 @@
+ static bool
+ v3d_window_draw(struct v3d_context *, const struct pipe_draw_info *, unsigned,
+                 const struct pipe_draw_start_count_bias *);
++static void
++v3d_draw_prepared(struct pipe_context *, const struct pipe_draw_info *, unsigned,
++                  const struct pipe_draw_indirect_info *,
++                  const struct pipe_draw_start_count_bias *, unsigned);
+ #endif
+ 
+ static void
+@@ -1205,7 +1209,13 @@
+                 }
+                 if (!resolved.draw_count)
+                         return;
+-                if (v3d_split_draw_id(reads_id || reads_bias, resolved.draw_count, resolved.stride)) {
++                if (reads_bias) {
++                        if (!v3d_submit_bias_batch(pctx, info, drawid_offset, &resolved,
++                                                   draws, v3d_draw_prepared))
++                                mesa_loge("Failed to prepare V3D shader base vertices");
++                        return;
++                }
++                if (v3d_split_draw_id(reads_id, resolved.draw_count, resolved.stride)) {
+                         /* Each record gets a distinct ID even across empty entries. */
+                         unsigned count = resolved.draw_count;
+                         unsigned step = resolved.stride;
+@@ -1220,11 +1230,16 @@
+                 }
+                 indirect = &resolved;
+         }
+-        unsigned shader_bias = 0;
+-        if (reads_bias && !v3d_shader_base_vertex(pctx, info, indirect, draws, &shader_bias)) {
+-                mesa_loge("Failed to read V3D shader base vertex");
+-                return;
+-        }
++        v3d_draw_prepared(pctx, info, drawid_offset, indirect, draws,
++                          reads_bias ? (unsigned)draws->index_bias : 0);
++}
++
++static void
++v3d_draw_prepared(struct pipe_context *pctx, const struct pipe_draw_info *info,
++                  unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
++                  const struct pipe_draw_start_count_bias *draws, unsigned shader_bias)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
+ #endif
+ 
+         unsigned point = POINT_NORMAL;

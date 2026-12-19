@@ -1,0 +1,134 @@
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 0dfabe0..5f80d3f 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -13,6 +13,7 @@ files_libv3d = files(
+   'fixed_compute.cpp',
+   'shader_clock.cpp',
+   'yuv_target.cpp',
++  'v3d_fault.cpp',
+   'images.cpp',
+   'cl_samplers.c',
+   'geometry.cpp',
+diff --git a/src/gallium/drivers/v3d/v3d_bufmgr.c b/src/gallium/drivers/v3d/v3d_bufmgr.c
+index e74d42a..8ef4e6c 100644
+--- a/src/gallium/drivers/v3d/v3d_bufmgr.c
++++ b/src/gallium/drivers/v3d/v3d_bufmgr.c
+@@ -34,6 +34,7 @@
+ #include "util/ralloc.h"
+ 
+ #include "v3d_context.h"
++#include "v3d_fault.h"
+ #include "v3d_screen.h"
+ 
+ static bool dump_stats = false;
+@@ -123,6 +124,11 @@ v3d_bo_alloc(struct v3d_screen *screen, uint32_t size, const char *name)
+ 
+         size = align(size, 4096);
+ 
++        if (v3d_fault_bo_alloc(name)) {
++                mesa_loge("V3D_FAIL_BO: failing BO %s (%u KiB)", name, size / 1024);
++                return NULL;
++        }
++
+         bo = v3d_bo_from_cache(screen, size, name);
+         if (bo) {
+                 if (dump_stats) {
+diff --git a/src/gallium/drivers/v3d/v3d_fault.cpp b/src/gallium/drivers/v3d/v3d_fault.cpp
+new file mode 100644
+index 0000000..ff49a05
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_fault.cpp
+@@ -0,0 +1,66 @@
++/* SPDX-License-Identifier: MIT
++ *
++ * Allocation fault injection for the V3D gallium driver (V3D_FAIL_BO).
++ */
++
++#include "v3d_fault.h"
++
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace {
++
++struct rule {
++        std::string name;
++        unsigned nth;
++        std::atomic<unsigned> seen{0};
++        rule(std::string n, unsigned k) : name(std::move(n)), nth(k) {}
++};
++
++std::vector<rule *> *
++rules()
++{
++        static std::vector<rule *> *list;
++        static std::once_flag once;
++        std::call_once(once, [] {
++                const char *env = getenv("V3D_FAIL_BO");
++                if (!env || !*env)
++                        return;
++                list = new std::vector<rule *>;
++                std::string s(env);
++                size_t pos = 0;
++                while (pos <= s.size()) {
++                        size_t end = s.find(',', pos);
++                        if (end == std::string::npos)
++                                end = s.size();
++                        std::string item = s.substr(pos, end - pos);
++                        size_t colon = item.find(':');
++                        if (colon != std::string::npos && colon > 0) {
++                                unsigned n = strtoul(item.c_str() + colon + 1, nullptr, 10);
++                                if (n)
++                                        list->push_back(new rule(item.substr(0, colon), n));
++                        }
++                        pos = end + 1;
++                }
++        });
++        return list;
++}
++
++} /* namespace */
++
++extern "C" bool
++v3d_fault_bo_alloc(const char *name)
++{
++        std::vector<rule *> *list = rules();
++        if (!list)
++                return false;
++        for (rule *r : *list) {
++                if (r->name == name && ++r->seen == r->nth)
++                        return true;
++        }
++        return false;
++}
+diff --git a/src/gallium/drivers/v3d/v3d_fault.h b/src/gallium/drivers/v3d/v3d_fault.h
+new file mode 100644
+index 0000000..3953af9
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_fault.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef V3D_FAULT_H
++#define V3D_FAULT_H
++
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Test hook: V3D_FAIL_BO=name:n[,name:n...] makes the n-th allocation of
++ * each named BO kind fail, to prove every caller fails cleanly. Unset, it
++ * costs one cached check. */
++bool v3d_fault_bo_alloc(const char *name);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif

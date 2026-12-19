@@ -1,0 +1,506 @@
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index f2b4c0f..8f83357 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -182,7 +182,7 @@ enum v3d_blitter_op {
+ 
+ struct v3d_sampler_view {
+         struct pipe_sampler_view base;
+-        uint8_t point_mode;
++        uint16_t point_mode;
+         uint32_t p0;
+         uint32_t p1;
+         /* Precomputed swizzles to pass in to the shader key. */
+@@ -259,6 +259,7 @@ struct v3d_uncompiled_shader {
+ };
+ 
+ struct v3d_compiled_shader {
++        uint32_t point_extent;
+         uint16_t point_mode;
+         struct pipe_resource *resource;
+         uint32_t offset;
+diff --git a/src/gallium/drivers/v3d/v3d_point.cpp b/src/gallium/drivers/v3d/v3d_point.cpp
+index 1ec4a4c..afcce39 100644
+--- a/src/gallium/drivers/v3d/v3d_point.cpp
++++ b/src/gallium/drivers/v3d/v3d_point.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "v3d_point.h"
+ #include "v3d_resource.h"
++#include "broadcom/common/v3d_device_info.h"
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wtype-limits"
+ #pragma GCC diagnostic ignored "-Wnarrowing"
+@@ -10,6 +11,36 @@
+ #include <cassert>
+ #include <cstdint>
+ 
++static bool rectangle(const struct v3d_resource *r)
++{
++    const auto &t = r->base;
++    const unsigned w = t.width0, h = t.height0;
++    return w && h && w <= 16384 && h <= 16384 && (w > 8192 || h > 8192) &&
++           !(w == 16384 && (h == 16384 || h == 65)) && !(w == 65 && h == 16384) &&
++           t.target == PIPE_TEXTURE_2D && t.format == PIPE_FORMAT_R8G8B8A8_UNORM &&
++           (t.bind & PIPE_BIND_SAMPLER_VIEW) &&
++           !(t.bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)) &&
++           !(t.flags & ~PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY) &&
++           t.depth0 == 1 && t.array_size == 1 && !t.last_level && t.nr_samples <= 1 &&
++           t.nr_storage_samples <= 1 && !t.next && !t.clientptr_heap &&
++           !t.compression_rate && !t.nr_sparse_levels && !r->scanout && r->tiled && r->cpp == 4;
++}
++
++extern "C" bool
++v3d_point_rect(const v3d_device_info *dev, const struct v3d_resource *r)
++{
++    return dev->ver == 71 && dev->rev == 10 && dev->compat_rev == 2 && rectangle(r);
++}
++
++// Mirror v3d_get_ub_pad for RGBA8 and verify against the actual slice.
++static unsigned padded_rows(unsigned h)
++{
++    unsigned n = (h + 7) / 8, m = n % 32;
++    if (m && m < 6 && n >= 32) n += 6 - m;
++    if (m > 26) n += 32 - m;
++    return 8 * n;
++}
++
+ // The original view remains logical for TXS and query_levels.
+ // The TMU sees tightly stacked UIF layers or the native mip tail. No BO alias or copy.
+ extern "C" v3d_point_mode
+@@ -80,8 +111,26 @@ v3d_point_layout(const struct v3d_resource *r, const pipe_sampler_view *v,
+     const bool tall = t.width0 == 65 && t.height0 == 16384;
+     if (t.target != PIPE_TEXTURE_2D)
+         return POINT_DENY;
+-    if (!wide && !tall)
+-        return POINT_DENY;
++    if (!wide && !tall) {
++        if (!rectangle(r) || v->target != t.target || v->format != t.format ||
++            u.first_layer || u.last_layer || u.first_level || u.last_level)
++            return POINT_DENY;
++        const unsigned pitch = ((t.width0 + 31) & ~31u) * 4;
++        const unsigned padded = padded_rows(t.height0);
++        const unsigned size = pitch * padded;
++        constexpr unsigned layer = 32 * 4096 * 4;
++        const unsigned count = (size + layer - 1) / layer;
++        if (s.offset || s.stride != pitch || s.padded_height != padded ||
++            s.ub_pad != (padded - t.height0) / 8 ||
++            s.tiling != (padded % 256 ? V3D_TILING_UIF_NO_XOR : V3D_TILING_UIF_XOR) ||
++            s.size != size || r->size != size || r->cube_map_stride != size ||
++            r->tmu_layer_zero_only != (size == (1u << 30)) ||
++            !count || count > 2048 || bytes < count * layer ||
++            !address || address % 4096 || uint64_t(address) + bytes > (1ull << 32))
++            return POINT_DENY;
++        *shape = {4096, count, layer / 64};
++        return POINT_RECT;
++    }
+     const uint32_t pitch = wide ? 65536 : 384;
+     const uint32_t padded = wide ? 72 : 16384;
+     if (v->target != t.target || v->format != t.format || t.format != PIPE_FORMAT_R8G8B8A8_UNORM ||
+@@ -104,7 +153,8 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+ {
+     const bool chain=shape==POINT_CHAIN;
+     const bool cube=shape==POINT_CUBE, tail=shape==POINT_TAIL || chain;
+-    if ((!cube && !tail && shape!=POINT_SQUARE && shape!=POINT_WIDE && shape!=POINT_TALL) ||
++    const bool rect = shape == POINT_RECT;
++    if ((!rect && !cube && !tail && shape!=POINT_SQUARE && shape!=POINT_WIDE && shape!=POINT_TALL) ||
+         (s->info.stage!=MESA_SHADER_COMPUTE && s->info.stage!=MESA_SHADER_FRAGMENT))
+         return POINT_DENY;
+     bool found = false, linear = false;
+@@ -117,7 +167,7 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+             return POINT_DENY;
+         if (t->op == nir_texop_query_levels && !t->num_srcs)
+             continue;
+-        if (chain && t->op == nir_texop_tex && s->info.stage == MESA_SHADER_FRAGMENT) {
++        if ((chain || rect) && t->op == nir_texop_tex && s->info.stage == MESA_SHADER_FRAGMENT) {
+             const int uv = nir_tex_instr_src_index(t, nir_tex_src_coord);
+             if (t->sampler_index || t->num_srcs != 1 || t->coord_components != 2 ||
+                 t->dest_type != nir_type_float32 || t->def.bit_size != 32 ||
+@@ -127,7 +177,7 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+             found = linear = true;
+             continue;
+         }
+-        if (chain && t->op == nir_texop_txd) {
++        if ((chain || rect) && t->op == nir_texop_txd) {
+             // Only the normalized, non-array two-dimensional path above.
+             if (t->sampler_index || t->coord_components != 2 || t->num_srcs != 3 ||
+                 t->dest_type != nir_type_float32 || t->def.bit_size != 32 ||
+@@ -198,6 +248,10 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+             extra |= POINT_MAG_NEAREST;
+         if (sampler->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST)
+             extra |= POINT_MIP_NEAREST;
++    } else if (rect && sampler->min_img_filter == PIPE_TEX_FILTER_NEAREST &&
++               sampler->mag_img_filter == PIPE_TEX_FILTER_NEAREST &&
++               sampler->min_mip_filter == PIPE_TEX_MIPFILTER_NONE) {
++        extra |= POINT_MIN_NEAREST | POINT_MAG_NEAREST;
+     } else if (sampler->min_img_filter != PIPE_TEX_FILTER_LINEAR ||
+                sampler->mag_img_filter != PIPE_TEX_FILTER_LINEAR ||
+                sampler->min_mip_filter != (tail ? PIPE_TEX_MIPFILTER_LINEAR :
+@@ -219,7 +273,7 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+ // Shared by integer and filtered requests. Fold the logical coordinate
+ // first, then select the physical column, half-column and XOR row.
+ static nir_def *
+-physical(nir_builder *b, nir_def *x, nir_def *y, bool tall, nir_def *face=nullptr)
++physical(nir_builder *b, nir_def *x, nir_def *y, bool tall, nir_def *face=nullptr, unsigned extent=0)
+ {
+     if (face) {
+         // One R8 UIF column (64 x 16384) becomes a pair of half columns.
+@@ -232,6 +286,15 @@ physical(nir_builder *b, nir_def *x, nir_def *y, bool tall, nir_def *face=nullpt
+         return nir_vec3(b,u,v,nir_ior(b,column,nir_ishl_imm(b,face,8)));
+     }
+     auto *layer = nir_ushr_imm(b,x,5);
++    if (extent) {
++        // A UIF column occupies 32 * padded * 4 bytes. Its row order
++        // includes the original column's XOR before splitting into pages.
++        const unsigned padded = padded_rows(extent >> 16);
++        if (!(padded % 256))
++            y = nir_ixor(b,y,nir_ishl_imm(b,nir_iand_imm(b,layer,1),7));
++        auto *row = nir_iadd(b,nir_imul_imm(b,layer,padded),y);
++        return nir_vec3(b,nir_iand_imm(b,x,31),nir_iand_imm(b,row,4095),nir_ushr_imm(b,row,12));
++    }
+     if (tall) {
+         // Resetting a view to column zero removes the implicit XOR on
+         // odd source columns. Restore bit 4 of the original 8-pixel row.
+@@ -267,7 +330,7 @@ axis(nir_builder *b, nir_def *uv, int extent, bool repeat)
+ // sign through floor. A negative fraction very close to zero otherwise
+ // rounds to one before the multiplication and selects the wrong texel.
+ static nir_def *
+-nearest_axis(nir_builder *b, nir_def *uv, nir_def *size, bool repeat)
++nearest_axis(nir_builder *b, nir_def *uv, nir_def *size, bool repeat, bool rect = false)
+ {
+     auto *last = nir_iadd_imm(b, size, -1);
+     auto *extent = nir_u2f32(b, size);
+@@ -275,6 +338,8 @@ nearest_axis(nir_builder *b, nir_def *uv, nir_def *size, bool repeat)
+         auto *f = nir_ffract(b, nir_fabs(b, uv));
+         auto *signed_f = nir_bcsel(b, nir_flt(b, uv, nir_imm_float(b,0)), nir_fneg(b,f), f);
+         auto *cell = nir_f2i32(b, nir_ffloor(b, nir_fmul(b, signed_f, extent)));
++        if (rect)
++            return nir_bcsel(b,nir_ilt(b,cell,nir_imm_int(b,0)),nir_iadd(b,cell,size),cell);
+         return nir_iand(b, cell, last); // Power-of-two chain only.
+     }
+     auto *i = nir_f2u32(b, nir_fmul(b, nir_fsat(b,uv), extent));
+@@ -282,7 +347,7 @@ nearest_axis(nir_builder *b, nir_def *uv, nir_def *size, bool repeat)
+ }
+ 
+ static nir_def *
+-base_fetch(nir_builder *b, nir_def *u, nir_def *v, bool tall, nir_def *face, unsigned mode)
++base_fetch(nir_builder *b, nir_def *u, nir_def *v, bool tall, nir_def *face, unsigned mode, unsigned extent=0)
+ {
+     auto *q = nir_tex_instr_create(b->shader,2);
+     q->op = nir_texop_txf;
+@@ -293,7 +358,7 @@ base_fetch(nir_builder *b, nir_def *u, nir_def *v, bool tall, nir_def *face, uns
+     q->coord_components = 3;
+     q->dest_type = nir_type_float32;
+     q->src[0].src_type = nir_tex_src_coord;
+-    q->src[0].src = nir_src_for_ssa(physical(b,u,v,tall,face));
++    q->src[0].src = nir_src_for_ssa(physical(b,u,v,tall,face,extent));
+     q->src[1].src_type = nir_tex_src_lod;
+     q->src[1].src = nir_src_for_ssa(nir_imm_int(b,0));
+     nir_def_init(&q->instr,&q->def,4,32);
+@@ -302,7 +367,7 @@ base_fetch(nir_builder *b, nir_def *u, nir_def *v, bool tall, nir_def *face, uns
+ }
+ 
+ static void
+-filtered_2d_or_cube(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode, bool tall)
++filtered_2d_or_cube(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode, bool tall, unsigned extent)
+ {
+     nir_def *face=nullptr;
+     if (mode & POINT_CUBE) {
+@@ -331,14 +396,14 @@ filtered_2d_or_cube(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode
+     // These are integer array reads. The original hardware sampler
+     // cannot combine taps across two UIF columns or an 8192-row split.
+     auto tap = [&](nir_def *u,nir_def *v) {
+-        return base_fetch(b,u,v,tall,face,mode);
++        return base_fetch(b,u,v,tall,face,mode,extent);
+     };
+     auto mix = [&](nir_def *a,nir_def *d,nir_def *f) {
+         return nir_fadd(b,a,nir_fmul(b,nir_fsub(b,d,a),f));
+     };
+     auto linear_base = [&]() {
+-        Axis x = axis(b, nir_channel(b,uv,0), layout == POINT_TALL ? 65 : 16384, mode & POINT_REPEAT_S);
+-        Axis y = axis(b, nir_channel(b,uv,1), layout == POINT_WIDE ? 65 : 16384, mode & POINT_REPEAT_T);
++        Axis x = axis(b, nir_channel(b,uv,0), extent ? extent & 65535 : layout == POINT_TALL ? 65 : 16384, mode & POINT_REPEAT_S);
++        Axis y = axis(b, nir_channel(b,uv,1), extent ? extent >> 16 : layout == POINT_WIDE ? 65 : 16384, mode & POINT_REPEAT_T);
+         auto *p00 = tap(x.low,y.low);
+         auto *p10 = tap(x.high,y.low);
+         auto *p01 = tap(x.low,y.high);
+@@ -401,24 +466,35 @@ filtered_2d_or_cube(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode
+         nir_def_rewrite_uses_after(&t->def,answer);
+         return;
+     }
+-    auto *base = linear_base();
++    auto *base = extent && (mode & POINT_MIN_NEAREST)
++        ? tap(nearest_axis(b,nir_channel(b,uv,0),nir_imm_int(b,extent & 65535),mode & POINT_REPEAT_S,true),
++              nearest_axis(b,nir_channel(b,uv,1),nir_imm_int(b,extent >> 16),mode & POINT_REPEAT_T,true))
++        : linear_base();
+     nir_def_rewrite_uses(&t->def,base);
+     nir_instr_remove(&t->instr);
+ }
+ 
++struct PointOptions {
++    v3d_point_mode mode;
++    unsigned extent;
++};
++
+ static bool
+ lower(nir_builder *b, nir_tex_instr *t, void *state)
+ {
+-    if (t->op != nir_texop_txf && t->op != nir_texop_txl)
++    const auto &opt = *static_cast<PointOptions *>(state);
++    const auto mode = opt.mode;
++    const auto extent = opt.extent;
++    if (t->op != nir_texop_txf && t->op != nir_texop_txl &&
++        !(extent && (t->op == nir_texop_tex || t->op == nir_texop_txd)))
+         return false;
+-    const auto mode = *static_cast<v3d_point_mode *>(state);
+     if ((mode & POINT_CHAIN) == POINT_TAIL) return false;
+     const bool tall = (mode & 3u) == POINT_TALL || (mode & POINT_SQUARE);
+     b->cursor = nir_before_instr(&t->instr);
+     auto &coord = t->src[nir_tex_instr_src_index(t, nir_tex_src_coord)].src;
+-    if (t->op == nir_texop_txl) {
++    if (t->op != nir_texop_txf) {
+         assert(mode & POINT_LINEAR);
+-        filtered_2d_or_cube(b,t,coord.ssa,mode,tall);
++        filtered_2d_or_cube(b,t,coord.ssa,mode,tall,extent);
+         return true;
+     }
+     auto *x = nir_channel(b, coord.ssa, 0);
+@@ -451,12 +527,12 @@ lower(nir_builder *b, nir_tex_instr *t, void *state)
+     }
+     // An unsigned bound check rejects negative coordinates too. Redirect
+     // invalid accesses before the fetch and mask the returned value.
+-    auto *ok = nir_iand(b, nir_ult_imm(b,x,(mode&3)==POINT_TALL ? 65 : 16384),
+-                          nir_ult_imm(b,y,tall ? 16384 : 65));
++    auto *ok = nir_iand(b, nir_ult_imm(b,x,extent ? extent & 65535 : (mode&3)==POINT_TALL ? 65 : 16384),
++                          nir_ult_imm(b,y,extent ? extent >> 16 : tall ? 16384 : 65));
+     auto *zero = nir_imm_int(b,0);
+     x = nir_bcsel(b,ok,x,zero);
+     y = nir_bcsel(b,ok,y,zero);
+-    nir_src_rewrite(&coord,physical(b,x,y,tall));
++    nir_src_rewrite(&coord,physical(b,x,y,tall,nullptr,extent));
+     t->coord_components = 3;
+     t->is_array = true;
+     b->cursor = nir_after_instr(&t->instr);
+@@ -479,7 +555,7 @@ static bool logical_derivatives(nir_builder *b, nir_tex_instr *t, void *)
+ }
+ 
+ extern "C" void
+-v3d_point_lower(nir_shader *s, v3d_point_mode mode)
++v3d_point_lower(nir_shader *s, v3d_point_mode mode, uint32_t extent)
+ {
+     assert(mode != POINT_DENY && mode != POINT_NORMAL);
+     if ((mode & POINT_CHAIN) == POINT_CHAIN) {
+@@ -492,12 +568,13 @@ v3d_point_lower(nir_shader *s, v3d_point_mode mode)
+         nir_lower_tex(s, &options);
+         nir_validate_shader(s, "V3D logical gradient to LOD");
+     }
+-    nir_shader_tex_pass(s,lower,nir_metadata_control_flow,&mode);
++    PointOptions config{mode,extent};
++    nir_shader_tex_pass(s,lower,nir_metadata_control_flow,&config);
+     nir_validate_shader(s,"V3D single-column point fetch");
+ }
+ 
+ extern "C" void
+-v3d_point_digest(unsigned char *key, v3d_point_mode mode)
++v3d_point_digest(unsigned char *key, v3d_point_mode mode, uint32_t extent)
+ {
+     blake3_hasher h;
+     _mesa_blake3_init(&h);
+@@ -505,5 +582,7 @@ v3d_point_digest(unsigned char *key, v3d_point_mode mode)
+     _mesa_blake3_update(&h,version,sizeof version);
+     _mesa_blake3_update(&h,key,BLAKE3_KEY_LEN);
+     _mesa_blake3_update(&h,&mode,sizeof mode);
++    if (mode & POINT_RECT)
++        _mesa_blake3_update(&h,&extent,sizeof extent);
+     _mesa_blake3_final(&h,key);
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_point.h b/src/gallium/drivers/v3d/v3d_point.h
+index f3339b9..111ee51 100644
+--- a/src/gallium/drivers/v3d/v3d_point.h
++++ b/src/gallium/drivers/v3d/v3d_point.h
+@@ -13,7 +13,7 @@ enum v3d_point_mode { POINT_NORMAL, POINT_WIDE, POINT_TALL, POINT_DENY,
+                       POINT_SQUARE = 32, POINT_CUBE = 64, POINT_TAIL = 128,
+                       POINT_CHAIN = POINT_SQUARE | POINT_TAIL,
+                       POINT_MIN_NEAREST = 256, POINT_MAG_NEAREST = 512,
+-                      POINT_MIP_NEAREST = 1024 };
++                      POINT_MIP_NEAREST = 1024, POINT_RECT = 2048 };
+ 
+ // Native level 0 is logical level 1. It always uses the minification
+ // filter, even when the rebased TMU request has a zero LOD.
+@@ -34,8 +34,10 @@ enum v3d_point_mode v3d_point_layout(const struct v3d_resource *,
+ struct pipe_sampler_state;
+ enum v3d_point_mode v3d_point_variant(struct nir_shader *, enum v3d_point_mode,
+                                       const struct pipe_sampler_state *);
+-void v3d_point_lower(struct nir_shader *, enum v3d_point_mode);
+-void v3d_point_digest(unsigned char *, enum v3d_point_mode);
++struct v3d_device_info;
++bool v3d_point_rect(const struct v3d_device_info *, const struct v3d_resource *);
++void v3d_point_lower(struct nir_shader *, enum v3d_point_mode, uint32_t extent);
++void v3d_point_digest(unsigned char *, enum v3d_point_mode, uint32_t extent);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index dc802e4..c8a11a3 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -553,6 +553,7 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+         cache_key.key = key;
+         memcpy(cache_key.blake3, uncompiled->blake3, sizeof(cache_key.blake3));
+         enum v3d_point_mode point = POINT_NORMAL;
++        uint32_t extent = 0;
+         if (s->info.stage == MESA_SHADER_COMPUTE || s->info.stage == MESA_SHADER_FRAGMENT) {
+                 const struct v3d_texture_stateobj *textures = &v3d->tex[s->info.stage];
+                 struct pipe_sampler_view *p = textures->num_textures == 1 ?
+@@ -565,7 +566,10 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                                                 textures->num_samplers ? textures->samplers[0] : NULL);
+                                 if (candidate != POINT_DENY) {
+                                         point = candidate;
+-                                        v3d_point_digest(cache_key.blake3, point);
++                                        if (point & POINT_RECT)
++                                                extent = p->texture->width0 |
++                                                         ((uint32_t)p->texture->height0 << 16);
++                                        v3d_point_digest(cache_key.blake3, point, extent);
+                                 }
+                         }
+                 }
+@@ -645,7 +649,7 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                 if (point != POINT_NORMAL) {
+                         if (!variant)
+                                 variant = nir_shader_clone(NULL, s);
+-                        v3d_point_lower(variant, point);
++                        v3d_point_lower(variant, point, extent);
+                 }
+                 qpu_insts = v3d_compile(v3d->screen->compiler, key,
+                                         &shader->prog_data.base, variant ? variant : s,
+@@ -679,6 +683,7 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+         }
+ 
+         shader->point_mode = point;
++        shader->point_extent = extent;
+         v3d_set_shader_uniform_dirty_flags(shader);
+ 
+         if (ht) {
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index 36d7712..33cf3a7 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -39,6 +39,7 @@
+ #include "v3d_screen.h"
+ #include "v3d_context.h"
+ #include "v3d_resource.h"
++#include "v3d_point.h"
+ #include "v3d_stride.h"
+ /* The packets used here the same across V3D versions. */
+ #include "broadcom/cle/v3d_packet_v42_pack.h"
+@@ -116,7 +117,14 @@ v3d_resource_bo_alloc(struct v3d_resource *rsc)
+          * created, the most conservative approach is to always add the
+          * V3D_TFU_READAHEAD padding.
+          */
+-        bo = v3d_bo_alloc(v3d_screen(pscreen), rsc->size + V3D_TFU_READAHEAD_SIZE,
++        /* Only storage for the last synthetic layer needs rounding. The
++         * resource layout, stride and logical range remain unchanged. */
++        uint64_t span = rsc->size;
++        if (v3d_point_rect(&v3d_screen(pscreen)->devinfo, rsc))
++                span = align64(span, 512u * 1024);
++        if (span > UINT32_MAX - V3D_TFU_READAHEAD_SIZE)
++                return false;
++        bo = v3d_bo_alloc(v3d_screen(pscreen), (uint32_t)span + V3D_TFU_READAHEAD_SIZE,
+                           "resource");
+         if (bo) {
+                 v3d_bo_unreference(&rsc->bo);
+@@ -639,7 +647,7 @@ v3d_setup_slices(struct v3d_screen *screen, struct v3d_resource *rsc,
+         /* MSAA textures/renderbuffers are always laid out as single-level
+          * UIF.
+          */
+-        uif_top |= msaa;
++        uif_top |= msaa || (!winsys_stride && v3d_point_rect(&screen->devinfo, rsc));
+ 
+         /* Check some easy mistakes to make in a resource_create() call that
+          * will break our setup.
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 82d8a56..b9faded 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1151,6 +1151,7 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         struct v3d_context *v3d = v3d_context(pctx);
+ 
+         unsigned point = POINT_NORMAL;
++        uint32_t point_extent = 0;
+         for (unsigned stage = 0; stage < MESA_SHADER_COMPUTE; ++stage) {
+                 struct v3d_texture_stateobj *tex = &v3d->tex[stage];
+                 for (unsigned i = 0; i < tex->num_textures; ++i) {
+@@ -1182,6 +1183,8 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                         point = v3d_point_variant(v3d->prog.bind_fs->base.ir.nir,
+                                                   sv->point_mode,
+                                                   tex->num_samplers ? tex->samplers[0] : NULL);
++                        if (point & POINT_RECT)
++                                point_extent = image->base.width0 | ((uint32_t)image->base.height0 << 16);
+                         if (point == POINT_DENY ||
+                             ((point & POINT_LINEAR) && tex->num_samplers != 1)) {
+                                 mesa_loge("Unsupported V3D fragment sampler or operation");
+@@ -1356,7 +1359,8 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         v3d_update_compiled_shaders(v3d, info->mode);
+         if (!v3d_check_compiled_shaders(v3d))
+                 return;
+-        if (!v3d->prog.fs || v3d->prog.fs->point_mode != point) {
++        if (!v3d->prog.fs || v3d->prog.fs->point_mode != point ||
++            v3d->prog.fs->point_extent != point_extent) {
+                 mesa_loge("Incompatible V3D fragment view variant");
+                 return;
+         }
+@@ -1625,6 +1629,7 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+ 
+         struct v3d_texture_stateobj *bindings = &v3d->tex[MESA_SHADER_COMPUTE];
+         unsigned point = POINT_NORMAL;
++        uint32_t point_extent = 0;
+         for (unsigned unit = 0; unit < bindings->num_textures; ++unit) {
+                 if (!bindings->textures[unit])
+                         continue;
+@@ -1635,6 +1640,8 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+                 struct v3d_point_shape shape;
+                 point = v3d_point_variant(v3d->prog.bind_compute->base.ir.nir,
+                                           sv->point_mode, bindings->samplers[0]);
++                if (point & POINT_RECT)
++                        point_extent = tex->base.width0 | ((uint32_t)tex->base.height0 << 16);
+                 if (unit || point == POINT_DENY || bindings->num_textures != 1 ||
+                     sv->point_mode == POINT_DENY || !tex->bo->private ||
+                     sv->texture != sv->base.texture || sv->serial_id != tex->serial_id ||
+@@ -1648,7 +1655,8 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+         v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_compute);
+ 
+         v3d_update_compiled_compute(v3d);
+-        if (!v3d->prog.compute || v3d->prog.compute->point_mode != point) {
++        if (!v3d->prog.compute || v3d->prog.compute->point_mode != point ||
++            v3d->prog.compute->point_extent != point_extent) {
+                 mesa_loge("Incompatible V3D point view variant");
+                 return;
+         }
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index 695c8df..55c9b30 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -1064,7 +1064,7 @@ v3dX(create_texture_shader_state_bo)(struct v3d_context *v3d,
+         if (V3D_VERSION == 71 && dev->rev == 10 && dev->compat_rev == 2 &&
+             (prsc->target == PIPE_TEXTURE_2D ||
+              prsc->target == PIPE_TEXTURE_CUBE) &&
+-            (prsc->width0 == 16384 || prsc->height0 == 16384)) {
++            (prsc->width0 > 8192 || prsc->height0 > 8192)) {
+                 so->point_mode = v3d_point_layout(rsc, cso, rsc->bo->offset,
+                                                   rsc->bo->size, &shape);
+                 if (so->point_mode != POINT_NORMAL && !rsc->bo->private)
+@@ -1136,6 +1136,14 @@ v3dX(create_texture_shader_state_bo)(struct v3d_context *v3d,
+                         tex.image_height = shape.height;
+                         tex.image_depth = shape.layers;
+                         tex.array_stride_64_byte_aligned = shape.stride64;
++                        if (so->point_mode == POINT_RECT) {
++                                /* One column per layer. Source padding and
++                                 * XOR are handled before the array fetch. */
++                                tex.level_0_is_strictly_uif = true;
++                                tex.level_0_xor_enable = false;
++                                tex.level_0_ub_pad = 0;
++                                tex.extended = true;
++                        }
+                 }
+                 /* Keep both descriptors across sampler changes. Rebuild both
+                  * on BO replacement, preserving swizzle, LOD and address.

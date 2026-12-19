@@ -1,0 +1,56 @@
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 9ce750e..6ec2557 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -3513,6 +3513,9 @@ get_image_memory_requirements(struct v3dv_image *image,
+       mem_reqs->size = image->planes[plane].size + V3D_TFU_READAHEAD_SIZE;
+    }
+ 
++   pMemoryRequirements->memoryRequirements.memoryTypeBits |=
++      v3dv_video_image_memory_types((struct v3dv_device *)image->vk.base.device, image);
++
+ mem_reqs_ext:
+    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+       switch (sType) {
+diff --git a/src/broadcom/vulkan/v3dv_video.h b/src/broadcom/vulkan/v3dv_video.h
+index 621017a..dffe899 100644
+--- a/src/broadcom/vulkan/v3dv_video.h
++++ b/src/broadcom/vulkan/v3dv_video.h
+@@ -100,6 +100,9 @@ bool v3dv_video_mem_free(struct v3dv_device *device,
+ void v3dv_video_mem_close_cached(struct v3dv_device_memory *mem);
+ bool v3dv_video_mem_keeps_map(const struct v3dv_device_memory *mem);
+ void v3dv_video_mem_sync(const struct v3dv_device_memory *mem, bool flush);
++struct v3dv_image;
++uint32_t v3dv_video_image_memory_types(const struct v3dv_device *device,
++                                       const struct v3dv_image *image);
+ uint32_t v3dv_video_buffer_memory_types(const struct v3dv_device *device,
+                                         const struct v3dv_buffer *buffer);
+ 
+diff --git a/src/broadcom/vulkan/v3dv_video_mem.cpp b/src/broadcom/vulkan/v3dv_video_mem.cpp
+index 4a3244d..5c49127 100644
+--- a/src/broadcom/vulkan/v3dv_video_mem.cpp
++++ b/src/broadcom/vulkan/v3dv_video_mem.cpp
+@@ -237,3 +237,23 @@ v3dv_video_buffer_memory_types(const struct v3dv_device *device,
+       bits |= BITFIELD_BIT(V3DV_MEMORY_TYPE_GPU_CACHED);
+    return bits;
+ }
++
++/* Cached GPU memory for linear images too: applications read rendered or
++ * copied results back through linear images (Quake II RTX's screenshot and
++ * readback images ask for HOST_VISIBLE | HOST_CACHED and search only the
++ * image's memoryTypeBits). Not for external images (another importer
++ * decides the memory) nor for host image copies (the driver writes those
++ * through its own mapping). Optimal-tiling images are never read by the CPU.
++ */
++uint32_t
++v3dv_video_image_memory_types(const struct v3dv_device *device,
++                              const struct v3dv_image *image)
++{
++   if (device->pdevice->memory.memoryTypeCount <= V3DV_MEMORY_TYPE_GPU_CACHED)
++      return 0;
++   if (image->vk.external_handle_types ||
++       image->vk.tiling != VK_IMAGE_TILING_LINEAR ||
++       (image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT))
++      return 0;
++   return BITFIELD_BIT(V3DV_MEMORY_TYPE_GPU_CACHED);
++}

@@ -1,0 +1,976 @@
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index dd774d54e9b..01dd5f78c26 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -626,15 +626,10 @@ cmd_buffer_add_pending_jobs(struct v3dv_cmd_buffer *cmd_buffer)
+    struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
+    const uint32_t count = state->query.end.used_count;
+    for (uint32_t i = 0; i < count; i++) {
+-      assert(i < state->query.end.used_count);
+       struct v3dv_end_query_info *info = &state->query.end.states[i];
+-       if (info->pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
+-         v3dv_cmd_buffer_emit_set_query_availability(cmd_buffer, info->pool,
+-                                                     info->query, info->count, 1);
+-      } else {
+-         cmd_buffer_emit_end_query_cpu(cmd_buffer, info->pool,
+-                                       info->query, info->count);
+-      }
++      assert(info->pool->query_type == VK_QUERY_TYPE_OCCLUSION);
++      v3dv_cmd_buffer_emit_set_query_availability(cmd_buffer, info->pool,
++                                                  info->query, info->count, 1);
+    }
+    state->query.end.used_count = 0;
+ }
+@@ -2356,8 +2351,7 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+       (dirty & (V3DV_CMD_DIRTY_PIPELINE |
+                 V3DV_CMD_DIRTY_PUSH_CONSTANTS |
+                 V3DV_CMD_DIRTY_DESCRIPTOR_SETS |
+-                V3DV_CMD_DIRTY_VIEW_INDEX |
+-                V3DV_CMD_DIRTY_DRAW_ID)) ||
++                V3DV_CMD_DIRTY_VIEW_INDEX)) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
+       (pipeline->blend.use_software &&
+        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS));
+@@ -2370,7 +2364,6 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+    const bool has_new_push_constants = dirty & V3DV_CMD_DIRTY_PUSH_CONSTANTS;
+    const bool has_new_descriptors = dirty & V3DV_CMD_DIRTY_DESCRIPTOR_SETS;
+    const bool has_new_view_index = dirty & V3DV_CMD_DIRTY_VIEW_INDEX;
+-   const bool has_new_draw_id = dirty & V3DV_CMD_DIRTY_DRAW_ID;
+    const bool has_new_blend_constants = (pipeline->blend.use_software &&
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS));
+ 
+@@ -2441,7 +2434,6 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+ 
+    const bool needs_vs_update = has_new_viewport ||
+                                 has_new_view_index ||
+-                                has_new_draw_id ||
+                                 has_new_pipeline ||
+                                 has_new_push_constants_vs ||
+                                 has_new_descriptors_vs;
+@@ -2461,7 +2453,6 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+    }
+ 
+    cmd_buffer->state.dirty &= ~V3DV_CMD_DIRTY_VIEW_INDEX;
+-   cmd_buffer->state.dirty &= ~V3DV_CMD_DIRTY_DRAW_ID;
+ 
+    return true;
+ }
+@@ -3105,6 +3096,59 @@ v3dv_CmdDraw(VkCommandBuffer commandBuffer,
+    cmd_buffer_draw(cmd_buffer, &info);
+ }
+ 
++static void
++cmd_buffer_draw_multi(struct v3dv_cmd_buffer *cmd_buffer,
++                      bool indexed,
++                      uint32_t draw_count,
++                      const void *draws,
++                      uint32_t stride,
++                      uint32_t instance_count,
++                      uint32_t first_instance,
++                      const int32_t *vertex_offset,
++                      uint32_t vertex_count)
++{
++   const struct v3d_device_info *devinfo = &cmd_buffer->device->devinfo;
++   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
++   uint32_t view_mask = pass->multiview_enabled ?
++      pass->subpasses[cmd_buffer->state.subpass_idx].view_mask : 1;
++
++   while (view_mask) {
++      const uint32_t view = u_bit_scan(&view_mask);
++      cmd_buffer_set_view_index(cmd_buffer, pass->multiview_enabled ? view : 0);
++
++      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, indexed, false, vertex_count);
++
++      /* Update the draw count to properly size the tile state. */
++      cmd_buffer->state.job->draw_count += draw_count - 1;
++
++      const uint8_t *src = draws;
++      for (uint32_t i = 0; i < draw_count; i++, src += stride) {
++         /* V3D 4.2 needs a CLE command between draws to flush a binner FIFO,
++          * see v3dv_cmd_buffer_emit_pre_draw().
++          */
++         if (i > 0 && devinfo->ver == 42)
++            v3d_X(devinfo, cmd_buffer_emit_default_point_size)(cmd_buffer);
++
++         if (indexed) {
++            const VkMultiDrawIndexedInfoEXT *draw = (const void *)src;
++            v3d_X(devinfo, cmd_buffer_emit_draw_indexed)
++               (cmd_buffer, draw->indexCount, instance_count, draw->firstIndex,
++                vertex_offset ? *vertex_offset : draw->vertexOffset, first_instance);
++         } else {
++            const VkMultiDrawInfoEXT *draw = (const void *)src;
++            struct v3dv_draw_info info = {
++               .vertex_count = draw->vertexCount,
++               .instance_count = instance_count,
++               .first_vertex = draw->firstVertex,
++               .first_instance = first_instance,
++            };
++            v3d_X(devinfo, cmd_buffer_emit_draw)(cmd_buffer, &info);
++         }
++         v3dv_return_if_oom(cmd_buffer, NULL);
++      }
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ v3dv_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
+                      uint32_t drawCount,
+@@ -3119,19 +3163,18 @@ v3dv_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
+ 
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+ 
+-   uint32_t i = 0;
+-   vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride) {
+-      cmd_buffer->state.draw_id = i;
+-      cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DRAW_ID;
+-
+-      struct v3dv_draw_info info = {};
+-      info.vertex_count = draw->vertexCount;
+-      info.instance_count = instanceCount;
+-      info.first_instance = firstInstance;
+-      info.first_vertex = draw->firstVertex;
++   uint32_t vertex_count = 0;
++   const struct v3dv_job *job = cmd_buffer->state.job;
+ 
+-      cmd_buffer_draw(cmd_buffer, &info);
++   /* The vertex count only feeds the double-buffer score. */
++   if (job && job->can_use_double_buffer) {
++      uint32_t i = 0;
++      vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride)
++         vertex_count += draw->vertexCount * instanceCount;
+    }
++
++   cmd_buffer_draw_multi(cmd_buffer, false, drawCount, pVertexInfo, stride,
++                         instanceCount, firstInstance, NULL, vertex_count);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -3183,32 +3226,19 @@ v3dv_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+ 
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+ 
+-   uint32_t i = 0;
+-   vk_foreach_multi_draw_indexed(draw, i, pIndexInfo, drawCount, stride) {
+-      uint32_t vertex_count = draw->indexCount * instanceCount;
+-      int32_t vertexOffset = pVertexOffset ? *pVertexOffset : draw->vertexOffset;
++   uint32_t vertex_count = 0;
++   const struct v3dv_job *job = cmd_buffer->state.job;
+ 
+-      cmd_buffer->state.draw_id = i;
+-      cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DRAW_ID;
+-
+-      struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+-      if (likely(!pass->multiview_enabled)) {
+-         cmd_buffer_set_view_index(cmd_buffer, 0);
+-         v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+-         v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+-            (cmd_buffer, draw->indexCount, instanceCount,
+-             draw->firstIndex, vertexOffset, firstInstance);
+-         continue;
+-      }
+-      uint32_t view_mask = pass->subpasses[cmd_buffer->state.subpass_idx].view_mask;
+-      while (view_mask) {
+-         cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&view_mask));
+-         v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+-         v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+-            (cmd_buffer, draw->indexCount, instanceCount,
+-             draw->firstIndex, vertexOffset, firstInstance);
+-      }
++   /* The vertex count only feeds the double-buffer score. */
++   if (job && job->can_use_double_buffer) {
++      uint32_t i = 0;
++      vk_foreach_multi_draw_indexed(draw, i, pIndexInfo, drawCount, stride)
++         vertex_count += draw->indexCount * instanceCount;
+    }
++
++   cmd_buffer_draw_multi(cmd_buffer, true, drawCount, pIndexInfo, stride,
++                         instanceCount, firstInstance, pVertexOffset,
++                         vertex_count);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 7f0511bafba..7272db9b033 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -490,9 +490,6 @@ struct v3dv_cmd_buffer_state {
+    /* Current view index for multiview rendering */
+    uint32_t view_index;
+ 
+-   /* Current draw ID for multidraw */
+-   uint32_t draw_id;
+-
+    /* Used to flag OOM conditions during command buffer recording */
+    bool oom;
+ 
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index b7af387f16b..59dbb85ca8c 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -340,7 +340,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .sampleRateShading = true,
+       .dualSrcBlend = true,
+       .logicOp = true,
+-      .multiDrawIndirect = false,
++      .multiDrawIndirect = true,
+       .drawIndirectFirstInstance = true,
+       .depthClamp = physical_device->devinfo.ver >= 71,
+       .depthClampZeroOne = physical_device->devinfo.ver >= 71,
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.h b/src/broadcom/vulkan/v3dv_pipeline.h
+index 07f775da098..ef10193de3e 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.h
++++ b/src/broadcom/vulkan/v3dv_pipeline.h
+@@ -290,7 +290,6 @@ enum v3dv_cmd_dirty_bits {
+    V3DV_CMD_DIRTY_PUSH_CONSTANTS_UBO        = 1 << 7,
+    V3DV_CMD_DIRTY_OCCLUSION_QUERY           = 1 << 8,
+    V3DV_CMD_DIRTY_VIEW_INDEX                = 1 << 9,
+-   V3DV_CMD_DIRTY_DRAW_ID                   = 1 << 10,
+    V3DV_CMD_DIRTY_ALL                       = (1 << 10) - 1,
+ };
+ 
+diff --git a/src/broadcom/vulkan/v3dv_queue.c b/src/broadcom/vulkan/v3dv_queue.c
+index cdfdcbd44a7..79192e95784 100644
+--- a/src/broadcom/vulkan/v3dv_queue.c
++++ b/src/broadcom/vulkan/v3dv_queue.c
+@@ -355,7 +355,7 @@ export_perfmon_last_job_sync(struct v3dv_queue *queue, struct v3dv_job *job, int
+ }
+ 
+ static VkResult
+-handle_end_query_cpu_job(struct v3dv_queue *queue, struct v3dv_job *job, uint32_t counter_pass_idx)
++handle_end_query_cpu_job(struct v3dv_queue *queue, struct v3dv_job *job)
+ {
+    MESA_TRACE_FUNC();
+    VkResult result = VK_SUCCESS;
+@@ -369,28 +369,22 @@ handle_end_query_cpu_job(struct v3dv_queue *queue, struct v3dv_job *job, uint32_
+ 
+    assert(info->pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR);
+ 
+-   if (info->pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR) {
+-      result = export_perfmon_last_job_sync(queue, job, &fd);
++   result = export_perfmon_last_job_sync(queue, job, &fd);
++   if (result != VK_SUCCESS)
++      goto fail;
+ 
+-      if (result != VK_SUCCESS)
+-         goto fail;
+-
+-      assert(fd >= 0);
+-   }
++   assert(fd >= 0);
+ 
+    for (uint32_t i = 0; i < info->count; i++) {
+       assert(info->query + i < info->pool->query_count);
+       struct v3dv_query *query = &info->pool->queries[info->query + i];
++      uint32_t syncobj = vk_sync_as_drm_syncobj(query->perf.last_job_sync)->syncobj;
+ 
+-      if (info->pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR) {
+-         uint32_t syncobj = vk_sync_as_drm_syncobj(query->perf.last_job_sync)->syncobj;
+-
+-         err = drmSyncobjImportSyncFile(job->device->fd, syncobj, fd);
+-         if (err) {
+-            result = vk_errorf(queue, VK_ERROR_UNKNOWN,
+-                               "sync file import failed: %m");
+-            goto fail;
+-         }
++      err = drmSyncobjImportSyncFile(job->device->fd, syncobj, fd);
++      if (err) {
++         result = vk_errorf(queue, VK_ERROR_UNKNOWN,
++                            "sync file import failed: %m");
++         goto fail;
+       }
+ 
+       query->maybe_available = true;
+@@ -984,7 +978,7 @@ queue_handle_job(struct v3dv_queue *queue,
+    case V3DV_JOB_TYPE_CPU_RESET_QUERIES:
+       return handle_reset_query_cpu_job(queue, job, sync_info);
+    case V3DV_JOB_TYPE_CPU_END_QUERY:
+-      return handle_end_query_cpu_job(queue, job, counter_pass_idx);
++      return handle_end_query_cpu_job(queue, job);
+    case V3DV_JOB_TYPE_CPU_COPY_QUERY_RESULTS:
+       return handle_copy_query_results_cpu_job(queue, job, sync_info);
+    case V3DV_JOB_TYPE_CPU_CSD_INDIRECT:
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index 926e85cfac8..9aaf308db53 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -691,7 +691,10 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+          break;
+ 
+       case QUNIFORM_DRAW_ID:
+-         cl_aligned_u32(&uniforms, job->cmd_buffer->state.draw_id);
++         /* Shaders can't read Draw ID without shaderDrawParameters, which
++          * we don't expose, so it is always 0.
++          */
++         cl_aligned_u32(&uniforms, 0);
+          break;
+ 
+       case QUNIFORM_LINE_WIDTH:
+diff --git a/src/broadcom/vulkan/v3dvx_cmd_buffer.c b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+index fbcc0d83817..3303a7605ca 100644
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -3043,6 +3043,43 @@ v3dX(cmd_buffer_emit_draw_indexed)(struct v3dv_cmd_buffer *cmd_buffer,
+    }
+ }
+ 
++/* The indirect draw packets store the stride between records in 8 bits,
++ * in units of 4 bytes.
++ */
++#define V3D_MAX_INDIRECT_STRIDE (255 * 4)
++
++struct v3dv_indirect_draw_split {
++   uint32_t packets;
++   uint32_t draws_per_packet;
++   uint32_t stride;
++};
++
++static struct v3dv_indirect_draw_split
++get_indirect_draw_split(uint32_t draw_count, uint32_t stride,
++                        uint32_t record_size)
++{
++   /* stride is ignored for a single draw, so it can hold any value. */
++   if (draw_count == 1)
++      stride = record_size;
++
++   if (stride <= V3D_MAX_INDIRECT_STRIDE) {
++      return (struct v3dv_indirect_draw_split) {
++         .packets = 1,
++         .draws_per_packet = draw_count,
++         .stride = stride,
++      };
++   }
++
++   /* Vulkan allows strides larger than V3D_MAX_INDIRECT_STRIDE. For such
++    * case, we emit one packet per draw.
++    */
++   return (struct v3dv_indirect_draw_split) {
++      .packets = draw_count,
++      .draws_per_packet = 1,
++      .stride = record_size,
++   };
++}
++
+ void
+ v3dX(cmd_buffer_emit_draw_indirect)(struct v3dv_cmd_buffer *cmd_buffer,
+                                     struct v3dv_buffer *buffer,
+@@ -3057,16 +3094,23 @@ v3dX(cmd_buffer_emit_draw_indirect)(struct v3dv_cmd_buffer *cmd_buffer,
+       &cmd_buffer->vk.dynamic_graphics_state;
+    uint32_t hw_prim_type = v3dv_pipeline_primitive(dyn->ia.primitive_topology);
+ 
+-   v3dv_cl_ensure_space_with_branch(
+-      &job->bcl, cl_packet_length(INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS));
+-   v3dv_return_if_oom(cmd_buffer, NULL);
++   const struct v3dv_indirect_draw_split split =
++      get_indirect_draw_split(drawCount, stride,
++                              sizeof(VkDrawIndirectCommand));
+ 
+-   cl_emit(&job->bcl, INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS, prim) {
+-      prim.mode = hw_prim_type;
+-      prim.number_of_draw_indirect_array_records = drawCount;
+-      prim.stride_in_multiples_of_4_bytes = stride >> 2;
+-      prim.address = v3dv_cl_address(buffer->mem->bo,
+-                                     buffer->mem_offset + offset);
++   for (uint32_t i = 0; i < split.packets; i++) {
++      v3dv_cl_ensure_space_with_branch(
++         &job->bcl, cl_packet_length(INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS));
++      v3dv_return_if_oom(cmd_buffer, NULL);
++
++      cl_emit(&job->bcl, INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS, prim) {
++         prim.mode = hw_prim_type;
++         prim.number_of_draw_indirect_array_records = split.draws_per_packet;
++         prim.stride_in_multiples_of_4_bytes = split.stride >> 2;
++         prim.address = v3dv_cl_address(buffer->mem->bo,
++                                        buffer->mem_offset + offset +
++                                        (uint64_t)i * stride);
++      }
+    }
+ }
+ 
+@@ -3085,18 +3129,25 @@ v3dX(cmd_buffer_emit_indexed_indirect)(struct v3dv_cmd_buffer *cmd_buffer,
+    uint32_t hw_prim_type = v3dv_pipeline_primitive(dyn->ia.primitive_topology);
+    uint8_t index_type = ffs(cmd_buffer->state.index_buffer.index_size) - 1;
+ 
+-   v3dv_cl_ensure_space_with_branch(
+-      &job->bcl, cl_packet_length(INDIRECT_INDEXED_INSTANCED_PRIM_LIST));
+-   v3dv_return_if_oom(cmd_buffer, NULL);
++   const struct v3dv_indirect_draw_split split =
++      get_indirect_draw_split(drawCount, stride,
++                              sizeof(VkDrawIndexedIndirectCommand));
+ 
+-   cl_emit(&job->bcl, INDIRECT_INDEXED_INSTANCED_PRIM_LIST, prim) {
+-      prim.index_type = index_type;
+-      prim.mode = hw_prim_type;
+-      prim.enable_primitive_restarts = dyn->ia.primitive_restart_enable;
+-      prim.number_of_draw_indirect_indexed_records = drawCount;
+-      prim.stride_in_multiples_of_4_bytes = stride >> 2;
+-      prim.address = v3dv_cl_address(buffer->mem->bo,
+-                                     buffer->mem_offset + offset);
++   for (uint32_t i = 0; i < split.packets; i++) {
++      v3dv_cl_ensure_space_with_branch(
++         &job->bcl, cl_packet_length(INDIRECT_INDEXED_INSTANCED_PRIM_LIST));
++      v3dv_return_if_oom(cmd_buffer, NULL);
++
++      cl_emit(&job->bcl, INDIRECT_INDEXED_INSTANCED_PRIM_LIST, prim) {
++         prim.index_type = index_type;
++         prim.mode = hw_prim_type;
++         prim.enable_primitive_restarts = dyn->ia.primitive_restart_enable;
++         prim.number_of_draw_indirect_indexed_records = split.draws_per_packet;
++         prim.stride_in_multiples_of_4_bytes = split.stride >> 2;
++         prim.address = v3dv_cl_address(buffer->mem->bo,
++                                        buffer->mem_offset + offset +
++                                        (uint64_t)i * stride);
++      }
+    }
+ }
+ 
+diff --git a/src/compiler/nir/nir.c b/src/compiler/nir/nir.c
+index 31eff078345..2ff1d432ac2 100644
+--- a/src/compiler/nir/nir.c
++++ b/src/compiler/nir/nir.c
+@@ -1921,6 +1921,9 @@ nir_def_all_uses_ignore_sign_bit(const nir_def *def)
+          /* a * a doesn't care about sign of a. */
+          if (src_index < 2 && nir_alu_srcs_equal(alu, alu, 0, 1))
+             continue;
++      } else if (nir_op_is_vec_or_mov(alu->op) &&
++                 nir_def_all_uses_ignore_sign_bit(&alu->def)) {
++         continue;
+       }
+ 
+       return false;
+diff --git a/src/compiler/nir/nir_lower_interpolation.c b/src/compiler/nir/nir_lower_interpolation.c
+index f0752a47e0d..59c679dcdfb 100644
+--- a/src/compiler/nir/nir_lower_interpolation.c
++++ b/src/compiler/nir/nir_lower_interpolation.c
+@@ -95,6 +95,9 @@ nir_lower_interpolation_instr(nir_builder *b, nir_instr *instr, void *cb_data)
+ 
+    b->cursor = nir_before_instr(instr);
+ 
++   uint32_t fp_math_ctrl = b->fp_math_ctrl;
++   b->fp_math_ctrl |= nir_fp_exact;
++
+    nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+    for (int i = 0; i < intr->num_components; i++) {
+       nir_def *iid =
+@@ -115,6 +118,9 @@ nir_lower_interpolation_instr(nir_builder *b, nir_instr *instr, void *cb_data)
+ 
+       comps[i] = val;
+    }
++
++   b->fp_math_ctrl = fp_math_ctrl;
++
+    nir_def *vec = nir_vec(b, comps, intr->num_components);
+    nir_def_rewrite_uses(&intr->def, vec);
+ 
+diff --git a/src/compiler/nir/nir_lower_wpos_ytransform.c b/src/compiler/nir/nir_lower_wpos_ytransform.c
+index 552f81734a2..0cc788b75e0 100644
+--- a/src/compiler/nir/nir_lower_wpos_ytransform.c
++++ b/src/compiler/nir/nir_lower_wpos_ytransform.c
+@@ -210,10 +210,17 @@ lower_fragcoord(lower_wpos_ytransform_state *state, nir_intrinsic_instr *intr)
+  * Lower 'ddy(p)' into 'fmul(ddy(p), transform.x))'. We could multiply either
+  * inside or outside the derivative (due to linearity), but multiplying outside
+  * exposes more CSE and FMA fusion opportunities on average.
++ *
++ * Note that transform.x is ±1 so this isn't necessary if the users ignore the
++ * sign, which is the case for fwidth.
+  */
+ static bool
+ lower_ddy(lower_wpos_ytransform_state *state, nir_intrinsic_instr *ddy)
+ {
++   if (nir_def_all_uses_ignore_sign_bit(&ddy->def)) {
++      return false;
++   }
++
+    nir_builder *b = &state->b;
+    nir_def *wpostrans = get_transform(state);
+ 
+diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
+index dfc94badb3f..97c6c3e4aa5 100644
+--- a/src/compiler/nir/nir_opt_algebraic.py
++++ b/src/compiler/nir/nir_opt_algebraic.py
+@@ -1912,13 +1912,9 @@ optimizations.extend([
+    (('bcsel', ('ine', b, 0), ('ishr', a, b), a), ('ishr', a, b)),
+    (('bcsel', ('ine', b, 0), ('ishl', a, b), a), ('ishl', a, b)),
+    (('ior', ('ishl@16', a, b), ('ushr@16', a, ('iadd', 16, ('ineg', b)))), ('urol', a, b), 'options->has_rotate16'),
+-   (('ior', ('ishl@16', a, b), ('ushr@16', a, ('isub', 16, b))), ('urol', a, b), 'options->has_rotate16'),
+    (('ior', ('ishl@32', a, b), ('ushr@32', a, ('iadd', 32, ('ineg', b)))), ('urol', a, b), 'options->has_rotate32'),
+-   (('ior', ('ishl@32', a, b), ('ushr@32', a, ('isub', 32, b))), ('urol', a, b), 'options->has_rotate32'),
+    (('ior', ('ushr@16', a, b), ('ishl@16', a, ('iadd', 16, ('ineg', b)))), ('uror', a, b), 'options->has_rotate16'),
+-   (('ior', ('ushr@16', a, b), ('ishl@16', a, ('isub', 16, b))), ('uror', a, b), 'options->has_rotate16'),
+    (('ior', ('ushr@32', a, b), ('ishl@32', a, ('iadd', 32, ('ineg', b)))), ('uror', a, b), 'options->has_rotate32'),
+-   (('ior', ('ushr@32', a, b), ('ishl@32', a, ('isub', 32, b))), ('uror', a, b), 'options->has_rotate32'),
+    (('urol@8',  a, b), ('ior', ('ishl', a, b), ('ushr', a, ('isub',  8, b))), '!options->has_rotate8'),
+    (('urol@16', a, b), ('ior', ('ishl', a, b), ('ushr', a, ('isub', 16, b))), '!options->has_rotate16'),
+    (('urol@32', a, b), ('ior', ('ishl', a, b), ('ushr', a, ('isub', 32, b))), '!options->has_rotate32'),
+diff --git a/src/compiler/nir/nir_opt_reassociate.c b/src/compiler/nir/nir_opt_reassociate.c
+index c553dbb7792..407ec8ad882 100644
+--- a/src/compiler/nir/nir_opt_reassociate.c
++++ b/src/compiler/nir/nir_opt_reassociate.c
+@@ -173,7 +173,7 @@ struct chain {
+    nir_alu_instr *root;
+    unsigned length;
+    nir_scalar srcs[MAX_CHAIN_LENGTH];
+-   bool do_global_cse, prefer_convergent;
++   bool do_global_cse, sort_by_rank, prefer_convergent;
+    unsigned fp_math_ctrl;
+ };
+ 
+@@ -397,7 +397,7 @@ find_chains(nir_function_impl *impl, struct hash_table *pair_freq,
+          c.do_global_cse &= nr_lowest != (c.length - 1);
+ 
+          /* If all the ranks are the same, sort-by-rank is pointless */
+-         bool sort_by_rank = nr_lowest != c.length;
++         c.sort_by_rank = nr_lowest != c.length;
+ 
+          /* If all ranks are maximal except one, sort-by-rank is unlikely to
+           * help much. This is a chain like "scalar + vector + vector", which is
+@@ -405,10 +405,10 @@ find_chains(nir_function_impl *impl, struct hash_table *pair_freq,
+           * a chain is likely to increase register pressure without improving
+           * instruction count, so bail. This is a heuristic tradeoff.
+           */
+-         sort_by_rank &= nr_highest != (c.length - 1);
++         c.sort_by_rank &= nr_highest != (c.length - 1);
+ 
+          /* Reassociate the chain if one of our heuristics can improve it */
+-         if (sort_by_rank || c.do_global_cse) {
++         if (c.sort_by_rank || c.do_global_cse) {
+             util_dynarray_append(chains, c);
+          }
+       }
+@@ -476,6 +476,8 @@ reassociate_chain(struct chain *c, void *pair_freq)
+          SWAP(c->srcs[0], c->srcs[best_pair.i]);
+          SWAP(c->srcs[1], c->srcs[best_pair.j]);
+          pinned = 2;
++      } else if (!c->sort_by_rank) {
++         return false;
+       }
+    }
+ 
+diff --git a/src/compiler/nir/nir_opt_shrink_vectors.c b/src/compiler/nir/nir_opt_shrink_vectors.c
+index b3b18e0709a..c074db8e6e0 100644
+--- a/src/compiler/nir/nir_opt_shrink_vectors.c
++++ b/src/compiler/nir/nir_opt_shrink_vectors.c
+@@ -519,9 +519,10 @@ opt_shrink_vectors_phi(nir_builder *b, nir_phi_instr *instr)
+       /* We don't mark the channels used if the only reader is the original phi.
+        * This can happen in the case of loops.
+        */
+-      nir_foreach_use(alu_use_src, alu_def) {
+-         if (nir_src_use_instr(alu_use_src) != &instr->instr) {
++      nir_foreach_use_including_if(alu_use_src, alu_def) {
++         if (nir_src_is_if(alu_use_src) || nir_src_use_instr(alu_use_src) != &instr->instr) {
+             mask |= src_read_mask;
++            break;
+          }
+       }
+ 
+diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
+index c8ef01558b9..bae2ea48b8a 100644
+--- a/src/compiler/nir/nir_range_analysis.c
++++ b/src/compiler/nir/nir_range_analysis.c
+@@ -38,6 +38,18 @@ struct analysis_query {
+    uint32_t result_offset;
+ };
+ 
++struct analysis_state;
++
++struct analysis_ops {
++   unsigned query_size;
++   unsigned result_size;
++   uint32_t (*get_key)(struct analysis_query *q);
++   bool (*lookup)(void *table, uint32_t key, void *value);
++   void (*insert)(void *table, uint32_t key, const void *value);
++   void (*process_query)(struct analysis_state *state, struct analysis_query *q,
++                         void *result, const void *src);
++};
++
+ struct analysis_state {
+    nir_shader *shader;
+    void *range_ht;
+@@ -45,13 +57,7 @@ struct analysis_state {
+    struct util_dynarray query_stack;
+    struct util_dynarray result_stack;
+ 
+-   size_t query_size;
+-   size_t result_size;
+-   uint32_t (*get_key)(struct analysis_query *q);
+-   bool (*lookup)(void *table, uint32_t key, void *value);
+-   void (*insert)(void *table, uint32_t key, const void *value);
+-   void (*process_query)(struct analysis_state *state, struct analysis_query *q,
+-                         void *result, const void *src);
++   const struct analysis_ops *const ops;
+ };
+ 
+ static void *
+@@ -61,54 +67,56 @@ push_analysis_query(struct analysis_state *state, size_t size)
+    q->pushed_queries = 0;
+    q->result_offset = state->result_stack.size;
+ 
+-   util_dynarray_grow_bytes_zero(&state->result_stack, 1, state->result_size);
++   /* The cache lookup or the completed query writes the entire result. */
++   ASSERTED void *slot = util_dynarray_grow_bytes(&state->result_stack, 1, state->ops->result_size);
++   assert(slot);
+ 
+    return q;
+ }
+ 
+-/* Helper for performing range analysis without recursion. */
+-static void
+-perform_analysis(struct analysis_state *state, void *final_result)
++/* Pass the static ops directly so the compiler can specialize the query loop. */
++static ALWAYS_INLINE void
++perform_analysis(struct analysis_state *state, const struct analysis_ops *ops, void *final_result)
+ {
+    while (state->query_stack.size) {
+       struct analysis_query *cur =
+-         (struct analysis_query *)((char *)util_dynarray_end(&state->query_stack) - state->query_size);
++         (struct analysis_query *)((char *)util_dynarray_end(&state->query_stack) - ops->query_size);
+       void *result = util_dynarray_element(&state->result_stack, char, cur->result_offset);
+ 
+-      uint32_t key = state->get_key(cur);
++      uint32_t key = ops->get_key(cur);
+       /* There might be a cycle-resolving entry for loop header phis. Ignore this when finishing
+        * them by testing pushed_queries.
+        */
+       if (cur->pushed_queries == 0 && key != UINT32_MAX &&
+-          state->lookup(state->range_ht, key, result)) {
+-         state->query_stack.size -= state->query_size;
++          ops->lookup(state->range_ht, key, result)) {
++         state->query_stack.size -= ops->query_size;
+          continue;
+       }
+ 
+       void *src = (char *)util_dynarray_end(&state->result_stack) -
+-                  cur->pushed_queries * state->result_size;
+-      state->result_stack.size -= state->result_size * cur->pushed_queries;
++                  cur->pushed_queries * ops->result_size;
++      state->result_stack.size -= ops->result_size * cur->pushed_queries;
+ 
+       uint32_t prev_num_queries = state->query_stack.size;
+-      state->process_query(state, cur, result, src);
++      ops->process_query(state, cur, result, src);
+ 
+       uint32_t num_queries = state->query_stack.size;
+       if (num_queries > prev_num_queries) {
+          cur = (struct analysis_query *)util_dynarray_element(&state->query_stack, char,
+-                                                              prev_num_queries - state->query_size);
+-         cur->pushed_queries = (num_queries - prev_num_queries) / state->query_size;
++                                                              prev_num_queries - ops->query_size);
++         cur->pushed_queries = (num_queries - prev_num_queries) / ops->query_size;
+          continue;
+       }
+ 
+       if (key != UINT32_MAX)
+-         state->insert(state->range_ht, key, result);
++         ops->insert(state->range_ht, key, result);
+ 
+-      state->query_stack.size -= state->query_size;
++      state->query_stack.size -= ops->query_size;
+    }
+ 
+-   assert(state->result_stack.size == state->result_size);
++   assert(state->result_stack.size == ops->result_size);
+ 
+-   memcpy(final_result, state->result_stack.data, state->result_size);
++   memcpy(final_result, state->result_stack.data, ops->result_size);
+    util_dynarray_fini(&state->query_stack);
+    util_dynarray_fini(&state->result_stack);
+ }
+@@ -1415,24 +1423,28 @@ process_fp_query(struct analysis_state *state, struct analysis_query *aq, void *
+ fp_class_mask
+ nir_analyze_fp_class(nir_fp_analysis_state *fp_state, const nir_def *def)
+ {
++   fp_class_mask result;
++   if (fp_lookup(fp_state, def->index, &result))
++      return result;
++
+    struct fp_query query_alloc[64];
+    fp_class_mask result_alloc[64];
+ 
+-   struct analysis_state state;
+-   state.range_ht = fp_state;
++   static const struct analysis_ops ops = {
++      .query_size = sizeof(struct fp_query),
++      .result_size = sizeof(fp_class_mask),
++      .get_key = get_fp_key,
++      .lookup = fp_lookup,
++      .insert = fp_insert,
++      .process_query = process_fp_query,
++   };
++   struct analysis_state state = { .range_ht = fp_state, .ops = &ops };
+    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
+    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
+-   state.query_size = sizeof(struct fp_query);
+-   state.result_size = sizeof(fp_class_mask);
+-   state.get_key = &get_fp_key;
+-   state.lookup = &fp_lookup;
+-   state.insert = &fp_insert;
+-   state.process_query = &process_fp_query;
+ 
+    push_fp_query(&state, def);
+ 
+-   fp_class_mask result;
+-   perform_analysis(&state, &result);
++   perform_analysis(&state, &ops, &result);
+ 
+    return result;
+ }
+@@ -1630,16 +1642,16 @@ get_phi_query(struct analysis_state *state, struct scalar_query q, void *result,
+       return;
+ 
+    if (q.head.pushed_queries) {
+-      memcpy(result, src, state->result_size);
++      memcpy(result, src, state->ops->result_size);
+       for (unsigned i = 1; i < q.head.pushed_queries; i++)
+-         combine(result, (const char *)src + (i * state->result_size), result);
++         combine(result, (const char *)src + (i * state->ops->result_size), result);
+       return;
+    }
+ 
+    nir_cf_node *prev = nir_cf_node_prev(&phi->instr.block->cf_node);
+    if (!prev || prev->type == nir_cf_node_block) {
+       /* Resolve cycles by inserting safe_value into range_ht. */
+-      state->insert(state->range_ht, get_scalar_key(&q.head), safe_value);
++      state->ops->insert(state->range_ht, get_scalar_key(&q.head), safe_value);
+ 
+       struct set visited;
+       _mesa_pointer_set_init(&visited, NULL);
+@@ -1937,14 +1949,14 @@ unsigned_upper_bound_alu_supported(nir_scalar scalar)
+    case nir_op_u2u8:
+    case nir_op_u2u16:
+    case nir_op_u2u32:
+-      return nir_scalar_chase_alu_src(scalar, 0).def->bit_size <= 32;
++      return nir_src_bit_size(nir_def_as_alu(scalar.def)->src[0].src) <= 32;
+    case nir_op_fsat:
+    case nir_op_fmul:
+    case nir_op_fmul_rtz:
+    case nir_op_fmulz:
+    case nir_op_f2u32:
+    case nir_op_f2i32:
+-      return nir_scalar_chase_alu_src(scalar, 0).def->bit_size == 32;
++      return nir_src_bit_size(nir_def_as_alu(scalar.def)->src[0].src) == 32;
+    default:
+       return false;
+    }
+@@ -1991,9 +2003,19 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
+    if (!unsigned_upper_bound_alu_supported(q.scalar))
+       return;
+ 
++   if (op == nir_op_fsat) {
++      *result = 0x3f800000u;
++      return;
++   }
++
++   if (op == nir_op_b2i8 || op == nir_op_b2i16 || op == nir_op_b2i32) {
++      *result = 1;
++      return;
++   }
++
+    if (op == nir_op_bit_count &&
+-       nir_scalar_chase_alu_src(q.scalar, 0).def->bit_size > 32) {
+-      *result = nir_scalar_chase_alu_src(q.scalar, 0).def->bit_size;
++       nir_src_bit_size(nir_def_as_alu(q.scalar.def)->src[0].src) > 32) {
++      *result = nir_src_bit_size(nir_def_as_alu(q.scalar.def)->src[0].src);
+       return;
+    }
+ 
+@@ -2213,20 +2235,12 @@ get_alu_uub(struct analysis_state *state, struct scalar_query q, uint32_t *resul
+          memcpy(result, &max_f, 4);
+       }
+       break;
+-   case nir_op_fsat:
+-      *result = 0x3f800000u;
+-      break;
+    case nir_op_u2u1:
+    case nir_op_u2u8:
+    case nir_op_u2u16:
+    case nir_op_u2u32:
+       *result = MIN2(src[0], max);
+       break;
+-   case nir_op_b2i8:
+-   case nir_op_b2i16:
+-   case nir_op_b2i32:
+-      *result = 1;
+-      break;
+    case nir_op_msad_4x8:
+       *result = MIN2((uint64_t)src[2] + 4 * 255, UINT32_MAX);
+       break;
+@@ -2300,25 +2314,31 @@ uint32_t
+ nir_unsigned_upper_bound(nir_shader *shader, struct hash_table *range_ht,
+                          nir_scalar scalar)
+ {
++   scalar = nir_scalar_chase_movs(scalar);
++   if (nir_scalar_is_const(scalar))
++      return nir_scalar_as_uint(scalar);
++   if (nir_scalar_is_alu(scalar) && !unsigned_upper_bound_alu_supported(scalar))
++      return bitmask(scalar.def->bit_size);
++
+    struct scalar_query query_alloc[16];
+    uint32_t result_alloc[16];
+ 
+-   struct analysis_state state;
+-   state.shader = shader;
+-   state.range_ht = range_ht;
++   static const struct analysis_ops ops = {
++      .query_size = sizeof(struct scalar_query),
++      .result_size = sizeof(uint32_t),
++      .get_key = get_uub_scalar_key,
++      .lookup = scalar_lookup,
++      .insert = scalar_insert,
++      .process_query = process_uub_query,
++   };
++   struct analysis_state state = { .shader = shader, .range_ht = range_ht, .ops = &ops };
+    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
+    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
+-   state.query_size = sizeof(struct scalar_query);
+-   state.result_size = sizeof(uint32_t);
+-   state.get_key = &get_uub_scalar_key;
+-   state.lookup = &scalar_lookup,
+-   state.insert = &scalar_insert,
+-   state.process_query = &process_uub_query;
+ 
+-   push_scalar_query(&state, nir_scalar_chase_movs(scalar));
++   push_scalar_query(&state, scalar);
+ 
+    uint32_t result;
+-   perform_analysis(&state, &result);
++   perform_analysis(&state, &ops, &result);
+ 
+    return result;
+ }
+@@ -2858,22 +2878,22 @@ nir_def_num_lsb_zero(struct hash_table *numlsb_ht, nir_scalar def)
+    struct scalar_query query_alloc[16];
+    uint32_t result_alloc[16];
+ 
+-   struct analysis_state state;
+-   state.shader = NULL;
+-   state.range_ht = numlsb_ht;
++   static const struct analysis_ops ops = {
++      .query_size = sizeof(struct scalar_query),
++      .result_size = sizeof(uint32_t),
++      .get_key = get_scalar_key,
++      .lookup = scalar_lookup,
++      .insert = scalar_insert,
++      .process_query = process_num_lsb_query,
++   };
++   struct analysis_state state = { .range_ht = numlsb_ht, .ops = &ops };
+    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
+    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
+-   state.query_size = sizeof(struct scalar_query);
+-   state.result_size = sizeof(uint32_t);
+-   state.get_key = &get_scalar_key;
+-   state.lookup = &scalar_lookup,
+-   state.insert = &scalar_insert,
+-   state.process_query = &process_num_lsb_query;
+ 
+    push_scalar_query(&state, nir_scalar_chase_movs(def));
+ 
+    uint32_t result;
+-   perform_analysis(&state, &result);
++   perform_analysis(&state, &ops, &result);
+ 
+    return result;
+ }
+@@ -3297,22 +3317,26 @@ nir_analyze_signed_range(nir_signed_range_state *range_state,
+ 
+    assert(scalar.def->bit_size <= 32);
+ 
+-   struct analysis_state state;
+-   state.shader = range_state->impl->function->shader;
+-   state.range_ht = range_state;
++   static const struct analysis_ops ops = {
++      .query_size = sizeof(struct scalar_query),
++      .result_size = sizeof(nir_signed_range),
++      .get_key = get_scalar_key,
++      .lookup = signed_range_lookup,
++      .insert = signed_range_insert,
++      .process_query = process_signed_range_query,
++   };
++   struct analysis_state state = {
++      .shader = range_state->impl->function->shader,
++      .range_ht = range_state,
++      .ops = &ops,
++   };
+    util_dynarray_init_from_stack(&state.query_stack, query_alloc, sizeof(query_alloc));
+    util_dynarray_init_from_stack(&state.result_stack, result_alloc, sizeof(result_alloc));
+-   state.query_size = sizeof(struct scalar_query);
+-   state.result_size = sizeof(nir_signed_range);
+-   state.get_key = &get_scalar_key;
+-   state.lookup = &signed_range_lookup,
+-   state.insert = &signed_range_insert,
+-   state.process_query = &process_signed_range_query;
+ 
+    push_scalar_query(&state, nir_scalar_chase_movs(scalar));
+ 
+    nir_signed_range result;
+-   perform_analysis(&state, &result);
++   perform_analysis(&state, &ops, &result);
+ 
+    return result;
+ }
+diff --git a/src/compiler/nir/tests/opt_shrink_vectors_tests.cpp b/src/compiler/nir/tests/opt_shrink_vectors_tests.cpp
+index c86e0015d18..129dbf461d9 100644
+--- a/src/compiler/nir/tests/opt_shrink_vectors_tests.cpp
++++ b/src/compiler/nir/tests/opt_shrink_vectors_tests.cpp
+@@ -260,6 +260,26 @@ TEST_F(nir_opt_shrink_vectors_test, opt_shrink_vectors_vec8)
+    nir_validate_shader(b->shader, NULL);
+ }
+ 
++TEST_F(nir_opt_shrink_vectors_test, opt_shrink_phis_comparison_used_by_if)
++{
++   nir_if *nif = nir_push_if(b, nir_flt_imm(b, nir_channel(b, in_def, 0), 0.0f));
++   nir_def *neg = nir_fneg(b, in_def);
++   nir_pop_if(b, nif);
++   nir_def *phi = nir_if_phi(b, neg, in_def);
++
++   nir_def *equal = nir_ball_fequal2(b, phi, nir_imm_vec2(b, 1, 2));
++   nif = nir_push_if(b, equal);
++   nir_store_var(b, out_var, nir_channel(b, phi, 1), 1);
++   nir_pop_if(b, nif);
++
++   nir_validate_shader(b->shader, NULL);
++   nir_opt_shrink_vectors(b->shader, false);
++   nir_validate_shader(b->shader, NULL);
++
++   EXPECT_EQ(phi->num_components, 2);
++   check_swizzle(&nir_def_as_alu(equal)->src[0], "xy");
++}
++
+ TEST_F(nir_opt_shrink_vectors_test, opt_shrink_phis_loop_simple)
+ {
+    /* Test that the phi is shrinked in the following case.
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index eba7a14b6a8..dc5f3647d70 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -292,6 +292,10 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+ 
+         caps->query_timestamp =
+         caps->query_time_elapsed = screen->has_cpu_queue && screen->has_multisync;
++        /* We take timestamps on the CPU and the clocks on both Pi4 and Pi5
++         * run at 54MHz.
++         */
++        caps->timer_resolution = 19;
+         caps->texture_sampler_independent = false;
+ 
+         /* We can't enable this flag, because it results in load_ubo
+diff --git a/src/util/streaming-load-memcpy.c b/src/util/streaming-load-memcpy.c
+index 836963b4f2e..3b80815e00b 100644
+--- a/src/util/streaming-load-memcpy.c
++++ b/src/util/streaming-load-memcpy.c
+@@ -104,7 +104,7 @@ util_streaming_load_memcpy(void *restrict dst, void *restrict src, size_t len)
+ 
+          /* Based on ARM optimized routines, using non-temporal loads:
+           * https://github.com/ARM-software/optimized-routines/blob/master/string/aarch64/memcpy-sve.S */
+-         "loop64:\n"
++         "Lloop64:\n"
+          "  ldnp q0, q1, [%[s]]\n"
+          "  stp q0, q1, [%[d]]\n"
+          "  ldnp q0, q1, [%[s], #32]\n"
+@@ -112,7 +112,7 @@ util_streaming_load_memcpy(void *restrict dst, void *restrict src, size_t len)
+          "  add %[s], %[s], #64\n"
+          "  add %[d], %[d], #64\n"
+          "  subs %[len], %[len], #64\n"
+-         "  b.pl loop64\n"
++         "  b.pl Lloop64\n"
+ 
+          /* Restore <len>. */
+          "  add %[len], %[len], #64\n"

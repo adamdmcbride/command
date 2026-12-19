@@ -1,0 +1,3384 @@
+diff --git a/dx/shaders/cdef_filter.hlsl b/dx/shaders/cdef_filter.hlsl
+index 610e8f6..e7e012f 100644
+--- a/dx/shaders/cdef_filter.hlsl
++++ b/dx/shaders/cdef_filter.hlsl
+@@ -310,14 +310,14 @@ int2 get_block_dir_old(int x0, int y0, int coeff_shift) {
+ #define CDEF_HBORDER (8)
+ #define CDEF_BSTRIDE ALIGN_POWER_OF_TWO((1 << MAX_SB_SIZE_LOG2) + 2 * CDEF_HBORDER, 3)
+ 
+-int get_msb(unsigned int n) {
++int get_msb(uint n) {
+   int log = 0;
+-  unsigned int value = n;
++  uint value = n;
+   int i;
+ 
+   for (i = 4; i >= 0; --i) {
+     const int shift = (1 << i);
+-    const unsigned int x = value >> shift;
++    const uint x = value >> shift;
+     if (x != 0) {
+       value = x;
+       log += shift;
+diff --git a/dx/shaders/film_grain_const.h b/dx/shaders/film_grain_const.h
+index 654a010..448d4ee 100644
+--- a/dx/shaders/film_grain_const.h
++++ b/dx/shaders/film_grain_const.h
+@@ -55,10 +55,10 @@ struct GrainParams {
+   int overlap_flag;
+   int clip_to_restricted_range;
+ 
+-  unsigned int bit_depth;  // video bit depth
++  uint bit_depth;  // video bit depth
+   int chroma_scaling_from_luma;
+   int grain_scale_shift;
+-  unsigned int random_seed;
++  uint random_seed;
+ 
+   // Y 8 bit values 14*2 = 7*4
+   // UV 8 bit values 10*2 = 5*4+2 (padding 2)
+diff --git a/dx/shaders/film_grain_gen_chroma.hlsl b/dx/shaders/film_grain_gen_chroma.hlsl
+index f592834..ba4d32a 100644
+--- a/dx/shaders/film_grain_gen_chroma.hlsl
++++ b/dx/shaders/film_grain_gen_chroma.hlsl
+@@ -91,7 +91,7 @@ groupshared int luma_grain_temp[70 * 76];
+         crcb_grain_temp[i * chroma_grain_stride] = rand_reg;
+       }
+     }
+-    GroupMemoryBarrier();
++    GroupMemoryBarrierWithGroupSync();
+     for (int i = GTid.x; i < chroma_block_size_y; i += WGH) {
+       uint rand_reg = crcb_grain_temp[i * chroma_grain_stride];
+       for (int j = 1; j < chroma_block_size_x; j++) {
+@@ -99,7 +99,7 @@ groupshared int luma_grain_temp[70 * 76];
+         crcb_grain_temp[i * chroma_grain_stride + j] = rand_reg;
+       }
+     }
+-    GroupMemoryBarrier();
++    GroupMemoryBarrierWithGroupSync();
+     for (int j = GTid.x; j < chroma_block_size_y * chroma_block_size_x; j += WGH) {
+       crcb_grain_temp[j] =
+           (gaussian_sequence[clamp_rand(gauss_bits, crcb_grain_temp[j])] + ((1 << gauss_sec_shift) >> 1)) >>
+@@ -115,42 +115,54 @@ groupshared int luma_grain_temp[70 * 76];
+     }
+   }
+   GroupMemoryBarrierWithGroupSync();
+-  for (i = data.top_pad + GTid.x; i < chroma_block_size_y - data.bottom_pad; i += WGH) {
+-    for (int j = data.left_pad - GTid.x * (data.left_pad + 1); j < chroma_block_size_x - data.right_pad; j++) {
+-      if (j < data.left_pad) {
+-        continue;
+-      }
+-      int wsum_crcb = 0;
+-      if (data.params.ar_coeff_lag == 3) {
+-        for (uint pos = 0; pos < 24; pos++) {
+-          wsum_crcb = wsum_crcb + data.params.ar_coeffs[1 + DTid.y][pos].x *
+-                                      crcb_grain_temp[(i + pos / 7 - 3) * chroma_grain_stride + j + pos % 7 - 3];
+-        }
+-      } else {
+-        for (int pos = 0; pos < num_pos_chroma - 1; pos++) {
+-          wsum_crcb =
+-              wsum_crcb +
+-              data.params.ar_coeffs[1 + DTid.y][pos].x *
+-                  crcb_grain_temp[(i + data.pred_pos[pos][0].y) * chroma_grain_stride + j + data.pred_pos[pos][1].y];
++  // av1gpu: explicit wavefront for the auto-regressive filter. Upstream let
++  // row t start (left_pad + 1) columns after row t-1 and relied on one
++  // lockstep wave to keep that distance. Here row t runs 4 columns behind row
++  // t-1 (lag <= 3 needs t-1 done through column j + 3) with a group barrier
++  // after every step, up to WGH rows per pass.
++  {
++    const int ar_rows = chroma_block_size_y - data.bottom_pad - data.top_pad;
++    const int ar_cols = chroma_block_size_x - data.right_pad - data.left_pad;
++    for (int pass_row = 0; pass_row < ar_rows; pass_row += WGH) {
++      const int i = data.top_pad + pass_row + (int)GTid.x;
++      const bool row_active = pass_row + (int)GTid.x < ar_rows;
++      for (int step = 0; step < ar_cols + (WGH - 1) * 4; ++step) {
++        const int j = data.left_pad + step - (int)GTid.x * 4;
++        if (row_active && j >= data.left_pad && j < chroma_block_size_x - data.right_pad) {
++          int wsum_crcb = 0;
++          if (data.params.ar_coeff_lag == 3) {
++            for (uint pos = 0; pos < 24; pos++) {
++              wsum_crcb = wsum_crcb + data.params.ar_coeffs[1 + DTid.y][pos].x *
++                                          crcb_grain_temp[(i + pos / 7 - 3) * chroma_grain_stride + j + pos % 7 - 3];
++            }
++          } else {
++            for (int pos = 0; pos < num_pos_chroma - 1; pos++) {
++              wsum_crcb =
++                  wsum_crcb +
++                  data.params.ar_coeffs[1 + DTid.y][pos].x *
++                      crcb_grain_temp[(i + data.pred_pos[pos][0].y) * chroma_grain_stride + j + data.pred_pos[pos][1].y];
++            }
++          }
++          if (data.params.num_y_points > 0) {
++            int av_luma = 0;
++            int luma_coord_y = ((i - data.top_pad) << 1);
++            int luma_coord_x = ((j - data.left_pad) << 1);
++
++            for (int k = luma_coord_y; k < luma_coord_y + 1 + 1; k++)
++              for (int l = luma_coord_x; l < luma_coord_x + 1 + 1; l++) av_luma += luma_grain_temp[k * 76 + l];
++
++            av_luma = (av_luma + ((1 << (1 + 1)) >> 1)) >> (1 + 1);
++
++            wsum_crcb = wsum_crcb + data.params.ar_coeffs[DTid.y + 1][num_pos_chroma - 1].x * av_luma;
++          }
++          if (!skip)
++            crcb_grain_temp[i * chroma_grain_stride + j] =
++                clamp(crcb_grain_temp[i * chroma_grain_stride + j] +
++                          ((wsum_crcb + rounding_offset) >> data.params.ar_coeff_shift),
++                      grain_min, grain_max);
+         }
++        GroupMemoryBarrierWithGroupSync();
+       }
+-      if (data.params.num_y_points > 0) {
+-        int av_luma = 0;
+-        int luma_coord_y = ((i - data.top_pad) << 1);
+-        int luma_coord_x = ((j - data.left_pad) << 1);
+-
+-        for (int k = luma_coord_y; k < luma_coord_y + 1 + 1; k++)
+-          for (int l = luma_coord_x; l < luma_coord_x + 1 + 1; l++) av_luma += luma_grain_temp[k * 76 + l];
+-
+-        av_luma = (av_luma + ((1 << (1 + 1)) >> 1)) >> (1 + 1);
+-
+-        wsum_crcb = wsum_crcb + data.params.ar_coeffs[DTid.y + 1][num_pos_chroma - 1].x * av_luma;
+-      }
+-      if (!skip)
+-        crcb_grain_temp[i * chroma_grain_stride + j] =
+-            clamp(crcb_grain_temp[i * chroma_grain_stride + j] +
+-                      ((wsum_crcb + rounding_offset) >> data.params.ar_coeff_shift),
+-                  grain_min, grain_max);
+     }
+   }
+   GroupMemoryBarrierWithGroupSync();
+diff --git a/dx/shaders/film_grain_gen_luma.hlsl b/dx/shaders/film_grain_gen_luma.hlsl
+index a4c1b57..54d36cf 100644
+--- a/dx/shaders/film_grain_gen_luma.hlsl
++++ b/dx/shaders/film_grain_gen_luma.hlsl
+@@ -78,29 +78,41 @@ groupshared int luma_grain_temp[73 * 82];
+         gauss_sec_shift;
+   }
+   GroupMemoryBarrierWithGroupSync();
+-  for (i = data.top_pad + (thread.x); i < luma_block_size_y - data.bottom_pad; i += WGH) {
+-    for (int j = data.left_pad - (thread.x) * (data.left_pad + 1); j < luma_block_size_x - data.right_pad; j++) {
+-      if (j < data.left_pad) {
+-        continue;
+-      }
+-      int wsum = 0;
+-      int offset = (i - 3) * luma_grain_stride + j - 3;
+-      if (data.params.ar_coeff_lag == 3) {
+-        for (uint pos = 0; pos < 24; pos++) {
+-          wsum += data.params.ar_coeffs[0][pos].x * luma_grain_temp[offset + (pos / 7) * luma_grain_stride + pos % 7];
+-        }
+-      } else {
+-        for (int pos = 0; pos < num_pos_luma; pos++) {
+-          wsum += data.params.ar_coeffs[0][pos].x *
+-                  luma_grain_temp[(i + data.pred_pos[pos][0].x) * luma_grain_stride + j + data.pred_pos[pos][1].x];
+-        }
+-      }
++  // av1gpu: explicit wavefront for the auto-regressive filter. Upstream let
++  // row t start (left_pad + 1) columns after row t-1 and relied on one
++  // lockstep wave to keep that distance. Here row t runs 4 columns behind row
++  // t-1 (lag <= 3 needs t-1 done through column j + 3) with a group barrier
++  // after every step, up to WGH rows per pass.
++  {
++    const int ar_rows = luma_block_size_y - data.bottom_pad - data.top_pad;
++    const int ar_cols = luma_block_size_x - data.right_pad - data.left_pad;
++    for (int pass_row = 0; pass_row < ar_rows; pass_row += WGH) {
++      const int i = data.top_pad + pass_row + (int)thread.x;
++      const bool row_active = pass_row + (int)thread.x < ar_rows;
++      for (int step = 0; step < ar_cols + (WGH - 1) * 4; ++step) {
++        const int j = data.left_pad + step - (int)thread.x * 4;
++        if (row_active && j >= data.left_pad && j < luma_block_size_x - data.right_pad) {
++          int wsum = 0;
++          int offset = (i - 3) * luma_grain_stride + j - 3;
++          if (data.params.ar_coeff_lag == 3) {
++            for (uint pos = 0; pos < 24; pos++) {
++              wsum += data.params.ar_coeffs[0][pos].x * luma_grain_temp[offset + (pos / 7) * luma_grain_stride + pos % 7];
++            }
++          } else {
++            for (int pos = 0; pos < num_pos_luma; pos++) {
++              wsum += data.params.ar_coeffs[0][pos].x *
++                      luma_grain_temp[(i + data.pred_pos[pos][0].x) * luma_grain_stride + j + data.pred_pos[pos][1].x];
++            }
++          }
+ 
+-      int val =
+-          clamp(luma_grain_temp[i * luma_grain_stride + j] + ((wsum + rounding_offset) >> data.params.ar_coeff_shift),
+-                grain_min, grain_max);
++          int val =
++              clamp(luma_grain_temp[i * luma_grain_stride + j] + ((wsum + rounding_offset) >> data.params.ar_coeff_shift),
++                    grain_min, grain_max);
+ 
+-      luma_grain_temp[i * luma_grain_stride + j] = val;
++          luma_grain_temp[i * luma_grain_stride + j] = val;
++        }
++        GroupMemoryBarrierWithGroupSync();
++      }
+     }
+   }
+   GroupMemoryBarrierWithGroupSync();
+diff --git a/dx/shaders/gen_pred_blocks.hlsl b/dx/shaders/gen_pred_blocks.hlsl
+index 5bfbee9..be282f4 100644
+--- a/dx/shaders/gen_pred_blocks.hlsl
++++ b/dx/shaders/gen_pred_blocks.hlsl
+@@ -143,8 +143,13 @@ cbuffer GenBlockData : register(b0) {
+   int4 cb_dist_wtd[8 * 8];
+   int4 cb_lossless_seg[8];
+   int4 cb_global_warp[8];
++  // av1gpu: flattened. FXC packs 'pad' into the last register of params
++  // (element stride 48, as the host struct); glslang starts it on a new
++  // register (stride 64).
+   struct {
+-    WarpedMotionParams params;
++    int4 mat[2];
++    int2 angles;
++    int type;
+     int pad;
+   } cb_wm_params[8];
+ };
+@@ -301,9 +306,12 @@ uint get_mi_index(ByteAddressBuffer grid, int index, uint base) {
+ 
+         WarpedMotionParams params;
+         if (is_local_warp)
+-          params = mi.wm_params;
+-        else
+-          params = cb_wm_params[ref0 - 1].params;
++          params = unpack_wm(mi.wm_params);
++        else {
++          params.mat = cb_wm_params[ref0 - 1].mat;
++          params.angles = cb_wm_params[ref0 - 1].angles;
++          params.type = cb_wm_params[ref0 - 1].type;
++        }
+ 
+         pred_blocks_warp.Store4(dst_ptr + 8, params.mat[0]);
+         pred_blocks_warp.Store2(dst_ptr + 24, params.mat[1].xy);
+@@ -487,9 +495,12 @@ uint get_mi_index(ByteAddressBuffer grid, int index, uint base) {
+ 
+             WarpedMotionParams params;
+             if (is_local_warp)
+-              params = mi.wm_params;
+-            else
+-              params = cb_wm_params[ref0 - 1].params;
++              params = unpack_wm(mi.wm_params);
++            else {
++              params.mat = cb_wm_params[ref0 - 1].mat;
++              params.angles = cb_wm_params[ref0 - 1].angles;
++              params.type = cb_wm_params[ref0 - 1].type;
++            }
+ 
+             int4 angle32;
+             angle32.x = ((int)(params.angles.x << 16)) >> 16;
+diff --git a/dx/shaders/idct_lossless.hlsl b/dx/shaders/idct_lossless.hlsl
+index 59ed5f9..d38d05f 100644
+--- a/dx/shaders/idct_lossless.hlsl
++++ b/dx/shaders/idct_lossless.hlsl
+@@ -25,9 +25,11 @@ groupshared int shared_4x4_mem[4 * 64];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wicount) return;
++  // av1gpu: wi_active is declared in idct_shader_common.h
++  wi_active = thread.x < cb_wicount;
++  const uint wi_x = min(thread.x, cb_wicount - 1);  // av1gpu: in-range item for block lookups
+   int wi = thread.x & 3;
+-  uint4 block = buf_blocks.Load4((cb_index_offset + thread.x / 4) * IdctBlockSize);
++  uint4 block = buf_blocks.Load4((cb_index_offset + wi_x / 4) * IdctBlockSize);
+   const int plane = (block.x >> 21) & 3;
+   const int loc_mem_offset = 4 * (thread.x & (64 - 4));
+   const int scan_offset = ScanSize * ((block.x >> ScanShift) & ScanMask) + wi;
+@@ -38,7 +40,7 @@ groupshared int shared_4x4_mem[4 * 64];
+   if (wi < coef_count)
+   {
+       coefs = (int4)buf_input.Load4(input_offset);
+-      buf_input.Store4(input_offset, int4(0, 0, 0, 0));
++      if (wi_active) buf_input.Store4(input_offset, int4(0, 0, 0, 0));
+   }
+   const int coef_min = -(1 << (cb_bitdepth + 7));
+   const int coef_max = (1 << (cb_bitdepth + 7)) - 1;
+@@ -47,7 +49,7 @@ groupshared int shared_4x4_mem[4 * 64];
+   shared_4x4_mem[loc_mem_offset + cb_scans[scan_offset].z] = clamp(coefs.z, coef_min, coef_max);
+   shared_4x4_mem[loc_mem_offset + cb_scans[scan_offset].w] = clamp(coefs.w, coef_min, coef_max);
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   const int loc_offset_row = (thread.x & 63) * 4;
+   const int loc_offset_col = loc_mem_offset + wi;
+@@ -71,7 +73,7 @@ groupshared int shared_4x4_mem[4 * 64];
+   shared_4x4_mem[loc_offset_row + 2] = c1;
+   shared_4x4_mem[loc_offset_row + 3] = d1;
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   a1 = shared_4x4_mem[loc_offset_col + 0];
+   c1 = shared_4x4_mem[loc_offset_col + 4];
+@@ -89,14 +91,14 @@ groupshared int shared_4x4_mem[4 * 64];
+   shared_4x4_mem[loc_offset_col + 8] = c1;
+   shared_4x4_mem[loc_offset_col + 12] = d1;
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   const int stride = cb_planes[plane].x;
+   const int offset =
+       cb_planes[plane].y + 8 * ((block.z & 0xffff) + (wi >> 2)) + (4 * (block.z >> 16) + (wi & 3)) * stride;
+ 
+   const int output_offset = loc_mem_offset + (wi & 3) * 4 + 4 * (wi >> 2);
+-  buf_dst.Store2(offset,
++  if (wi_active) buf_dst.Store2(offset,
+                  int2((shared_4x4_mem[output_offset + 0] & 0xffff) | (shared_4x4_mem[output_offset + 1] << 16),
+                       (shared_4x4_mem[output_offset + 2] & 0xffff) | (shared_4x4_mem[output_offset + 3] << 16)));
+ }
+diff --git a/dx/shaders/idct_shader_common.h b/dx/shaders/idct_shader_common.h
+index 425e768..93d3111 100644
+--- a/dx/shaders/idct_shader_common.h
++++ b/dx/shaders/idct_shader_common.h
+@@ -49,12 +49,17 @@ int clamp_value(int value, int2 range) { return clamp(value, range.x, range.y);
+ #define ClampMaxValue16 ((1 << 15) - 1)
+ #define ClampMinValue16 (-(1 << 15))
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
+ #define IDCT_GEN(N, COLS, ROWS, ROWS0, COEF_LOOP, SCALE_COEF, TRANSFORM_ROW, TRANSFORM_COL)                           \
+   [numthreads(64, 1, 1)] void main(uint3 thread                                                                       \
+                                    : SV_DispatchThreadID) {                                                           \
+-    if (thread.x >= cb_wicount) return;                                                                               \
++    wi_active = thread.x < cb_wicount;                                                                               \
++    const uint wi_x = min(thread.x, cb_wicount - 1);  /* av1gpu: in-range item for block lookups */                   \
+     const uint wi = thread.x & (N - 1);                                                                               \
+-    uint4 block = buf_blocks.Load4((cb_index_offset + thread.x / N) * IdctBlockSize);                                 \
++    uint4 block = buf_blocks.Load4((cb_index_offset + wi_x / N) * IdctBlockSize);                                 \
+     const uint coef_count = block.x & 0x7ff;                                                                          \
+     const uint scan_offset = ScanSize * ((block.x >> ScanShift) & ScanMask) + wi;                                     \
+     const uint loc_mem_offset = COLS * ROWS * N * (thread.x & (64 - N));                                              \
+@@ -66,7 +71,7 @@ int clamp_value(int value, int2 range) { return clamp(value, range.x, range.y);
+       if ((wi + i * N) < coef_count) {                                                                                \
+         const int addr = input_offset * 4 + i * N * 16;                                                               \
+         coefs = (int4)buf_input.Load4(addr);                                                                          \
+-        buf_input.Store4(addr, uint4(0, 0, 0, 0));                                                                    \
++        if (wi_active) buf_input.Store4(addr, uint4(0, 0, 0, 0));                                                                    \
+         coefs.x = clamp_value(coefs.x, row_clamp);                                                                    \
+         coefs.y = clamp_value(coefs.y, row_clamp);                                                                    \
+         coefs.z = clamp_value(coefs.z, row_clamp);                                                                    \
+@@ -83,7 +88,7 @@ int clamp_value(int value, int2 range) { return clamp(value, range.x, range.y);
+       shared_mem[loc_mem_offset + cb_scans[scan_offset + i * N].z] = coefs.z;                                         \
+       shared_mem[loc_mem_offset + cb_scans[scan_offset + i * N].w] = coefs.w;                                         \
+     }                                                                                                                 \
+-    GroupMemoryBarrier();                                                                                             \
++    GroupMemoryBarrierWithGroupSync();                                                                                             \
+     const uint h_type = (block.x >> IdctType_H_Shift) & 3;                                                            \
+     const uint loc_row_offset = /*(thread.x & 63) * N * ROWS0 * COLS;*/ loc_mem_offset + wi * ROWS0 * COLS * N;       \
+     for (int row = 0; row < ROWS0; ++row) {                                                                           \
+@@ -91,7 +96,7 @@ int clamp_value(int value, int2 range) { return clamp(value, range.x, range.y);
+       TRANSFORM_ROW(N* COLS, h_type, row_offset, 1, row_offset, 1, IdctOutputShiftH, row_clamp);                      \
+     }                                                                                                                 \
+                                                                                                                       \
+-    GroupMemoryBarrier();                                                                                             \
++    GroupMemoryBarrierWithGroupSync();                                                                                             \
+                                                                                                                       \
+     const int v_type = (block.x >> IdctType_V_Shift) & 3;                                                             \
+     const int loc_out_offset = (block.x & IdctType_V_Flip) ? loc_mem_offset + wi * COLS + (N * ROWS - 1) * N * COLS   \
+@@ -104,7 +109,7 @@ int clamp_value(int value, int2 range) { return clamp(value, range.x, range.y);
+       TRANSFORM_COL(N* ROWS, v_type, in_offset, (N * COLS), out_offset, loc_out_stride, IdctOutputShiftV, col_clamp); \
+     }                                                                                                                 \
+                                                                                                                       \
+-    GroupMemoryBarrier();                                                                                             \
++    GroupMemoryBarrierWithGroupSync();                                                                                             \
+                                                                                                                       \
+     const uint plane = (block.x >> 21) & 3;                                                                           \
+     const uint stride = cb_planes[plane].x;                                                                           \
+@@ -120,7 +125,7 @@ int clamp_value(int value, int2 range) { return clamp(value, range.x, range.y);
+       sm.z = shared_mem[local_offset + 2 + i * (4 * N)];                                                              \
+       sm.w = shared_mem[local_offset + 3 + i * (4 * N)];                                                              \
+       if (block.x & IdctType_H_Flip) sm.xyzw = sm.wzyx;                                                               \
+-      buf_dst.Store2(output_offset + (4 / COLS) * i * stride,                                                         \
++      if (wi_active) buf_dst.Store2(output_offset + (4 / COLS) * i * stride,                                                         \
+                      int2((sm.x & 0xffff) | (sm.y << 16), (sm.z & 0xffff) | (sm.w << 16)));                           \
+     }                                                                                                                 \
+   }
+diff --git a/dx/shaders/inter_2x2chroma.hlsl b/dx/shaders/inter_2x2chroma.hlsl
+index 5df868a..81cf37b 100644
+--- a/dx/shaders/inter_2x2chroma.hlsl
++++ b/dx/shaders/inter_2x2chroma.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -30,9 +35,10 @@ groupshared uint2 mem[64];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+-  uint4 block = pred_blocks.Load4((cb_pass_offset + thread.x) * 16);
++  uint4 block = pred_blocks.Load4((cb_pass_offset + wi_x) * 16);
+ 
+   int x = SubblockW * (block.x & 0xffff);
+   int y = SubblockH * (block.x >> 16);
+@@ -110,21 +116,22 @@ groupshared uint2 mem[64];
+   const int output_stride = cb_planes[plane].x;
+   const int output_offset = cb_planes[plane].y + (x & (~3)) + y * output_stride;
+ 
++  // av1gpu: exchange done by every thread so the barriers are uniform.
++  mem[thread.x & 63] = output;
++  GroupMemoryBarrierWithGroupSync();
+   if (block.y & DualWriteBlock) {
+-    mem[thread.x & 63] = output;
+-    GroupMemoryBarrier();
+     if ((thread.x & 1) == 0) {
+       int2 output1 = mem[(thread.x & 63) + 1];
+       output.x |= output1.x;
+       output.y |= output1.y;
+-      dst_frame.Store(output_offset, output.x);
+-      dst_frame.Store(output_offset + output_stride, output.y);
++      if (wi_active) dst_frame.Store(output_offset, output.x);
++      if (wi_active) dst_frame.Store(output_offset + output_stride, output.y);
+     }
+   } else {
+     const uint mask = 0xffff0000 >> ((x & 2) * 8);
+     output.x |= dst_frame.Load(output_offset) & mask;
+     output.y |= dst_frame.Load(output_offset + output_stride) & mask;
+-    dst_frame.Store(output_offset, output.x);
+-    dst_frame.Store(output_offset + output_stride, output.y);
++    if (wi_active) dst_frame.Store(output_offset, output.x);
++    if (wi_active) dst_frame.Store(output_offset + output_stride, output.y);
+   }
+ }
+diff --git a/dx/shaders/inter_2x2chroma_hbd.hlsl b/dx/shaders/inter_2x2chroma_hbd.hlsl
+index 03073d1..3704f3b 100644
+--- a/dx/shaders/inter_2x2chroma_hbd.hlsl
++++ b/dx/shaders/inter_2x2chroma_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -28,9 +33,10 @@ groupshared uint2 mem[64];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+-  uint4 block = pred_blocks.Load4((cb_pass_offset + thread.x) * 16);
++  uint4 block = pred_blocks.Load4((cb_pass_offset + wi_x) * 16);
+ 
+   int x = SubblockW * (block.x & 0xffff);
+   int y = SubblockH * (block.x >> 16);
+@@ -103,6 +109,6 @@ groupshared uint2 mem[64];
+ 
+   const int output_stride = cb_planes[plane].x;
+   const int output_offset = cb_planes[plane].y + x + y * output_stride;
+-  dst_frame.Store(output_offset, tmp.x | (tmp.y << 16));
+-  dst_frame.Store(output_offset + output_stride, tmp.z | (tmp.w << 16));
++  if (wi_active) dst_frame.Store(output_offset, tmp.x | (tmp.y << 16));
++  if (wi_active) dst_frame.Store(output_offset + output_stride, tmp.z | (tmp.w << 16));
+ }
+diff --git a/dx/shaders/inter_compound_2x2.hlsl b/dx/shaders/inter_compound_2x2.hlsl
+index 6d0a7af..61a4061 100644
+--- a/dx/shaders/inter_compound_2x2.hlsl
++++ b/dx/shaders/inter_compound_2x2.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -40,9 +45,10 @@ groupshared int2 mem[64];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+-  uint4 block = pred_blocks.Load4((cb_pass_offset + thread.x) * 16);
++  uint4 block = pred_blocks.Load4((cb_pass_offset + wi_x) * 16);
+ 
+   int x = SubblockW * (block.x & 0xffff);
+   int y = SubblockH * (block.x >> 16);
+@@ -168,21 +174,22 @@ groupshared int2 mem[64];
+   const int output_stride = cb_planes[plane].x;
+   const int output_offset = cb_planes[plane].y + (x & (~3)) + y * output_stride;
+ 
++  // av1gpu: exchange done by every thread so the barriers are uniform.
++  mem[thread.x & 63] = output;
++  GroupMemoryBarrierWithGroupSync();
+   if (block.y & DualWriteBlock) {
+-    mem[thread.x & 63] = output;
+-    GroupMemoryBarrier();
+     if ((thread.x & 1) == 0) {
+       int2 output2 = mem[(thread.x & 63) + 1];
+       output.x |= output2.x;
+       output.y |= output2.y;
+-      dst_frame.Store(output_offset, output.x);
+-      dst_frame.Store(output_offset + output_stride, output.y);
++      if (wi_active) dst_frame.Store(output_offset, output.x);
++      if (wi_active) dst_frame.Store(output_offset + output_stride, output.y);
+     }
+   } else {
+     const uint mask = 0xffff0000 >> ((x & 2) * 8);
+     output.x |= dst_frame.Load(output_offset) & mask;
+     output.y |= dst_frame.Load(output_offset + output_stride) & mask;
+-    dst_frame.Store(output_offset, output.x);
+-    dst_frame.Store(output_offset + output_stride, output.y);
++    if (wi_active) dst_frame.Store(output_offset, output.x);
++    if (wi_active) dst_frame.Store(output_offset + output_stride, output.y);
+   }
+ }
+diff --git a/dx/shaders/inter_compound_2x2_hbd.hlsl b/dx/shaders/inter_compound_2x2_hbd.hlsl
+index 41d7acc..6d5e816 100644
+--- a/dx/shaders/inter_compound_2x2_hbd.hlsl
++++ b/dx/shaders/inter_compound_2x2_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -39,9 +44,10 @@ groupshared int2 mem[64];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+-  uint4 block = pred_blocks.Load4((cb_pass_offset + thread.x) * 16);
++  uint4 block = pred_blocks.Load4((cb_pass_offset + wi_x) * 16);
+ 
+   int x = SubblockW * (block.x & 0xffff);
+   int y = SubblockH * (block.x >> 16);
+@@ -162,6 +168,6 @@ groupshared int2 mem[64];
+ 
+   const int output_stride = cb_planes[plane].x;
+   const int output_offset = cb_planes[plane].y + x + y * output_stride;
+-  dst_frame.Store(output_offset, out4.x | (out4.y << 16));
+-  dst_frame.Store(output_offset + output_stride, out4.z | (out4.w << 16));
++  if (wi_active) dst_frame.Store(output_offset, out4.x | (out4.y << 16));
++  if (wi_active) dst_frame.Store(output_offset + output_stride, out4.z | (out4.w << 16));
+ }
+diff --git a/dx/shaders/inter_compound_diff_luma.hlsl b/dx/shaders/inter_compound_diff_luma.hlsl
+index 23157ba..c598225 100644
+--- a/dx/shaders/inter_compound_diff_luma.hlsl
++++ b/dx/shaders/inter_compound_diff_luma.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -47,13 +52,14 @@ groupshared int2 mem[64];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = thread.x & ((1 << (w_log + h_log)) - 1);
+ 
+-  uint4 block = pred_blocks.Load4((cb_pass_offset + (thread.x >> (w_log + h_log))) * 16);
++  uint4 block = pred_blocks.Load4((cb_pass_offset + (wi_x >> (w_log + h_log))) * 16);
+   // block.x - pos xy
+   // block.y - flags:
+   //        2    plane
+@@ -241,7 +247,7 @@ groupshared int2 mem[64];
+       pix4 = clamp(pix4, 0, 255);
+     }
+ 
+-    dst_frame.Store(output_offset + i * output_stride, pix4.x | (pix4.y << 8) | (pix4.z << 16) | (pix4.w << 24));
++    if (wi_active) dst_frame.Store(output_offset + i * output_stride, pix4.x | (pix4.y << 8) | (pix4.z << 16) | (pix4.w << 24));
+   }
+ 
+   m0.x = (m0.x + 2) >> 2;
+@@ -249,13 +255,13 @@ groupshared int2 mem[64];
+ 
+   mem[thread.x & 63] = m0;
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   if ((thread.x & 1) == 0) {
+     int2 m1 = mem[(thread.x & 63) + 1];
+     int chroma_offset = (x + y * cb_planes[1].x) >> 1;
+     uint mask = m0.x | (m0.y << 8) | (m1.x << 16) | (m1.y << 24);
+-    dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
+-    dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
++    if (wi_active) dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
++    if (wi_active) dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
+   }
+ }
+diff --git a/dx/shaders/inter_compound_diff_luma_hbd.hlsl b/dx/shaders/inter_compound_diff_luma_hbd.hlsl
+index 181f973..8b6c3a1 100644
+--- a/dx/shaders/inter_compound_diff_luma_hbd.hlsl
++++ b/dx/shaders/inter_compound_diff_luma_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -46,13 +51,14 @@ groupshared int2 mem[64];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = thread.x & ((1 << (w_log + h_log)) - 1);
+ 
+-  uint4 block = pred_blocks.Load4((cb_pass_offset + (thread.x >> (w_log + h_log))) * 16);
++  uint4 block = pred_blocks.Load4((cb_pass_offset + (wi_x >> (w_log + h_log))) * 16);
+   // block.x - pos xy
+   // block.y - flags:
+   //        2    plane
+@@ -204,7 +210,7 @@ groupshared int2 mem[64];
+       pix4 = clamp(pix4, 0, PixelMax);
+     }
+ 
+-    dst_frame.Store2(output_offset + i * output_stride, uint2(pix4.x | (pix4.y << 16), pix4.z | (pix4.w << 16)));
++    if (wi_active) dst_frame.Store2(output_offset + i * output_stride, uint2(pix4.x | (pix4.y << 16), pix4.z | (pix4.w << 16)));
+   }
+ 
+   m0.x = (m0.x + 2) >> 2;
+@@ -212,13 +218,13 @@ groupshared int2 mem[64];
+ 
+   mem[thread.x & 63] = m0;
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   if ((thread.x & 1) == 0) {
+     int2 m1 = mem[(thread.x & 63) + 1];
+     int chroma_offset = (x + y * cb_planes[1].x) >> 1;
+     uint mask = m0.x | (m0.y << 8) | (m1.x << 16) | (m1.y << 24);
+-    dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
+-    dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
++    if (wi_active) dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
++    if (wi_active) dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
+   }
+ }
+diff --git a/dx/shaders/inter_scale.hlsl b/dx/shaders/inter_scale.hlsl
+index cb2722e..c9d5d67 100644
+--- a/dx/shaders/inter_scale.hlsl
++++ b/dx/shaders/inter_scale.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -28,12 +33,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index << 4);
+ 
+   const int wi = thread.x & 3;
+@@ -89,7 +95,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -121,5 +127,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   }
+ 
+   const int output_addr = cb_planes[plane].y + mbx + mby * cb_planes[plane].x;
+-  dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
++  if (wi_active) dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
+ }
+diff --git a/dx/shaders/inter_scale_2x2chroma.hlsl b/dx/shaders/inter_scale_2x2chroma.hlsl
+index 98cdaf2..9bf7358 100644
+--- a/dx/shaders/inter_scale_2x2chroma.hlsl
++++ b/dx/shaders/inter_scale_2x2chroma.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -29,9 +34,10 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+-  uint4 block = pred_blocks.Load4((cb_pass_offset + (thread.x >> 1)) << 4);
++  uint4 block = pred_blocks.Load4((cb_pass_offset + (wi_x >> 1)) << 4);
+   const int wi = thread.x & 1;
+ 
+   const int plane = block.y & 3;
+@@ -85,7 +91,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -117,17 +123,18 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   uint output4 = (output[0] | (output[1] << 8)) << ((mbx & 2) * 8);
+   const int output_addr = cb_planes[plane].y + (mbx & ~3) + mby * cb_planes[plane].x;
+ 
++  // av1gpu: exchange done by every thread so the barriers are uniform.
++  GroupMemoryBarrierWithGroupSync();
++  intermediate_buffer[thread.x & 63] = output4;
++  GroupMemoryBarrierWithGroupSync();
+   if (block.y & DualWriteBlock) {
+-    GroupMemoryBarrier();
+-    intermediate_buffer[thread.x & 63] = output4;
+-    GroupMemoryBarrier();
+     if ((thread.x & 2) == 0) {
+       output4 |= intermediate_buffer[(thread.x & 63) + 2];
+-      dst_frame.Store(output_addr, output4);
++      if (wi_active) dst_frame.Store(output_addr, output4);
+     }
+   } else {
+     const uint mask = 0xffff0000 >> ((mbx & 2) * 8);
+     output4 |= dst_frame.Load(output_addr) & mask;
+-    dst_frame.Store(output_addr, output4);
++    if (wi_active) dst_frame.Store(output_addr, output4);
+   }
+ }
+diff --git a/dx/shaders/inter_scale_2x2chroma_hbd.hlsl b/dx/shaders/inter_scale_2x2chroma_hbd.hlsl
+index 2d22031..f30991c 100644
+--- a/dx/shaders/inter_scale_2x2chroma_hbd.hlsl
++++ b/dx/shaders/inter_scale_2x2chroma_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -29,9 +34,10 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+-  uint4 block = pred_blocks.Load4((cb_pass_offset + (thread.x >> 1)) << 4);
++  uint4 block = pred_blocks.Load4((cb_pass_offset + (wi_x >> 1)) << 4);
+   const int wi = thread.x & 1;
+ 
+   const int plane = block.y & 3;
+@@ -90,7 +96,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -121,5 +127,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   }
+ 
+   const int output_addr = cb_planes[plane].y + mbx + mby * cb_planes[plane].x;
+-  dst_frame.Store(output_addr, output[0] | (output[1] << 16));
++  if (wi_active) dst_frame.Store(output_addr, output[0] | (output[1] << 16));
+ }
+diff --git a/dx/shaders/inter_scale_compound.hlsl b/dx/shaders/inter_scale_compound.hlsl
+index 08c82a9..6a1f5b6 100644
+--- a/dx/shaders/inter_scale_compound.hlsl
++++ b/dx/shaders/inter_scale_compound.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -38,12 +43,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+   // block.x - pos xy
+   // block.y - flags:
+@@ -103,7 +109,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -125,7 +131,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[i] = sum;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   ref_frm = (block.y >> 14) & 7;
+   refplane = ref_frm * 3 + plane;
+@@ -167,7 +173,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -202,5 +208,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   }
+ 
+   const int output_addr = cb_planes[plane].y + mbx + mby * cb_planes[plane].x;
+-  dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
++  if (wi_active) dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
+ }
+diff --git a/dx/shaders/inter_scale_compound_2x2.hlsl b/dx/shaders/inter_scale_compound_2x2.hlsl
+index 405fd84..7fcbfab 100644
+--- a/dx/shaders/inter_scale_compound_2x2.hlsl
++++ b/dx/shaders/inter_scale_compound_2x2.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -39,10 +44,11 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int wi = thread.x & 1;
+-  uint4 block = pred_blocks.Load4((cb_pass_offset + (thread.x >> 1)) * 16);
++  uint4 block = pred_blocks.Load4((cb_pass_offset + (wi_x >> 1)) * 16);
+   // block.x - pos xy
+   // block.y - flags:
+   //        2    plane
+@@ -99,7 +105,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -121,7 +127,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[i] = sum;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   ref_frm = (block.y >> 14) & 7;
+   refplane = ref_frm * 3 + plane;
+@@ -163,7 +169,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -197,17 +203,18 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   uint output4 = (output[0] | (output[1] << 8)) << ((mbx & 2) * 8);
+   const int output_addr = cb_planes[plane].y + (mbx & ~3) + mby * cb_planes[plane].x;
+ 
++  // av1gpu: exchange done by every thread so the barriers are uniform.
++  GroupMemoryBarrierWithGroupSync();
++  intermediate_buffer[thread.x & 63] = output4;
++  GroupMemoryBarrierWithGroupSync();
+   if (block.y & DualWriteBlock) {
+-    GroupMemoryBarrier();
+-    intermediate_buffer[thread.x & 63] = output4;
+-    GroupMemoryBarrier();
+     if ((thread.x & 2) == 0) {
+       output4 |= intermediate_buffer[(thread.x & 63) + 2];
+-      dst_frame.Store(output_addr, output4);
++      if (wi_active) dst_frame.Store(output_addr, output4);
+     }
+   } else {
+     const uint mask = 0xffff0000 >> ((mbx & 2) * 8);
+     output4 |= dst_frame.Load(output_addr) & mask;
+-    dst_frame.Store(output_addr, output4);
++    if (wi_active) dst_frame.Store(output_addr, output4);
+   }
+ }
+diff --git a/dx/shaders/inter_scale_compound_2x2_hbd.hlsl b/dx/shaders/inter_scale_compound_2x2_hbd.hlsl
+index 0f1de9e..c15353b 100644
+--- a/dx/shaders/inter_scale_compound_2x2_hbd.hlsl
++++ b/dx/shaders/inter_scale_compound_2x2_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -39,10 +44,11 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int wi = thread.x & 1;
+-  uint4 block = pred_blocks.Load4((cb_pass_offset + (thread.x >> 1)) * 16);
++  uint4 block = pred_blocks.Load4((cb_pass_offset + (wi_x >> 1)) * 16);
+   // block.x - pos xy
+   // block.y - flags:
+   //        2    plane
+@@ -103,7 +109,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -125,7 +131,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[i] = sum;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   ref_frm = (block.y >> 14) & 7;
+   refplane = ref_frm * 3 + plane;
+@@ -171,7 +177,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -204,5 +210,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   }
+ 
+   const int output_addr = cb_planes[plane].y + mbx + mby * cb_planes[plane].x;
+-  dst_frame.Store(output_addr, output[0] | (output[1] << 16));
++  if (wi_active) dst_frame.Store(output_addr, output[0] | (output[1] << 16));
+ }
+diff --git a/dx/shaders/inter_scale_compound_diff_chroma.hlsl b/dx/shaders/inter_scale_compound_diff_chroma.hlsl
+index 10d8d37..a4b43bb 100644
+--- a/dx/shaders/inter_scale_compound_diff_chroma.hlsl
++++ b/dx/shaders/inter_scale_compound_diff_chroma.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -40,12 +45,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+   // block.x - pos xy
+   // block.y - flags:
+@@ -105,7 +111,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -127,7 +133,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[i] = sum;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   ref_frm = (block.y >> 14) & 7;
+   refplane = ref_frm * 3 + plane;
+@@ -169,7 +175,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -204,5 +210,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[3] = clamp(output[3] + (r.y >> 16), 0, 255);
+   }
+ 
+-  dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
++  if (wi_active) dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
+ }
+diff --git a/dx/shaders/inter_scale_compound_diff_chroma_hbd.hlsl b/dx/shaders/inter_scale_compound_diff_chroma_hbd.hlsl
+index 9f4953e..c559510 100644
+--- a/dx/shaders/inter_scale_compound_diff_chroma_hbd.hlsl
++++ b/dx/shaders/inter_scale_compound_diff_chroma_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -41,12 +46,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+   // block.x - pos xy
+   // block.y - flags:
+@@ -110,7 +116,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -132,7 +138,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[i] = sum;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   ref_frm = (block.y >> 14) & 7;
+   refplane = ref_frm * 3 + plane;
+@@ -178,7 +184,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -213,5 +219,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[3] = clamp(output[3] + (r.y >> 16), 0, PixelMax);
+   }
+ 
+-  dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
++  if (wi_active) dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
+ }
+diff --git a/dx/shaders/inter_scale_compound_diff_luma.hlsl b/dx/shaders/inter_scale_compound_diff_luma.hlsl
+index dba61fb..12bbd98 100644
+--- a/dx/shaders/inter_scale_compound_diff_luma.hlsl
++++ b/dx/shaders/inter_scale_compound_diff_luma.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -46,12 +51,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+   // block.x - pos xy
+   // block.y - flags:
+@@ -111,7 +117,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -133,7 +139,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[i] = sum;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   ref_frm = (block.y >> 14) & 7;
+   refplane = ref_frm * 3 + plane;
+@@ -175,7 +181,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -218,15 +224,15 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   }
+ 
+   const int output_addr = cb_planes[plane].y + mbx + mby * cb_planes[plane].x;
+-  dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
++  if (wi_active) dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   local_base = (thread.x & 63) << 1;
+   intermediate_buffer[local_base + 0] = m0;
+   intermediate_buffer[local_base + 1] = m1;
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   // even lines of every even 4x4 subblock
+   if ((thread.x & 5) == 0) {
+@@ -237,7 +243,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     int m3 = (intermediate_buffer[local_base + 9] + intermediate_buffer[local_base + 11] + 2) >> 2;
+     int chroma_offset = (mbx + mby * cb_planes[1].x) >> 1;
+     uint chroma_mask = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+-    dst_frame.Store(cb_planes[1].y + chroma_offset, chroma_mask);
+-    dst_frame.Store(cb_planes[2].y + chroma_offset, chroma_mask);
++    if (wi_active) dst_frame.Store(cb_planes[1].y + chroma_offset, chroma_mask);
++    if (wi_active) dst_frame.Store(cb_planes[2].y + chroma_offset, chroma_mask);
+   }
+ }
+diff --git a/dx/shaders/inter_scale_compound_diff_luma_hbd.hlsl b/dx/shaders/inter_scale_compound_diff_luma_hbd.hlsl
+index fcd4855..589f06a 100644
+--- a/dx/shaders/inter_scale_compound_diff_luma_hbd.hlsl
++++ b/dx/shaders/inter_scale_compound_diff_luma_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -47,12 +52,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+   // block.x - pos xy
+   // block.y - flags:
+@@ -116,7 +122,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -138,7 +144,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[i] = sum;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   ref_frm = (block.y >> 14) & 7;
+   refplane = ref_frm * 3 + plane;
+@@ -184,7 +190,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -227,15 +233,15 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   }
+ 
+   const int output_addr = cb_planes[plane].y + mbx + mby * cb_planes[plane].x;
+-  dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
++  if (wi_active) dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   local_base = (thread.x & 63) << 1;
+   intermediate_buffer[local_base + 0] = m0;
+   intermediate_buffer[local_base + 1] = m1;
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   // even lines of every even 4x4 subblock
+   if ((thread.x & 5) == 0) {
+@@ -246,7 +252,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     int m3 = (intermediate_buffer[local_base + 9] + intermediate_buffer[local_base + 11] + 2) >> 2;
+     int chroma_offset = (mbx + mby * cb_planes[1].x) >> 1;
+     uint chroma_mask = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+-    dst_frame.Store(cb_planes[1].y + chroma_offset, chroma_mask);
+-    dst_frame.Store(cb_planes[2].y + chroma_offset, chroma_mask);
++    if (wi_active) dst_frame.Store(cb_planes[1].y + chroma_offset, chroma_mask);
++    if (wi_active) dst_frame.Store(cb_planes[2].y + chroma_offset, chroma_mask);
+   }
+ }
+diff --git a/dx/shaders/inter_scale_compound_hbd.hlsl b/dx/shaders/inter_scale_compound_hbd.hlsl
+index f495765..fcbbd35 100644
+--- a/dx/shaders/inter_scale_compound_hbd.hlsl
++++ b/dx/shaders/inter_scale_compound_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -39,12 +44,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+   // block.x - pos xy
+   // block.y - flags:
+@@ -108,7 +114,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -130,7 +136,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[i] = sum;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   ref_frm = (block.y >> 14) & 7;
+   refplane = ref_frm * 3 + plane;
+@@ -176,7 +182,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -211,5 +217,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   }
+ 
+   const int output_addr = cb_planes[plane].y + mbx + mby * cb_planes[plane].x;
+-  dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
++  if (wi_active) dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
+ }
+diff --git a/dx/shaders/inter_scale_compound_masked.hlsl b/dx/shaders/inter_scale_compound_masked.hlsl
+index e04c3d7..cd4126a 100644
+--- a/dx/shaders/inter_scale_compound_masked.hlsl
++++ b/dx/shaders/inter_scale_compound_masked.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -40,12 +45,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+   // block.x - pos xy
+   // block.y - flags:
+@@ -105,7 +111,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -127,7 +133,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[i] = sum;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   ref_frm = (block.y >> 14) & 7;
+   refplane = ref_frm * 3 + plane;
+@@ -169,7 +175,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -206,5 +212,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   }
+ 
+   const int output_addr = cb_planes[plane].y + mbx + mby * cb_planes[plane].x;
+-  dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
++  if (wi_active) dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
+ }
+diff --git a/dx/shaders/inter_scale_compound_masked_hbd.hlsl b/dx/shaders/inter_scale_compound_masked_hbd.hlsl
+index f67ebb8..dc8303c 100644
+--- a/dx/shaders/inter_scale_compound_masked_hbd.hlsl
++++ b/dx/shaders/inter_scale_compound_masked_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -41,12 +46,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+   // block.x - pos xy
+   // block.y - flags:
+@@ -110,7 +116,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -132,7 +138,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     output[i] = sum;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   ref_frm = (block.y >> 14) & 7;
+   refplane = ref_frm * 3 + plane;
+@@ -178,7 +184,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -214,5 +220,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   }
+ 
+   const int output_addr = cb_planes[plane].y + mbx + mby * cb_planes[plane].x;
+-  dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
++  if (wi_active) dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
+ }
+diff --git a/dx/shaders/inter_scale_hbd.hlsl b/dx/shaders/inter_scale_hbd.hlsl
+index eb4df18..93e29a1 100644
+--- a/dx/shaders/inter_scale_hbd.hlsl
++++ b/dx/shaders/inter_scale_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -29,12 +34,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index << 4);
+ 
+   const int wi = thread.x & 3;
+@@ -93,7 +99,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -126,5 +132,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   }
+ 
+   const int output_addr = cb_planes[plane].y + mbx + mby * cb_planes[plane].x;
+-  dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
++  if (wi_active) dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
+ }
+diff --git a/dx/shaders/inter_scale_obmc_above.hlsl b/dx/shaders/inter_scale_obmc_above.hlsl
+index 9f86545..864c8d8 100644
+--- a/dx/shaders/inter_scale_obmc_above.hlsl
++++ b/dx/shaders/inter_scale_obmc_above.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -28,12 +33,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index << 4);
+ 
+   const int wi = thread.x & 3;
+@@ -88,7 +94,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -119,5 +125,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   output[1] = (((src0 >> 8) & 255) * mask + output[1] * (64 - mask) + 32) >> 6;
+   output[2] = (((src0 >> 16) & 255) * mask + output[2] * (64 - mask) + 32) >> 6;
+   output[3] = (((src0 >> 24) & 255) * mask + output[3] * (64 - mask) + 32) >> 6;
+-  dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
++  if (wi_active) dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
+ }
+diff --git a/dx/shaders/inter_scale_obmc_above_hbd.hlsl b/dx/shaders/inter_scale_obmc_above_hbd.hlsl
+index 85fa6dc..07fee6a 100644
+--- a/dx/shaders/inter_scale_obmc_above_hbd.hlsl
++++ b/dx/shaders/inter_scale_obmc_above_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -29,12 +34,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index << 4);
+ 
+   const int wi = thread.x & 3;
+@@ -92,7 +98,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -125,5 +131,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   output[1] = (((src.x >> 16) & PixelMax) * mask + output[1] * (64 - mask) + 32) >> 6;
+   output[2] = (((src.y >> 0) & PixelMax) * mask + output[2] * (64 - mask) + 32) >> 6;
+   output[3] = (((src.y >> 16) & PixelMax) * mask + output[3] * (64 - mask) + 32) >> 6;
+-  dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
++  if (wi_active) dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
+ }
+diff --git a/dx/shaders/inter_scale_obmc_left.hlsl b/dx/shaders/inter_scale_obmc_left.hlsl
+index 1911208..bf8ca9f 100644
+--- a/dx/shaders/inter_scale_obmc_left.hlsl
++++ b/dx/shaders/inter_scale_obmc_left.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -28,12 +33,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index << 4);
+ 
+   const int wi = thread.x & 3;
+@@ -88,7 +94,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -117,5 +123,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   output[1] = (((src0 >> 8) & 255) * mask.y + output[1] * (64 - mask.y) + 32) >> 6;
+   output[2] = (((src0 >> 16) & 255) * mask.z + output[2] * (64 - mask.z) + 32) >> 6;
+   output[3] = (((src0 >> 24) & 255) * mask.w + output[3] * (64 - mask.w) + 32) >> 6;
+-  dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
++  if (wi_active) dst_frame.Store(output_addr, output[0] | (output[1] << 8) | (output[2] << 16) | (output[3] << 24));
+ }
+diff --git a/dx/shaders/inter_scale_obmc_left_hbd.hlsl b/dx/shaders/inter_scale_obmc_left_hbd.hlsl
+index 2d76f4d..8d9377c 100644
+--- a/dx/shaders/inter_scale_obmc_left_hbd.hlsl
++++ b/dx/shaders/inter_scale_obmc_left_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -29,12 +34,13 @@ groupshared int intermediate_buffer[64 * LocalStride];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  const int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  const int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index << 4);
+ 
+   const int wi = thread.x & 3;
+@@ -92,7 +98,7 @@ groupshared int intermediate_buffer[64 * LocalStride];
+     intermediate_buffer[local_base + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   mvy += wi * scale.w;
+   const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -122,5 +128,5 @@ groupshared int intermediate_buffer[64 * LocalStride];
+   output[1] = (((src.x >> 16) & PixelMax) * mask.y + output[1] * (64 - mask.y) + 32) >> 6;
+   output[2] = (((src.y >> 0) & PixelMax) * mask.z + output[2] * (64 - mask.z) + 32) >> 6;
+   output[3] = (((src.y >> 16) & PixelMax) * mask.w + output[3] * (64 - mask.w) + 32) >> 6;
+-  dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
++  if (wi_active) dst_frame.Store2(output_addr, uint2(output[0] | (output[1] << 16), output[2] | (output[3] << 16)));
+ }
+diff --git a/dx/shaders/inter_scale_warp_compound.hlsl b/dx/shaders/inter_scale_warp_compound.hlsl
+index 53df9b9..34a2ab2 100644
+--- a/dx/shaders/inter_scale_warp_compound.hlsl
++++ b/dx/shaders/inter_scale_warp_compound.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -39,13 +44,14 @@ int blend(int src0, int src1, int coef) {
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   int wi = thread.x & 3;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+   const int dx = SubblockW * (subblock & ((1 << w_log) - 1));
+   const int dy = SubblockH * (subblock >> w_log);
+@@ -69,6 +75,7 @@ int blend(int src0, int src1, int coef) {
+   int4 info0 = cb_gm_warp[ref].info0;
+   int output0[4];
+   int i;
++  // av1gpu: barrier moved out of the per-block warp/scale branches.
+   if (info0.x) {
+     int4 info1 = cb_gm_warp[ref].info1;
+     int4 info2 = cb_gm_warp[ref].info2;
+@@ -116,21 +123,7 @@ int blend(int src0, int src1, int coef) {
+       sum += f1.w * (int)((l.y >> 24) & 0xff);
+       intermediate_buffer[local_ofs + i] = sum >> WarpHorizBits;
+     }
+-    GroupMemoryBarrier();
+-
+-    int sy = sy4 + wi * info2.z;
+-    for (i = 0; i < 4; ++i) {
+-      int filter_addr =
+-          WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
+-      int4 filter0 = warp_filter.Load4(filter_addr);
+-      int4 filter1 = warp_filter.Load4(filter_addr + 16);
+-      int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
+-      output0[i] = intermediate_buffer[local_grp + 0] * filter0.x + intermediate_buffer[local_grp + 1] * filter0.y +
+-                   intermediate_buffer[local_grp + 2] * filter0.z + intermediate_buffer[local_grp + 3] * filter0.w +
+-                   intermediate_buffer[local_grp + 4] * filter1.x + intermediate_buffer[local_grp + 5] * filter1.y +
+-                   intermediate_buffer[local_grp + 6] * filter1.z + intermediate_buffer[local_grp + 7] * filter1.w;
+-    }
+-  } else {
++      } else {
+     int4 scale = cb_scale[ref + 1];
+     int mv = block.z;
+     int mvx = scale_value((mbx << SUBPEL_BITS) + (mv >> 16), scale.x) + SCALE_EXTRA_OFF;
+@@ -164,7 +157,65 @@ int blend(int src0, int src1, int coef) {
+       intermediate_buffer[local_ofs + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+     }
+ 
+-    GroupMemoryBarrier();
++      }
++  GroupMemoryBarrierWithGroupSync();
++  if (info0.x) {
++    int4 info1 = cb_gm_warp[ref].info1;
++    int4 info2 = cb_gm_warp[ref].info2;
++    const int src_x = ((x & (~7)) + 4) << subsampling;
++    const int src_y = ((y & (~7)) + 4) << subsampling;
++    const int dst_x = info1.x * src_x + info1.y * src_y + (int)info0.z;
++    const int dst_y = info1.z * src_x + info1.w * src_y + (int)info0.w;
++    const int x4 = dst_x >> subsampling;
++    const int y4 = dst_y >> subsampling;
++
++    int ix4 = clamp((x4 >> WarpPrecBits) - 7 + (x & 7), -11, ref_w);
++    int iy4 = (y4 >> WarpPrecBits) - 7 + (y & 7);
++
++    int sx4 = x4 & ((1 << WarpPrecBits) - 1);
++    int sy4 = y4 & ((1 << WarpPrecBits) - 1);
++
++    sx4 += info2.x * (-4) + info2.y * (-4);
++    sy4 += info2.w * (-4) + info2.z * (-4);
++
++    sx4 &= ~((1 << WarpReduceBits) - 1);
++    sy4 &= ~((1 << WarpReduceBits) - 1);
++
++    sx4 += info2.y * ((y & 7) - 3) + info2.x * (x & 7);
++    sy4 += info2.z * (y & 7) + info2.w * (x & 7);
++
++    ref_offset += ix4 + wi;
++
++
++    int sy = sy4 + wi * info2.z;
++    for (i = 0; i < 4; ++i) {
++      int filter_addr =
++          WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
++      int4 filter0 = warp_filter.Load4(filter_addr);
++      int4 filter1 = warp_filter.Load4(filter_addr + 16);
++      int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
++      output0[i] = intermediate_buffer[local_grp + 0] * filter0.x + intermediate_buffer[local_grp + 1] * filter0.y +
++                   intermediate_buffer[local_grp + 2] * filter0.z + intermediate_buffer[local_grp + 3] * filter0.w +
++                   intermediate_buffer[local_grp + 4] * filter1.x + intermediate_buffer[local_grp + 5] * filter1.y +
++                   intermediate_buffer[local_grp + 6] * filter1.z + intermediate_buffer[local_grp + 7] * filter1.w;
++    }
++  } else {
++    int4 scale = cb_scale[ref + 1];
++    int mv = block.z;
++    int mvx = scale_value((mbx << SUBPEL_BITS) + (mv >> 16), scale.x) + SCALE_EXTRA_OFF;
++    int mvy = scale_value((mby << SUBPEL_BITS) + ((mv << 16) >> 16), scale.z) + SCALE_EXTRA_OFF;
++    mvx += (dx + wi) * scale.y;
++    mvy += dy * scale.w;
++    int x0 = clamp((mvx >> SCALE_SUBPEL_BITS) - 3, -11, ref_w);
++    int y0 = (mvy >> SCALE_SUBPEL_BITS) - 3;
++    mvx &= SCALE_SUBPEL_MASK;
++    mvy &= SCALE_SUBPEL_MASK;
++    int filter_h = (((block.y >> 5) & 15) << 4) + (mvx >> SCALE_EXTRA_BITS);
++    int lines = 8 + ((3 * scale.w + mvy) >> SCALE_SUBPEL_BITS);
++    int4 kernel_h0 = cb_kernels[filter_h][0];
++    int4 kernel_h1 = cb_kernels[filter_h][1];
++
++
+ 
+     mvy += wi * scale.w;
+     const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -185,7 +236,7 @@ int blend(int src0, int src1, int coef) {
+       output0[i] = sum;
+     }
+   }
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   // REF1
+   ref = (block.y >> 14) & 7;
+@@ -197,6 +248,7 @@ int blend(int src0, int src1, int coef) {
+   info0 = cb_gm_warp[ref].info0;
+ 
+   int output1[4];
++  // av1gpu: barrier moved out of the per-block warp/scale branches.
+   if (info0.x) {
+     int4 info1 = cb_gm_warp[ref].info1;
+     int4 info2 = cb_gm_warp[ref].info2;
+@@ -244,21 +296,7 @@ int blend(int src0, int src1, int coef) {
+       sum += f1.w * (int)((l.y >> 24) & 0xff);
+       intermediate_buffer[local_ofs + i] = sum >> WarpHorizBits;
+     }
+-    GroupMemoryBarrier();
+-
+-    int sy = sy4 + wi * info2.z;
+-    for (i = 0; i < 4; ++i) {
+-      int filter_addr =
+-          WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
+-      int4 filter0 = warp_filter.Load4(filter_addr);
+-      int4 filter1 = warp_filter.Load4(filter_addr + 16);
+-      int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
+-      output1[i] = intermediate_buffer[local_grp + 0] * filter0.x + intermediate_buffer[local_grp + 1] * filter0.y +
+-                   intermediate_buffer[local_grp + 2] * filter0.z + intermediate_buffer[local_grp + 3] * filter0.w +
+-                   intermediate_buffer[local_grp + 4] * filter1.x + intermediate_buffer[local_grp + 5] * filter1.y +
+-                   intermediate_buffer[local_grp + 6] * filter1.z + intermediate_buffer[local_grp + 7] * filter1.w;
+-    }
+-  } else {
++      } else {
+     int4 scale = cb_scale[ref + 1];
+     int mv = block.w;
+     int mvx = scale_value((mbx << SUBPEL_BITS) + (mv >> 16), scale.x) + SCALE_EXTRA_OFF;
+@@ -292,7 +330,65 @@ int blend(int src0, int src1, int coef) {
+       intermediate_buffer[local_ofs + i] = (sum + FilterLineAdd8bit) >> FilterLineShift;
+     }
+ 
+-    GroupMemoryBarrier();
++      }
++  GroupMemoryBarrierWithGroupSync();
++  if (info0.x) {
++    int4 info1 = cb_gm_warp[ref].info1;
++    int4 info2 = cb_gm_warp[ref].info2;
++    const int src_x = ((x & (~7)) + 4) << subsampling;
++    const int src_y = ((y & (~7)) + 4) << subsampling;
++    const int dst_x = info1.x * src_x + info1.y * src_y + (int)info0.z;
++    const int dst_y = info1.z * src_x + info1.w * src_y + (int)info0.w;
++    const int x4 = dst_x >> subsampling;
++    const int y4 = dst_y >> subsampling;
++
++    int ix4 = clamp((x4 >> WarpPrecBits) - 7 + (x & 7), -11, ref_w);
++    int iy4 = (y4 >> WarpPrecBits) - 7 + (y & 7);
++
++    int sx4 = x4 & ((1 << WarpPrecBits) - 1);
++    int sy4 = y4 & ((1 << WarpPrecBits) - 1);
++
++    sx4 += info2.x * (-4) + info2.y * (-4);
++    sy4 += info2.w * (-4) + info2.z * (-4);
++
++    sx4 &= ~((1 << WarpReduceBits) - 1);
++    sy4 &= ~((1 << WarpReduceBits) - 1);
++
++    sx4 += info2.y * ((y & 7) - 3) + info2.x * (x & 7);
++    sy4 += info2.z * (y & 7) + info2.w * (x & 7);
++
++    ref_offset += ix4 + wi;
++
++
++    int sy = sy4 + wi * info2.z;
++    for (i = 0; i < 4; ++i) {
++      int filter_addr =
++          WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
++      int4 filter0 = warp_filter.Load4(filter_addr);
++      int4 filter1 = warp_filter.Load4(filter_addr + 16);
++      int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
++      output1[i] = intermediate_buffer[local_grp + 0] * filter0.x + intermediate_buffer[local_grp + 1] * filter0.y +
++                   intermediate_buffer[local_grp + 2] * filter0.z + intermediate_buffer[local_grp + 3] * filter0.w +
++                   intermediate_buffer[local_grp + 4] * filter1.x + intermediate_buffer[local_grp + 5] * filter1.y +
++                   intermediate_buffer[local_grp + 6] * filter1.z + intermediate_buffer[local_grp + 7] * filter1.w;
++    }
++  } else {
++    int4 scale = cb_scale[ref + 1];
++    int mv = block.w;
++    int mvx = scale_value((mbx << SUBPEL_BITS) + (mv >> 16), scale.x) + SCALE_EXTRA_OFF;
++    int mvy = scale_value((mby << SUBPEL_BITS) + ((mv << 16) >> 16), scale.z) + SCALE_EXTRA_OFF;
++    mvx += (dx + wi) * scale.y;
++    mvy += dy * scale.w;
++    int x0 = clamp((mvx >> SCALE_SUBPEL_BITS) - 3, -11, ref_w);
++    int y0 = (mvy >> SCALE_SUBPEL_BITS) - 3;
++    mvx &= SCALE_SUBPEL_MASK;
++    mvy &= SCALE_SUBPEL_MASK;
++    int filter_h = (((block.y >> 5) & 15) << 4) + (mvx >> SCALE_EXTRA_BITS);
++    int lines = 8 + ((3 * scale.w + mvy) >> SCALE_SUBPEL_BITS);
++    int4 kernel_h0 = cb_kernels[filter_h][0];
++    int4 kernel_h1 = cb_kernels[filter_h][1];
++
++
+ 
+     mvy += wi * scale.w;
+     const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -373,7 +469,7 @@ int blend(int src0, int src1, int coef) {
+     output0[2] = clamp(output0[2] + ((r.y << 16) >> 16), 0, 255);
+     output0[3] = clamp(output0[3] + (r.y >> 16), 0, 255);
+   }
+-  dst_frame.Store(output_offset, output0[0] | (output0[1] << 8) | (output0[2] << 16) | (output0[3] << 24));
++  if (wi_active) dst_frame.Store(output_offset, output0[0] | (output0[1] << 8) | (output0[2] << 16) | (output0[3] << 24));
+ 
+   if (compound_type == 2) {
+     wi = (thread.x & 63) << 1;
+@@ -393,8 +489,8 @@ int blend(int src0, int src1, int coef) {
+ 
+       int chroma_offset = (x + y * cb_planes[1].x) >> 1;
+       uint mask = coefs.x | (coefs.y << 8) | (coefs.z << 16) | (coefs.w << 24);
+-      dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
+-      dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
++      if (wi_active) dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
++      if (wi_active) dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
+     }
+   }
+ }
+diff --git a/dx/shaders/inter_scale_warp_compound_hbd.hlsl b/dx/shaders/inter_scale_warp_compound_hbd.hlsl
+index 87891e6..3401d80 100644
+--- a/dx/shaders/inter_scale_warp_compound_hbd.hlsl
++++ b/dx/shaders/inter_scale_warp_compound_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -40,13 +45,14 @@ int blend(int src0, int src1, int coef) {
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   int wi = thread.x & 3;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+ 
+   const int dx = SubblockW * (subblock & ((1 << w_log) - 1));
+@@ -71,6 +77,7 @@ int blend(int src0, int src1, int coef) {
+   int4 info0 = cb_gm_warp[ref].info0;
+   int output0[4];
+   int i;
++  // av1gpu: barrier moved out of the per-block warp/scale branches.
+   if (info0.x) {
+     int4 info1 = cb_gm_warp[ref].info1;
+     int4 info2 = cb_gm_warp[ref].info2;
+@@ -124,21 +131,7 @@ int blend(int src0, int src1, int coef) {
+       intermediate_buffer[local_ofs + i] = sum >> WarpHorizBits;
+     }
+ 
+-    GroupMemoryBarrier();
+-
+-    int sy = sy4 + wi * info2.z;
+-    for (i = 0; i < 4; ++i) {
+-      int filter_addr =
+-          WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
+-      int4 filter0 = warp_filter.Load4(filter_addr);
+-      int4 filter1 = warp_filter.Load4(filter_addr + 16);
+-      int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
+-      output0[i] = intermediate_buffer[local_grp + 0] * filter0.x + intermediate_buffer[local_grp + 1] * filter0.y +
+-                   intermediate_buffer[local_grp + 2] * filter0.z + intermediate_buffer[local_grp + 3] * filter0.w +
+-                   intermediate_buffer[local_grp + 4] * filter1.x + intermediate_buffer[local_grp + 5] * filter1.y +
+-                   intermediate_buffer[local_grp + 6] * filter1.z + intermediate_buffer[local_grp + 7] * filter1.w;
+-    }
+-  } else {
++      } else {
+     int4 scale = cb_scale[ref + 1];
+     int mv = block.z;
+     int mvx = scale_value((mbx << SUBPEL_BITS) + (mv >> 16), scale.x) + SCALE_EXTRA_OFF;
+@@ -176,7 +169,65 @@ int blend(int src0, int src1, int coef) {
+       intermediate_buffer[local_ofs + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+     }
+ 
+-    GroupMemoryBarrier();
++      }
++  GroupMemoryBarrierWithGroupSync();
++  if (info0.x) {
++    int4 info1 = cb_gm_warp[ref].info1;
++    int4 info2 = cb_gm_warp[ref].info2;
++    const int src_x = ((x & (~7)) + 4) << subsampling;
++    const int src_y = ((y & (~7)) + 4) << subsampling;
++    const int dst_x = info1.x * src_x + info1.y * src_y + (int)info0.z;
++    const int dst_y = info1.z * src_x + info1.w * src_y + (int)info0.w;
++    const int x4 = dst_x >> subsampling;
++    const int y4 = dst_y >> subsampling;
++
++    int ix4 = clamp((x4 >> WarpPrecBits) - 7 + (x & 7), -11, ref_w);
++    int iy4 = (y4 >> WarpPrecBits) - 7 + (y & 7);
++
++    int sx4 = x4 & ((1 << WarpPrecBits) - 1);
++    int sy4 = y4 & ((1 << WarpPrecBits) - 1);
++
++    sx4 += info2.x * (-4) + info2.y * (-4);
++    sy4 += info2.w * (-4) + info2.z * (-4);
++
++    sx4 &= ~((1 << WarpReduceBits) - 1);
++    sy4 &= ~((1 << WarpReduceBits) - 1);
++
++    sx4 += info2.y * ((y & 7) - 3) + info2.x * (x & 7);
++    sy4 += info2.z * (y & 7) + info2.w * (x & 7);
++
++    ref_offset += (ix4 + wi) << 1;
++
++
++    int sy = sy4 + wi * info2.z;
++    for (i = 0; i < 4; ++i) {
++      int filter_addr =
++          WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
++      int4 filter0 = warp_filter.Load4(filter_addr);
++      int4 filter1 = warp_filter.Load4(filter_addr + 16);
++      int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
++      output0[i] = intermediate_buffer[local_grp + 0] * filter0.x + intermediate_buffer[local_grp + 1] * filter0.y +
++                   intermediate_buffer[local_grp + 2] * filter0.z + intermediate_buffer[local_grp + 3] * filter0.w +
++                   intermediate_buffer[local_grp + 4] * filter1.x + intermediate_buffer[local_grp + 5] * filter1.y +
++                   intermediate_buffer[local_grp + 6] * filter1.z + intermediate_buffer[local_grp + 7] * filter1.w;
++    }
++  } else {
++    int4 scale = cb_scale[ref + 1];
++    int mv = block.z;
++    int mvx = scale_value((mbx << SUBPEL_BITS) + (mv >> 16), scale.x) + SCALE_EXTRA_OFF;
++    int mvy = scale_value((mby << SUBPEL_BITS) + ((mv << 16) >> 16), scale.z) + SCALE_EXTRA_OFF;
++    mvx += (dx + wi) * scale.y;
++    mvy += dy * scale.w;
++    int x0 = clamp((mvx >> SCALE_SUBPEL_BITS) - 3, -11, ref_w) << 1;
++    int y0 = (mvy >> SCALE_SUBPEL_BITS) - 3;
++    mvx &= SCALE_SUBPEL_MASK;
++    mvy &= SCALE_SUBPEL_MASK;
++    int filter_h = (((block.y >> 5) & 15) << 4) + (mvx >> SCALE_EXTRA_BITS);
++    int lines = 8 + ((3 * scale.w + mvy) >> SCALE_SUBPEL_BITS);
++    int4 kernel_h0 = cb_kernels[filter_h][0];
++    int4 kernel_h1 = cb_kernels[filter_h][1];
++
++
+ 
+     mvy += wi * scale.w;
+     const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -198,7 +249,7 @@ int blend(int src0, int src1, int coef) {
+     }
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   // REF1
+   ref = (block.y >> 14) & 7;
+@@ -210,6 +261,7 @@ int blend(int src0, int src1, int coef) {
+   info0 = cb_gm_warp[ref].info0;
+ 
+   int output1[4];
++  // av1gpu: barrier moved out of the per-block warp/scale branches.
+   if (info0.x) {
+     int4 info1 = cb_gm_warp[ref].info1;
+     int4 info2 = cb_gm_warp[ref].info2;
+@@ -263,21 +315,7 @@ int blend(int src0, int src1, int coef) {
+       intermediate_buffer[local_ofs + i] = sum >> WarpHorizBits;
+     }
+ 
+-    GroupMemoryBarrier();
+-
+-    int sy = sy4 + wi * info2.z;
+-    for (i = 0; i < 4; ++i) {
+-      int filter_addr =
+-          WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
+-      int4 filter0 = warp_filter.Load4(filter_addr);
+-      int4 filter1 = warp_filter.Load4(filter_addr + 16);
+-      int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
+-      output1[i] = intermediate_buffer[local_grp + 0] * filter0.x + intermediate_buffer[local_grp + 1] * filter0.y +
+-                   intermediate_buffer[local_grp + 2] * filter0.z + intermediate_buffer[local_grp + 3] * filter0.w +
+-                   intermediate_buffer[local_grp + 4] * filter1.x + intermediate_buffer[local_grp + 5] * filter1.y +
+-                   intermediate_buffer[local_grp + 6] * filter1.z + intermediate_buffer[local_grp + 7] * filter1.w;
+-    }
+-  } else {
++      } else {
+     int4 scale = cb_scale[ref + 1];
+     int mv = block.w;
+     int mvx = scale_value((mbx << SUBPEL_BITS) + (mv >> 16), scale.x) + SCALE_EXTRA_OFF;
+@@ -315,7 +353,65 @@ int blend(int src0, int src1, int coef) {
+       intermediate_buffer[local_ofs + i] = (sum + FilterLineAdd10bit) >> FilterLineShift;
+     }
+ 
+-    GroupMemoryBarrier();
++      }
++  GroupMemoryBarrierWithGroupSync();
++  if (info0.x) {
++    int4 info1 = cb_gm_warp[ref].info1;
++    int4 info2 = cb_gm_warp[ref].info2;
++    const int src_x = ((x & (~7)) + 4) << subsampling;
++    const int src_y = ((y & (~7)) + 4) << subsampling;
++    const int dst_x = info1.x * src_x + info1.y * src_y + (int)info0.z;
++    const int dst_y = info1.z * src_x + info1.w * src_y + (int)info0.w;
++    const int x4 = dst_x >> subsampling;
++    const int y4 = dst_y >> subsampling;
++
++    int ix4 = clamp((x4 >> WarpPrecBits) - 7 + (x & 7), -11, ref_w);
++    int iy4 = (y4 >> WarpPrecBits) - 7 + (y & 7);
++
++    int sx4 = x4 & ((1 << WarpPrecBits) - 1);
++    int sy4 = y4 & ((1 << WarpPrecBits) - 1);
++
++    sx4 += info2.x * (-4) + info2.y * (-4);
++    sy4 += info2.w * (-4) + info2.z * (-4);
++
++    sx4 &= ~((1 << WarpReduceBits) - 1);
++    sy4 &= ~((1 << WarpReduceBits) - 1);
++
++    sx4 += info2.y * ((y & 7) - 3) + info2.x * (x & 7);
++    sy4 += info2.z * (y & 7) + info2.w * (x & 7);
++
++    ref_offset += (ix4 + wi) << 1;
++
++
++    int sy = sy4 + wi * info2.z;
++    for (i = 0; i < 4; ++i) {
++      int filter_addr =
++          WarpFilterSize * (((sy + i * info2.w + WarpFiltRoundAdd) >> WarpFiltRoundBits) + WarpFiltOffset);
++      int4 filter0 = warp_filter.Load4(filter_addr);
++      int4 filter1 = warp_filter.Load4(filter_addr + 16);
++      int local_grp = ((thread.x & 60) + i) * LocalStride + wi;
++      output1[i] = intermediate_buffer[local_grp + 0] * filter0.x + intermediate_buffer[local_grp + 1] * filter0.y +
++                   intermediate_buffer[local_grp + 2] * filter0.z + intermediate_buffer[local_grp + 3] * filter0.w +
++                   intermediate_buffer[local_grp + 4] * filter1.x + intermediate_buffer[local_grp + 5] * filter1.y +
++                   intermediate_buffer[local_grp + 6] * filter1.z + intermediate_buffer[local_grp + 7] * filter1.w;
++    }
++  } else {
++    int4 scale = cb_scale[ref + 1];
++    int mv = block.w;
++    int mvx = scale_value((mbx << SUBPEL_BITS) + (mv >> 16), scale.x) + SCALE_EXTRA_OFF;
++    int mvy = scale_value((mby << SUBPEL_BITS) + ((mv << 16) >> 16), scale.z) + SCALE_EXTRA_OFF;
++    mvx += (dx + wi) * scale.y;
++    mvy += dy * scale.w;
++    int x0 = clamp((mvx >> SCALE_SUBPEL_BITS) - 3, -11, ref_w) << 1;
++    int y0 = (mvy >> SCALE_SUBPEL_BITS) - 3;
++    mvx &= SCALE_SUBPEL_MASK;
++    mvy &= SCALE_SUBPEL_MASK;
++    int filter_h = (((block.y >> 5) & 15) << 4) + (mvx >> SCALE_EXTRA_BITS);
++    int lines = 8 + ((3 * scale.w + mvy) >> SCALE_SUBPEL_BITS);
++    int4 kernel_h0 = cb_kernels[filter_h][0];
++    int4 kernel_h1 = cb_kernels[filter_h][1];
++
++
+ 
+     mvy += wi * scale.w;
+     const int filter_v = (((block.y >> 9) & 15) << 4) + ((mvy & SCALE_SUBPEL_MASK) >> SCALE_EXTRA_BITS);
+@@ -398,7 +494,7 @@ int blend(int src0, int src1, int coef) {
+     output0[3] = clamp(output0[3] + (r.y >> 16), 0, PixelMax);
+   }
+ 
+-  dst_frame.Store2(output_offset, uint2(output0[0] | (output0[1] << 16), output0[2] | (output0[3] << 16)));
++  if (wi_active) dst_frame.Store2(output_offset, uint2(output0[0] | (output0[1] << 16), output0[2] | (output0[3] << 16)));
+ 
+   if (compound_type == 2) {
+     wi = (thread.x & 63) << 1;
+@@ -418,8 +514,8 @@ int blend(int src0, int src1, int coef) {
+ 
+       int chroma_offset = (x + y * cb_planes[1].x) >> 1;
+       uint mask = coefs.x | (coefs.y << 8) | (coefs.z << 16) | (coefs.w << 24);
+-      dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
+-      dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
++      if (wi_active) dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
++      if (wi_active) dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
+     }
+   }
+ }
+diff --git a/dx/shaders/inter_warp.hlsl b/dx/shaders/inter_warp.hlsl
+index b7c101d..f5221c9 100644
+--- a/dx/shaders/inter_warp.hlsl
++++ b/dx/shaders/inter_warp.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -28,13 +33,14 @@ groupshared int4 mem[11 * 64];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = thread.x & ((1 << (w_log + h_log)) - 1);
+ 
+-  const int offset = (cb_pass_offset + (thread.x >> (w_log + h_log))) * BlockSize;
++  const int offset = (cb_pass_offset + (wi_x >> (w_log + h_log))) * BlockSize;
+   uint4 info0 = warp_blocks.Load4(offset);
+   int4 info1 = warp_blocks.Load4(offset + 16);
+   int4 info2 = warp_blocks.Load4(offset + 32);
+@@ -164,7 +170,7 @@ groupshared int4 mem[11 * 64];
+       output = clamp(output, 0, 255);
+     }
+ 
+-    dst_frame.Store(output_offset + l * output_stride,
++    if (wi_active) dst_frame.Store(output_offset + l * output_stride,
+                     output.x | (output.y << 8) | (output.z << 16) | (output.w << 24));
+   }
+ }
+diff --git a/dx/shaders/inter_warp_compound.hlsl b/dx/shaders/inter_warp_compound.hlsl
+index fed905f..5a1f9b1 100644
+--- a/dx/shaders/inter_warp_compound.hlsl
++++ b/dx/shaders/inter_warp_compound.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -38,13 +43,14 @@ int blend(int src0, int src1, int coef) {
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   int wi = thread.x & 3;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+ 
+   int x = SubblockW * ((block.x & 0xffff) + (subblock & ((1 << w_log) - 1)));
+@@ -336,7 +342,7 @@ int blend(int src0, int src1, int coef) {
+     output0.w += r.y >> 16;
+     output0 = clamp(output0, 0, 255);
+   }
+-  dst_frame.Store(output_offset, output0.x | (output0.y << 8) | (output0.z << 16) | (output0.w << 24));
++  if (wi_active) dst_frame.Store(output_offset, output0.x | (output0.y << 8) | (output0.z << 16) | (output0.w << 24));
+ 
+   if (compound_type == 2) {
+     wi = thread.x & 63;
+@@ -356,8 +362,8 @@ int blend(int src0, int src1, int coef) {
+ 
+       int chroma_offset = (x + y * cb_planes[1].x) >> 1;
+       uint mask = coefs.x | (coefs.y << 8) | (coefs.z << 16) | (coefs.w << 24);
+-      dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
+-      dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
++      if (wi_active) dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
++      if (wi_active) dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
+     }
+   }
+ }
+diff --git a/dx/shaders/inter_warp_compound_hbd.hlsl b/dx/shaders/inter_warp_compound_hbd.hlsl
+index 214dd79..8811548 100644
+--- a/dx/shaders/inter_warp_compound_hbd.hlsl
++++ b/dx/shaders/inter_warp_compound_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -39,13 +44,14 @@ int blend(int src0, int src1, int coef) {
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   int wi = thread.x & 3;
+   const int subblock = (thread.x >> 2) & ((1 << (w_log + h_log)) - 1);
+-  int block_index = cb_pass_offset + (thread.x >> (w_log + h_log + 2));
++  int block_index = cb_pass_offset + (wi_x >> (w_log + h_log + 2));
+   uint4 block = pred_blocks.Load4(block_index * 16);
+ 
+   int x = SubblockW * ((block.x & 0xffff) + (subblock & ((1 << w_log) - 1)));
+@@ -341,7 +347,7 @@ int blend(int src0, int src1, int coef) {
+     output0 = clamp(output0, 0, PixelMax);
+   }
+ 
+-  dst_frame.Store2(output_offset, uint2(output0.x | (output0.y << 16), output0.z | (output0.w << 16)));
++  if (wi_active) dst_frame.Store2(output_offset, uint2(output0.x | (output0.y << 16), output0.z | (output0.w << 16)));
+ 
+   if (compound_type == 2) {
+     wi = thread.x & 63;
+@@ -361,8 +367,8 @@ int blend(int src0, int src1, int coef) {
+ 
+       int chroma_offset = (x + y * cb_planes[1].x) >> 1;
+       uint mask = coefs.x | (coefs.y << 8) | (coefs.z << 16) | (coefs.w << 24);
+-      dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
+-      dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
++      if (wi_active) dst_frame.Store(cb_planes[1].y + chroma_offset, mask);
++      if (wi_active) dst_frame.Store(cb_planes[2].y + chroma_offset, mask);
+     }
+   }
+ }
+diff --git a/dx/shaders/inter_warp_hbd.hlsl b/dx/shaders/inter_warp_hbd.hlsl
+index d466e0b..7a28b8d 100644
+--- a/dx/shaders/inter_warp_hbd.hlsl
++++ b/dx/shaders/inter_warp_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -27,13 +32,14 @@ groupshared int4 mem[11 * 64];
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+   const int w_log = cb_width_log2;
+   const int h_log = cb_height_log2;
+   const int subblock = thread.x & ((1 << (w_log + h_log)) - 1);
+ 
+-  const int offset = (cb_pass_offset + (thread.x >> (w_log + h_log))) * WarpBlockSize;
++  const int offset = (cb_pass_offset + (wi_x >> (w_log + h_log))) * WarpBlockSize;
+   uint4 info0 = warp_blocks.Load4(offset);
+   int4 info1 = warp_blocks.Load4(offset + 16);
+   int4 info2 = warp_blocks.Load4(offset + 32);
+@@ -164,7 +170,7 @@ groupshared int4 mem[11 * 64];
+       output = clamp(output, 0, PixelMax);
+     }
+ 
+-    dst_frame.Store2(output_offset + l * output_stride,
++    if (wi_active) dst_frame.Store2(output_offset + l * output_stride,
+                      uint2(output.x | (output.y << 16), output.z | (output.w << 16)));
+   }
+ }
+diff --git a/dx/shaders/intra_filter.hlsl b/dx/shaders/intra_filter.hlsl
+index 8cf54bc..bc672b2 100644
+--- a/dx/shaders/intra_filter.hlsl
++++ b/dx/shaders/intra_filter.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -43,9 +48,10 @@ groupshared int loc_corner[18];
+ 
+ [numthreads(8, ROWS, 1)] void main(uint3 thread
+                                    : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+-  uint3 block = pred_blocks.Load3((cb_pass_offset + (thread.x >> 3)) << 4);
++  uint3 block = pred_blocks.Load3((cb_pass_offset + (wi_x >> 3)) << 4);
+ 
+   const int wi = thread.x & 7;
+   int x = 4 * (block.x & 0xffff);
+@@ -92,7 +98,7 @@ groupshared int loc_corner[18];
+     loc_above[wi].z = (pixels >> 16) & 255;
+     loc_above[wi].w = (pixels >> 24) & 255;
+   }
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   int row;
+   for (row = wi; row < bh * 2; row += 8) {
+@@ -108,19 +114,22 @@ groupshared int loc_corner[18];
+                                                         : (left_available || above_available) ? loc_above[0].x : 128;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   int4 filter0 = cb_filter[mode][wi][0];
+   int3 filter1 = cb_filter[mode][wi][1].xyz;
+ 
+-  for (row = thread.y; row < bh; row += ROWS)
+-    for (int col = -(int)thread.y - 1; col < bw; ++col) {
+-      if (col < 0) {
+-        continue;
+-      }
+-
++  // av1gpu: every thread runs the same number of wavefront steps so the
++  // barriers are uniform (upstream relied on one lockstep 64-wide wave).
++  for (int pass_row = 0; pass_row < bh; pass_row += ROWS)
++    for (int step = 0; step < bw + ROWS; ++step) {
++      row = pass_row + (int)thread.y;
++      const int col = step - (int)thread.y - 1;
++      const bool step_active = row < bh && col >= 0 && col < bw;
++      int4 p14 = int4(0, 0, 0, 0);
++      if (step_active) {
+       int p0 = loc_corner[row];
+-      int4 p14 = loc_above[col];
++      p14 = loc_above[col];
+       int p5 = loc_left[2 * row];
+       int p6 = loc_left[2 * row + 1];
+ 
+@@ -129,9 +138,10 @@ groupshared int loc_corner[18];
+       pixel = clamp((pixel + 8) >> 4, 0, 255);
+       mem[thread.y][wi] = pixel;
+ 
+-      GroupMemoryBarrier();
++            }
++      GroupMemoryBarrierWithGroupSync();
+ 
+-      if (wi < 2) {
++      if (step_active && wi < 2) {
+         uint pixel4;
+         int4 pix;
+         pix.x = mem[thread.y][wi * 4 + 0];
+@@ -150,13 +160,18 @@ groupshared int loc_corner[18];
+         pixel4 |= pix.w << 24;
+ 
+         const int addr = offset + col * 4 + (row * 2 + wi) * stride;
+-        dst_frame.Store(addr, pixel4);
++        if (wi_active) dst_frame.Store(addr, pixel4);
+       }
+ 
+-      GroupMemoryBarrier();
++      GroupMemoryBarrierWithGroupSync();
+     }
+ 
+-  if (block.y & (1 << 5)) {
++  // av1gpu: the residual add reads pixels other threads of this group just
++  // stored, and all 8 rows used to run it (harmless only in lockstep, where
++  // every row read before any row wrote). One row adds, after a barrier that
++  // also orders device memory.
++  AllMemoryBarrierWithGroupSync();
++  if ((block.y & (1 << 5)) && thread.y == 0) {
+     const int res_stride = cb_planes[plane].z;
+     const int res_offset = cb_planes[plane].w + 2 * x + y * res_stride;
+     // 4x4: (11-wi)/8 = 1 1 1 1 0 0 0 0
+@@ -177,7 +192,7 @@ groupshared int loc_corner[18];
+                     (clamp((int)((pix >> 8) & 255) + (int)(r.x >> 16), 0, 255) << 8) |
+                     (clamp((int)((pix >> 16) & 255) + (int)((r.y << 16) >> 16), 0, 255) << 16) |
+                     (clamp((int)((pix >> 24) & 255) + (int)(r.y >> 16), 0, 255) << 24);
+-      dst_frame.Store(addr, result);
++      if (wi_active) dst_frame.Store(addr, result);
+     }
+   }
+ }
+diff --git a/dx/shaders/intra_filter_hbd.hlsl b/dx/shaders/intra_filter_hbd.hlsl
+index 88d98f5..6c0b580 100644
+--- a/dx/shaders/intra_filter_hbd.hlsl
++++ b/dx/shaders/intra_filter_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -43,9 +48,10 @@ groupshared int loc_corner[18];
+ 
+ [numthreads(8, ROWS, 1)] void main(uint3 thread
+                                    : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wi_count) return;
++  wi_active = thread.x < cb_wi_count;
++  const uint wi_x = min(thread.x, cb_wi_count - 1);  // av1gpu: in-range item for block lookups
+ 
+-  uint3 block = pred_blocks.Load3((cb_pass_offset + (thread.x >> 3)) << 4);
++  uint3 block = pred_blocks.Load3((cb_pass_offset + (wi_x >> 3)) << 4);
+ 
+   const int wi = thread.x & 7;
+   int x = 8 * (block.x & 0xffff);
+@@ -100,7 +106,7 @@ groupshared int loc_corner[18];
+     loc_above[wi].w = (pixels.y >> 16) & 1023;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   int row;
+   for (row = wi; row < bh * 2; row += 8) {
+@@ -116,19 +122,22 @@ groupshared int loc_corner[18];
+                                                         : (left_available || above_available) ? loc_above[0].x : 512;
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   int4 filter0 = cb_filter[mode][wi][0];
+   int3 filter1 = cb_filter[mode][wi][1].xyz;
+ 
+-  for (row = thread.y; row < bh; row += ROWS)
+-    for (int col = -(int)thread.y - 1; col < bw; ++col) {
+-      if (col < 0) {
+-        continue;
+-      }
+-
++  // av1gpu: every thread runs the same number of wavefront steps so the
++  // barriers are uniform (upstream relied on one lockstep 64-wide wave).
++  for (int pass_row = 0; pass_row < bh; pass_row += ROWS)
++    for (int step = 0; step < bw + ROWS; ++step) {
++      row = pass_row + (int)thread.y;
++      const int col = step - (int)thread.y - 1;
++      const bool step_active = row < bh && col >= 0 && col < bw;
++      int4 p14 = int4(0, 0, 0, 0);
++      if (step_active) {
+       int p0 = loc_corner[row];
+-      int4 p14 = loc_above[col];
++      p14 = loc_above[col];
+       int p5 = loc_left[2 * row];
+       int p6 = loc_left[2 * row + 1];
+       int pixel = p0 * filter0.x + p14.x * filter0.y + p14.y * filter0.z + p14.z * filter0.w + p14.w * filter1.x +
+@@ -136,9 +145,10 @@ groupshared int loc_corner[18];
+       pixel = clamp((pixel + 8) >> 4, 0, 1023);
+       mem[thread.y][wi] = pixel;
+ 
+-      GroupMemoryBarrier();
++            }
++      GroupMemoryBarrierWithGroupSync();
+ 
+-      if (wi < 2) {
++      if (step_active && wi < 2) {
+         int4 pix;
+         pix.x = mem[thread.y][wi * 4 + 0];
+         pix.y = mem[thread.y][wi * 4 + 1];
+@@ -156,11 +166,16 @@ groupshared int loc_corner[18];
+         pixel4.y = pix.z;
+         pixel4.y |= pix.w << 16;
+         const int addr = offset + col * 8 + (row * 2 + wi) * stride;
+-        dst_frame.Store2(addr, pixel4);
++        if (wi_active) dst_frame.Store2(addr, pixel4);
+       }
+-      GroupMemoryBarrier();
++      GroupMemoryBarrierWithGroupSync();
+     }
+ 
++  // av1gpu: the residual add reads pixels other threads of this group just
++  // stored, so it waits for them behind a barrier that also orders device
++  // memory (upstream relied on lockstep). Here, unlike the 8-bit shader, the
++  // words are split across all 64 threads, so every row takes part.
++  AllMemoryBarrierWithGroupSync();
+   if (block.y & (1 << 5)) {
+     const int res_stride = cb_planes[plane].z;
+     const int res_offset = cb_planes[plane].w + x + y * res_stride;
+@@ -176,7 +191,7 @@ groupshared int loc_corner[18];
+       int r = residuals.Load(res_offset + 4 * wx + res_stride * wy);
+       uint result = (clamp((int)((pix >> 0) & 1023) + (int)((r.x << 16) >> 16), 0, 1023) << 0) |
+                     (clamp((int)((pix >> 16) & 1023) + (int)(r.x >> 16), 0, 1023) << 16);
+-      dst_frame.Store(addr, result);
++      if (wi_active) dst_frame.Store(addr, result);
+     }
+   }
+ }
+diff --git a/dx/shaders/intra_main.hlsl b/dx/shaders/intra_main.hlsl
+index cbe010b..f0da5fd 100644
+--- a/dx/shaders/intra_main.hlsl
++++ b/dx/shaders/intra_main.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -421,31 +426,32 @@ int intra_inter_blend(int mask, int intra, int inter) {
+ 
+   GroupMemoryBarrierWithGroupSync();
+ 
+-  if (mode == MODE_CFL)  // reduce
++  // av1gpu: CFL reduction with uniform barriers (upstream relied on one
++  // lockstep wave): every thread runs every step, only CFL lanes add.
+   {
++    const bool cfl = mode == MODE_CFL;
+     int count = wi_count >> 2;
+-    // max cfl block  32x32    /    4(pixels) = 256 wi (wi_count);
+-    // count = 256wi / 4  = up to 64wi == wavefront size, => we can use GroupMemoryBarrier();
+     int ofs = loc_base + wi * 4;
+-    if (wi < count) {
+-      int sum = above[ofs + 0] + above[ofs + 1] + above[ofs + 2] + above[ofs + 3];
+-      GroupMemoryBarrier();
+-      above[loc_base + wi] = sum;
+-      GroupMemoryBarrier();
+-    }
++    int sum = 0;
++    if (cfl && wi < count) sum = above[ofs + 0] + above[ofs + 1] + above[ofs + 2] + above[ofs + 3];
++    GroupMemoryBarrierWithGroupSync();
++    if (cfl && wi < count) above[loc_base + wi] = sum;
++    GroupMemoryBarrierWithGroupSync();
+     ofs = loc_base + wi * 2;
+     count >>= 1;
+-    while (wi < count) {
+-      int sum = above[ofs + 0] + above[ofs + 1];
+-      GroupMemoryBarrier();
+-      above[loc_base + wi] = sum;
+-      GroupMemoryBarrier();
++    for (int step = 0; step < 7; ++step) {  // count <= 32 here: at most 6 halvings
++      const bool act = cfl && wi < count;
++      if (act) sum = above[ofs + 0] + above[ofs + 1];
++      GroupMemoryBarrierWithGroupSync();
++      if (act) above[loc_base + wi] = sum;
++      GroupMemoryBarrierWithGroupSync();
+       count >>= 1;
+     }
+   }
+ 
+   GroupMemoryBarrierWithGroupSync();
+ 
++  // av1gpu: upstream early return kept: it comes after the last barrier.
+   if (thread.x >= cb_wi_count) return;
+ 
+   if (mode == MODE_CFL) {
+@@ -588,5 +594,5 @@ int intra_inter_blend(int mask, int intra, int inter) {
+              (clamp((int)((pixels >> 24) & 255) + (int)(res.y >> 16), 0, 255) << 24);
+   }
+ 
+-  dst_frame.Store(addr, pixels);
++  if (wi_active) dst_frame.Store(addr, pixels);
+ }
+diff --git a/dx/shaders/intra_main_hbd.hlsl b/dx/shaders/intra_main_hbd.hlsl
+index c819dfb..3707e20 100644
+--- a/dx/shaders/intra_main_hbd.hlsl
++++ b/dx/shaders/intra_main_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -433,30 +438,31 @@ int intra_inter_blend(int mask, int intra, int inter) {
+ 
+   GroupMemoryBarrierWithGroupSync();
+ 
+-  if (mode == MODE_CFL)  // reduce
++  // av1gpu: CFL reduction with uniform barriers (upstream relied on one
++  // lockstep wave): every thread runs every step, only CFL lanes add.
+   {
++    const bool cfl = mode == MODE_CFL;
+     int count = wi_count >> 2;
+-    // max cfl block  32x32    /    4(pixels) = 256 wi (wi_count);
+-    // count = 256wi / 4  = up to 64wi == wavefront size, => we can use GroupMemoryBarrier();
+     int ofs = loc_base + wi * 4;
+-    if (wi < count) {
+-      int sum = above[ofs + 0] + above[ofs + 1] + above[ofs + 2] + above[ofs + 3];
+-      GroupMemoryBarrier();
+-      above[loc_base + wi] = sum;
+-      GroupMemoryBarrier();
+-    }
++    int sum = 0;
++    if (cfl && wi < count) sum = above[ofs + 0] + above[ofs + 1] + above[ofs + 2] + above[ofs + 3];
++    GroupMemoryBarrierWithGroupSync();
++    if (cfl && wi < count) above[loc_base + wi] = sum;
++    GroupMemoryBarrierWithGroupSync();
+     ofs = loc_base + wi * 2;
+     count >>= 1;
+-    while (wi < count) {
+-      int sum = above[ofs + 0] + above[ofs + 1];
+-      GroupMemoryBarrier();
+-      above[loc_base + wi] = sum;
+-      GroupMemoryBarrier();
++    for (int step = 0; step < 7; ++step) {  // count <= 32 here: at most 6 halvings
++      const bool act = cfl && wi < count;
++      if (act) sum = above[ofs + 0] + above[ofs + 1];
++      GroupMemoryBarrierWithGroupSync();
++      if (act) above[loc_base + wi] = sum;
++      GroupMemoryBarrierWithGroupSync();
+       count >>= 1;
+     }
+   }
+ 
+   GroupMemoryBarrierWithGroupSync();
++  // av1gpu: upstream early return kept: it comes after the last barrier.
+   if (thread.x >= cb_wi_count) return;
+ 
+   if (mode == MODE_CFL) {
+@@ -603,5 +609,5 @@ int intra_inter_blend(int mask, int intra, int inter) {
+                (clamp((int)((pixels.y >> 16) & 1023) + (int)(res.y >> 16), 0, 1023) << 16);
+   }
+ 
+-  dst_frame.Store2(addr, pixels);
++  if (wi_active) dst_frame.Store2(addr, pixels);
+ }
+diff --git a/dx/shaders/loop_restoration.hlsl b/dx/shaders/loop_restoration.hlsl
+index e912fc4..939296b 100644
+--- a/dx/shaders/loop_restoration.hlsl
++++ b/dx/shaders/loop_restoration.hlsl
+@@ -120,6 +120,7 @@ int box_filter0(int w, int h, int r, int eps, int lx, int ly, int bit_depth) {
+     A[1 + i][1 + j] = a2;
+     B[1 + i][1 + j] = Round2(b2, SGRPROJ_RECIP_BITS);
+   }
++  GroupMemoryBarrierWithGroupSync();  // av1gpu: A/B complete before the 3x3 sums
+   //for (int i = ly; i < h; i += WG_HEIGHT) {
+   { int i = ly;
+     int shift = 5;  // -((1 - stage) * (i & 1));
+@@ -150,6 +151,7 @@ int box_filter0(int w, int h, int r, int eps, int lx, int ly, int bit_depth) {
+ 
+ int box_filter1(int w, int h, int r, int eps, int lx, int ly, int bit_depth) {
+   uint n = (2 * r + 1) * (2 * r + 1);
++  GroupMemoryBarrierWithGroupSync();  // av1gpu: box_filter0 finished reading A/B
+   int id = ly * WG_WIDTH + lx;
+   for (int idx = id; idx < (h + 2)*(w + 2); idx += WG_HEIGHT * WG_WIDTH) {
+     int i = idx / (w + 2) - 1;
+@@ -180,6 +182,7 @@ int box_filter1(int w, int h, int r, int eps, int lx, int ly, int bit_depth) {
+     A[1 + i][1 + j] = a2;
+     B[1 + i][1 + j] = Round2(b2, SGRPROJ_RECIP_BITS);
+   }
++  GroupMemoryBarrierWithGroupSync();  // av1gpu: A/B complete before the 3x3 sums
+   //for (i = ly; i < h; i += WG_HEIGHT) {
+   { int i = ly;
+     int shift = 5;  // -((1 - stage) * (i & 1));
+@@ -273,7 +276,7 @@ int box_filter1(int w, int h, int r, int eps, int lx, int ly, int bit_depth) {
+       }
+     }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   if (rType.x == RESTORE_WIENER) {
+     int limit = (1 << (bit_depth + 1 + FILTER_BITS - InterRound0)) - 1;
+@@ -296,6 +299,7 @@ int box_filter1(int w, int h, int r, int eps, int lx, int ly, int bit_depth) {
+       int v = Round2(s, InterRound0);
+       intermediate[r][lx] = clamp(v, 0, limit);
+     }
++    GroupMemoryBarrierWithGroupSync();  // av1gpu: all rows filtered horizontally
+ 
+     int4 vfilter0 = LrWiener.Load4(Lr_offset + 32);
+     int4 vfilter1 = LrWiener.Load4(Lr_offset + 48);
+@@ -311,6 +315,7 @@ int box_filter1(int w, int h, int r, int eps, int lx, int ly, int bit_depth) {
+     s += vfilter1.z * intermediate[ly + 6][lx];
+     int v = Round2(s, InterRound1);
+     output[ly][lx] = clamp(v, 0, (1 << bit_depth) - 1);  // input[ly][lx + 4];//
++    GroupMemoryBarrierWithGroupSync();  // av1gpu: output row complete before packing
+     if (lx < WG_WIDTH / 4) {
+       if (pl[plane_id].hbd) {
+         dst.Store2(dst_offset + (gy + ly) * plane.stride + (gx + lx * 4) * 2,
+@@ -347,6 +352,7 @@ int box_filter1(int w, int h, int r, int eps, int lx, int ly, int bit_depth) {
+     
+     int s = Round2(v, (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS));
+     output[ly][lx] = clamp(s, 0, (1 << bit_depth) - 1);
++    GroupMemoryBarrierWithGroupSync();  // av1gpu: output row complete before packing
+     if (lx < WG_WIDTH / 4) {
+       if (pl[plane_id].hbd) {
+         dst.Store2(dst_offset + (gy + ly) * plane.stride + (gx + lx * 4) * 2,
+diff --git a/dx/shaders/loopfilter_hor.hlsl b/dx/shaders/loopfilter_hor.hlsl
+index 2aad708..b165ddb 100644
+--- a/dx/shaders/loopfilter_hor.hlsl
++++ b/dx/shaders/loopfilter_hor.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -20,7 +25,7 @@
+ groupshared uint input_edges[16 * (64 / 4)];
+ groupshared uint shared_mem[64 * 16];
+ 
+-void filter_horizontal_edge(RWByteAddressBuffer buffer, uint offset, uint stride, int4 limits, uint type, int wi) {
++void filter_horizontal_edge(RWByteAddressBuffer buffer, uint offset, uint stride, int4 limits, uint type, int wi, bool act) {
+   const int shift = (offset & 3) * 8;
+   offset &= ~3;
+   int4 p0 = int4(0, 0, 0, 0);
+@@ -151,29 +156,29 @@ void filter_horizontal_edge(RWByteAddressBuffer buffer, uint offset, uint stride
+     }
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   const int wi4 = wi & 3;
+   const int base = (wi - wi4) + wi4 * Stride64;
+   const int dst_offset = offset + wi4 * stride;
+ 
+   if (type == 3 && wi4 >= 2) {
+-    buffer.Store(dst_offset - 8 * stride,
++    if (wi_active && act) buffer.Store(dst_offset - 8 * stride,
+                  shared_mem[base + Stride64 * 0 + 0] | shared_mem[base + Stride64 * 0 + 1] << 8 |
+                      shared_mem[base + Stride64 * 0 + 2] << 16 | shared_mem[base + Stride64 * 0 + 3] << 24);
+   }
+   if (type > 1 || wi4 >= 2) {
+-    buffer.Store(dst_offset - 4 * stride,
++    if (wi_active && act) buffer.Store(dst_offset - 4 * stride,
+                  shared_mem[base + Stride64 * 4 + 0] | shared_mem[base + Stride64 * 4 + 1] << 8 |
+                      shared_mem[base + Stride64 * 4 + 2] << 16 | shared_mem[base + Stride64 * 4 + 3] << 24);
+   }
+   if (type > 1 || wi4 < 2) {
+-    buffer.Store(dst_offset - 0 * stride,
++    if (wi_active && act) buffer.Store(dst_offset - 0 * stride,
+                  shared_mem[base + Stride64 * 8 + 0] | shared_mem[base + Stride64 * 8 + 1] << 8 |
+                      shared_mem[base + Stride64 * 8 + 2] << 16 | shared_mem[base + Stride64 * 8 + 3] << 24);
+   }
+   if (type == 3 && wi4 < 2) {
+-    buffer.Store(dst_offset + 4 * stride,
++    if (wi_active && act) buffer.Store(dst_offset + 4 * stride,
+                  shared_mem[base + Stride64 * 12 + 0] | shared_mem[base + Stride64 * 12 + 1] << 8 |
+                      shared_mem[base + Stride64 * 12 + 2] << 16 | shared_mem[base + Stride64 * 12 + 3] << 24);
+   }
+@@ -197,10 +202,11 @@ cbuffer LoopfilterSRT : register(b1) {
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wicount) return;
++  wi_active = thread.x < cb_wicount;
++  const uint wi_x = min(thread.x, cb_wicount - 1);  // av1gpu: in-range item for block lookups
+   const int plane = cb_plane;
+   const int wi = thread.x & 3;
+-  const uint block_id = thread.x >> 2;
++  const uint block_id = wi_x >> 2;
+   uint2 data = lf_blocks.Load2((cb_offset_base + block_id) * BlockSize + (wi << 3));
+   const int local_offset = (thread.x & (64 - 4)) << 2;
+   input_edges[local_offset + (wi << 2) + 0] = data.x & 0xffff;
+@@ -208,25 +214,33 @@ cbuffer LoopfilterSRT : register(b1) {
+   input_edges[local_offset + (wi << 2) + 2] = data.y & 0xffff;
+   input_edges[local_offset + (wi << 2) + 3] = (data.y >> 16);
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   const int block_x = block_id % cb_block_cols;
+   const int block_y = block_id / cb_block_cols;
+   const int stride = cb_planes[plane].x;
+   const int addr = cb_planes[plane].y + block_x * 4 + wi + block_y * 64 * stride;
+ 
+-  for (int row = 0; row < 16;) {
+-    uint edge = input_edges[local_offset + row];
+-
+-    if (!edge) break;
+-    int level = edge & 63;
+-    int filter = (edge >> 6) & 3;
+-    int step = edge >> 8;
+-
+-    if (level) {
+-      const int4 limits = cb_limits[level];
+-      filter_horizontal_edge(dst_frame, addr + row * 4 * stride, stride, limits, filter, thread.x & 63);
++  // av1gpu: the helper holds a barrier, so every block runs the same 16 steps
++  // (upstream walked each block's edge list in a divergent loop, fine only in
++  // one lockstep wave). Finished blocks read a row inside their own block and
++  // store nothing. Edges of a block overlap, so steps are ordered with a
++  // device-memory barrier (other lanes stored the pixels the next edge reads).
++  int row = 0;
++  bool done = false;
++  for (int it = 0; it < 16; ++it) {
++    const uint edge = done ? 0 : input_edges[local_offset + row];
++    if (!edge) done = true;
++    const int level = edge & 63;
++    const int filter = (edge >> 6) & 3;
++    const int step = edge >> 8;
++    const bool act = !done && level != 0;
++    const int4 limits = cb_limits[level];
++    filter_horizontal_edge(dst_frame, addr + (done ? 8 : row) * 4 * stride, stride, limits, filter, thread.x & 63, act);
++    if (!done) {
++      row += step;
++      if (row >= 16 || step == 0) done = true;
+     }
+-    row += step;
++    AllMemoryBarrierWithGroupSync();
+   }
+ }
+diff --git a/dx/shaders/loopfilter_hor_hbd.hlsl b/dx/shaders/loopfilter_hor_hbd.hlsl
+index 4dbbc50..a899c60 100644
+--- a/dx/shaders/loopfilter_hor_hbd.hlsl
++++ b/dx/shaders/loopfilter_hor_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -24,7 +29,7 @@
+ groupshared uint input_edges[16 * (64 / 4)];
+ groupshared uint shared_mem[64 * 16];
+ 
+-void filter_horizontal_edge(RWByteAddressBuffer buffer, uint offset, uint stride, int4 limits, uint type, int wi) {
++void filter_horizontal_edge(RWByteAddressBuffer buffer, uint offset, uint stride, int4 limits, uint type, int wi, bool act) {
+   const int shift = (offset & 2) * 8;
+   offset &= ~3;
+   int4 p0 = int4(0, 0, 0, 0);
+@@ -156,29 +161,29 @@ void filter_horizontal_edge(RWByteAddressBuffer buffer, uint offset, uint stride
+     }
+   }
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   const int wi4 = wi & 3;
+   const int base = (wi - wi4) + wi4 * Stride64;
+   const int dst_offset = (offset & (~7)) + wi4 * stride;
+ 
+   if (type == 3 && wi4 >= 2) {
+-    buffer.Store2(dst_offset - 8 * stride,
++    if (wi_active && act) buffer.Store2(dst_offset - 8 * stride,
+                   uint2(shared_mem[base + Stride64 * 0 + 0] | shared_mem[base + Stride64 * 0 + 1] << 16,
+                         shared_mem[base + Stride64 * 0 + 2] | shared_mem[base + Stride64 * 0 + 3] << 16));
+   }
+   if (type > 1 || wi4 >= 2) {
+-    buffer.Store2(dst_offset - 4 * stride,
++    if (wi_active && act) buffer.Store2(dst_offset - 4 * stride,
+                   uint2(shared_mem[base + Stride64 * 4 + 0] | shared_mem[base + Stride64 * 4 + 1] << 16,
+                         shared_mem[base + Stride64 * 4 + 2] | shared_mem[base + Stride64 * 4 + 3] << 16));
+   }
+   if (type > 1 || wi4 < 2) {
+-    buffer.Store2(dst_offset - 0 * stride,
++    if (wi_active && act) buffer.Store2(dst_offset - 0 * stride,
+                   uint2(shared_mem[base + Stride64 * 8 + 0] | shared_mem[base + Stride64 * 8 + 1] << 16,
+                         shared_mem[base + Stride64 * 8 + 2] | shared_mem[base + Stride64 * 8 + 3] << 16));
+   }
+   if (type == 3 && wi4 < 2) {
+-    buffer.Store2(dst_offset + 4 * stride,
++    if (wi_active && act) buffer.Store2(dst_offset + 4 * stride,
+                   uint2(shared_mem[base + Stride64 * 12 + 0] | shared_mem[base + Stride64 * 12 + 1] << 16,
+                         shared_mem[base + Stride64 * 12 + 2] | shared_mem[base + Stride64 * 12 + 3] << 16));
+   }
+@@ -202,10 +207,11 @@ cbuffer LoopfilterSRT : register(b1) {
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wicount) return;
++  wi_active = thread.x < cb_wicount;
++  const uint wi_x = min(thread.x, cb_wicount - 1);  // av1gpu: in-range item for block lookups
+   const int plane = cb_plane;
+   const int wi = thread.x & 3;
+-  const uint block_id = thread.x >> 2;
++  const uint block_id = wi_x >> 2;
+   uint2 data = lf_blocks.Load2((cb_offset_base + block_id) * BlockSize + (wi << 3));
+   const int local_offset = (thread.x & (64 - 4)) << 2;
+   input_edges[local_offset + (wi << 2) + 0] = data.x & 0xffff;
+@@ -213,24 +219,33 @@ cbuffer LoopfilterSRT : register(b1) {
+   input_edges[local_offset + (wi << 2) + 2] = data.y & 0xffff;
+   input_edges[local_offset + (wi << 2) + 3] = (data.y >> 16);
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   const int block_x = block_id % cb_block_cols;
+   const int block_y = block_id / cb_block_cols;
+   const int stride = cb_planes[plane].x;
+   const int addr = cb_planes[plane].y + block_x * 8 + wi * 2 + block_y * 64 * stride;
+ 
+-  for (int row = 0; row < 16;) {
+-    uint edge = input_edges[local_offset + row];
+-    if (!edge) break;
+-    int level = edge & 63;
+-    int filter = (edge >> 6) & 3;
+-    int step = edge >> 8;
+-
+-    if (level) {
+-      const int4 limits = cb_limits[level] << 2;
+-      filter_horizontal_edge(dst_frame, addr + row * 4 * stride, stride, limits, filter, thread.x & 63);
++  // av1gpu: the helper holds a barrier, so every block runs the same 16 steps
++  // (upstream walked each block's edge list in a divergent loop, fine only in
++  // one lockstep wave). Finished blocks read a row inside their own block and
++  // store nothing. Edges of a block overlap, so steps are ordered with a
++  // device-memory barrier (other lanes stored the pixels the next edge reads).
++  int row = 0;
++  bool done = false;
++  for (int it = 0; it < 16; ++it) {
++    const uint edge = done ? 0 : input_edges[local_offset + row];
++    if (!edge) done = true;
++    const int level = edge & 63;
++    const int filter = (edge >> 6) & 3;
++    const int step = edge >> 8;
++    const bool act = !done && level != 0;
++    const int4 limits = cb_limits[level] << 2;  // av1gpu: 10-bit limits, as loopfilter_vert_hbd
++    filter_horizontal_edge(dst_frame, addr + (done ? 8 : row) * 4 * stride, stride, limits, filter, thread.x & 63, act);
++    if (!done) {
++      row += step;
++      if (row >= 16 || step == 0) done = true;
+     }
+-    row += step;
++    AllMemoryBarrierWithGroupSync();
+   }
+ }
+diff --git a/dx/shaders/loopfilter_vert.hlsl b/dx/shaders/loopfilter_vert.hlsl
+index fae8192..800bb7c 100644
+--- a/dx/shaders/loopfilter_vert.hlsl
++++ b/dx/shaders/loopfilter_vert.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -97,7 +102,7 @@ void filter_vertical_edge(RWByteAddressBuffer buffer, uint offset, int4 limits,
+         ((p1.z * 1 + p1.w * 1 + q0.x * 1 + q0.y * 1 + q0.z * 1 + q0.w * 2 + q1.x * 2 + q1.y * 2 + q1.z * 5 + 8) >> 4)
+         << 0;
+     pixels.w |= ((p1.w * 1 + q0.x * 1 + q0.y * 1 + q0.z * 1 + q0.w * 1 + q1.x * 2 + q1.y * 2 + q1.z * 7 + 8) >> 4) << 8;
+-    buffer.Store4(offset - 8, pixels);
++    if (wi_active) buffer.Store4(offset - 8, pixels);
+   } else if (type >= 2 && flat) {
+     int v = p1.x * 3 + p1.y + p1.z + p1.w + q0.x;
+     pixels.y = p1.x;
+@@ -114,7 +119,7 @@ void filter_vertical_edge(RWByteAddressBuffer buffer, uint offset, int4 limits,
+     v += -p1.z + q0.w;
+     pixels.z |= ((v + q0.z + 4) >> 3) << 16;
+     pixels.z |= q0.w << 24;
+-    buffer.Store2(offset - 4, pixels.yz);
++    if (wi_active) buffer.Store2(offset - 4, pixels.yz);
+   } else if (type == 1 && flat_uv) {
+     pixels.y &= 0x0000ffff;
+     pixels.z &= 0xffff0000;
+@@ -123,7 +128,7 @@ void filter_vertical_edge(RWByteAddressBuffer buffer, uint offset, int4 limits,
+     pixels.y |= ((p1.y + p1.z * 2 + p1.w * 2 + q0.x * 2 + q0.y + 4) >> 3) << 24;
+     pixels.z |= ((p1.z + p1.w * 2 + q0.x * 2 + q0.y * 2 + q0.z + 4) >> 3);
+     pixels.z |= ((p1.w + q0.x * 2 + q0.y * 2 + q0.z * 3 + 4) >> 3) << 8;
+-    buffer.Store2(offset - 4, pixels.yz);
++    if (wi_active) buffer.Store2(offset - 4, pixels.yz);
+   } else {
+     uint hev = (abs(p1.w - p1.z) > limits.z || abs(q0.x - q0.y) > limits.z) ? 0xffffffff : 0;
+     int ps1 = p1.z - 128;
+@@ -146,7 +151,7 @@ void filter_vertical_edge(RWByteAddressBuffer buffer, uint offset, int4 limits,
+ 
+     pixels.y |= (clamp(ps1 + f0, -128, 127) + 128) << 16;
+     pixels.z |= (clamp(qs1 - f0, -128, 127) + 128) << 8;
+-    buffer.Store2(offset - 4, pixels.yz);
++    if (wi_active) buffer.Store2(offset - 4, pixels.yz);
+   }
+ }
+ 
+@@ -168,10 +173,11 @@ cbuffer LoopfilterSRT : register(b1) {
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wicount) return;
++  wi_active = thread.x < cb_wicount;
++  const uint wi_x = min(thread.x, cb_wicount - 1);  // av1gpu: in-range item for block lookups
+   const int plane = cb_plane;
+   const int wi = thread.x & 3;
+-  const uint block_id = ((thread.x >> 2) << 1) + cb_block_id_offset;
++  const uint block_id = ((wi_x >> 2) << 1) + cb_block_id_offset;
+   uint2 data = lf_blocks.Load2((cb_offset_base + block_id) * BlockSize + (wi << 3));
+   const int local_offset = (thread.x & (64 - 4)) << 2;
+   input_edges[local_offset + (wi << 2) + 0] = data.x & 0xffff;
+@@ -179,7 +185,7 @@ cbuffer LoopfilterSRT : register(b1) {
+   input_edges[local_offset + (wi << 2) + 2] = data.y & 0xffff;
+   input_edges[local_offset + (wi << 2) + 3] = (data.y >> 16);
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   const int block_x = block_id % cb_block_cols;
+   const int block_y = block_id / cb_block_cols;
+diff --git a/dx/shaders/loopfilter_vert_hbd.hlsl b/dx/shaders/loopfilter_vert_hbd.hlsl
+index 3812660..71b668a 100644
+--- a/dx/shaders/loopfilter_vert_hbd.hlsl
++++ b/dx/shaders/loopfilter_vert_hbd.hlsl
+@@ -3,6 +3,11 @@
+  *
+  */
+ 
++// av1gpu: threads past the work count keep running (no early return) so every
++// barrier is reached by the whole group; they do not write global memory.
++static bool wi_active = true;
++
++
+ /*
+  * Copyright (c) 2020, Alliance for Open Media. All rights reserved
+  *
+@@ -101,9 +106,9 @@ void filter_vertical_edge(RWByteAddressBuffer buffer, uint offset, int4 limits,
+     pix_r =
+         ((p1.z * 1 + p1.w * 1 + q0.x * 1 + q0.y * 1 + q0.z * 1 + q0.w * 2 + q1.x * 2 + q1.y * 2 + q1.z * 5 + 8) >> 4);
+     pix_r |= ((p1.w * 1 + q0.x * 1 + q0.y * 1 + q0.z * 1 + q0.w * 1 + q1.x * 2 + q1.y * 2 + q1.z * 7 + 8) >> 4) << 16;
+-    buffer.Store(offset - 12, pix_l);
+-    buffer.Store4(offset - 8, pixels);
+-    buffer.Store(offset + 8, pix_r);
++    if (wi_active) buffer.Store(offset - 12, pix_l);
++    if (wi_active) buffer.Store4(offset - 8, pixels);
++    if (wi_active) buffer.Store(offset + 8, pix_r);
+   } else if (type >= 2 && flat) {
+     int v = p1.x * 3 + p1.y + p1.z + p1.w + q0.x;
+     pixels.x = p1.x;
+@@ -120,14 +125,14 @@ void filter_vertical_edge(RWByteAddressBuffer buffer, uint offset, int4 limits,
+     v += -p1.z + q0.w;
+     pixels.w = ((v + q0.z + 4) >> 3);
+     pixels.w |= q0.w << 16;
+-    buffer.Store4(offset - 8, pixels);
++    if (wi_active) buffer.Store4(offset - 8, pixels);
+   } else if (type == 1 && flat_uv) {
+     // 5-tap filter [1, 2, 2, 2, 1]
+     pixels.y = ((p1.y * 3 + p1.z * 2 + p1.w * 2 + q0.x + 4) >> 3);
+     pixels.y |= ((p1.y + p1.z * 2 + p1.w * 2 + q0.x * 2 + q0.y + 4) >> 3) << 16;
+     pixels.z = ((p1.z + p1.w * 2 + q0.x * 2 + q0.y * 2 + q0.z + 4) >> 3);
+     pixels.z |= ((p1.w + q0.x * 2 + q0.y * 2 + q0.z * 3 + 4) >> 3) << 16;
+-    buffer.Store2(offset - 4, pixels.yz);
++    if (wi_active) buffer.Store2(offset - 4, pixels.yz);
+   } else {
+     uint hev = (abs(p1.w - p1.z) > limits.z || abs(q0.x - q0.y) > limits.z) ? 0xffffffff : 0;
+ 
+@@ -148,7 +153,7 @@ void filter_vertical_edge(RWByteAddressBuffer buffer, uint offset, int4 limits,
+ 
+     pixels.y |= clamp(ps1 + f0, SignedPixelMin, SignedPixelMax) + PixelGray;
+     pixels.z |= (clamp(qs1 - f0, SignedPixelMin, SignedPixelMax) + PixelGray) << 16;
+-    buffer.Store2(offset - 4, pixels.yz);
++    if (wi_active) buffer.Store2(offset - 4, pixels.yz);
+   }
+ }
+ 
+@@ -170,10 +175,11 @@ cbuffer LoopfilterSRT : register(b1) {
+ 
+ [numthreads(64, 1, 1)] void main(uint3 thread
+                                  : SV_DispatchThreadID) {
+-  if (thread.x >= cb_wicount) return;
++  wi_active = thread.x < cb_wicount;
++  const uint wi_x = min(thread.x, cb_wicount - 1);  // av1gpu: in-range item for block lookups
+   const int plane = cb_plane;
+   const int wi = thread.x & 3;
+-  const uint block_id = ((thread.x >> 2) << 1) + cb_block_id_offset;
++  const uint block_id = ((wi_x >> 2) << 1) + cb_block_id_offset;
+   uint2 data = lf_blocks.Load2((cb_offset_base + block_id) * BlockSize + (wi << 3));
+   const int local_offset = (thread.x & (64 - 4)) << 2;
+   input_edges[local_offset + (wi << 2) + 0] = data.x & 0xffff;
+@@ -181,7 +187,7 @@ cbuffer LoopfilterSRT : register(b1) {
+   input_edges[local_offset + (wi << 2) + 2] = data.y & 0xffff;
+   input_edges[local_offset + (wi << 2) + 3] = (data.y >> 16);
+ 
+-  GroupMemoryBarrier();
++  GroupMemoryBarrierWithGroupSync();
+ 
+   const int block_x = block_id % cb_block_cols;
+   const int block_y = block_id / cb_block_cols;
+diff --git a/dx/shaders/mode_info.h b/dx/shaders/mode_info.h
+index fb13cd2..5a07785 100644
+--- a/dx/shaders/mode_info.h
++++ b/dx/shaders/mode_info.h
+@@ -27,6 +27,26 @@ struct WarpedMotionParams {
+   int type;
+ };
+ 
++// av1gpu: glslang lays StructuredBuffer elements out with std430 rules, which
++// align int4/int2 members to 16/8 bytes (D3D structured buffers pack them to
++// 4). The copy stored in MB_MODE_INFO therefore uses scalar arrays only, so the
++// element stays 224 bytes and matches the C struct; unpack_wm() rebuilds the
++// vector form the shaders use.
++struct WarpedMotionParamsPacked {
++  int mat[8];
++  int angles[2];
++  int type;
++};
++
++WarpedMotionParams unpack_wm(WarpedMotionParamsPacked p) {
++  WarpedMotionParams r;
++  r.mat[0] = int4(p.mat[0], p.mat[1], p.mat[2], p.mat[3]);
++  r.mat[1] = int4(p.mat[4], p.mat[5], p.mat[6], p.mat[7]);
++  r.angles = int2(p.angles[0], p.angles[1]);
++  r.type = p.type;
++  return r;
++}
++
+ struct PALETTE_MODE_INFO {
+   int colors[12];  // TODO remove this?
+   uint sizes;
+@@ -34,7 +54,7 @@ struct PALETTE_MODE_INFO {
+ 
+ struct MB_MODE_INFO {
+   PALETTE_MODE_INFO palette_mode_info;
+-  WarpedMotionParams wm_params;
++  WarpedMotionParamsPacked wm_params;
+   INTERINTER_COMPOUND_DATA interinter_comp;
+   uint filter_intra_mode_info;
+   int mv[2];

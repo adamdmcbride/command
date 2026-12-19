@@ -1,0 +1,37 @@
+--- a/src/broadcom/compiler/v3d_nir_lower_io.c
++++ b/src/broadcom/compiler/v3d_nir_lower_io.c
+@@ -197,13 +197,22 @@
+                 nir_store_var(b, state->gs.header_var, header, 0x1);
+         }
+ 
++        /* The FS key contains only live components, in varying read order.
++         * Resolve generic array indices before looking up that packed offset.
++         * Keep the existing handling of built-ins and non-constant offsets.
++         */
++        unsigned index = nir_src_is_const(intr->src[1]) ?
++                         nir_src_as_uint(intr->src[1]) : 0;
++        bool generic = location >= VARYING_SLOT_VAR0 && location <= VARYING_SLOT_VAR31;
++        unsigned slot = generic ? location + index : location;
++
+         /* Scalarize outputs if it hasn't happened already, since we want to
+          * schedule each VPM write individually.  We can skip any output
+          * components not read by the FS.
+          */
+         for (int i = 0; i < intr->num_components; i++) {
+                 int vpm_offset =
+-                        v3d_varying_slot_vpm_offset(c, location, start_comp + i);
++                        v3d_varying_slot_vpm_offset(c, slot, start_comp + i);
+ 
+                 if (!(nir_intrinsic_write_mask(intr) & (1 << i)))
+                         continue;
+@@ -211,8 +220,8 @@
+                 if (vpm_offset == -1)
+                         continue;
+ 
+-                if (nir_src_is_const(intr->src[1]))
+-                    vpm_offset += nir_src_as_uint(intr->src[1]) * 4;
++                if (!generic)
++                        vpm_offset += index * 4;
+ 
+                 /* If this fires it means the shader has too many outputs */
+                 assert(BITSET_BITWORD(vpm_offset) < ARRAY_SIZE(state->varyings_stored));

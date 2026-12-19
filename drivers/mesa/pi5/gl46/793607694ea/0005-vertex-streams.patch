@@ -1,0 +1,676 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index 9351fa798c2..81aeb3a2974 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -22,6 +22,7 @@ libbroadcom_compiler_files = files(
+   'v3d_compiler.h',
+   'v3d_nir_lower_blend.c',
+   'v3d_nir_lower_cull.c',
++  'v3d_nir_lower_gs_stream.c',
+   'v3d_nir_lower_io.c',
+   'v3d_viewport.cpp',
+   'v3d_barrier_scan.cpp',
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index ea16903aa13..b663deced76 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -605,6 +605,8 @@ struct v3d_gs_key {
+ 
+         bool is_coord;
+         bool per_vertex_point_size;
++        /* Vertex stream kept by this variant (see v3d_nir_lower_gs_stream). */
++        uint8_t stream;
+ };
+ 
+ struct v3d_vs_key {
+@@ -1523,6 +1525,7 @@ bool vir_opt_redundant_setnnmode(struct v3d_compile *c);
+ bool v3d_nir_lower_io(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_cull_outputs(nir_shader *s);
+ bool v3d_nir_lower_cull_fs(nir_shader *s, unsigned count);
++bool v3d_nir_lower_gs_stream(nir_shader *s, unsigned stream);
+ bool v3d_nir_lower_line_smooth(nir_shader *shader);
+ bool v3d_nir_lower_logic_ops(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_scratch(nir_shader *s);
+diff --git a/src/broadcom/compiler/v3d_nir_lower_gs_stream.c b/src/broadcom/compiler/v3d_nir_lower_gs_stream.c
+new file mode 100644
+index 00000000000..a307934a6c9
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_nir_lower_gs_stream.c
+@@ -0,0 +1,49 @@
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/**
++ * Vertex streams for geometry shaders (GL 4.0 MAX_VERTEX_STREAMS 4).
++ *
++ * V3D rasterizes and captures one stream. The driver runs one binning pass
++ * per active stream instead: each pass compiles the geometry shader for one
++ * stream, which keeps that stream's EmitStreamVertex/EndStreamPrimitive as
++ * stream zero and drops the others. Only the pass for stream zero
++ * rasterizes, which is what the GL spec requires; transform feedback and
++ * primitive queries of stream k come from the pass for stream k.
++ */
++
++#include "v3d_compiler.h"
++#include "compiler/nir/nir_builder.h"
++
++static bool
++select_stream(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++        if (intr->intrinsic != nir_intrinsic_emit_vertex &&
++            intr->intrinsic != nir_intrinsic_end_primitive)
++                return false;
++
++        const unsigned keep = *(const unsigned *)data;
++        if (nir_intrinsic_stream_id(intr) == keep) {
++                if (keep == 0)
++                        return false;
++                nir_intrinsic_set_stream_id(intr, 0);
++                return true;
++        }
++        nir_instr_remove(&intr->instr);
++        return true;
++}
++
++bool
++v3d_nir_lower_gs_stream(nir_shader *s, unsigned stream)
++{
++        assert(s->info.stage == MESA_SHADER_GEOMETRY);
++        if (!(s->info.gs.active_stream_mask & ~1u) && stream == 0)
++                return false;
++        bool progress = nir_shader_intrinsics_pass(s, select_stream,
++                                                   nir_metadata_control_flow,
++                                                   &stream);
++        s->info.gs.active_stream_mask = 1;
++        return progress;
++}
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index b529339caaf..2d11837d367 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -1251,6 +1251,9 @@ v3d_nir_lower_vs_early(struct v3d_compile *c)
+ static void
+ v3d_nir_lower_gs_early(struct v3d_compile *c)
+ {
++        /* One vertex stream per variant, before outputs are trimmed. */
++        NIR_PASS(_, c->s, v3d_nir_lower_gs_stream, c->gs_key->stream);
++
+         /* Split our I/O vars and dead code eliminate the unused
+          * components.
+          */
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 07c208218ed..4af3b5d1b01 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -30,6 +30,7 @@
+ #endif
+ 
+ #include <stdio.h>
++#include <string.h>
+ 
+ #include "pipe/p_context.h"
+ #include "patches/dispatch.h"
+@@ -254,6 +255,17 @@ struct v3d_shader_uniform_info {
+         uint32_t count;
+ };
+ 
++#define V3D_MAX_VERTEX_STREAMS 4
++
++/* Transform feedback layout of one vertex stream, see v3d_program.c. */
++struct v3d_tf_layout {
++        uint32_t num_tf_outputs;
++        struct v3d_varying_slot *tf_outputs;
++        uint16_t tf_specs[16];
++        uint16_t tf_specs_psiz[16];
++        uint32_t num_tf_specs;
++};
++
+ struct v3d_uncompiled_shader {
+         /** A name for this program, so you can track it in shader-db output. */
+         uint32_t program_id;
+@@ -265,6 +277,11 @@ struct v3d_uncompiled_shader {
+         uint16_t tf_specs[16];
+         uint16_t tf_specs_psiz[16];
+         uint32_t num_tf_specs;
++        /* Layouts of streams 1..3 when a geometry shader captures them; the
++         * fields above hold the stream of the current pass (normally 0).
++         */
++        struct v3d_tf_layout *tf_streams;
++        uint8_t tf_stream_buffers[V3D_MAX_VERTEX_STREAMS];
+ 
+         uint64_t command_image_mask;
+         uint32_t command_geometry_stride;
+@@ -580,6 +597,8 @@ struct v3d_job {
+         bool tf_enabled;
+ 
+         bool needs_primitives_generated;
++        /* Vertex stream of every draw in this job (v3d_draw_streams). */
++        uint8_t tf_stream;
+         struct v3d_feedback_batch capture;
+ 
+         /**
+@@ -782,6 +801,14 @@ struct v3d_context {
+ 
+         struct v3d_feedback_totals feedback_totals;
+         uint32_t tf_prims_generated;
++        /* Vertex streams 1..3 (index 0 unused: the fields above and
++         * prims_generated are stream zero). tf_stream is the stream of the
++         * pass being recorded.
++         */
++        uint8_t tf_stream;
++        struct v3d_feedback_totals stream_feedback[V3D_MAX_VERTEX_STREAMS];
++        uint32_t stream_tf_prims[V3D_MAX_VERTEX_STREAMS];
++        uint32_t stream_prims_generated[V3D_MAX_VERTEX_STREAMS];
+         uint32_t prims_generated;
+         bool prim_restart;
+ 
+@@ -888,6 +915,46 @@ v3d_stream_output_target(struct pipe_stream_output_target *ptarget)
+         return (struct v3d_stream_output_target *)ptarget;
+ }
+ 
++static inline struct v3d_feedback_totals *
++v3d_stream_feedback(struct v3d_context *v3d, unsigned stream)
++{
++        return stream ? &v3d->stream_feedback[stream] : &v3d->feedback_totals;
++}
++
++/* Exchanges the stream-zero transform feedback fields with a layout. */
++static inline void
++v3d_tf_layout_swap(struct v3d_uncompiled_shader *so, struct v3d_tf_layout *l)
++{
++        struct v3d_tf_layout t = {
++                so->num_tf_outputs, so->tf_outputs, {0}, {0}, so->num_tf_specs,
++        };
++        memcpy(t.tf_specs, so->tf_specs, sizeof(t.tf_specs));
++        memcpy(t.tf_specs_psiz, so->tf_specs_psiz, sizeof(t.tf_specs_psiz));
++        so->num_tf_outputs = l->num_tf_outputs;
++        so->tf_outputs = l->tf_outputs;
++        so->num_tf_specs = l->num_tf_specs;
++        memcpy(so->tf_specs, l->tf_specs, sizeof(so->tf_specs));
++        memcpy(so->tf_specs_psiz, l->tf_specs_psiz, sizeof(so->tf_specs_psiz));
++        *l = t;
++}
++
++/* Does target i belong to the transform feedback of the current pass?
++ * Buffers named by no stream follow stream zero, as before streams.
++ */
++static inline bool
++v3d_tf_target_in_pass(const struct v3d_uncompiled_shader *so, unsigned stream,
++                      unsigned i)
++{
++        if (so->tf_stream_buffers[stream] & BITFIELD_BIT(i))
++                return true;
++        if (stream)
++                return false;
++        for (unsigned k = 1; k < V3D_MAX_VERTEX_STREAMS; k++)
++                if (so->tf_stream_buffers[k] & BITFIELD_BIT(i))
++                        return false;
++        return true;
++}
++
+ static inline uint32_t
+ v3d_stream_output_target_get_vertex_count(struct pipe_stream_output_target *ptarget)
+ {
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index bd571fade4b..291233e6bcf 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -533,8 +533,13 @@ v3d_read_and_accumulate_primitive_counters(struct v3d_context *v3d,
+                 if (!base)
+                         return false;
+                 uint32_t *map = (uint32_t *)(base + v3d->prim_counts_offset);
+-                if (job->needs_primitives_generated)
+-                        v3d->prims_generated += map[V3D_PRIM_COUNTS_WRITTEN];
++                if (job->needs_primitives_generated) {
++                        if (job->tf_stream)
++                                v3d->stream_prims_generated[job->tf_stream] +=
++                                        map[V3D_PRIM_COUNTS_WRITTEN];
++                        else
++                                v3d->prims_generated += map[V3D_PRIM_COUNTS_WRITTEN];
++                }
+                 /* Jobs without capture can retain stale TF counter words. */
+                 if (job->tf_enabled && job->tf_draw_calls_queued) {
+                         *written = map[V3D_PRIM_COUNTS_TF_WRITTEN];
+@@ -755,7 +760,10 @@ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+                                 v3d, job, &written, &overflow);
+                         if (job->tf_enabled && job->tf_draw_calls_queued) {
+                                 valid &= v3d->pending_tf == job;
+-                                if (!v3d_feedback_commit(&v3d->feedback_totals, &job->capture,
++                                if (!v3d_feedback_commit(v3d_stream_feedback(v3d, job->tf_stream),
++                                                         &job->capture,
++                                                         job->tf_stream ?
++                                                         &v3d->stream_tf_prims[job->tf_stream] :
+                                                          &v3d->tf_prims_generated, valid,
+                                                          written, overflow))
+                                         mesa_loge("V3D failed to retire transform feedback");
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index c1600ac4892..692e03b1941 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -102,11 +102,10 @@ v3d_get_slot_for_driver_location(nir_shader *s, uint32_t driver_location)
+  * varyings together in a single data spec.
+  */
+ static bool
+-v3d_set_transform_feedback_outputs(struct v3d_uncompiled_shader *so,
+-                                   const struct pipe_stream_output_info *stream_output)
++v3d_build_tf_layout(struct v3d_uncompiled_shader *so,
++                    const struct pipe_stream_output_info *stream_output,
++                    unsigned stream, struct v3d_tf_layout *out)
+ {
+-        if (!stream_output->num_outputs)
+-                return true;
+ 
+         struct v3d_varying_slot slots[PIPE_MAX_SO_OUTPUTS * 4];
+         int slot_count = 0;
+@@ -119,7 +118,8 @@ v3d_set_transform_feedback_outputs(struct v3d_uncompiled_shader *so,
+                         const struct pipe_stream_output *output =
+                                 &stream_output->output[i];
+ 
+-                        if (output->output_buffer != buffer)
++                        if (output->output_buffer != buffer ||
++                            output->stream != stream)
+                                 continue;
+ 
+                         /* We assume that the SO outputs appear in increasing
+@@ -177,11 +177,11 @@ v3d_set_transform_feedback_outputs(struct v3d_uncompiled_shader *so,
+ 
+                         /* GFXH-1559 */
+                         assert(unpacked.first_shaded_vertex_value_to_output != 8 ||
+-                               so->num_tf_specs != 0);
++                               out->num_tf_specs != 0);
+ 
+-                        assert(so->num_tf_specs != ARRAY_SIZE(so->tf_specs));
++                        assert(out->num_tf_specs != ARRAY_SIZE(out->tf_specs));
+                         V3D42_TRANSFORM_FEEDBACK_OUTPUT_DATA_SPEC_pack(NULL,
+-                                                                       (void *)&so->tf_specs[so->num_tf_specs],
++                                                                       (void *)&out->tf_specs[out->num_tf_specs],
+                                                                        &unpacked);
+ 
+                         /* If point size is being written by the shader, then
+@@ -193,12 +193,12 @@ v3d_set_transform_feedback_outputs(struct v3d_uncompiled_shader *so,
+ 
+                         /* GFXH-1559 */
+                         assert(unpacked.first_shaded_vertex_value_to_output != 8 ||
+-                               so->num_tf_specs != 0);
++                               out->num_tf_specs != 0);
+ 
+                         V3D42_TRANSFORM_FEEDBACK_OUTPUT_DATA_SPEC_pack(NULL,
+-                                                                       (void *)&so->tf_specs_psiz[so->num_tf_specs],
++                                                                       (void *)&out->tf_specs_psiz[out->num_tf_specs],
+                                                                        &unpacked);
+-                        so->num_tf_specs++;
++                        out->num_tf_specs++;
+                         vpm_start_offset += write_size;
+                         vpm_size -= write_size;
+                 }
+@@ -206,12 +206,51 @@ v3d_set_transform_feedback_outputs(struct v3d_uncompiled_shader *so,
+                         stream_output->stride[buffer];
+         }
+ 
+-        so->num_tf_outputs = slot_count;
+-        so->tf_outputs = ralloc_array(so->base.ir.nir, struct v3d_varying_slot,
++        out->num_tf_outputs = slot_count;
++        out->tf_outputs = ralloc_array(so->base.ir.nir, struct v3d_varying_slot,
+                                       slot_count);
+-        if (!so->tf_outputs)
++        if (!out->tf_outputs)
++                return false;
++        memcpy(out->tf_outputs, slots, sizeof(*slots) * slot_count);
++        return true;
++}
++
++static bool
++v3d_set_transform_feedback_outputs(struct v3d_uncompiled_shader *so,
++                                   const struct pipe_stream_output_info *stream_output)
++{
++        if (!stream_output->num_outputs)
++                return true;
++
++        uint8_t streams = 0;
++        for (int i = 0; i < stream_output->num_outputs; i++) {
++                const struct pipe_stream_output *output =
++                        &stream_output->output[i];
++                if (output->stream >= V3D_MAX_VERTEX_STREAMS)
++                        return false;
++                streams |= BITFIELD_BIT(output->stream);
++                so->tf_stream_buffers[output->stream] |=
++                        BITFIELD_BIT(output->output_buffer);
++        }
++
++        /* Stream zero lives in the fields every other path already reads. */
++        struct v3d_tf_layout zero = { 0 };
++        if (!v3d_build_tf_layout(so, stream_output, 0, &zero))
+                 return false;
+-        memcpy(so->tf_outputs, slots, sizeof(*slots) * slot_count);
++        v3d_tf_layout_swap(so, &zero);
++
++        if (!(streams & ~1u))
++                return true;
++        so->tf_streams = rzalloc_array(so->base.ir.nir, struct v3d_tf_layout,
++                                       V3D_MAX_VERTEX_STREAMS - 1);
++        if (!so->tf_streams)
++                return false;
++        for (unsigned k = 1; k < V3D_MAX_VERTEX_STREAMS; k++) {
++                if ((streams & BITFIELD_BIT(k)) &&
++                    !v3d_build_tf_layout(so, stream_output, k,
++                                         &so->tf_streams[k - 1]))
++                        return false;
++        }
+         return true;
+ }
+ 
+@@ -553,7 +592,13 @@ v3d_shader_state_create(struct pipe_context *pctx,
+ {
+         struct pipe_stream_output_info dense;
+         const struct pipe_stream_output_info *output = &cso->stream_output;
+-        if (output->num_outputs && v3d_context(pctx)->patches.capture) {
++        /* Several vertex streams use the hardware path, one stream per
++         * binning pass; the packed capture route handles stream zero only.
++         */
++        bool streams = false;
++        for (unsigned i = 0; i < output->num_outputs; i++)
++                streams |= output->output[i].stream != 0;
++        if (output->num_outputs && !streams && v3d_context(pctx)->patches.capture) {
+                 enum capture_plan plan = v3d_pack_stream_output(output, &dense);
+                 if (plan == CAPTURE_BAD) {
+                         if (cso->type == PIPE_SHADER_IR_NIR)
+@@ -1164,6 +1209,7 @@ v3d_update_compiled_gs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         }
+ 
+         key->is_coord = true;
++        key->stream = v3d->tf_stream;
+ 
+         /* The last bin-mode shader in the geometry pipeline only outputs
+          * varyings used by transform feedback.
+diff --git a/src/gallium/drivers/v3d/v3d_query_pipe.c b/src/gallium/drivers/v3d/v3d_query_pipe.c
+index e1e881f2b1b..6649720a39d 100644
+--- a/src/gallium/drivers/v3d/v3d_query_pipe.c
++++ b/src/gallium/drivers/v3d/v3d_query_pipe.c
+@@ -51,6 +51,8 @@ struct v3d_query_pipe
+         struct v3d_query base;
+ 
+         enum pipe_query_type type;
++        /* Vertex stream of indexed primitive and overflow queries. */
++        unsigned index;
+         struct v3d_bo *bo;
+         uint32_t result;
+ 
+@@ -62,6 +64,8 @@ struct v3d_query_pipe
+         uint32_t start, end;
+         struct patch_counter generated;
+         struct v3d_feedback_query overflow;
++        /* Streams 1..3 of SO_OVERFLOW_ANY_PREDICATE. */
++        struct v3d_feedback_query any[V3D_MAX_VERTEX_STREAMS - 1];
+ 
+         /* these fields are used for timestamp queries */
+         uint64_t time_result;
+@@ -95,17 +99,30 @@ v3d_begin_query_pipe(struct v3d_context *v3d, struct v3d_query *query)
+ {
+         struct v3d_query_pipe *pquery = (struct v3d_query_pipe *)query;
+ 
++        const unsigned k = pquery->index;
+         switch (pquery->type) {
+         case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+-        case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
+                 /* Retire queued TF writes across framebuffer switches. */
+                 v3d_flush(&v3d->base);
++                return v3d_feedback_begin(&pquery->overflow, v3d_stream_feedback(v3d, k));
++        case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
++                v3d_flush(&v3d->base);
++                for (unsigned s = 1; s < V3D_MAX_VERTEX_STREAMS; s++)
++                        pquery->any[s - 1].active = false;
++                for (unsigned s = 1; s < V3D_MAX_VERTEX_STREAMS; s++)
++                        if (!v3d_feedback_begin(&pquery->any[s - 1],
++                                                &v3d->stream_feedback[s]))
++                                return false;
+                 return v3d_feedback_begin(&pquery->overflow, &v3d->feedback_totals);
+         case PIPE_QUERY_PRIMITIVES_GENERATED:
+                 /* Generated counts may span several pending framebuffers. */
+                 v3d_flush(&v3d->base);
+-                v3d_patch_begin_count(&v3d->patches, &pquery->generated);
+-                pquery->start = v3d->prims_generated;
++                if (k) {
++                        pquery->start = v3d->stream_prims_generated[k];
++                } else {
++                        v3d_patch_begin_count(&v3d->patches, &pquery->generated);
++                        pquery->start = v3d->prims_generated;
++                }
+                 v3d->n_primitives_generated_queries_in_flight++;
+                 break;
+         case PIPE_QUERY_PRIMITIVES_EMITTED:
+@@ -114,7 +131,8 @@ v3d_begin_query_pipe(struct v3d_context *v3d, struct v3d_query *query)
+                  */
+                 if (v3d->streamout.num_targets > 0)
+                         v3d_update_primitive_counters(v3d);
+-                pquery->start = v3d->tf_prims_generated - v3d->patches.discarded_primitives;
++                pquery->start = k ? v3d->stream_tf_prims[k] :
++                        v3d->tf_prims_generated - v3d->patches.discarded_primitives;
+                 break;
+         case PIPE_QUERY_OCCLUSION_COUNTER:
+         case PIPE_QUERY_OCCLUSION_PREDICATE:
+@@ -175,17 +193,30 @@ v3d_end_query_pipe(struct v3d_context *v3d, struct v3d_query *query)
+ {
+         struct v3d_query_pipe *pquery = (struct v3d_query_pipe *)query;
+ 
++        const unsigned k = pquery->index;
+         switch (pquery->type) {
+         case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+-        case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
+                 /* Retire queued TF writes across framebuffer switches. */
+                 v3d_flush(&v3d->base);
+-                return v3d_feedback_end(&pquery->overflow, &v3d->feedback_totals);
++                return v3d_feedback_end(&pquery->overflow, v3d_stream_feedback(v3d, k));
++        case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE: {
++                v3d_flush(&v3d->base);
++                bool ok = true;
++                for (unsigned s = 1; s < V3D_MAX_VERTEX_STREAMS; s++)
++                        ok &= v3d_feedback_end(&pquery->any[s - 1],
++                                               &v3d->stream_feedback[s]);
++                ok &= v3d_feedback_end(&pquery->overflow, &v3d->feedback_totals);
++                return ok;
++        }
+         case PIPE_QUERY_PRIMITIVES_GENERATED:
+                 /* Generated counts may span several pending framebuffers. */
+                 v3d_flush(&v3d->base);
+-                v3d_patch_end_count(&v3d->patches, &pquery->generated);
+-                pquery->end = v3d->prims_generated;
++                if (k) {
++                        pquery->end = v3d->stream_prims_generated[k];
++                } else {
++                        v3d_patch_end_count(&v3d->patches, &pquery->generated);
++                        pquery->end = v3d->prims_generated;
++                }
+                 v3d->n_primitives_generated_queries_in_flight--;
+                 break;
+         case PIPE_QUERY_PRIMITIVES_EMITTED:
+@@ -195,7 +226,8 @@ v3d_end_query_pipe(struct v3d_context *v3d, struct v3d_query *query)
+                  */
+                 if (v3d->streamout.num_targets > 0)
+                         v3d_update_primitive_counters(v3d);
+-                pquery->end = v3d->tf_prims_generated - v3d->patches.discarded_primitives;
++                pquery->end = k ? v3d->stream_tf_prims[k] :
++                        v3d->tf_prims_generated - v3d->patches.discarded_primitives;
+                 break;
+         case PIPE_QUERY_OCCLUSION_COUNTER:
+         case PIPE_QUERY_OCCLUSION_PREDICATE:
+@@ -287,8 +319,20 @@ v3d_get_query_result_pipe(struct v3d_context *v3d, struct v3d_query *query,
+                 vresult->b = pquery->result != 0;
+                 break;
+         case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+-        case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
+                 return v3d_feedback_result(&pquery->overflow, &vresult->b);
++        case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE: {
++                bool any = false;
++                for (unsigned s = 1; s < V3D_MAX_VERTEX_STREAMS; s++) {
++                        bool one;
++                        if (!v3d_feedback_result(&pquery->any[s - 1], &one))
++                                return false;
++                        any |= one;
++                }
++                if (!v3d_feedback_result(&pquery->overflow, &vresult->b))
++                        return false;
++                vresult->b |= any;
++                break;
++        }
+         case PIPE_QUERY_PRIMITIVES_GENERATED:
+                 if (pquery->generated.buffer) {
+                         /* Mesh CSD is submitted immediately. The private BO
+@@ -350,15 +394,20 @@ v3d_create_query_pipe(struct v3d_context *v3d, unsigned query_type, unsigned ind
+         if (query_type == PIPE_QUERY_SO_OVERFLOW_PREDICATE ||
+             query_type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE) {
+                 const struct v3d_device_info *dev = &v3d->screen->devinfo;
+-                if (index != 0 || dev->ver != 71 || dev->rev != 10 || dev->compat_rev != 2)
++                if (dev->ver != 71 || dev->rev != 10 || dev->compat_rev != 2)
+                         return NULL;
+         }
++        if (index >= V3D_MAX_VERTEX_STREAMS)
++                return NULL;
+         struct v3d_query_pipe *pquery = calloc(1, sizeof(*pquery));
+         if (!pquery)
+                 return NULL;
+         struct v3d_query *query = &pquery->base;
+ 
+         pquery->type = query_type;
++        pquery->index = query_type == PIPE_QUERY_PRIMITIVES_GENERATED ||
++                        query_type == PIPE_QUERY_PRIMITIVES_EMITTED ||
++                        query_type == PIPE_QUERY_SO_OVERFLOW_PREDICATE ? index : 0;
+         query->funcs = &pipe_query_funcs;
+ 
+         switch (pquery->type) {
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 23631f3b65c..6bede17230d 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -392,6 +392,10 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+                 screen->devinfo.compat_rev == 2 && screen->has_csd &&
+                 screen->has_cache_flush && caps->shader_buffer_offset_alignment == 4;
+ 
++        /* Streams 1..3 bin in passes of their own (v3d_draw_streams). */
++        if (caps->stream_output_interleave_buffers)
++                caps->max_vertex_streams = V3D_MAX_VERTEX_STREAMS;
++
+         /* ARB_transform_feedback_overflow_query names streams up to
+          * MAX_VERTEX_STREAMS, and with ARB_transform_feedback3 the CTS uses
+          * stream indices up to 3. Advertise it only with four streams; the
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index c4a2eea90f7..796c7e093ef 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1415,7 +1415,7 @@ static void
+ v3d_update_job_tlb_load_store(struct v3d_job *job) {
+         struct v3d_context *v3d = job->v3d;
+ 
+-        if (v3d->rasterizer->base.rasterizer_discard)
++        if (v3d->rasterizer->base.rasterizer_discard || v3d->tf_stream)
+                return;
+         job->does_rasterization = true;
+ 
+@@ -1525,6 +1525,56 @@ v3d_multiview_draw(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                       V3D_DIRTY_VIEW_INDEX;
+ }
+ 
++static void
++v3d_stream_pass(struct v3d_context *v3d, unsigned stream)
++{
++        struct v3d_uncompiled_shader *gs = v3d->prog.bind_gs;
++        if (gs->tf_streams)
++                v3d_tf_layout_swap(gs, &gs->tf_streams[stream - 1]);
++        v3d->tf_stream = stream;
++        v3d->dirty |= V3D_DIRTY_UNCOMPILED_GS | V3D_DIRTY_STREAMOUT |
++                      V3D_DIRTY_RASTERIZER;
++}
++
++/*
++ * Vertex streams 1..3 (see v3d_nir_lower_gs_stream.c). Before the ordinary
++ * draw, which rasterizes and captures stream zero, run one binning-only pass
++ * per other active stream that something observes: its transform feedback
++ * buffers, or a primitives-generated query. Each pass is its own job so the
++ * hardware primitive counters belong to one stream.
++ */
++static void
++v3d_draw_streams(struct pipe_context *pctx, const struct pipe_draw_info *info,
++                 unsigned drawid_offset,
++                 const struct pipe_draw_indirect_info *indirect,
++                 const struct pipe_draw_start_count_bias *draws)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        struct v3d_uncompiled_shader *gs = v3d->prog.bind_gs;
++        const unsigned mask = gs->base.ir.nir->info.gs.active_stream_mask & ~1u;
++        const bool capture = v3d->streamout.num_targets && v3d->active_queries;
++
++        for (unsigned k = 1; k < V3D_MAX_VERTEX_STREAMS; k++) {
++                if (!(mask & BITFIELD_BIT(k)))
++                        continue;
++                const bool feedback = capture && gs->tf_streams &&
++                                      gs->tf_streams[k - 1].num_tf_specs;
++                if (!feedback && !(v3d->active_queries &&
++                                   v3d->n_primitives_generated_queries_in_flight))
++                        continue;
++                if (v3d->job && v3d->job->draw_calls_queued)
++                        v3d_job_submit(v3d, v3d->job);
++                v3d_stream_pass(v3d, k);
++                v3d_draw_vbo(pctx, info, drawid_offset, indirect, draws, 1);
++                if (v3d->pending_tf)
++                        v3d_flush_pending_feedback(v3d);
++                if (v3d->job && v3d->job->draw_calls_queued)
++                        v3d_job_submit(v3d, v3d->job);
++                v3d_stream_pass(v3d, k);
++                v3d->tf_stream = 0;
++        }
++}
++
+ static void
+ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+              unsigned drawid_offset,
+@@ -1616,6 +1666,10 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         }
+ #endif
+ 
++        if (!v3d->tf_stream && v3d->prog.bind_gs &&
++            (v3d->prog.bind_gs->base.ir.nir->info.gs.active_stream_mask & ~1u))
++                v3d_draw_streams(pctx, info, drawid_offset, indirect, draws);
++
+ #if V3D_VERSION == 71
+         if (indirect && indirect->buffer && info->index_size && info->primitive_restart &&
+             info->restart_index != util_prim_restart_index_from_size(info->index_size)) {
+@@ -1852,10 +1906,13 @@ v3d_draw_prepared(struct pipe_context *pctx, const struct pipe_draw_info *info,
+              v3d->pending_tf->capture.gpu_cursor))
+                 v3d_flush_pending_feedback(v3d);
+         struct v3d_job *job = v3d_get_job_for_fbo(v3d);
+-        if (job->draw_calls_queued && job->needs_primitives_generated != gpu_generated) {
++        if (job->draw_calls_queued &&
++            (job->needs_primitives_generated != gpu_generated ||
++             job->tf_stream != v3d->tf_stream)) {
+                 v3d_job_submit(v3d, job);
+                 job = v3d_get_job_for_fbo(v3d);
+         }
++        job->tf_stream = v3d->tf_stream;
+ 
+         if (v3d->clear_region && v3d->cl_failures != before_predraw)
+                 return;
+@@ -2168,7 +2225,7 @@ v3d_draw_prepared(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                         capture->gpu_cursor = gpu_cursor;
+                         for (unsigned i = 0; i < v3d->streamout.num_targets; ++i) {
+                                 struct pipe_stream_output_target *pt = v3d->streamout.targets[i];
+-                                if (!pt)
++                                if (!pt || !v3d_tf_target_in_pass(shader, v3d->tf_stream, i))
+                                         continue;
+                                 struct v3d_stream_output_target *so = v3d_stream_output_target(pt);
+                                 unsigned words = shader->base.stream_output.stride[i];
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index a532093100a..b8d60fa8b09 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -224,7 +224,9 @@ v3dX(emit_state)(struct pipe_context *pctx)
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
+         struct v3d_job *job = v3d->job;
+-        bool rasterizer_discard = v3d->rasterizer->base.rasterizer_discard;
++        /* Passes for vertex streams 1..3 only bin (v3d_draw_streams). */
++        bool rasterizer_discard = v3d->rasterizer->base.rasterizer_discard ||
++                                  v3d->tf_stream;
+ 
+         /* Scissor state is part of rasterizer state, but we mark
+          * rasterizer_scissor dirty if needed at v3d_rasterizer_state_bind()

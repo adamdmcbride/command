@@ -1,0 +1,377 @@
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 0ac1ccb..a080a89 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "route.hpp"
+ #include "vertex.hpp"
++#include "forward.hpp"
+ #include "constants.hpp"
+ #include "util/u_inlines.h"
+ #include "util/u_sampler.h"
+@@ -58,6 +59,14 @@ nir_shader *normalize(nir_shader *s) {
+     }
+     if(!s->info.io_lowered)
+         nir_lower_io(s,nir_var_shader_in|nir_var_shader_out,glsl_count_attribute_slots,nir_lower_io_options(0));
++    if(s->info.stage==MESA_SHADER_VERTEX&&!s->xfb_info){
++        auto fn=nir_shader_get_entrypoint(s);
++        nir_foreach_function_temp_variable(var,fn)forward_array(fn,var);
++        nir_opt_dce(s);
++        // Arrays not exclusively copied to output still need normal SSA.
++        nir_lower_indirect_derefs_to_if_else_trees(s,nir_var_function_temp,MAX_VARYING);
++        nir_lower_vars_to_ssa(s);
++    }
+     // Unlowering packed GL outputs creates padding lanes with undefined
+     // values. Split masked control writes so only live lanes reach the SSBO.
+     if(s->info.stage==MESA_SHADER_TESS_CTRL)
+@@ -69,6 +78,12 @@ nir_shader *normalize(nir_shader *s) {
+         p|=nir_remove_dead_variables(s,nir_var_all,nullptr);
+         if (!p) break;
+     }
++    if(s->info.stage==MESA_SHADER_VERTEX){
++        // Indirect VS outputs lowered to conditional assignments can leave
++        // undefined inputs to phi nodes. Resolve these before SSBO stores.
++        nir_opt_undef(s);
++        nir_lower_undef_to_zero(s,nullptr);
++    }
+     nir_shader_gather_info(s,nir_shader_get_entrypoint(s));
+     return s;
+ }
+@@ -146,7 +161,8 @@ struct Batch {
+         ctx=c;g=grid;indexed=bool(index);
+         auto dev=c->screen;
+         const uint32_t n=g.patches*g.instances;
+-        uint32_t bytes[]={n*g.in*16,(n*g.stride()+15)&~15u,n*coord_stride*8,n*index_stride*4,n*20};
++        if(!g.fits(UINT32_MAX,UINT32_MAX))return PATCH_CAPACITY;
++        uint32_t bytes[]={n*g.in*g.input_stride(),(n*g.stride()+15)&~15u,n*coord_stride*8,n*index_stride*4,n*20};
+         const unsigned flags[]={0,PIPE_BIND_SAMPLER_VIEW,PIPE_BIND_SAMPLER_VIEW,
+                                 PIPE_BIND_INDEX_BUFFER,PIPE_BIND_COMMAND_ARGS_BUFFER};
+         auto pre=fetch.lower(orig,g);
+@@ -299,6 +315,7 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+         auto instances=std::min(info.instance_count-instance,std::max(1u,per_batch/patches));
+         for(unsigned patch=0;patch<patches;patch+=per_batch) {
+             control::Grid grid{state.width,unsigned(width),std::min(per_batch,patches-patch),instances,slots,patch,instance};
++            grid.inputs=source->info.outputs_written;
+             grid.mask=VARYING_BIT_POS|(state.control->info.outputs_written&control::Grid::generic);
+             if(pos>=count) return PATCH_CAPACITY;
+             auto status=batches[pos++].setup(ctx,state,grid,b,used,source.get(),f,attr,idx);
+diff --git a/src/gallium/drivers/v3d/patches/forward.hpp b/src/gallium/drivers/v3d/patches/forward.hpp
+new file mode 100644
+index 0000000..20ac5a2
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/forward.hpp
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: MIT
++// Inverse of one case in Mesa's nir_lower_io_vars_to_temporaries.
++// The original vertex program stays intact. Only the compute clone uses
++// this transformation and its output slots become bounds-checked SSBOs.
++#pragma once
++#include "compiler/nir/nir_builder.h"
++#include <array>
++
++namespace mesh {
++inline bool forward_array(nir_function_impl *impl, nir_variable *var) {
++    if(!glsl_type_is_array(var->type))return false;
++    const unsigned n=glsl_get_length(var->type);
++    auto type=glsl_get_array_element(var->type);
++    if(n<2||n>MAX_VARYING||!glsl_type_is_vector(type)||
++       glsl_get_vector_elements(type)!=4||glsl_get_bit_size(type)!=32)return false;
++    std::array<nir_intrinsic_instr*,MAX_VARYING> copies{};
++    nir_intrinsic_instr *write=nullptr;
++    nir_def *offset=nullptr;
++    auto terminal=nir_impl_last_block(impl);
++    // No pointer escapes. Accept one indexed definition in a prior block
++    // (typically a loop) and one terminal copy of each complete vec4.
++    nir_foreach_block(block,impl) nir_foreach_instr(ins,block){
++        if(ins->type!=nir_instr_type_deref)continue;
++        auto root=nir_instr_as_deref(ins);
++        if(root->deref_type!=nir_deref_type_var||root->var!=var)continue;
++        if(nir_def_used_by_if(&root->def))return false;
++        nir_foreach_use(a,&root->def){
++            auto child=nir_src_use_instr(a);
++            if(child->type!=nir_instr_type_deref)return false;
++            auto d=nir_instr_as_deref(child);
++            if(d->deref_type!=nir_deref_type_array||a!=&d->parent||
++               nir_def_used_by_if(&d->def))return false;
++            nir_foreach_use(use,&d->def){
++                auto i=nir_src_use_instr(use);
++                if(i->type!=nir_instr_type_intrinsic)return false;
++                auto op=nir_instr_as_intrinsic(i);
++                if(use!=&op->src[0])return false;
++                if(op->intrinsic==nir_intrinsic_store_deref){
++                    if(write||i->block==terminal||nir_intrinsic_write_mask(op)!=15||
++                       op->src[1].ssa->num_components!=4||op->src[1].ssa->bit_size!=32||
++                       nir_src_is_const(d->arr.index))return false;
++                    write=op;
++                    offset=d->arr.index.ssa;
++                    if(offset->bit_size!=32||offset->num_components!=1)return false;
++                    continue;
++                }
++                if(op->intrinsic!=nir_intrinsic_load_deref||i->block!=terminal||
++                   !nir_src_is_const(d->arr.index)||nir_def_used_by_if(&op->def))return false;
++                unsigned k=nir_src_as_uint(d->arr.index);
++                if(k>=n||copies[k])return false;
++                nir_foreach_use(value,&op->def){
++                    auto dst=nir_src_use_instr(value);
++                    if(copies[k]||dst->type!=nir_instr_type_intrinsic||dst->block!=terminal)return false;
++                    auto output=nir_instr_as_intrinsic(dst);
++                    if(output->intrinsic!=nir_intrinsic_store_output||value!=&output->src[0]||
++                       nir_intrinsic_component(output)||nir_intrinsic_write_mask(output)!=15||
++                       !nir_src_is_const(output->src[1])||nir_src_as_uint(output->src[1])||
++                       nir_intrinsic_io_semantics(output).num_slots!=1)return false;
++                    copies[k]=output;
++                }
++                if(!copies[k])return false;
++            }
++        }
++    }
++    if(!write||!copies[0])return false;
++    auto sem=nir_intrinsic_io_semantics(copies[0]);
++    const unsigned start=sem.location;
++    const auto base=nir_intrinsic_base(copies[0]);
++    const auto fmt=nir_intrinsic_src_type(copies[0]);
++    if(base<0 || unsigned(base)>MAX_VARYING || start<VARYING_SLOT_VAR0 || start+n>VARYING_SLOT_MAX)return false;
++    for(unsigned k=0;k<n;k++)if(!copies[k]||
++        nir_intrinsic_io_semantics(copies[k]).location!=start+k||
++        nir_intrinsic_base(copies[k])!=base+int(k)||nir_intrinsic_src_type(copies[k])!=fmt)return false;
++    // Other stores must be disjoint, including dynamically addressed spans.
++    nir_foreach_block(block,impl) nir_foreach_instr(ins,block){
++        if(ins->type!=nir_instr_type_intrinsic)continue;
++        auto op=nir_instr_as_intrinsic(ins);
++        if(op->intrinsic!=nir_intrinsic_store_output)continue;
++        auto info=nir_intrinsic_io_semantics(op);
++        unsigned slot=info.location;
++        if(!info.num_slots)return false;
++        if(slot>=start+n||slot+info.num_slots<=start)continue;
++        if(slot<start||copies[slot-start]!=op)return false;
++    }
++    sem.num_slots=n;
++    auto b=nir_builder_at(nir_before_instr(&write->instr));
++    nir_store_output(&b,write->src[1].ssa,offset,.base=base,.range=n,.write_mask=15,
++                     .src_type=fmt,.io_semantics=sem);
++    nir_instr_remove(&write->instr);
++    for(unsigned k=0;k<n;k++)nir_instr_remove(&copies[k]->instr);
++    nir_progress(true,impl,nir_metadata_control_flow);
++    return true;
++}
++}
+diff --git a/src/gallium/drivers/v3d/patches/patch_program.cpp b/src/gallium/drivers/v3d/patches/patch_program.cpp
+index 9740a2c..99d321a 100644
+--- a/src/gallium/drivers/v3d/patches/patch_program.cpp
++++ b/src/gallium/drivers/v3d/patches/patch_program.cpp
+@@ -9,7 +9,8 @@ std::unique_ptr<Stages> Stages::prepare(pipe_screen *dev,control::Grid g,const V
+            tes->info.stage!=MESA_SHADER_TESS_EVAL||tcs->info.tess.tcs_vertices_out!=g.out||
+            tcs->xfb_info||tes->xfb_info||
+            !g.fits(v[0].buffer_size,v[1].buffer_size))return {};
+-        if((tes->info.inputs_read&~tcs->info.outputs_written)||
++        if((tcs->info.inputs_read&~g.inputs)||
++           (tes->info.inputs_read&~tcs->info.outputs_written)||
+            (tes->info.patch_inputs_read&~tcs->info.patch_outputs_written))return {};
+         const auto &limits=dev->compute_caps;
+         if(limits.max_threads_per_block<64||limits.max_block_size[0]<64||
+@@ -20,7 +21,7 @@ std::unique_ptr<Stages> Stages::prepare(pipe_screen *dev,control::Grid g,const V
+            !dev->caps.texture_buffer_objects||
+            !dev->is_format_supported(dev,PIPE_FORMAT_R32G32B32A32_UINT,PIPE_BUFFER,0,0,PIPE_BIND_SAMPLER_VIEW))return {};
+         uint64_t count=uint64_t(g.patches)*g.instances;
+-        const uint64_t size[]={count*g.in*16,count*g.stride(),count*coord_stride*8,
++        const uint64_t size[]={count*g.in*g.input_stride(),count*g.stride(),count*coord_stride*8,
+                                count*index_stride*4,count*20};
+         for(unsigned i=0;i<v.size();++i){
+             auto r=v[i].buffer;
+diff --git a/src/gallium/drivers/v3d/patches/stages.hpp b/src/gallium/drivers/v3d/patches/stages.hpp
+index a5131b4..ee36aa1 100644
+--- a/src/gallium/drivers/v3d/patches/stages.hpp
++++ b/src/gallium/drivers/v3d/patches/stages.hpp
+@@ -13,7 +13,7 @@ struct NIRFree { void operator()(nir_shader *s)const {if(s) ralloc_free(s);} };
+ using Program=std::unique_ptr<nir_shader,NIRFree>;
+ 
+ // Private buffers created independently in the owning context, in order:
+-// incoming positions, control outputs, coordinates, indices, commands.
++// incoming positions and varyings, control outputs, coordinates, indices, commands.
+ // Imported memory and differently offset aliases are outside this interface.
+ using Views=std::array<pipe_shader_buffer,5>;
+ struct Stages {
+diff --git a/src/gallium/drivers/v3d/patches/tess/control.hpp b/src/gallium/drivers/v3d/patches/tess/control.hpp
+index 70f92b5..ea5be42 100644
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -14,27 +14,35 @@ struct Grid {
+     uint32_t patch_slots=1, first_patch=0, first_instance=0;
+     static constexpr uint64_t generic = BITFIELD64_RANGE(VARYING_SLOT_VAR0,MAX_VARYING);
+     uint64_t mask = VARYING_BIT_POS | VARYING_BIT_VAR(0);
++    // Mesa Poly's poly_load_per_vertex_input uses the VS mask, separately
++    // from the TCS output mask. V3D uses offsets in a private SSBO.
++    uint64_t inputs = VARYING_BIT_POS;
++    uint32_t input_stride() const { return 16*util_bitcount64(inputs); }
++    uint32_t input_offset(unsigned slot) const {
++        return 16*util_bitcount64(inputs&((UINT64_C(1)<<slot)-1));
++    }
+     uint32_t vertex_stride() const { return 16*util_bitcount64(mask); }
+     uint32_t stride() const { return poly_tcs_out_stride(patch_slots,out,mask); }
+     bool fits(uint64_t src, uint64_t dst) const {
++        if (!(inputs&VARYING_BIT_POS) || (inputs&~(VARYING_BIT_POS|generic)))return false;
+         if (!(mask&VARYING_BIT_POS) || (mask&~(VARYING_BIT_POS|generic)))return false;
+         if (patch_slots<1 || patch_slots>MAX_VARYING || !in || in>32 || !out || out>32 || !patches || patches>65535 ||
+             !instances || instances>65535) return false;
+         uint64_t count = uint64_t(patches)*instances;
+-        return src<=UINT32_MAX && dst<=UINT32_MAX && count*in*16<=src && count*stride()<=dst;
++        return src<=UINT32_MAX && dst<=UINT32_MAX && count*in*input_stride()<=src && count*stride()<=dst;
+     }
+ };
+ 
+ // User patch variables occupy a separate namespace from per-vertex
+ // outputs. Mesa offsets are in vec4 slots even for a scalar access.
+-static bool slot_range(nir_io_semantics sem,nir_src offset,const Grid &g,bool vertex) {
++static bool slot_range(nir_io_semantics sem,nir_src offset,const Grid &g,bool vertex,bool input=false) {
+     const unsigned start=sem.location, n=sem.num_slots;
+     if(!n || offset.ssa->bit_size!=32 || offset.ssa->num_components!=1)return false;
+     if(vertex){
+         if(start<VARYING_SLOT_VAR0 || start+n>VARYING_SLOT_MAX)return false;
+         // Dynamic array elements must be contiguous in the packed stream.
+         auto span=BITFIELD64_RANGE(start,n);
+-        if((span&g.mask)!=span)return false;
++        if((span&(input?g.inputs:g.mask))!=span)return false;
+     }else if(start<VARYING_SLOT_PATCH0 || start+n>VARYING_SLOT_PATCH0+g.patch_slots)
+         return false;
+     return !nir_src_is_const(offset) || nir_src_as_uint(offset)<sem.num_slots;
+@@ -86,7 +94,7 @@ static bool supported(nir_intrinsic_instr *op, const Grid &g){
+     if(value->bit_size!=32||nir_intrinsic_component(op)+value->num_components>4)
+         return false;
+     if(slot>=VARYING_SLOT_VAR0) {
+-        if(!slot_range(sem,offset,g,vertex)||op->intrinsic==nir_intrinsic_load_per_vertex_input)
++        if(!slot_range(sem,offset,g,vertex,op->intrinsic==nir_intrinsic_load_per_vertex_input))
+             return false;
+     }else if(!nir_src_is_const(offset)||nir_src_as_uint(offset)!=0||sem.num_slots!=1)
+         return false;
+@@ -162,9 +170,10 @@ static inline nir_shader *lower(nir_shader *original,const Grid &g,uint64_t src,
+                         op->intrinsic==nir_intrinsic_store_per_vertex_output;
+             auto id=nir_load_workgroup_id(&b);
+             auto patch=nir_iadd(&b,nir_channel(&b,id,0),nir_imul_imm(&b,nir_channel(&b,id,1),g.patches));
+-            auto offset=nir_imul_imm(&b,patch,input?16*g.in:g.stride());
++            auto offset=nir_imul_imm(&b,patch,input?g.input_stride()*g.in:g.stride());
+             unsigned constant=4*nir_intrinsic_component(op);
+-            if(!input){
++            if(input)constant+=g.input_offset(nir_intrinsic_io_semantics(op).location);
++            else{
+                 auto slot=gl_varying_slot(nir_intrinsic_io_semantics(op).location);
+                 constant+=4*poly_tcs_out_offs_el(0,slot,g.patch_slots,g.mask);
+             }
+@@ -176,7 +185,7 @@ static inline nir_shader *lower(nir_shader *original,const Grid &g,uint64_t src,
+                     valid=nir_ult(&b,i,nir_imm_int(&b,input?g.in:g.out));
+                     i=nir_bcsel(&b,valid,i,nir_imm_int(&b,0));
+                 }
+-                offset=nir_iadd(&b,offset,nir_imul_imm(&b,i,input?16:g.vertex_stride()));
++                offset=nir_iadd(&b,offset,nir_imul_imm(&b,i,input?g.input_stride():g.vertex_stride()));
+             }
+             if(nir_intrinsic_io_semantics(op).location>=VARYING_SLOT_VAR0) {
+                 offset=slot_address(&b,offset,nir_intrinsic_io_semantics(op),
+diff --git a/src/gallium/drivers/v3d/patches/vertex.hpp b/src/gallium/drivers/v3d/patches/vertex.hpp
+index b0cd5b4..001da30 100644
+--- a/src/gallium/drivers/v3d/patches/vertex.hpp
++++ b/src/gallium/drivers/v3d/patches/vertex.hpp
+@@ -7,7 +7,7 @@ namespace mesh {
+ struct Fetch {
+     uint32_t first, bias, index_size, start_instance;
+     uint32_t offset, stride, last, divisor;
+-    bool accepts(nir_intrinsic_instr *op) const {
++    bool accepts(nir_intrinsic_instr *op,const control::Grid &grid) const {
+         switch(op->intrinsic) {
+         case nir_intrinsic_load_uniform:
+         case nir_intrinsic_load_ubo:
+@@ -20,17 +20,28 @@ struct Fetch {
+             return nir_intrinsic_base(op)==0 && nir_src_is_const(op->src[0]) &&
+                    nir_src_as_uint(op->src[0])==0 && op->def.bit_size==32 &&
+                    nir_intrinsic_component(op)+op->num_components<=4;
+-        case nir_intrinsic_store_output:
++        case nir_intrinsic_store_output: {
++            const auto sem=nir_intrinsic_io_semantics(op);
++            if(sem.location>=VARYING_SLOT_VAR0){
++                auto value=op->src[0].ssa;
++                const auto mask=nir_intrinsic_write_mask(op);
++                return value->bit_size==32 && value->num_components>0 &&
++                       nir_intrinsic_component(op)+value->num_components<=4 &&
++                       mask && !(mask>>value->num_components) &&
++                       control::slot_range(sem,op->src[1],grid,true,true);
++            }
+             return nir_intrinsic_io_semantics(op).location==VARYING_SLOT_POS &&
+                    nir_intrinsic_component(op)==0 && nir_intrinsic_write_mask(op)==15 &&
+                    op->src[0].ssa->bit_size==32 && op->src[0].ssa->num_components==4 &&
+                    nir_src_is_const(op->src[1]) && !nir_src_as_uint(op->src[1]);
++        }
+         default: return false;
+         }
+     }
+     Program lower(nir_shader *orig,const control::Grid &grid) const {
+         if(!orig || orig->info.stage!=MESA_SHADER_VERTEX || orig->xfb_info ||
+-           orig->info.num_ssbos || orig->info.outputs_written!=VARYING_BIT_POS ||
++           orig->info.num_ssbos || orig->info.outputs_written!=grid.inputs ||
++           !grid.fits(UINT32_MAX,UINT32_MAX) ||
+            !exec_list_is_empty(&orig->variables)) return {};
+         Program s(nir_shader_clone(nullptr,orig));
+         auto fn=nir_shader_get_entrypoint(s.get());
+@@ -40,8 +51,9 @@ struct Fetch {
+             nir_foreach_block(block,impl) nir_foreach_instr(ins,block) {
+                 if(ins->type==nir_instr_type_intrinsic){
+                     auto op=nir_instr_as_intrinsic(ins);
+-                    if (!accepts(op)) return {};
+-                    if (op->intrinsic==nir_intrinsic_store_output) writes++;
++                    if (!accepts(op,grid)) return {};
++                    if (op->intrinsic==nir_intrinsic_store_output &&
++                       nir_intrinsic_io_semantics(op).location==VARYING_SLOT_POS) writes++;
+                 } else if(ins->type==nir_instr_type_tex){
+                     if(!map_texture(nir_instr_as_tex(ins),0,PIPE_MAX_SAMPLERS))return {};
+                 } else if(ins->type!=nir_instr_type_alu && ins->type!=nir_instr_type_load_const &&
+@@ -65,7 +77,7 @@ struct Fetch {
+         auto instance=nir_iadd_imm(b,nir_channel(b,group,1),grid.first_instance);
+         auto patch=nir_channel(b,group,0);
+         auto combined=nir_iadd(b,patch,nir_imul_imm(b,nir_channel(b,group,1),grid.patches));
+-        auto dst=nir_ishl_imm(b,nir_iadd(b,nir_imul_imm(b,combined,grid.in),lane),4);
++        auto dst=nir_imul_imm(b,nir_iadd(b,nir_imul_imm(b,combined,grid.in),lane),grid.input_stride());
+         auto index=nir_iadd(b,lane,nir_imul_imm(b,nir_iadd_imm(b,patch,grid.first_patch),grid.in));
+         auto id=nir_iadd_imm(b,index,first);
+         if (index_size) {
+@@ -84,9 +96,12 @@ struct Fetch {
+         auto address=nir_iadd_imm(b,nir_imul_imm(b,bounded,stride),offset);
+         auto attr=nir_load_ssbo(b,4,32,c(0),address,.access=ACCESS_NON_WRITEABLE,.align_mul=4);
+         auto input=nir_bcsel(b,valid,attr,nir_imm_zero(b,4,32));
+-        nir_foreach_block(block,fn) nir_foreach_instr_safe(ins,block) {
+-            if(ins->type!=nir_instr_type_intrinsic) continue;
+-            auto op=nir_instr_as_intrinsic(ins);
++        // Guarded writes may split the original block.
++        std::vector<nir_intrinsic_instr *> work;
++        nir_foreach_block(block,fn) nir_foreach_instr(ins,block)
++            if(ins->type==nir_instr_type_intrinsic)work.push_back(nir_instr_as_intrinsic(ins));
++        for(auto op:work) {
++            auto ins=&op->instr;
+             b->cursor=nir_before_instr(ins);
+             nir_def *v=nullptr;
+             switch(op->intrinsic) {
+@@ -96,15 +111,24 @@ struct Fetch {
+             case nir_intrinsic_load_base_instance:v=c(start_instance);break;
+             case nir_intrinsic_load_input:
+                 v=nir_channels(b,input,((1u<<op->num_components)-1)<<nir_intrinsic_component(op));break;
+-            case nir_intrinsic_store_output:
+-                nir_store_ssbo(b,op->src[0].ssa,c(1),dst,.write_mask=15,.access=ACCESS_NON_READABLE,.align_mul=4);
++            case nir_intrinsic_store_output: {
++                const auto sem=nir_intrinsic_io_semantics(op);
++                auto out=nir_iadd_imm(b,dst,grid.input_offset(sem.location)+4*nir_intrinsic_component(op));
++                nir_def *inside=nullptr;
++                if(sem.location>=VARYING_SLOT_VAR0)
++                    out=control::slot_address(b,out,sem,op->src[1],inside);
++                if(inside)nir_push_if(b,inside);
++                nir_store_ssbo(b,op->src[0].ssa,c(1),out,.write_mask=nir_intrinsic_write_mask(op),
++                    .access=ACCESS_NON_READABLE,.align_mul=4);
++                if(inside)nir_pop_if(b,nullptr);
+                 break;
++            }
+             default: continue; // System values and SSBO loads emitted above.
+             }
+             if (v) nir_def_rewrite_uses(&op->def,v);
+             nir_instr_remove(ins);
+         }
+-        nir_progress(true,fn,nir_metadata_control_flow);
++        nir_progress(true,fn,nir_metadata_none);
+         nir_shader_gather_info(s.get(),fn);
+         collect_textures(s.get());
+         return s;

@@ -184,7 +184,11 @@ pub(super) fn build(project: &Path, args: &Value, kind: &str) -> Result<Value, S
         .ok_or("give the name of a finished world")?;
     let worlds = project.join("worlds");
     let turn = own::lock(&worlds.join(format!(".{world}.lock")))?;
-    turn.try_lock().map_err(|_| format!("{world} is still being made"))?;
+    // (a program another call is starting holds the lock for a moment, until it starts: wait that out, not a making)
+    let free = (0..25).any(|_| turn.try_lock().is_ok() || { std::thread::sleep(std::time::Duration::from_millis(20)); false });
+    if !free {
+        return Err(format!("{world} is still being made"));
+    }
     let folder = worlds.join(world);
     let read = |file: &str| own::read(&folder.join(file)).map_err(|e| format!("{file}: {e}"));
     let original = read("world.json")?;

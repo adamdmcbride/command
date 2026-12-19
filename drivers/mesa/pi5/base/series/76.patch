@@ -1,0 +1,214 @@
+diff --git a/src/gallium/drivers/v3d/v3d_blit.c b/src/gallium/drivers/v3d/v3d_blit.c
+index 304ac33..37aa950 100644
+--- a/src/gallium/drivers/v3d/v3d_blit.c
++++ b/src/gallium/drivers/v3d/v3d_blit.c
+@@ -49,6 +49,12 @@ v3d_blitter_save(struct v3d_context *v3d, enum v3d_blitter_op op)
+         util_blitter_save_vertex_elements(v3d->blitter, v3d->vtx);
+         util_blitter_save_vertex_shader(v3d->blitter, v3d->prog.bind_vs);
+         util_blitter_save_geometry_shader(v3d->blitter, v3d->prog.bind_gs);
++        /* The blitter unbinds and restores both stages when tessellation
++         * is exposed. Save NULL too, since restoration consumes the slot. */
++        if (v3d->base.bind_tcs_state && v3d->base.bind_tes_state) {
++                util_blitter_save_tessctrl_shader(v3d->blitter, v3d->patches.control);
++                util_blitter_save_tesseval_shader(v3d->blitter, v3d->patches.evaluation);
++        }
+         util_blitter_save_so_targets(v3d->blitter, v3d->streamout.num_targets,
+                                      v3d->streamout.targets, MESA_PRIM_UNKNOWN);
+         util_blitter_save_rasterizer(v3d->blitter, v3d->rasterizer);
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 30a70a1..f427183 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -617,6 +617,9 @@ struct v3d_context {
+          */
+         const struct v3d_clear_region *clear_region;
+         bool clear_region_drawn;
++        /* Distinguish a submitted piece from a recorded one even if the
++         * job was retired inside draw_vbo. Context-local, never reset. */
++        uint64_t cl_failures;
+ 
+         /* Map from struct v3d_job_key to the job for that FBO.
+          */
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index 4c16259..7036343 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -689,11 +689,13 @@ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+                 const bool ordered = job->submit.in_sync_bcl != 0;
+                 if (!v3d_input_sync(v3d->fd, v3d->in_fence_fd, v3d->in_syncobj,
+                                     &job->submit.in_sync_bcl)) {
++                        ++v3d->cl_failures;
+                         mesa_loge("Could not prepare V3D binning dependencies");
+                         goto done;
+                 }
+                 int ret = v3d_ioctl(v3d->fd, DRM_IOCTL_V3D_SUBMIT_CL, &job->submit);
+                 if (ret) {
++                        ++v3d->cl_failures;
+                         mesa_loge_once("Draw call returned %s.  Expect corruption.",
+                                        strerror(errno));
+                 } else {
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 735b177..2eadc9b 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1162,8 +1162,13 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ #if V3D_VERSION == 71
+         if (v3d->framebuffer.width > V3D_MAX_FRAMEBUFFER_SIZE(71) ||
+             v3d->framebuffer.height > V3D_MAX_FRAMEBUFFER_SIZE(71)) {
+-                if (indirect || !v3d_window_draw(v3d, info, drawid_offset, draws))
+-                        mesa_loge("Unsupported V3D oversized window draw");
++                const uint64_t failures = v3d->cl_failures;
++                if (indirect || !v3d_window_draw(v3d, info, drawid_offset, draws)) {
++                        if (v3d->cl_failures != failures)
++                                mesa_loge("V3D oversized draw stopped after submit failure");
++                        else
++                                mesa_loge("Unsupported V3D oversized window draw");
++                }
+                 return;
+         }
+ #endif
+@@ -1271,6 +1276,7 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         /* Before setting up the draw, flush anything writing to the resources
+          * that we read from or reading from resources we write to.
+          */
++        const uint64_t before_predraw = v3d->cl_failures;
+         v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_vs);
+         v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_gs);
+         v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_fs);
+@@ -1281,6 +1287,10 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         }
+ 
+         v3d_predraw_check_outputs(pctx);
++        /* A producer of vertex or uniform data can fail during the
++         * nested draw. Stop before recording a dependent window. */
++        if (v3d->clear_region && v3d->cl_failures != before_predraw)
++                return;
+ 
+         /* If transform feedback is active and we are switching primitive type
+          * we need to submit the job before drawing and update the vertex count
+@@ -1311,6 +1321,9 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                 job = v3d_get_job_for_fbo(v3d);
+         }
+ 
++        if (v3d->clear_region && v3d->cl_failures != before_predraw)
++                return;
++
+         /* If vertex texturing depends on the output of rendering, we need to
+          * ensure that that rendering is complete before we run a coordinate
+          * shader that depends on it.
+@@ -2096,7 +2109,7 @@ v3d_window_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
+             util_framebuffer_get_num_layers(fb) != 1 ||
+             info->mode != MESA_PRIM_TRIANGLES || info->index_size ||
+             info->instance_count != 1 || info->primitive_restart ||
+-            draw->count % 3 || v3d->clear_region || v3d->cond_query ||
++            v3d->clear_region || v3d->cond_query ||
+             v3d->current_oq || v3d->active_perfmon || v3d->pending_tf ||
+             v3d->streamout.num_targets || v3d->n_primitives_generated_queries_in_flight ||
+             v3d->patches.in_capture || v3d->patches.generated ||
+@@ -2104,6 +2117,8 @@ v3d_window_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
+             v3d->prog.bind_gs || !v3d->prog.bind_fs || !v3d->prog.bind_vs ||
+             v3d->prog.bind_vs->num_tf_specs || !v3d->rasterizer ||
+             v3d->rasterizer->base.rasterizer_discard ||
++            v3d->rasterizer->base.fill_front != PIPE_POLYGON_MODE_FILL ||
++            v3d->rasterizer->base.fill_back != PIPE_POLYGON_MODE_FILL ||
+             v3d->rasterizer->base.poly_stipple_enable ||
+             !v3d->blend || v3d->blend->base.rt[0].colormask != PIPE_MASK_RGBA ||
+             v3d->blend->use_software || v3d->framebuffer_soft_blend)
+@@ -2111,7 +2126,13 @@ v3d_window_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
+ 
+         const struct shader_info *vs = &v3d->prog.bind_vs->base.ir.nir->info;
+         const struct shader_info *fs = &v3d->prog.bind_fs->base.ir.nir->info;
++        unsigned value;
++        BITSET_FOREACH_SET(value, vs->system_values_read, SYSTEM_VALUE_MAX) {
++                if (value != SYSTEM_VALUE_VERTEX_ID && value != SYSTEM_VALUE_VERTEX_ID_ZERO_BASE)
++                        return false;
++        }
+         if (vs->vs.window_space_position || vs->writes_memory || fs->writes_memory ||
++            vs->num_abos || fs->num_abos ||
+             vs->num_ssbos || fs->num_ssbos || vs->num_images || fs->num_images ||
+             vs->num_textures || fs->num_textures ||
+             (vs->outputs_written & (VARYING_BIT_VIEWPORT | VARYING_BIT_VIEWPORT_MASK |
+@@ -2139,12 +2160,18 @@ v3d_window_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
+             !v3d_plan_color_draw(fb, bo->offset, bo->size, &vp, clipped ? &rect : NULL,
+                                  parts, ARRAY_SIZE(parts), &n))
+                 return false;
+-        if (!n)
++        struct pipe_draw_start_count_bias trimmed = *draw;
++        if (!n || !u_trim_pipe_prim(info->mode, &trimmed.count))
+                 return true;
+ 
++        const uint64_t failures = v3d->cl_failures;
+         if (v3d->job)
+                 v3d_job_submit(v3d, v3d->job);
++        if (v3d->cl_failures != failures)
++                return false;
+         v3d_flush_jobs_reading_resource(v3d, image, V3D_FLUSH_ALWAYS, false);
++        if (v3d->cl_failures != failures)
++                return false;
+ 
+         const unsigned width = fb->width, height = fb->height;
+         const uint32_t before = v3d->prims_generated;
+@@ -2168,14 +2195,18 @@ v3d_window_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
+                 v3d->clear_region = piece;
+                 v3d->clear_region_drawn = false;
+                 v3d->prims_generated = before;
+-                struct pipe_draw_start_count_bias local = *draw;
++                struct pipe_draw_start_count_bias local = trimmed;
+                 v3d_draw_vbo(&v3d->base, info, drawid_offset, NULL, &local, 1);
+                 ok = v3d->clear_region_drawn;
+                 v3d->clear_region = NULL;
+                 v3d->clear_region_drawn = false;
+                 if (v3d->job)
+                         v3d_job_submit(v3d, v3d->job);
++                /* Referencing a large BO can flush inside draw_vbo. */
++                ok = ok && v3d->cl_failures == failures;
+         }
++        if (!ok)
++                v3d->prims_generated = before;
+         fb->width = width;
+         fb->height = height;
+         v3d->views.viewport[0] = vp;
+@@ -2221,12 +2252,17 @@ v3d_clear_large_color(struct v3d_context *v3d, unsigned buffers, unsigned mask,
+         if (!count)
+                 return true;
+ 
++        const uint64_t failures = v3d->cl_failures;
+         /* The cache keys identify the surface, not an offset within it.
+          * Finish prior work before giving each window its own job.
+          */
+         if (v3d->job)
+                 v3d_job_submit(v3d, v3d->job);
++        if (v3d->cl_failures != failures)
++                return false;
+         v3d_flush_jobs_reading_resource(v3d, image, V3D_FLUSH_ALWAYS, false);
++        if (v3d->cl_failures != failures)
++                return false;
+         for (unsigned i = 0; i < count; ++i) {
+                 const struct v3d_clear_region *r = &pieces[i];
+                 fb->width = r->window.width;
+@@ -2253,7 +2289,7 @@ v3d_clear_large_color(struct v3d_context *v3d, unsigned buffers, unsigned mask,
+                 }
+                 fb->width = w;
+                 fb->height = h;
+-                if (!ok)
++                if (!ok || v3d->cl_failures != failures)
+                         return false;
+         }
+         return true;
+@@ -2270,9 +2306,14 @@ v3d_clear(struct pipe_context *pctx, unsigned buffers,
+ #if V3D_VERSION == 71
+         if (v3d->framebuffer.width > V3D_MAX_FRAMEBUFFER_SIZE(71) ||
+             v3d->framebuffer.height > V3D_MAX_FRAMEBUFFER_SIZE(71)) {
++                const uint64_t failures = v3d->cl_failures;
+                 if (!v3d_clear_large_color(v3d, buffers, color_clear_mask,
+-                                         scissor_state, color))
+-                        mesa_loge("Unsupported oversized V3D clear");
++                                         scissor_state, color)) {
++                        if (v3d->cl_failures != failures)
++                                mesa_loge("V3D oversized clear stopped after submit failure");
++                        else
++                                mesa_loge("Unsupported oversized V3D clear");
++                }
+                 return;
+         }
+ #endif

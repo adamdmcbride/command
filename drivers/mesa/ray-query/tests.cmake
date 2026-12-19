@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: MIT
+function(compiler_test driver module)
+  set(name "${driver}-${module}")
+  if(ARGV2)
+    set(name "native-${name}")
+  endif()
+  add_test(NAME "${name}" COMMAND "${CMAKE_COMMAND}"
+    -DROOT=${out} -DMESA=${mesa} -DARCH=${arch} -DDRIVER=${driver} -DNAME=${name}
+    -DNATIVE=${ARGV2} -DMODULE=${module} -DPROBE=$<TARGET_FILE:probe> -DVKQUAKE=${VKQUAKE}
+    -DGLSLANG=${GLSLANG} -DVALIDATOR=${VALIDATOR} -P "${here}/compile-test.cmake")
+  set_tests_properties("${name}" PROPERTIES TIMEOUT 90 LABELS "compiler")
+endfunction()
+foreach(driver v3dv nvk)
+  if((driver STREQUAL "v3dv" AND WITH_V3DV) OR (driver STREQUAL "nvk" AND WITH_NVK))
+    compiler_test(${driver} address)
+    if(VKQUAKE)
+      foreach(shader ray_debug update_lightmap_8bit_rt update_lightmap_10bit_rt)
+        compiler_test(${driver} ${shader})
+        compiler_test(${driver} ${shader} ON)
+      endforeach()
+    endif()
+  endif()
+endforeach()
+
+function(game_test name icd_path)
+  find_program(XVFB xvfb-run REQUIRED)
+  set(compute OFF)
+  set(case "${name}")
+  set(ordered OFF)
+  if(name MATCHES "^ordered-")
+    set(ordered ON)
+    string(REGEX REPLACE "^ordered-" "" case "${name}")
+  endif()
+  if(case MATCHES "^compute-")
+    set(compute ON)
+    string(REGEX REPLACE "^compute-" "" case "${case}")
+  endif()
+  add_test(NAME "${name}" COMMAND "${XVFB}" -a -s "-screen 0 800x600x24"
+    "${CMAKE_COMMAND}" -DROOT=${out} -DICD=${icd_path} -DNAME=${case} -DCOMPUTE_AS=${compute} -DORDERED=${ordered}
+    -DBUNDLE=${out}/command-rt-cpu-${arch} -DQ2RTX=${Q2RTX} -DVKQUAKE=${VKQUAKE} -DPAK=${QUAKE_DATA} -P "${here}/game-test.cmake")
+  set_tests_properties("${name}" PROPERTIES TIMEOUT 275 LABELS "game" RUN_SERIAL TRUE)
+endfunction()
+if(Q2RTX)
+  game_test(q2-query "${icd}")
+  game_test(q2-pipeline "${icd}")
+  if(REFERENCE_ICD)
+    game_test(q2-reference "${REFERENCE_ICD}")
+    add_test(NAME q2-compare COMMAND "${CMAKE_COMMAND}" -DROOT=${out} -P "${here}/compare.cmake")
+    set_tests_properties(q2-query q2-pipeline q2-reference PROPERTIES FIXTURES_SETUP frames)
+    set_tests_properties(q2-compare PROPERTIES FIXTURES_REQUIRED frames LABELS "game")
+  endif()
+endif()
+if(VKQUAKE AND QUAKE_DATA)
+  game_test(vkquake-shadows "${icd}")
+  game_test(vkquake-off "${icd}")
+endif()
+
+add_test(NAME public-query-readback COMMAND "${CMAKE_COMMAND}"
+  -DROOT=${out} -DICD=${icd} -DGLSLANG=${GLSLANG} -DVALIDATOR=${VALIDATOR}
+  -DPROBE=$<TARGET_FILE:probe> -P "${here}/readback.cmake")
+set_tests_properties(public-query-readback PROPERTIES TIMEOUT 60 LABELS "correctness")
+
+if(TARGET pi-package)
+  add_test(NAME packed-scene COMMAND "${CMAKE_COMMAND}" -DROOT=${out} -DARCH=${arch}
+    -DMESA=${mesa} -DICD=${icd} -P "${here}/packed-test.cmake")
+  set_tests_properties(packed-scene PROPERTIES TIMEOUT 90 LABELS "correctness")
+endif()
+
+foreach(driver lvp v3dv nvk)
+  if((driver STREQUAL "v3dv" AND WITH_V3DV) OR (driver STREQUAL "nvk" AND WITH_NVK) OR driver STREQUAL "lvp")
+    add_test(NAME native-${driver} COMMAND "${CMAKE_COMMAND}" -DROOT=${out} -DARCH=${arch}
+      -DMESA=${mesa} -DICD=${icd} -DPROBE=$<TARGET_FILE:probe> -DGLSLANG=${GLSLANG}
+      -DVALIDATOR=${VALIDATOR} -DDRIVER=${driver} -P "${here}/native-test.cmake")
+    set_tests_properties(native-${driver} PROPERTIES TIMEOUT 90 LABELS "native")
+    add_test(NAME native-${driver}-ordered COMMAND "${CMAKE_COMMAND}" -DORDERED=ON -DROOT=${out} -DARCH=${arch}
+      -DMESA=${mesa} -DICD=${icd} -DPROBE=$<TARGET_FILE:order-probe> -DGLSLANG=${GLSLANG}
+      -DVALIDATOR=${VALIDATOR} -DDRIVER=${driver} -P "${here}/native-test.cmake")
+    set_tests_properties(native-${driver}-ordered PROPERTIES TIMEOUT 90 LABELS "native")
+    if(NOT driver STREQUAL "nvk")
+      foreach(n 128 205 256 257 513 2049)
+        set(test native-${driver}-trace-${n})
+        add_test(NAME ${test} COMMAND "${CMAKE_COMMAND}" -DORDERED=ON -DSTATIC_COUNT=${n}
+          -DROOT=${out} -DARCH=${arch} -DMESA=${mesa} -DICD=${icd} -DPROBE=$<TARGET_FILE:order-probe>
+          -DGLSLANG=${GLSLANG} -DVALIDATOR=${VALIDATOR} -DDRIVER=${driver} -P "${here}/native-test.cmake")
+        set_tests_properties(${test} PROPERTIES TIMEOUT 90 LABELS "native")
+      endforeach()
+    endif()
+  endif()
+endforeach()
+if(Q2RTX)
+  game_test(compute-q2-query "${icd}")
+  game_test(compute-q2-pipeline "${icd}")
+  foreach(api query pipeline)
+    game_test(ordered-compute-q2-${api} "${icd}")
+    set_property(TEST compute-q2-${api} APPEND PROPERTY FIXTURES_SETUP unordered-${api})
+    set_tests_properties(ordered-compute-q2-${api} PROPERTIES FIXTURES_REQUIRED unordered-${api})
+  endforeach()
+endif()
+if(VKQUAKE AND QUAKE_DATA)
+  game_test(compute-vkquake-shadows "${icd}")
+endif()
+
+if(Q2RTX AND REFERENCE_ICD)
+  find_package(PNG REQUIRED)
+  add_executable(compare-pixels compare_pixels.cpp)
+  target_link_libraries(compare-pixels PRIVATE PNG::PNG)
+  target_compile_features(compare-pixels PRIVATE cxx_std_17)
+  set_property(TEST compute-q2-query compute-q2-pipeline APPEND PROPERTY FIXTURES_SETUP computed)
+  add_test(NAME compute-compare COMMAND "${CMAKE_COMMAND}" -DROOT=${out}
+    -DCOMPARE=$<TARGET_FILE:compare-pixels> -P "${here}/compute-compare.cmake")
+  set_tests_properties(compute-compare PROPERTIES FIXTURES_REQUIRED "frames;computed" LABELS game)
+endif()

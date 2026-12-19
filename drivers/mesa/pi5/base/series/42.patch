@@ -1,0 +1,386 @@
+--- a/src/gallium/drivers/v3d/v3d_feedback_query.h
++++ b/src/gallium/drivers/v3d/v3d_feedback_query.h
+@@ -6,6 +6,18 @@
+ struct v3d_feedback_totals {
+     uint64_t events, errors;
+ };
++/* The draw owns a single pending capture job. The context drains that
++ * job before any target is rebound, paused, reset or released. */
++struct v3d_feedback_destination {
++    uint32_t *recorded;
++    uint32_t *cursor;
++    uint32_t capacity;
++};
++struct v3d_feedback_batch {
++    struct v3d_feedback_destination targets[4];
++    unsigned count, width;
++    bool gpu_cursor;
++};
+ struct v3d_feedback_query {
+     struct v3d_feedback_totals begin;
+     bool active, ready, overflow;
+@@ -13,6 +25,8 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
++bool v3d_feedback_commit(struct v3d_feedback_totals *, const struct v3d_feedback_batch *,
++                         uint32_t *written, bool valid, uint32_t primitives, uint32_t overflow);
+ void v3d_feedback_event(struct v3d_feedback_totals *, bool, unsigned, bool, uint32_t);
+ bool v3d_feedback_begin(struct v3d_feedback_query *, const struct v3d_feedback_totals *);
+ bool v3d_feedback_end(struct v3d_feedback_query *, const struct v3d_feedback_totals *);
+--- a/src/gallium/drivers/v3d/v3d_feedback_query.cpp
++++ b/src/gallium/drivers/v3d/v3d_feedback_query.cpp
+@@ -14,6 +14,36 @@
+         ++s->events;
+ }
+ 
++// Consume TF_WRITTEN exactly once on job submission. Query boundaries,
++// changes of framebuffer and explicit flushes can all submit a job before
++// the application calls EndTransformFeedback. Validate before mutation.
++bool v3d_feedback_commit(v3d_feedback_totals *s, const v3d_feedback_batch *job,
++                         uint32_t *written, bool valid, uint32_t primitives, uint32_t overflow)
++{
++    const uint64_t vertices = uint64_t(primitives) * job->width;
++    valid = valid && job->count && job->count <= 4 &&
++            job->width >= 1 && job->width <= 3 && vertices <= UINT32_MAX;
++    for (unsigned i = 0; valid && i < job->count; ++i) {
++        const auto &t = job->targets[i];
++        valid = t.recorded && t.cursor && *t.recorded <= t.capacity &&
++                vertices <= t.capacity - *t.recorded;
++        for (unsigned j = 0; j < i; ++j)
++            if (t.recorded == job->targets[j].recorded)
++                valid = false;
++    }
++    v3d_feedback_event(s, true, 1, valid, overflow);
++    if (!valid)
++        return false;
++    *written += primitives;
++    for (unsigned i = 0; i < job->count; ++i) {
++        const auto &t = job->targets[i];
++        *t.recorded += uint32_t(vertices);
++        if (job->gpu_cursor)
++            *t.cursor = *t.recorded;
++    }
++    return true;
++}
++
+ bool v3d_feedback_begin(v3d_feedback_query *q, const v3d_feedback_totals *s)
+ {
+     if (q->active)
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -534,6 +534,7 @@
+         bool tf_enabled;
+ 
+         bool needs_primitives_generated;
++        struct v3d_feedback_batch capture;
+ 
+         /**
+          * Current EZ state for drawing. Updated at the start of draw after
+@@ -601,6 +602,7 @@
+ 
+         /** The 3D rendering job for the currently bound FBO. */
+         struct v3d_job *job;
++        struct v3d_job *pending_tf;
+ 
+         /* Map from struct v3d_job_key to the job for that FBO.
+          */
+@@ -931,6 +933,7 @@
+ int v3d_fence_context_init(struct v3d_context *v3d);
+ void v3d_fence_context_finish(struct v3d_context *v3d);
+ 
++void v3d_flush_pending_feedback(struct v3d_context *v3d);
+ void v3d_update_primitive_counters(struct v3d_context *v3d);
+ 
+ bool v3d_line_smoothing_enabled(struct v3d_context *v3d);
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -145,40 +145,20 @@
+         }
+ }
+ 
+-/**
+- * Flushes the current job to get up-to-date primitive counts written to the
+- * primitive counts BO, then accumulates the transform feedback primitive count
+- * in the context and the corresponding vertex counts in the bound stream
+- * output targets.
+- */
+ void
+-v3d_update_primitive_counters(struct v3d_context *v3d)
++v3d_flush_pending_feedback(struct v3d_context *v3d)
+ {
+-        struct v3d_job *job = v3d_get_job_for_fbo(v3d);
+-        if (job->draw_calls_queued == 0)
+-                return;
+-
+-        /* In order to get up-to-date primitive counts we need to submit
+-         * the job for execution so we get the counts written to memory.
+-         * Notice that this will require a sync wait for the buffer write.
+-         */
+-        uint32_t prims_before = v3d->tf_prims_generated;
+-        v3d_job_submit(v3d, job);
+-        uint32_t prims_after = v3d->tf_prims_generated;
+-        if (prims_before == prims_after)
+-                return;
++        if (v3d->pending_tf)
++                v3d_job_submit(v3d, v3d->pending_tf);
++}
+ 
+-        enum mesa_prim prim_type = v3d->streamout.num_targets ?
+-                v3d->patches.capture_mode : u_base_prim_type(v3d->prim_mode);
+-        uint32_t num_verts = u_vertices_for_prims(prim_type,
+-                                                  prims_after - prims_before);
+-        for (int i = 0; i < v3d->streamout.num_targets; i++) {
+-                if (!v3d->streamout.targets[i])
+-                        continue;
+-                struct v3d_stream_output_target *so =
+-                        v3d_stream_output_target(v3d->streamout.targets[i]);
+-                so->recorded_vertex_count += num_verts;
+-        }
++/* Submission owns the counter update, whatever triggered the flush. */
++void
++v3d_update_primitive_counters(struct v3d_context *v3d)
++{
++        v3d_flush_pending_feedback(v3d);
++        if (v3d->job && v3d->job->draw_calls_queued)
++                v3d_job_submit(v3d, v3d->job);
+ }
+ 
+ bool
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -82,6 +82,8 @@
+ 
+         if (v3d->job == job)
+                 v3d->job = NULL;
++        if (v3d->pending_tf == job)
++                v3d->pending_tf = NULL;
+ 
+         v3d_destroy_cl(&job->bcl);
+         v3d_destroy_cl(&job->rcl);
+@@ -522,7 +524,8 @@
+ 
+ static bool
+ v3d_read_and_accumulate_primitive_counters(struct v3d_context *v3d,
+-                                           uint32_t *overflow)
++                                           struct v3d_job *job,
++                                           uint32_t *written, uint32_t *overflow)
+ {
+         assert(v3d->prim_counts);
+ 
+@@ -533,25 +536,12 @@
+                 if (!base)
+                         return false;
+                 uint32_t *map = (uint32_t *)(base + v3d->prim_counts_offset);
+-                *overflow = map[V3D_PRIM_COUNTS_TF_OVERFLOW];
+-                v3d->tf_prims_generated += map[V3D_PRIM_COUNTS_TF_WRITTEN];
+-                /* When we only have a vertex shader with no primitive
+-                 * restart, we determine the primitive count in the CPU so
+-                 * don't update it here again.
+-                 */
+-                if (v3d->prog.gs || v3d->prim_restart) {
++                if (job->needs_primitives_generated)
+                         v3d->prims_generated += map[V3D_PRIM_COUNTS_WRITTEN];
+-                        uint8_t prim_mode =
+-                                v3d->prog.gs ? v3d->prog.gs->prog_data.gs->out_prim_type
+-                                             : v3d->prim_mode;
+-                        uint32_t vertices_written =
+-                                map[V3D_PRIM_COUNTS_TF_WRITTEN] * mesa_vertices_per_prim(prim_mode);
+-                        for (int i = 0; i < v3d->streamout.num_targets; i++) {
+-                                if (!v3d->streamout.targets[i])
+-                                        continue;
+-                                v3d_stream_output_target(v3d->streamout.targets[i])->offset +=
+-                                        vertices_written;
+-                        }
++                /* Jobs without capture can retain stale TF counter words. */
++                if (job->tf_enabled && job->tf_draw_calls_queued) {
++                        *written = map[V3D_PRIM_COUNTS_TF_WRITTEN];
++                        *overflow = map[V3D_PRIM_COUNTS_TF_OVERFLOW];
+                 }
+                 return true;
+         }
+@@ -642,13 +632,8 @@
+         if (!job->needs_flush)
+                 goto done;
+ 
+-        /* The GL_PRIMITIVES_GENERATED query is included with
+-         * OES_geometry_shader.
+-         */
+-        job->needs_primitives_generated =
+-                v3d->n_primitives_generated_queries_in_flight > 0 &&
+-                v3d->prog.gs;
+-
++        /* The draw selected the counter source, independently of state
++         * at submit time. */
+         if (job->needs_primitives_generated)
+                 v3d_ensure_prim_counts_allocated(v3d);
+ 
+@@ -749,11 +734,16 @@
+                  */
+                 if (job->needs_primitives_generated ||
+                     (job->tf_enabled && job->tf_draw_calls_queued)) {
+-                        uint32_t overflow = 0;
+-                        bool valid = !ret &&
+-                                v3d_read_and_accumulate_primitive_counters(v3d, &overflow);
+-                        v3d_feedback_event(&v3d->feedback_totals, job->tf_enabled,
+-                                           job->tf_draw_calls_queued, valid, overflow);
++                        uint32_t written = 0, overflow = 0;
++                        bool valid = !ret && v3d_read_and_accumulate_primitive_counters(
++                                v3d, job, &written, &overflow);
++                        if (job->tf_enabled && job->tf_draw_calls_queued) {
++                                valid &= v3d->pending_tf == job;
++                                if (!v3d_feedback_commit(&v3d->feedback_totals, &job->capture,
++                                                         &v3d->tf_prims_generated, valid,
++                                                         written, overflow))
++                                        mesa_loge("V3D failed to retire transform feedback");
++                        }
+                 }
+         }
+ 
+--- a/src/gallium/drivers/v3d/v3d_query.c
++++ b/src/gallium/drivers/v3d/v3d_query.c
+@@ -134,6 +134,8 @@
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
+ 
++        if (enable != v3d->active_queries)
++                v3d_flush_pending_feedback(v3d);
+         v3d->active_queries = enable;
+         v3d->dirty |= V3D_DIRTY_OQ;
+         v3d->dirty |= V3D_DIRTY_STREAMOUT;
+--- a/src/gallium/drivers/v3d/v3d_query_pipe.c
++++ b/src/gallium/drivers/v3d/v3d_query_pipe.c
+@@ -101,13 +101,8 @@
+                 v3d_flush(&v3d->base);
+                 return v3d_feedback_begin(&pquery->overflow, &v3d->feedback_totals);
+         case PIPE_QUERY_PRIMITIVES_GENERATED:
+-                /* If we are using PRIMITIVE_COUNTS_FEEDBACK to retrieve
+-                 * primitive counts from the GPU (which we need when a GS
+-                 * is present), then we need to update our counters now
+-                 * to discard any primitives generated before this.
+-                 */
+-                if (v3d->prog.gs)
+-                        v3d_update_primitive_counters(v3d);
++                /* Generated counts may span several pending framebuffers. */
++                v3d_flush(&v3d->base);
+                 v3d_patch_begin_count(&v3d->patches, &pquery->generated);
+                 pquery->start = v3d->prims_generated;
+                 v3d->n_primitives_generated_queries_in_flight++;
+@@ -186,12 +181,8 @@
+                 v3d_flush(&v3d->base);
+                 return v3d_feedback_end(&pquery->overflow, &v3d->feedback_totals);
+         case PIPE_QUERY_PRIMITIVES_GENERATED:
+-                /* If we are using PRIMITIVE_COUNTS_FEEDBACK to retrieve
+-                 * primitive counts from the GPU (which we need when a GS
+-                 * is present), then we need to update our counters now.
+-                 */
+-                if (v3d->prog.gs)
+-                        v3d_update_primitive_counters(v3d);
++                /* Generated counts may span several pending framebuffers. */
++                v3d_flush(&v3d->base);
+                 v3d_patch_end_count(&v3d->patches, &pquery->generated);
+                 pquery->end = v3d->prims_generated;
+                 v3d->n_primitives_generated_queries_in_flight--;
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1207,7 +1207,23 @@
+                 v3d_update_primitive_counters(v3d);
+         }
+ 
++        const bool indirect_count = indirect && indirect->buffer;
++        const bool gpu_cursor = v3d->prog.bind_gs || info->primitive_restart || indirect_count;
++        /* The compute tessellator already counts its generated VS-only
++         * indirect draws. Hardware supplies the last stage count for GS. */
++        const bool gpu_generated = v3d->active_queries &&
++                v3d->n_primitives_generated_queries_in_flight &&
++                (v3d->prog.bind_gs || info->primitive_restart ||
++                 (indirect_count && !v3d->patches.evaluation));
++        if (v3d->pending_tf &&
++            (v3d->pending_tf != v3d->job || gpu_cursor ||
++             v3d->pending_tf->capture.gpu_cursor))
++                v3d_flush_pending_feedback(v3d);
+         struct v3d_job *job = v3d_get_job_for_fbo(v3d);
++        if (job->draw_calls_queued && job->needs_primitives_generated != gpu_generated) {
++                v3d_job_submit(v3d, job);
++                job = v3d_get_job_for_fbo(v3d);
++        }
+ 
+         /* If vertex texturing depends on the output of rendering, we need to
+          * ensure that that rendering is complete before we run a coordinate
+@@ -1346,7 +1362,8 @@
+         if (indirect && indirect->count_from_stream_output)
+                 vertex_count = v3d_stream_output_target_get_vertex_count(
+                         indirect->count_from_stream_output);
+-        if (!v3d->prog.gs && !v3d->prim_restart)
++        job->needs_primitives_generated = gpu_generated;
++        if (!gpu_cursor)
+                 v3d_update_primitives_generated_counter(v3d, info, vertex_count);
+ 
+         uint32_t hw_prim_type = v3d_hw_prim_type(info->mode);
+@@ -1450,8 +1467,29 @@
+                 cl_emit(&job->bcl, TRANSFORM_FEEDBACK_FLUSH_AND_COUNT, flush);
+ 
+         job->draw_calls_queued++;
+-        if (v3d->streamout.num_targets)
+-           job->tf_draw_calls_queued++;
++        if (v3d->streamout.num_targets && v3d_transform_feedback_enabled(v3d)) {
++                if (!job->tf_draw_calls_queued) {
++                        const struct v3d_uncompiled_shader *shader =
++                                v3d->prog.bind_gs ? v3d->prog.bind_gs : v3d->prog.bind_vs;
++                        struct v3d_feedback_batch *capture = &job->capture;
++                        capture->width = mesa_vertices_per_prim(v3d->patches.capture_mode);
++                        capture->gpu_cursor = gpu_cursor;
++                        for (unsigned i = 0; i < v3d->streamout.num_targets; ++i) {
++                                struct pipe_stream_output_target *pt = v3d->streamout.targets[i];
++                                if (!pt)
++                                        continue;
++                                struct v3d_stream_output_target *so = v3d_stream_output_target(pt);
++                                unsigned words = shader->base.stream_output.stride[i];
++                                capture->targets[capture->count++] =
++                                        (struct v3d_feedback_destination) {
++                                                &so->recorded_vertex_count, &so->offset,
++                                                words ? pt->buffer_size / (4 * words) : UINT32_MAX,
++                                        };
++                        }
++                        v3d->pending_tf = job;
++                }
++                job->tf_draw_calls_queued++;
++        }
+ 
+         /* Increment the TF offsets by how many verts we wrote.
+          *
+@@ -1459,7 +1497,7 @@
+          * update it later, when we can query the device to know how many
+          * vertices were written.
+          */
+-        if (!v3d->prog.gs && !v3d->prim_restart) {
++        if (!gpu_cursor && v3d->streamout.num_targets && v3d_transform_feedback_enabled(v3d)) {
+                 for (int i = 0; i < v3d->streamout.num_targets; i++) {
+                         if (!v3d->streamout.targets[i])
+                                 continue;
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -531,6 +531,7 @@
+         struct v3d_context *v3d = v3d_context(pctx);
+         struct pipe_framebuffer_state *cso = &v3d->framebuffer;
+ 
++        v3d_flush_pending_feedback(v3d);
+         v3d->job = NULL;
+ 
+         util_copy_framebuffer_state(cso, framebuffer);
+@@ -1360,13 +1361,8 @@
+ 
+         assert(num_targets <= ARRAY_SIZE(so->targets));
+ 
+-        /* Update recorded vertex counts when we are ending the recording of
+-         * transform feedback. We do this when we switch primitive types
+-         * at draw time, but if we haven't switched primitives in our last
+-         * draw we need to do it here as well.
+-         */
+-        if (num_targets == 0 && so->num_targets > 0)
+-                v3d_update_primitive_counters(ctx);
++        /* The pending job holds references through the current bindings. */
++        v3d_flush_pending_feedback(ctx);
+ 
+         /* If offset is (unsigned) -1, it means continue appending to the
+          * buffer at the existing offset.

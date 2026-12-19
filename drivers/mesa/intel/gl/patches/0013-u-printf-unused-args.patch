@@ -1,0 +1,47 @@
+From 81c395764356d8a4c5d479684f84a953279b40d0 Mon Sep 17 00:00:00 2001
+From: intel-gl <lane@local>
+Date: Sat, 19 Dec 2026 04:05:47 -0500
+Subject: [PATCH] util/u_printf: skip the data of unused printf arguments, and
+ read %s offsets at pointer size (OpenCL-CTS printf crashes)
+
+---
+ src/util/u_printf.c | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/src/util/u_printf.c b/src/util/u_printf.c
+index 07cc61e..c6e1f98 100644
+--- a/src/util/u_printf.c
++++ b/src/util/u_printf.c
+@@ -218,9 +218,15 @@ u_printf_impl(FILE *out, const char *buffer, size_t buffer_size,
+          int arg_size = fmt->arg_sizes[i];
+          size_t spec_pos = util_printf_next_spec_pos(format, 0);
+ 
+-         /* If we hit an unused argument we skip all remaining ones */
+-         if (spec_pos == -1)
++         /* If we hit an unused argument we skip all remaining ones, and
++          * their data: the next record starts after them (OpenCL-CTS
++          * printf("", "foo") read the argument as the next format index).
++          */
++         if (spec_pos == -1) {
++            for (; i < fmt->num_args; i++)
++               buf_pos = align_uintptr(buf_pos + fmt->arg_sizes[i], 4);
+             break;
++         }
+ 
+          const char *token = util_printf_prev_tok(&format[spec_pos]);
+          const char *next_format = &format[spec_pos + 1];
+@@ -240,8 +246,9 @@ u_printf_impl(FILE *out, const char *buffer, size_t buffer_size,
+ 
+          /* print the formatted part */
+          if (print_str[spec_pos] == 's') {
+-            uint64_t idx;
+-            memcpy(&idx, &buffer[buf_pos], 8);
++            /* the string's offset is pointer sized: 4 bytes on 32-bit devices */
++            uint64_t idx = 0;
++            memcpy(&idx, &buffer[buf_pos], (arg_size < 8 ? arg_size : 8));
+             fprintf(out, print_str, &fmt->strings[idx]);
+ 
+          /* Never pass a 'n' spec to the host printf */
+-- 
+2.54.0 (Apple Git-157)
+

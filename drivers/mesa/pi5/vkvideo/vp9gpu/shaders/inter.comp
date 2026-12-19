@@ -1,0 +1,72 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Inter prediction: one workgroup per prediction block (one plane, one 4x4
+// sub-block for sub8x8 partitions), 8x8 output pixels per pass. Positions,
+// sub-pel phases and steps come from the CPU exactly as libvpx's
+// dec_build_inter_predictors() computes them; reference fetches clamp to the
+// reference's visible size, which is what libvpx's border extension
+// (extend_and_predict / build_mc_border) produces for every pixel it reads.
+// The 2-D filter is libvpx's: horizontal pass rounded and clipped to the
+// sample range, then vertical; compound averages with (a + b + 1) >> 1.
+// SPDX-License-Identifier: BSD-3-Clause
+#include "common.glsl"
+layout(local_size_x = 64) in;
+
+shared int hbuf[24 * 8];
+
+int ref_px(int r, int idx) {
+  if (r == 0) return int(ref0[idx]);
+  if (r == 1) return int(ref1[idx]);
+  return int(ref2[idx]);
+}
+
+void main() {
+  const uint o = (pc.base + gl_WorkGroupID.x) * 8u;
+  const uint w0 = inter_rec[o], w1 = inter_rec[o + 1];
+  const int bx = int(w0 & 0xffffu), by = int(w0 >> 16);
+  const int bw = int(w1 & 0xffu), bh = int((w1 >> 8) & 0xffu);
+  const int plane = int((w1 >> 16) & 3u), filt = int((w1 >> 18) & 3u);
+  const int nref = 1 + int((w1 >> 20) & 1u);
+  const int tid = int(gl_LocalInvocationID.x);
+  const int px = tid & 7, py = tid >> 3;
+
+  for (int ty = 0; ty < bh; ty += 8) {
+    for (int tx = 0; tx < bw; tx += 8) {
+      int acc = 0;
+      for (int r = 0; r < nref; ++r) {
+        const uint b = o + 2u + uint(r) * 3u;
+        const int x0 = int(inter_rec[b]), y0 = int(inter_rec[b + 1u]);
+        const uint w4 = inter_rec[b + 2u];
+        const int subx = int(w4 & 15u), suby = int((w4 >> 4) & 15u);
+        const int xs = int((w4 >> 8) & 0xffu), ys = int((w4 >> 16) & 0xffu);
+        const int rk = int((w4 >> 24) & 3u);
+        const PlaneInfo rp = rpl[rk * 3 + plane];
+        const int yq0 = suby + ty * ys;
+        const int row0 = (yq0 >> 4) - 3;
+        const int nrows = ((suby + (ty + 7) * ys) >> 4) - (yq0 >> 4) + 8;
+        barrier();
+        for (int i = tid; i < nrows * 8; i += 64) {
+          const int rr = i >> 3, cc = i & 7;
+          const int sy = clamp(y0 + row0 + rr, 0, rp.h - 1);
+          const int xq = subx + (tx + cc) * xs;
+          const int sx = x0 + (xq >> 4) - 3;
+          const int kb = (filt * 16 + (xq & 15)) * 8;
+          const int rowoff = rp.off + sy * rp.stride;
+          int sum = 0;
+          for (int k = 0; k < 8; ++k)
+            sum += kernels[kb + k] * ref_px(rk, rowoff + clamp(sx + k, 0, rp.w - 1));
+          hbuf[i] = clip_px((sum + 64) >> 7);
+        }
+        barrier();
+        const int yq = suby + (ty + py) * ys;
+        const int hr = (yq >> 4) - (yq0 >> 4);
+        const int kb = (filt * 16 + (yq & 15)) * 8;
+        int sum = 0;
+        for (int k = 0; k < 8; ++k) sum += kernels[kb + k] * hbuf[(hr + k) * 8 + px];
+        const int v = clip_px((sum + 64) >> 7);
+        acc = r == 0 ? v : (acc + v + 1) >> 1;
+      }
+      if (tx + px < bw && ty + py < bh) cur_set(plane, bx + tx + px, by + ty + py, acc);
+    }
+  }
+}

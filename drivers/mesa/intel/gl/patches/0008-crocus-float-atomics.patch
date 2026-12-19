@@ -1,0 +1,238 @@
+From 2659bcffa10d6feca4851cc0f604d3e571d6da86 Mon Sep 17 00:00:00 2001
+From: intel-gl <lane@local>
+Date: Sat, 19 Dec 2026 02:53:06 -0500
+Subject: [PATCH] crocus: float add/min/max/compare-exchange atomics as cmpxchg
+ loops on Haswell
+
+---
+ src/gallium/drivers/crocus/crocus_cl.h        |   4 +
+ .../drivers/crocus/crocus_nir_atomics.cpp     | 156 ++++++++++++++++++
+ src/gallium/drivers/crocus/crocus_program.c   |   3 +
+ src/gallium/drivers/crocus/crocus_screen.c    |   6 +
+ src/gallium/drivers/crocus/meson.build        |   1 +
+ 5 files changed, 170 insertions(+)
+ create mode 100644 src/gallium/drivers/crocus/crocus_nir_atomics.cpp
+
+diff --git a/src/gallium/drivers/crocus/crocus_cl.h b/src/gallium/drivers/crocus/crocus_cl.h
+index 8a1a67a..c55de03 100644
+--- a/src/gallium/drivers/crocus/crocus_cl.h
++++ b/src/gallium/drivers/crocus/crocus_cl.h
+@@ -53,6 +53,10 @@ void crocus_cl_destroy(struct crocus_context *ice);
+  * rounded (the generic fp64 lowering can be 1 ulp off). */
+ bool crocus_cl_lower_ddiv(struct nir_shader *nir);
+ 
++/* Float add/min/max/compare-exchange atomics as cmpxchg loops (Gfx7.5 has
++ * integer atomics only).  crocus_nir_atomics.cpp. */
++bool crocus_nir_lower_float_atomics(struct nir_shader *nir);
++
+ /* pipe_screen::query_memory_info: UMA, so the GPU-visible memory is the GTT
+  * aperture the kernel reports (I915_GEM_GET_APERTURE), all as "staging". */
+ void crocus_cl_query_memory_info(struct pipe_screen *pscreen,
+diff --git a/src/gallium/drivers/crocus/crocus_nir_atomics.cpp b/src/gallium/drivers/crocus/crocus_nir_atomics.cpp
+new file mode 100644
+index 0000000..cb04440
+--- /dev/null
++++ b/src/gallium/drivers/crocus/crocus_nir_atomics.cpp
+@@ -0,0 +1,156 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Float atomics for Haswell, on the GPU.
++ *
++ * Gfx7.5 data-port atomics are integer only (add, min/max, and/or/xor,
++ * xchg, cmpxchg, inc/dec; float atomics arrived with Gfx9).  OpenGL
++ * (NV_shader_atomic_float, INTEL_shader_atomic_float_minmax) and OpenCL
++ * (cl_ext_float_atomics) float add/min/max and float compare-exchange are
++ * built here from the hardware's 32-bit cmpxchg, the usual compare-and-swap
++ * loop (as in PoCL and in GPU libraries for devices without float atomics):
++ *
++ *    cur = cmpxchg(p, 0, 0)            atomic read (stores only 0 over 0)
++ *    loop {
++ *       new  = op(cur, v)
++ *       prev = cmpxchg(p, cur, new)    bitwise compare
++ *       if (prev == cur) break         new was stored
++ *       cur  = prev                    another invocation won: retry
++ *    }
++ *    result = cur                      the value before this update
++ *
++ * Every family of atomic intrinsic (deref, SSBO, shared, global, image,
++ * bindless image) has a matching _swap form with the same addressing
++ * sources, so the loop only swaps the data source for (compare, new).
++ * Lanes of one SIMD thread that hit the same address are serialised by the
++ * hardware inside one message, so one lane always succeeds per iteration
++ * and the loop makes progress.  Cost per atomic: 2 messages when there is
++ * no contention, one more per lost race.
++ */
++
++#include "crocus_cl.h"
++
++#include "compiler/nir/nir_builder.h"
++
++namespace {
++
++nir_intrinsic_op
++swap_form(nir_intrinsic_op op)
++{
++   switch (op) {
++   case nir_intrinsic_deref_atomic:          return nir_intrinsic_deref_atomic_swap;
++   case nir_intrinsic_ssbo_atomic:           return nir_intrinsic_ssbo_atomic_swap;
++   case nir_intrinsic_shared_atomic:         return nir_intrinsic_shared_atomic_swap;
++   case nir_intrinsic_global_atomic:         return nir_intrinsic_global_atomic_swap;
++   case nir_intrinsic_image_deref_atomic:    return nir_intrinsic_image_deref_atomic_swap;
++   case nir_intrinsic_image_atomic:          return nir_intrinsic_image_atomic_swap;
++   case nir_intrinsic_bindless_image_atomic: return nir_intrinsic_bindless_image_atomic_swap;
++   default:                                  return nir_num_intrinsics;
++   }
++}
++
++bool
++is_swap(nir_intrinsic_op op)
++{
++   switch (op) {
++   case nir_intrinsic_deref_atomic_swap:
++   case nir_intrinsic_ssbo_atomic_swap:
++   case nir_intrinsic_shared_atomic_swap:
++   case nir_intrinsic_global_atomic_swap:
++   case nir_intrinsic_image_deref_atomic_swap:
++   case nir_intrinsic_image_atomic_swap:
++   case nir_intrinsic_bindless_image_atomic_swap:
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* Integer cmpxchg at the address of `atom` (its sources up to `naddr`). */
++nir_def *
++emit_cmpxchg(nir_builder *b, nir_intrinsic_instr *atom, nir_intrinsic_op swap_op,
++             unsigned naddr, nir_def *cmp, nir_def *data)
++{
++   nir_intrinsic_instr *x = nir_intrinsic_instr_create(b->shader, swap_op);
++   for (unsigned i = 0; i < naddr; i++)
++      x->src[i] = nir_src_for_ssa(atom->src[i].ssa);
++   x->src[naddr] = nir_src_for_ssa(cmp);
++   x->src[naddr + 1] = nir_src_for_ssa(data);
++   nir_intrinsic_copy_const_indices(x, atom);
++   nir_intrinsic_set_atomic_op(x, nir_atomic_op_cmpxchg);
++   x->num_components = atom->num_components;
++   nir_def_init(&x->instr, &x->def, 1, 32);
++   nir_builder_instr_insert(b, &x->instr);
++   return &x->def;
++}
++
++bool
++lower_float_atomic(nir_builder *b, nir_intrinsic_instr *atom, void *)
++{
++   const nir_intrinsic_op swap_op = is_swap(atom->intrinsic) ?
++      atom->intrinsic : swap_form(atom->intrinsic);
++   if (swap_op == nir_num_intrinsics)
++      return false;
++
++   const nir_atomic_op op = nir_intrinsic_atomic_op(atom);
++   if (op != nir_atomic_op_fadd && op != nir_atomic_op_fmin &&
++       op != nir_atomic_op_fmax && op != nir_atomic_op_fcmpxchg)
++      return false;
++   if (atom->def.bit_size != 32)
++      return false; /* no 64-bit cmpxchg on Gfx7.5: never exposed */
++
++   const unsigned nsrc = nir_intrinsic_infos[atom->intrinsic].num_srcs;
++   const bool fcmp = op == nir_atomic_op_fcmpxchg;
++   const unsigned naddr = nsrc - (fcmp ? 2 : 1);
++   b->cursor = nir_before_instr(&atom->instr);
++
++   nir_def *v = atom->src[naddr].ssa;                /* operand / compare */
++   nir_def *data = fcmp ? atom->src[naddr + 1].ssa : NULL;
++   nir_def *zero = nir_imm_int(b, 0);
++
++   nir_variable *cur_var = nir_local_variable_create(b->impl, glsl_uint_type(), "fatomic_cur");
++   nir_store_var(b, cur_var, emit_cmpxchg(b, atom, swap_op, naddr, zero, zero), 1);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *cur = nir_load_var(b, cur_var);
++      nir_def *next;
++      if (fcmp) {
++         /* float equality: +0 == -0, nan never equal -> no store */
++         nir_push_if(b, nir_fneu(b, cur, v));
++         nir_jump(b, nir_jump_break);
++         nir_pop_if(b, NULL);
++         next = data;
++      } else if (op == nir_atomic_op_fadd) {
++         next = nir_fadd(b, cur, v);
++      } else if (op == nir_atomic_op_fmin) {
++         next = nir_fmin(b, cur, v);
++      } else {
++         next = nir_fmax(b, cur, v);
++      }
++      nir_def *prev = emit_cmpxchg(b, atom, swap_op, naddr, cur, next);
++      nir_push_if(b, nir_ieq(b, prev, cur));
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, NULL);
++      nir_store_var(b, cur_var, prev, 1);
++   }
++   nir_pop_loop(b, loop);
++
++   nir_def_replace(&atom->def, nir_load_var(b, cur_var));
++   return true;
++}
++
++} /* namespace */
++
++bool
++crocus_nir_lower_float_atomics(struct nir_shader *nir)
++{
++   bool progress = nir_shader_intrinsics_pass(nir, lower_float_atomic,
++                                              nir_metadata_none, NULL);
++   if (progress) {
++      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++      NIR_PASS(_, nir, nir_opt_dce);
++   }
++   return progress;
++}
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index 4938cd1..02ba4be 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -2720,6 +2720,9 @@ crocus_create_uncompiled_shader(struct pipe_context *ctx,
+    else
+      ish->needs_edge_flag = false;
+ 
++   if (devinfo->verx10 >= 75)
++      NIR_PASS(_, nir, crocus_nir_lower_float_atomics);
++
+    struct elk_nir_compiler_opts opts = {};
+    elk_preprocess_nir(screen->compiler, nir, &opts);
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_screen.c b/src/gallium/drivers/crocus/crocus_screen.c
+index 79d7b67..b84b574 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.c
++++ b/src/gallium/drivers/crocus/crocus_screen.c
+@@ -369,6 +369,12 @@ crocus_init_screen_caps(struct crocus_screen *screen)
+     */
+    caps->query_memory_info = true;
+ 
++   /* Float add/min/max and float compare-exchange atomics: cmpxchg loops
++    * on the GPU (crocus_nir_atomics.cpp).
++    */
++   caps->atomic_float_minmax =
++   caps->image_atomic_float_add = devinfo->verx10 >= 75;
++
+    /* Gfx7 3DSTATE_MULTISAMPLE holds each sample's offset (u0.4). */
+    caps->programmable_sample_locations = devinfo->ver == 7;
+ 
+diff --git a/src/gallium/drivers/crocus/meson.build b/src/gallium/drivers/crocus/meson.build
+index 1184a9e..1bc2495 100644
+--- a/src/gallium/drivers/crocus/meson.build
++++ b/src/gallium/drivers/crocus/meson.build
+@@ -11,6 +11,7 @@ files_libcrocus = files(
+   'crocus_bufmgr.h',
+   'crocus_clear.c',
+   'crocus_cl.cpp',
++  'crocus_nir_atomics.cpp',
+   'crocus_cl.h',
+   'crocus_context.c',
+   'crocus_context.h',
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,187 @@
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 28470d0..4805cc7 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -253,6 +253,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .EXT_dynamic_rendering_unused_attachments = true,
+       .EXT_image_2d_view_of_3d              = true,
+       .EXT_image_sliced_view_of_3d          = true,
++      .EXT_shader_viewport_index_layer      = true,
+       .KHR_push_descriptor                  = true,
+       .KHR_separate_depth_stencil_layouts   = true,
+       .KHR_shader_expect_assume             = true,
+@@ -508,6 +509,12 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* The count is written into the command list by a driver compute job */
+       .drawIndirectCount = true,
+ 
++      /* VS-written gl_Layer/gl_ViewportIndex go through a passthrough
++       * geometry shader (pipeline_add_passthrough_gs).
++       */
++      .shaderOutputViewportIndex = true,
++      .shaderOutputLayer = true,
++
+       /* Extended subgroup types is mandatory by Vulkan 1.2, however, it is
+        * only in effect if the implementation supports non 32-bit types, which
+        * we don't, so in practice setting it to true doesn't have any
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 0c8f7d0..3b01b9f 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -3614,10 +3614,50 @@ multiview_gs_output_primitive_from_pipeline(struct v3dv_pipeline *pipeline)
+    }
+ }
+ 
++/* Whether a vertex shader may write gl_Layer or gl_ViewportIndex: a cheap
++ * scan of its SPIR-V for the BuiltIn decorations, so that only these
++ * pipelines build the vertex shader NIR before the cache lookup. A false
++ * positive only adds a passthrough geometry shader. Transform feedback
++ * (Xfb execution mode) is captured from the vertex shader and keeps it last.
++ */
++static bool
++vs_writes_layer_or_viewport(const struct v3dv_pipeline_stage *p_stage)
++{
++   const uint32_t *code = NULL;
++   size_t size = 0;
++   if (p_stage->module && p_stage->module->nir == NULL) {
++      code = (const uint32_t *) p_stage->module->data;
++      size = p_stage->module->size;
++   } else if (p_stage->module_info) {
++      code = p_stage->module_info->pCode;
++      size = p_stage->module_info->codeSize;
++   }
++   if (!code || size < 20 || code[0] != 0x07230203)
++      return false;
++
++   bool found = false;
++   const uint32_t n = size / 4;
++   for (uint32_t i = 5; i < n;) {
++      const uint32_t op = code[i] & 0xffff, wc = code[i] >> 16;
++      if (wc == 0 || i + wc > n)
++         return false;
++      if (op == 16 /* OpExecutionMode */ && wc >= 3 && code[i + 2] == 11 /* Xfb */)
++         return false;
++      const uint32_t *dec = op == 71 /* OpDecorate */ ? &code[i + 2] :
++                            op == 72 /* OpMemberDecorate */ ? &code[i + 3] : NULL;
++      if (dec && dec + 1 < &code[i + wc] && dec[0] == 11 /* BuiltIn */ &&
++          (dec[1] == 9 /* Layer */ || dec[1] == 10 /* ViewportIndex */))
++         found = true;
++      i += wc;
++   }
++   return found;
++}
++
+ static VkResult
+-pipeline_add_multiview_gs(struct v3dv_pipeline *pipeline,
+-                          struct v3dv_pipeline_cache *cache,
+-                          const VkAllocationCallbacks *pAllocator)
++pipeline_add_passthrough_gs(struct v3dv_pipeline *pipeline,
++                            struct v3dv_pipeline_cache *cache,
++                            const VkAllocationCallbacks *pAllocator,
++                            bool multiview)
+ {
+    /* Create the passthrough GS from the VS output interface */
+    struct v3dv_pipeline_stage *p_stage_vs = pipeline->stages[BROADCOM_SHADER_VERTEX];
+@@ -3631,10 +3671,13 @@ pipeline_add_multiview_gs(struct v3dv_pipeline *pipeline,
+    const nir_shader_compiler_options *options =
+       v3dv_pipeline_get_nir_options(&pipeline->device->devinfo);
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY, options,
+-                                                  "multiview broadcast gs");
++                                                  multiview ?
++                                                  "multiview broadcast gs" :
++                                                  "layer/viewport passthrough gs");
+    nir_shader *nir = b.shader;
+    nir->info.inputs_read = vs_nir->info.outputs_written;
+-   nir->info.outputs_written = vs_nir->info.outputs_written | VARYING_BIT_LAYER;
++   nir->info.outputs_written = vs_nir->info.outputs_written |
++                               (multiview ? VARYING_BIT_LAYER : 0);
+ 
+    uint32_t vertex_count = mesa_vertices_per_prim(pipeline->topology);
+    nir->info.gs.input_primitive =
+@@ -3651,6 +3694,9 @@ pipeline_add_multiview_gs(struct v3dv_pipeline *pipeline,
+    nir_variable *out_vars[100];
+    uint32_t var_count = 0;
+    nir_foreach_shader_out_variable(out_vs_var, vs_nir) {
++      if ((multiview && out_vs_var->data.location == VARYING_SLOT_LAYER) ||
++          out_vs_var->data.location == VARYING_SLOT_PRIMITIVE_ID)
++         continue;
+       char name[8];
+       snprintf(name, ARRAY_SIZE(name), "in_%d", var_count);
+ 
+@@ -3661,25 +3707,39 @@ pipeline_add_multiview_gs(struct v3dv_pipeline *pipeline,
+       in_vars[var_count]->data.location = out_vs_var->data.location;
+       in_vars[var_count]->data.location_frac = out_vs_var->data.location_frac;
+       in_vars[var_count]->data.interpolation = out_vs_var->data.interpolation;
++      in_vars[var_count]->data.compact = out_vs_var->data.compact;
+ 
+       snprintf(name, ARRAY_SIZE(name), "out_%d", var_count);
+       out_vars[var_count] =
+          nir_variable_create(nir, nir_var_shader_out, out_vs_var->type, name);
+       out_vars[var_count]->data.location = out_vs_var->data.location;
++      out_vars[var_count]->data.location_frac = out_vs_var->data.location_frac;
+       out_vars[var_count]->data.interpolation = out_vs_var->data.interpolation;
++      out_vars[var_count]->data.compact = out_vs_var->data.compact;
+ 
+       var_count++;
+    }
+ 
+-   /* Add the gl_Layer output variable */
+-   nir_variable *out_layer =
++   /* A fragment shader reading gl_PrimitiveID gets it from the geometry
++    * shader when there is one (link_shaders drops it when unused).
++    */
++   nir_variable *out_prim_id =
+       nir_variable_create(nir, nir_var_shader_out, glsl_int_type(),
+-                          "out_Layer");
+-   out_layer->data.location = VARYING_SLOT_LAYER;
+-
+-   /* Get the view index value that we will write to gl_Layer */
+-   nir_def *layer =
+-      nir_load_system_value(&b, nir_intrinsic_load_view_index, 0, 1, 32);
++                          "out_PrimitiveID");
++   out_prim_id->data.location = VARYING_SLOT_PRIMITIVE_ID;
++   out_prim_id->data.interpolation = INTERP_MODE_FLAT;
++   nir->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
++   nir_def *prim_id = nir_load_primitive_id(&b);
++
++   /* Multiview: write the view index to gl_Layer */
++   nir_variable *out_layer = NULL;
++   nir_def *layer = NULL;
++   if (multiview) {
++      out_layer = nir_variable_create(nir, nir_var_shader_out, glsl_int_type(),
++                                      "out_Layer");
++      out_layer->data.location = VARYING_SLOT_LAYER;
++      layer = nir_load_system_value(&b, nir_intrinsic_load_view_index, 0, 1, 32);
++   }
+ 
+    /* Emit all output vertices */
+    for (uint32_t vi = 0; vi < vertex_count; vi++) {
+@@ -3690,8 +3750,9 @@ pipeline_add_multiview_gs(struct v3dv_pipeline *pipeline,
+          nir_copy_deref(&b, nir_build_deref_var(&b, out_vars[i]), in_value);
+       }
+ 
+-      /* Emit gl_Layer write */
+-      nir_store_var(&b, out_layer, layer, 0x1);
++      if (multiview)
++         nir_store_var(&b, out_layer, layer, 0x1);
++      nir_store_var(&b, out_prim_id, prim_id, 0x1);
+ 
+       nir_emit_vertex(&b, 0);
+    }
+@@ -3932,7 +3993,16 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+    assert(!view_mask ||
+           (!pipeline->has_gs && !pipeline->stages[BROADCOM_SHADER_GEOMETRY]));
+    if (view_mask) {
+-      vk_result = pipeline_add_multiview_gs(pipeline, cache, pAllocator);
++      vk_result = pipeline_add_passthrough_gs(pipeline, cache, pAllocator, true);
++      if (vk_result != VK_SUCCESS)
++         return vk_result;
++   } else if (!pipeline->stages[BROADCOM_SHADER_GEOMETRY] &&
++              vs_writes_layer_or_viewport(pipeline->stages[BROADCOM_SHADER_VERTEX])) {
++      /* VK_EXT_shader_viewport_index_layer: V3D takes the layer and the
++       * viewport index only from a geometry shader, so a vertex shader that
++       * writes them gets a passthrough one (as for multiview).
++       */
++      vk_result = pipeline_add_passthrough_gs(pipeline, cache, pAllocator, false);
+       if (vk_result != VK_SUCCESS)
+          return vk_result;
+    }

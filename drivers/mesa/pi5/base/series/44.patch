@@ -1,0 +1,156 @@
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -375,6 +375,13 @@
+                          type_size, (nir_lower_io_options)0);
+         }
+ 
++        /* Resolve array bindings before per-texture specialization and hashing. */
++        if (!v3d_static_samplers(s, V3D_MAX_TEXTURE_SAMPLERS)) {
++                ralloc_free(s);
++                free(so);
++                return NULL;
++        }
++
+         if (v3d->screen->devinfo.ver == 71)
+                 command_cube_gradients(s);
+ 
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "route.hpp"
++#include "indexed.hpp"
+ #include "scatter.hpp"
+ #include "primitive_ids.hpp"
+ #include "vertex.hpp"
+@@ -14,6 +15,10 @@
+ #include <array>
+ #include <cstdint>
+ #include <limits>
++
++extern "C" bool v3d_static_samplers(nir_shader *s,unsigned limit) {
++    return mesh::indexed::lower(s,limit);
++}
+ 
+ extern "C" unsigned v3d_capture_cursor(unsigned cursor,unsigned rows,unsigned instances,
+                                        unsigned words,unsigned bytes,enum mesa_prim mode){
+@@ -76,6 +81,11 @@
+ 
+ nir_shader *normalize(nir_shader *s) {
+     if(!s) return nullptr;
++    const unsigned limit=s->info.stage==MESA_SHADER_VERTEX?PIPE_MAX_SAMPLERS:PATCH_SAMPLERS;
++    if(!v3d_static_samplers(s,limit)){
++        ralloc_free(s);
++        return nullptr;
++    }
+     nir_lower_returns(s);
+     nir_lower_vars_to_ssa(s);
+     nir_opt_deref(s);
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -62,6 +62,7 @@
+     enum patch_result last;
+     uint64_t calls, batches, patches, dispatched, indirect;
+ };
++bool v3d_static_samplers(struct nir_shader *,unsigned limit);
+ bool v3d_patch_keep_gs(const struct nir_shader *);
+ void v3d_patch_begin_count(struct patch_state *,struct patch_counter *);
+ void v3d_patch_end_count(struct patch_state *,struct patch_counter *);
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/indexed.hpp
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "textures.hpp"
++#include "util/hash_table.h"
++
++namespace mesh::indexed {
++// Gallium GL represents a combined sampler as two offsets. Compare the
++// SSA values after CSE. A divergent index or an independent sampler
++// selection cannot be handled by a single uniform decision tree.
++struct Selection {
++    unsigned limit;
++    bool valid=true;
++    hash_table *ranges=nullptr;
++};
++
++inline nir_def *choose(nir_builder *b,nir_tex_instr *tex,nir_def *index,
++                       unsigned first,unsigned end) {
++    if(end-first>1){
++        const auto middle=first+(end-first)/2;
++        auto branch=nir_push_if(b,nir_ult_imm(b,index,middle));
++        auto left=choose(b,tex,index,first,middle);
++        nir_push_else(b,branch);
++        auto right=choose(b,tex,index,middle,end);
++        nir_pop_if(b,branch);
++        return nir_if_phi(b,left,right);
++    }
++
++    auto copy=nir_instr_as_tex(nir_instr_clone(b->shader,&tex->instr));
++    nir_builder_instr_insert(b,&copy->instr);
++    // Preserve texel offsets, projectors, comparators and gradients.
++    for(unsigned i=copy->num_srcs;i-->0;){
++        switch(copy->src[i].src_type){
++        case nir_tex_src_texture_offset:copy->texture_index+=first;break;
++        case nir_tex_src_sampler_offset:copy->sampler_index+=first;break;
++        default:continue;
++        }
++        nir_tex_instr_remove_src(copy,i);
++    }
++    copy->texture_array_size=0;
++    return &copy->def;
++}
++
++inline bool expand(nir_builder *b,nir_tex_instr *tex,void *data) {
++    auto &state=*static_cast<Selection *>(data);
++    if(!state.valid)return false;
++    const int t=nir_tex_instr_src_index(tex,nir_tex_src_texture_offset);
++    const int s=nir_tex_instr_src_index(tex,nir_tex_src_sampler_offset);
++    if(t<0&&s<0)return false;
++    state.valid=false;
++    if(t<0||tex->texture_non_uniform||tex->sampler_non_uniform||tex->is_sparse)
++        return false;
++    // V3D uses a combined unit to choose sampler state and return type.
++    if(nir_tex_instr_need_sampler(tex)&&(s<0||tex->sampler_index!=tex->texture_index))
++        return false;
++    auto index=tex->src[t].src.ssa;
++    if(index->num_components!=1||index->bit_size!=32||
++       (s>=0&&tex->src[s].src.ssa!=index))return false;
++
++    // nir_lower_samplers clamps GL offsets with umin(length-1).
++    // texture_array_size can be zero on this path. Never infer length
++    // from the stage limit or from unrelated active bindings.
++    if(!state.ranges)state.ranges=_mesa_pointer_hash_table_create(nullptr);
++    if(!state.ranges)return false;
++    auto last=nir_unsigned_upper_bound(b->shader,state.ranges,nir_get_scalar(index,0));
++    if(tex->texture_array_size)last=std::min(last,tex->texture_array_size-1);
++    if(last>=state.limit||tex->texture_index>=state.limit-last||
++       (s>=0&&tex->sampler_index>=state.limit-last))
++        return false;
++    b->cursor=nir_before_instr(&tex->instr);
++    auto result=choose(b,tex,index,0,last+1);
++    nir_def_rewrite_uses(&tex->def,result);
++    nir_instr_remove(&tex->instr);
++    state.valid=true;
++    return true;
++}
++
++inline bool lower(nir_shader *shader,unsigned limit) {
++    bool dynamic=false;
++    nir_foreach_function_impl(impl,shader) nir_foreach_block(block,impl) nir_foreach_instr(ins,block){
++        if(ins->type!=nir_instr_type_tex)continue;
++        auto tex=nir_instr_as_tex(ins);
++        dynamic|=nir_tex_instr_src_index(tex,nir_tex_src_texture_offset)>=0||
++                 nir_tex_instr_src_index(tex,nir_tex_src_sampler_offset)>=0;
++    }
++    if(!dynamic)return true;
++    nir_opt_cse(shader);
++    Selection state{limit};
++    nir_shader_tex_pass(shader,expand,nir_metadata_none,&state);
++    if(state.ranges)_mesa_hash_table_destroy(state.ranges,nullptr);
++    if(!state.valid)return false;
++    collect_textures(shader);
++    nir_validate_shader(shader,"V3D uniform sampler selection");
++    return true;
++}
++}

@@ -1,0 +1,130 @@
+From 50026424533f18ceb6b358b1aef816db6b65bbf1 Mon Sep 17 00:00:00 2001
+From: intel-gl <lane@local>
+Date: Sat, 19 Dec 2026 02:33:44 -0500
+Subject: [PATCH] crocus: ARB_sample_locations on Gfx7 (3DSTATE_MULTISAMPLE
+ per-sample offsets)
+
+---
+ src/gallium/drivers/crocus/crocus_context.h |  6 ++++
+ src/gallium/drivers/crocus/crocus_screen.c  | 13 ++++++++
+ src/gallium/drivers/crocus/crocus_state.c   | 35 +++++++++++++++++++++
+ 3 files changed, 54 insertions(+)
+
+diff --git a/src/gallium/drivers/crocus/crocus_context.h b/src/gallium/drivers/crocus/crocus_context.h
+index 7cdba12..dd0e63f 100644
+--- a/src/gallium/drivers/crocus/crocus_context.h
++++ b/src/gallium/drivers/crocus/crocus_context.h
+@@ -670,6 +670,12 @@ struct crocus_context {
+       /** GenX-specific current state */
+       struct crocus_genx_state *genx;
+ 
++      /** ARB_sample_locations: per-sample u0.4 offsets (x low nibble, y high
++       * nibble), one 1x1 pixel grid; used instead of the standard pattern
++       * when enabled (Gfx7 3DSTATE_MULTISAMPLE takes any offsets). */
++      bool sample_locations_enabled;
++      uint8_t sample_locations[8];
++
+       struct crocus_shader_state shaders[MESA_SHADER_STAGES];
+ 
+       /* track if geom shader is active for IVB GT2 workaround */
+diff --git a/src/gallium/drivers/crocus/crocus_screen.c b/src/gallium/drivers/crocus/crocus_screen.c
+index 0f85479..fa50a2f 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.c
++++ b/src/gallium/drivers/crocus/crocus_screen.c
+@@ -358,6 +358,9 @@ crocus_init_screen_caps(struct crocus_screen *screen)
+    caps->cull_distance =
+    caps->query_pipeline_statistics_single =
+    caps->stream_output_pause_resume =
++   /* Gfx7 3DSTATE_MULTISAMPLE holds each sample's offset (u0.4). */
++   caps->programmable_sample_locations = devinfo->ver == 7;
++
+    caps->sample_shading =
+    caps->cube_map_array =
+    caps->query_so_overflow =
+@@ -499,6 +502,15 @@ crocus_init_screen_caps(struct crocus_screen *screen)
+    }
+ }
+ 
++/* ARB_sample_locations: one location set for every pixel. */
++static void
++crocus_get_sample_pixel_grid(struct pipe_screen *pscreen, unsigned sample_count,
++                             unsigned *out_width, unsigned *out_height)
++{
++   *out_width = 1;
++   *out_height = 1;
++}
++
+ static uint64_t
+ crocus_get_timestamp(struct pipe_screen *pscreen)
+ {
+@@ -709,6 +721,7 @@ crocus_screen_create(int fd, const struct pipe_screen_config *config)
+    pscreen->context_create = crocus_create_context;
+    pscreen->get_timestamp = crocus_get_timestamp;
+    pscreen->query_memory_info = crocus_query_memory_info;
++   pscreen->get_sample_pixel_grid = crocus_get_sample_pixel_grid;
+    pscreen->get_driver_query_group_info = crocus_get_monitor_group_info;
+    pscreen->get_driver_query_info = crocus_get_monitor_info;
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index 1386df4..11dcddd 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -3262,6 +3262,25 @@ crocus_set_sample_mask(struct pipe_context *ctx, unsigned sample_mask)
+    ice->state.dirty |= CROCUS_DIRTY_GEN6_SAMPLE_MASK;
+ }
+ 
++#if GFX_VER == 7
++/**
++ * The pipe->set_sample_locations() driver hook (ARB_sample_locations).
++ */
++static void
++crocus_set_sample_locations(struct pipe_context *ctx, size_t size,
++                            const uint8_t *locations)
++{
++   struct crocus_context *ice = (struct crocus_context *) ctx;
++
++   ice->state.sample_locations_enabled = locations != NULL;
++   memset(ice->state.sample_locations, 0x88, sizeof(ice->state.sample_locations));
++   if (locations)
++      memcpy(ice->state.sample_locations, locations,
++             MIN2(size, sizeof(ice->state.sample_locations)));
++   ice->state.dirty |= CROCUS_DIRTY_GEN6_MULTISAMPLE;
++}
++#endif
++
+ static void
+ crocus_fill_scissor_rect(struct crocus_context *ice,
+                          int idx,
+@@ -6493,6 +6512,19 @@ crocus_upload_dirty_render_state(struct crocus_context *ice,
+          default:
+             break;
+          }
++         if (ice->state.sample_locations_enabled) {
++            struct intel_sample_position pos[8];
++            for (unsigned s = 0; s < 8; s++) {
++               pos[s].x = (ice->state.sample_locations[s] & 0xf) / 16.0f;
++               pos[s].y = (ice->state.sample_locations[s] >> 4) / 16.0f;
++            }
++            switch (ice->state.framebuffer.samples) {
++            case 2: INTEL_SAMPLE_POS_2X_ARRAY(ms.Sample, pos); break;
++            case 4: INTEL_SAMPLE_POS_4X_ARRAY(ms.Sample, pos); break;
++            case 8: INTEL_SAMPLE_POS_8X_ARRAY(ms.Sample, pos); break;
++            default: break;
++            }
++         }
+ #endif
+       }
+    }
+@@ -9361,6 +9393,9 @@ genX(crocus_init_state)(struct crocus_context *ice)
+    ctx->set_framebuffer_state = crocus_set_framebuffer_state;
+    ctx->set_polygon_stipple = crocus_set_polygon_stipple;
+    ctx->set_sample_mask = crocus_set_sample_mask;
++#if GFX_VER == 7
++   ctx->set_sample_locations = crocus_set_sample_locations;
++#endif
+    ctx->set_scissor_states = crocus_set_scissor_states;
+    ctx->set_stencil_ref = crocus_set_stencil_ref;
+    ctx->set_vertex_buffers = crocus_set_vertex_buffers;
+-- 
+2.54.0 (Apple Git-157)
+

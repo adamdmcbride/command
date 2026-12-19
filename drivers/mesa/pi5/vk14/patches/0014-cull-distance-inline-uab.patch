@@ -1,0 +1,245 @@
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index ad09881..cd00e15 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -423,7 +423,8 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .shaderStorageBufferArrayDynamicIndexing = true,
+       .shaderStorageImageArrayDynamicIndexing = true,
+       .shaderClipDistance = true,
+-      .shaderCullDistance = false,
++      /* Emulated with a varying and a fragment demote (v3dv_pipeline.c) */
++      .shaderCullDistance = true,
+       .shaderFloat16 = physical_device->devinfo.ver >= 71,
+       .shaderFloat64 = true,
+       .shaderInt64 = true,
+@@ -523,7 +524,11 @@ get_features(const struct v3dv_physical_device *physical_device,
+        * was present in the buffer at the time it was bound to the command
+        * buffer.
+        */
+-      .descriptorBindingInlineUniformBlockUpdateAfterBind = false,
++      /* Update-after-bind inline uniform blocks are read from descriptor
++       * memory (see lower_vulkan_resource_index()).
++       */
++      .descriptorBindingInlineUniformBlockUpdateAfterBind =
++         v3dv_descriptor_indexing(physical_device),
+ 
+       /* Vulkan 1.2 descriptor indexing */
+       .descriptorIndexing = v3dv_descriptor_indexing(physical_device),
+@@ -1355,7 +1360,7 @@ get_device_properties(const struct v3dv_physical_device *device,
+       .timestampComputeAndGraphics              = true,
+       .timestampPeriod                          = timestamp_period,
+       .maxClipDistances                         = 8,
+-      .maxCullDistances                         = 0,
++      .maxCullDistances                         = 8,
+       .maxCombinedClipAndCullDistances          = 8,
+       .discreteQueuePriorities                  = 2,
+       .pointSizeRange                           = { v3d_point_line_granularity,
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 685c6bc..ee96f12 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -936,6 +936,8 @@ struct lower_pipeline_layout_state {
+    bool needs_default_sampler_state;
+    /* Descriptor address defs of bindless uniform and storage buffers */
+    struct set *bindless_buffers;
++   /* Data address defs of update-after-bind inline uniform blocks -> size */
++   struct hash_table *inline_uab;
+    struct util_dynarray dyn_ranges;
+    VkResult *result;
+ };
+@@ -1027,6 +1029,21 @@ lower_vulkan_resource_index(nir_builder *b,
+          pipeline_get_descriptor_map(state->pipeline, binding_layout->type,
+                                      b->shader->info.stage, false);
+ 
++      /* Update-after-bind inline uniform blocks are read from descriptor
++       * memory when the shader runs (the uniform stream copy is made at
++       * record time). array_size is the block size in bytes.
++       */
++      if (binding_layout->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK &&
++          (binding_layout->flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) &&
++          state->pipeline->device->devinfo.ver >= 71) {
++         nir_def *addr = nir_load_desc_addr_v3d(b, 32, .desc_set = set,
++                                                .binding = binding);
++         _mesa_hash_table_insert(state->inline_uab, addr,
++                                 (void *)(uintptr_t)binding_layout->array_size);
++         nir_def_replace(&instr->def, nir_vec2(b, addr, nir_imm_int(b, 0)));
++         return;
++      }
++
+       /* Inline uniform block array_size is a byte count. The backend
+        * identifies these blocks by the reserved low UBO slots.
+        */
+@@ -1461,16 +1478,23 @@ lower_bindless_buffer_access(nir_builder *b, nir_intrinsic_instr *instr,
+ {
+    const int src_idx = instr->intrinsic == nir_intrinsic_store_ssbo ? 1 : 0;
+    nir_scalar s = nir_scalar_resolved(instr->src[src_idx].ssa, 0);
+-   if (!_mesa_set_search(state->bindless_buffers, s.def))
++   nir_def *base, *range;
++   struct hash_entry *inline_block = _mesa_hash_table_search(state->inline_uab, s.def);
++   if (inline_block) {
++      /* The block data is the descriptor memory */
++      base = nir_channel(b, s.def, s.comp);
++      range = nir_imm_int(b, (uint32_t)(uintptr_t)inline_block->data);
++   } else if (_mesa_set_search(state->bindless_buffers, s.def)) {
++      nir_def *desc_addr = nir_channel(b, s.def, s.comp);
++      nir_def *desc = nir_load_global_constant(b, 2, 32, desc_addr,
++                                               .align_mul = 8,
++                                               .access = ACCESS_CAN_REORDER |
++                                                         ACCESS_NON_WRITEABLE);
++      base = nir_channel(b, desc, 0);
++      range = nir_channel(b, desc, 1);
++   } else {
+       return false;
+-
+-   nir_def *desc_addr = nir_channel(b, s.def, s.comp);
+-   nir_def *desc = nir_load_global_constant(b, 2, 32, desc_addr,
+-                                            .align_mul = 8,
+-                                            .access = ACCESS_CAN_REORDER |
+-                                                      ACCESS_NON_WRITEABLE);
+-   nir_def *base = nir_channel(b, desc, 0);
+-   nir_def *range = nir_channel(b, desc, 1);
++   }
+ 
+    if (instr->intrinsic == nir_intrinsic_get_ssbo_size) {
+       nir_def_replace(&instr->def, range);
+@@ -1655,6 +1679,7 @@ lower_pipeline_layout_info(nir_shader *shader,
+    };
+    util_dynarray_init(&state.dyn_ranges, NULL);
+    state.bindless_buffers = _mesa_pointer_set_create(NULL);
++   state.inline_uab = _mesa_pointer_hash_table_create(NULL);
+ 
+    /* Dynamic buffer indexing expands accesses into control flow */
+    progress = nir_shader_instructions_pass(shader, lower_pipeline_layout_cb,
+@@ -1663,6 +1688,7 @@ lower_pipeline_layout_info(nir_shader *shader,
+ 
+    util_dynarray_fini(&state.dyn_ranges);
+    _mesa_set_destroy(state.bindless_buffers, NULL);
++   _mesa_hash_table_destroy(state.inline_uab, NULL);
+    *needs_default_sampler_state = state.needs_default_sampler_state;
+ 
+    return progress;
+@@ -1851,6 +1877,109 @@ v3dv_pipeline_get_xfb(const struct v3dv_pipeline *pipeline)
+    return maps && maps->xfb.num_specs ? &maps->xfb : NULL;
+ }
+ 
++/* shaderCullDistance: V3D has no cull distance hardware. Learned from
++ * Asahi's agx_nir_lower_cull_distance.c (MIT): the last pre-rasterization
++ * stage also writes (cull distance >= 0 ? 1 : 0) to a noperspective
++ * varying. A primitive is culled when that is 0 at every vertex, which
++ * for a linear quantity means it is 0 at the fragment and its screen-space
++ * derivatives are 0. Asahi reads the plane coefficients; here the
++ * fragment shader tests the value and ddx/ddy and demotes.
++ */
++#define V3DV_CULL_SLOT (VARYING_SLOT_VAR0 + 30) /* past the 16 API locations */
++
++static nir_variable *
++cull_mask_var(nir_shader *nir, nir_variable_mode mode, unsigned i)
++{
++   nir_variable *var =
++      nir_find_variable_with_location(nir, mode, V3DV_CULL_SLOT + i);
++   if (!var) {
++      var = nir_variable_create(nir, mode, glsl_vec4_type(),
++                                i ? "cull_mask1" : "cull_mask0");
++      var->data.location = V3DV_CULL_SLOT + i;
++      var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
++   }
++   return var;
++}
++
++static unsigned
++pipeline_lower_cull_distance_out(nir_shader *nir)
++{
++   nir_variable *cull = nir_find_variable_with_location(nir, nir_var_shader_out,
++                                                        VARYING_SLOT_CULL_DIST0);
++   if (!cull || !glsl_type_is_array(cull->type))
++      return 0;
++   unsigned count = glsl_get_length(cull->type);
++   if (count == 0)
++      return 0;
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_create(impl);
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (intr->intrinsic != nir_intrinsic_store_deref)
++            continue;
++         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++         if (nir_deref_instr_get_variable(deref) != cull)
++            continue;
++         b.cursor = nir_after_instr(instr);
++         nir_def *v = intr->src[1].ssa;
++         if (deref->deref_type == nir_deref_type_array &&
++             nir_src_is_const(deref->arr.index)) {
++            unsigned i = nir_src_as_uint(deref->arr.index);
++            nir_def *m = nir_b2f32(&b, nir_fge_imm(&b, nir_channel(&b, v, 0), 0.0));
++            nir_store_var(&b, cull_mask_var(nir, nir_var_shader_out, i / 4),
++                          nir_replicate(&b, m, 4), 1u << (i % 4));
++         } else {
++            /* Whole-array or indirect element store: load every element
++             * back after the store and write all masks.
++             */
++            for (unsigned i = 0; i < count; i++) {
++               nir_def *e = nir_load_array_var_imm(&b, cull, i);
++               nir_def *m = nir_b2f32(&b, nir_fge_imm(&b, e, 0.0));
++               nir_store_var(&b, cull_mask_var(nir, nir_var_shader_out, i / 4),
++                             nir_replicate(&b, m, 4), 1u << (i % 4));
++            }
++         }
++      }
++   }
++   /* Unwritten distances count as not culling */
++   b.cursor = nir_before_impl(impl);
++   for (unsigned j = 0; j < DIV_ROUND_UP(count, 4); j++) {
++      nir_store_var(&b, cull_mask_var(nir, nir_var_shader_out, j),
++                    nir_imm_vec4(&b, 1.0, 1.0, 1.0, 1.0), 0xf);
++   }
++   nir_progress(true, impl, nir_metadata_none);
++   return count;
++}
++
++static void
++pipeline_lower_cull_distance_fs(nir_shader *nir, unsigned count)
++{
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   nir_def *culled = nir_imm_false(&b);
++   for (unsigned j = 0; j < DIV_ROUND_UP(count, 4); j++) {
++      nir_variable *var = cull_mask_var(nir, nir_var_shader_in, j);
++      nir->info.inputs_read |= BITFIELD64_BIT(V3DV_CULL_SLOT + j);
++      nir_def *v = nir_load_var(&b, var);
++      nir_def *dx = nir_ddx_fine(&b, v);
++      nir_def *dy = nir_ddy_fine(&b, v);
++      for (unsigned c = 0; c < MIN2(4, count - j * 4); c++) {
++         nir_def *zero =
++            nir_iand(&b, nir_feq_imm(&b, nir_channel(&b, v, c), 0.0),
++                     nir_iand(&b, nir_feq_imm(&b, nir_channel(&b, dx, c), 0.0),
++                              nir_feq_imm(&b, nir_channel(&b, dy, c), 0.0)));
++         culled = nir_ior(&b, culled, zero);
++      }
++   }
++   nir_demote_if(&b, culled);
++   nir->info.fs.uses_discard = true;
++   nir_progress(true, impl, nir_metadata_none);
++}
++
+ static bool
+ pipeline_wants_multi_viewport(struct v3dv_pipeline *pipeline,
+                               const struct vk_graphics_pipeline_state *state)
+@@ -3777,6 +3906,14 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+       NIR_PASS(_, p_stage_fs->nir, lower_fs_viewport_bounds);
+    }
+ 
++   /* shaderCullDistance (see pipeline_lower_cull_distance_out) */
++   {
++      unsigned cull = pipeline_lower_cull_distance_out(p_stage_gs ? p_stage_gs->nir :
++                                                                    p_stage_vs->nir);
++      if (cull)
++         pipeline_lower_cull_distance_fs(p_stage_fs->nir, cull);
++   }
++
+    /* Linking + pipeline lowerings */
+    if (p_stage_gs) {
+       link_shaders(p_stage_gs->nir, p_stage_fs->nir);

@@ -1,0 +1,261 @@
+From 92e61327c3342d0beaa638ae501f267e6374bb37 Mon Sep 17 00:00:00 2001
+From: claude <claude@local>
+Date: Sat, 19 Dec 2026 11:51:42 -0500
+Subject: [PATCH] EXT_pvrtc_sRGB and TexStorage2D of PVRTC formats
+
+sRGB PVRTC1/PVRTC2 tokens decode into SRGB8_ALPHA8 levels (raw-byte blit when the level is not RGBA8 UNORM).
+TexStorage2D(EXT) with a PVRTC format makes immutable RGBA8/SRGB8_ALPHA8 levels marked with the token, filled
+by CompressedTexSubImage2D; PVRTC2 levels start from zero words. 3DC storage is refused (no way to fill it).
+---
+ src/mesa/main/consts_exts.h             |  1 +
+ src/mesa/main/extensions_table.h        |  1 +
+ src/mesa/main/texstorage.c              | 12 ++++
+ src/mesa/state_tracker/st_extensions.c  |  1 +
+ src/mesa/state_tracker/st_vendor_tc.cpp | 84 ++++++++++++++++++++++---
+ src/mesa/state_tracker/st_vendor_tc.h   |  2 +
+ 6 files changed, 93 insertions(+), 8 deletions(-)
+
+diff --git a/src/mesa/main/consts_exts.h b/src/mesa/main/consts_exts.h
+index e792970..e6d4197 100644
+--- a/src/mesa/main/consts_exts.h
++++ b/src/mesa/main/consts_exts.h
+@@ -181,6 +181,7 @@ struct gl_extensions
+    GLboolean EXT_multisampled_render_to_texture;
+    GLboolean EXT_packed_float;
+    GLboolean EXT_protected_textures;
++   GLboolean EXT_pvrtc_sRGB;
+    GLboolean EXT_provoking_vertex;
+    GLboolean EXT_render_snorm;
+    GLboolean EXT_semaphore;
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index 9f616ff..ac83110 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -298,6 +298,7 @@ EXT(EXT_polygon_offset_clamp                , ARB_polygon_offset_clamp
+ EXT(EXT_primitive_bounding_box              , OES_primitive_bounding_box             ,  x ,  x ,  x ,  31, 2014)
+ EXT(EXT_protected_textures                  , EXT_protected_textures                 ,  x ,  x ,  x ,  30, 2017)
+ EXT(EXT_provoking_vertex                    , EXT_provoking_vertex                   , GLL, GLC,  x ,  x , 2009)
++EXT(EXT_pvrtc_sRGB                          , EXT_pvrtc_sRGB                         ,  x ,  x ,  x ,  31, 2013)
+ EXT(EXT_read_format_bgra                    , dummy_true                             ,  x ,  x , ES1, ES2, 2009)
+ EXT(EXT_render_snorm                        , EXT_render_snorm                       ,  x ,  x ,  x,   30, 2014)
+ EXT(EXT_rescale_normal                      , dummy_true                             , GLL,  x ,  x ,  x , 1997)
+diff --git a/src/mesa/main/texstorage.c b/src/mesa/main/texstorage.c
+index 5c17dca..8f8865a 100644
+--- a/src/mesa/main/texstorage.c
++++ b/src/mesa/main/texstorage.c
+@@ -37,6 +37,7 @@
+ #include "texobj.h"
+ #include "mipmap.h"
+ #include "texstorage.h"
++#include "state_tracker/st_vendor_tc.h"
+ #include "textureview.h"
+ #include "mtypes.h"
+ #include "glformats.h"
+@@ -814,6 +815,11 @@ _mesa_TexStorage2D_no_error(GLenum target, GLsizei levels,
+                             GLenum internalformat, GLsizei width,
+                             GLsizei height)
+ {
++   GET_CURRENT_CONTEXT(ctx);
++   if (st_vendor_tc_format(ctx, internalformat)) {
++      st_vendor_tc_storage(ctx, target, levels, internalformat, width, height);
++      return;
++   }
+    texstorage_no_error(2, target, levels, internalformat, width, height, 1, NULL,
+                        "glTexStorage2D");
+ }
+@@ -823,6 +829,12 @@ void GLAPIENTRY
+ _mesa_TexStorage2D(GLenum target, GLsizei levels, GLenum internalformat,
+                    GLsizei width, GLsizei height)
+ {
++   GET_CURRENT_CONTEXT(ctx);
++   /* PVRTC levels are RGBA8 decoded on the GPU (st_vendor_tc.cpp). */
++   if (st_vendor_tc_format(ctx, internalformat)) {
++      st_vendor_tc_storage(ctx, target, levels, internalformat, width, height);
++      return;
++   }
+    texstorage_error(2, target, levels, internalformat, width, height, 1, NULL,
+                     "glTexStorage2D");
+ }
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index a433c5c..38e8ee7 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1401,6 +1401,7 @@ void st_init_extensions(struct pipe_screen *screen,
+    /* PVRTC1, PVRTC2 and 3DC: decoded by compute shaders into RGBA8 (st_vendor_tc.cpp). */
+    extensions->IMG_texture_compression_pvrtc =
+    extensions->IMG_texture_compression_pvrtc2 =
++   extensions->EXT_pvrtc_sRGB =
+    extensions->AMD_compressed_3DC_texture =
+       screen->caps.compute &&
+       screen->shader_caps[MESA_SHADER_COMPUTE].max_shader_buffers > 0 &&
+diff --git a/src/mesa/state_tracker/st_vendor_tc.cpp b/src/mesa/state_tracker/st_vendor_tc.cpp
+index 85652e0..914a1bf 100644
+--- a/src/mesa/state_tracker/st_vendor_tc.cpp
++++ b/src/mesa/state_tracker/st_vendor_tc.cpp
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Command: GPU decode for the ES vendor formats V3D has no texture unit for (R-0667: decode on the GPU, never the
+ // CPU): IMG_texture_compression_pvrtc (PVRTC1 2/4 bpp), IMG_texture_compression_pvrtc2 (PVRTC2 2/4 bpp) and
+-// AMD_compressed_3DC_texture (3DC X/XY).
++// AMD_compressed_3DC_texture (3DC X/XY); EXT_pvrtc_sRGB for both PVRTC generations; TexStorage2D of PVRTC formats.
+ //
+ // The texture image is allocated as RGBA8 and a compute shader decodes the compressed words (copied as they are
+ // into a shader buffer, or GPU-copied from a bound unpack buffer) into a temporary RGBA8 image, which is then
+@@ -35,10 +35,13 @@ extern "C" {
+ void GLAPIENTRY _mesa_TexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei width,
+                                 GLsizei height, GLint border, GLenum format, GLenum type,
+                                 const GLvoid *pixels);
++void GLAPIENTRY _mesa_TexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width,
++                                  GLsizei height);
+ }
+ #include "util/u_inlines.h"
+ #include "util/box.h"
+ #include "util/u_math.h"
++#include "util/format/u_format.h"
+ #include <algorithm>
+ #include <string>
+ 
+@@ -306,6 +309,7 @@ void main()
+ struct Kind {
+    unsigned id;    /* 0 PVRTC 4 bpp, 1 PVRTC 2 bpp, 2 3DC X, 3 3DC XY, 4 PVRTC2 4 bpp, 5 PVRTC2 2 bpp */
+    bool opaque;    /* RGB PVRTC: alpha is 1 */
++   bool srgb;      /* EXT_pvrtc_sRGB: the level is SRGB8_ALPHA8; the decoded bytes are the same */
+ };
+ 
+ bool
+@@ -315,17 +319,27 @@ lookup(const gl_context *ctx, GLenum f, Kind *k)
+    case 0x8C00: case 0x8C01: case 0x8C02: case 0x8C03:
+       if (!_mesa_has_IMG_texture_compression_pvrtc(ctx))
+          return false;
+-      *k = {f == 0x8C01 || f == 0x8C03 ? 1u : 0u, f == 0x8C00 || f == 0x8C01};
++      *k = {f == 0x8C01 || f == 0x8C03 ? 1u : 0u, f == 0x8C00 || f == 0x8C01, false};
++      return true;
++   case 0x8A54: case 0x8A55: case 0x8A56: case 0x8A57: /* COMPRESSED_SRGB(_ALPHA)_PVRTC_2/4BPPV1_EXT */
++      if (!_mesa_has_EXT_pvrtc_sRGB(ctx) || !_mesa_has_IMG_texture_compression_pvrtc(ctx))
++         return false;
++      *k = {f == 0x8A54 || f == 0x8A56 ? 1u : 0u, f == 0x8A54 || f == 0x8A55, true};
++      return true;
++   case 0x93F0: case 0x93F1: /* COMPRESSED_SRGB_ALPHA_PVRTC_2/4BPPV2_IMG */
++      if (!_mesa_has_EXT_pvrtc_sRGB(ctx) || !_mesa_has_IMG_texture_compression_pvrtc2(ctx))
++         return false;
++      *k = {f == 0x93F1 ? 4u : 5u, false, true};
+       return true;
+    case 0x87F9: case 0x87FA:
+       if (!_mesa_has_AMD_compressed_3DC_texture(ctx))
+          return false;
+-      *k = {f == 0x87F9 ? 2u : 3u, true};
++      *k = {f == 0x87F9 ? 2u : 3u, true, false};
+       return true;
+    case 0x9137: case 0x9138: /* COMPRESSED_RGBA_PVRTC_2BPPV2_IMG, _4BPPV2_IMG */
+       if (!_mesa_has_IMG_texture_compression_pvrtc2(ctx))
+          return false;
+-      *k = {f == 0x9138 ? 4u : 5u, false};
++      *k = {f == 0x9138 ? 4u : 5u, false, false};
+       return true;
+    default:
+       return false;
+@@ -469,7 +483,7 @@ run(gl_context *ctx, gl_texture_image *img, Kind k, pipe_resource *buf, unsigned
+       pipe_blit_info blit = {};
+       blit.dst.resource = img->pt;
+       blit.dst.level = level;
+-      blit.dst.format = img->pt->format;
++      blit.dst.format = util_format_linear(img->pt->format); /* raw bytes into an sRGB level */
+       u_box_3d(0, 0, int(z), int(w), int(h), 1, &blit.dst.box);
+       blit.src.resource = tmp;
+       blit.src.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+@@ -534,8 +548,19 @@ subimage2(gl_context *ctx, gl_texture_image *img, Kind k, GLint x, GLint y, GLsi
+    if (!nbx || !nby)
+       return;
+    if (!img->VendorWords) {
+-      _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", fn);
+-      return;
++      /* A TexStorage2D level: start from zero words. */
++      struct st_context *st = st_context(ctx);
++      unsigned xw0, yw0;
++      word_grid(k, img->Width, img->Height, &xw0, &yw0);
++      const unsigned size = xw0 * yw0 * 8;
++      const uint32_t header[4] = {img->Width, img->Height, 0, xw0 | (yw0 << 16)}, zero = 0;
++      img->VendorWords = pipe_buffer_create(st->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, 16 + size);
++      if (!img->VendorWords) {
++         _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", fn);
++         return;
++      }
++      st->pipe->buffer_subdata(st->pipe, img->VendorWords, PIPE_MAP_WRITE, 0, sizeof(header), header);
++      st->pipe->clear_buffer(st->pipe, img->VendorWords, 16, size, &zero, 4);
+    }
+    unsigned xw, yw;
+    word_grid(k, img->Width, img->Height, &xw, &yw);
+@@ -586,7 +611,7 @@ st_vendor_tc_teximage(struct gl_context *ctx, GLenum target, GLint level, GLenum
+    gl_buffer_object *saved = NULL;
+    _mesa_reference_buffer_object(ctx, &saved, ctx->Unpack.BufferObj);
+    _mesa_reference_buffer_object(ctx, &ctx->Unpack.BufferObj, NULL);
+-   _mesa_TexImage2D(target, level, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++   _mesa_TexImage2D(target, level, k.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    _mesa_reference_buffer_object(ctx, &ctx->Unpack.BufferObj, saved);
+    _mesa_reference_buffer_object(ctx, &saved, NULL);
+ 
+@@ -647,5 +672,48 @@ st_vendor_tc_formats(const struct gl_context *ctx, GLint *formats)
+       formats[n++] = 0x9137;
+       formats[n++] = 0x9138;
+    }
++   if (_mesa_has_EXT_pvrtc_sRGB(ctx)) {
++      if (_mesa_has_IMG_texture_compression_pvrtc(ctx))
++         for (GLint f = 0x8A54; f <= 0x8A57; f++)
++            formats[n++] = f;
++      if (_mesa_has_IMG_texture_compression_pvrtc2(ctx)) {
++         formats[n++] = 0x93F0;
++         formats[n++] = 0x93F1;
++      }
++   }
+    return n;
+ }
++
++/* TexStorage2D(EXT) with a PVRTC format: immutable RGBA8 (sRGB: SRGB8_ALPHA8) levels, filled by
++ * CompressedTexSubImage2D (PVRTC1: whole levels; PVRTC2: block-aligned rectangles). 3DC has no sub-image path,
++ * so its levels could never be filled: refused. */
++void
++st_vendor_tc_storage(struct gl_context *ctx, GLenum target, GLsizei levels, GLenum internalFormat,
++                     GLsizei width, GLsizei height)
++{
++   static const char *const fn = "glTexStorage2D";
++   Kind k;
++   if (!lookup(ctx, internalFormat, &k) || k.id == 2 || k.id == 3) {
++      _mesa_error(ctx, GL_INVALID_ENUM, "%s(internalformat)", fn);
++      return;
++   }
++   if (target != GL_TEXTURE_2D && target != GL_TEXTURE_CUBE_MAP) {
++      _mesa_error(ctx, GL_INVALID_ENUM, "%s(target)", fn);
++      return;
++   }
++   if (k.id < 2 && (width < 1 || height < 1 || !util_is_power_of_two_nonzero(width) ||
++                    !util_is_power_of_two_nonzero(height))) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(PVRTC dimensions must be powers of two)", fn);
++      return;
++   }
++   gl_texture_object *obj = _mesa_get_current_tex_object(ctx, target);
++   const bool was_immutable = obj && obj->Immutable;
++   _mesa_TexStorage2D(target, levels, k.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, width, height);
++   if (!obj || was_immutable || !obj->Immutable)
++      return; /* TexStorage2D raised the error */
++   const unsigned faces = target == GL_TEXTURE_CUBE_MAP ? 6 : 1;
++   for (unsigned f = 0; f < faces; f++)
++      for (GLsizei l = 0; l < levels && l < MAX_TEXTURE_LEVELS; l++)
++         if (gl_texture_image *img = obj->Image[f][l])
++            img->VendorFormat = GLenum16(internalFormat);
++}
+diff --git a/src/mesa/state_tracker/st_vendor_tc.h b/src/mesa/state_tracker/st_vendor_tc.h
+index ae63669..0bb5163 100644
+--- a/src/mesa/state_tracker/st_vendor_tc.h
++++ b/src/mesa/state_tracker/st_vendor_tc.h
+@@ -17,6 +17,8 @@ void st_vendor_tc_teximage(struct gl_context *ctx, GLenum target, GLint level, G
+ void st_vendor_tc_subimage(struct gl_context *ctx, GLenum target, GLint level, GLint xoffset, GLint yoffset,
+                            GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid *data);
+ unsigned st_vendor_tc_formats(const struct gl_context *ctx, GLint *formats);
++void st_vendor_tc_storage(struct gl_context *ctx, GLenum target, GLsizei levels, GLenum internalFormat,
++                          GLsizei width, GLsizei height);
+ /* st_texcompress_compute.c */
+ struct gl_program *command_vendor_tc_program(struct st_context *st, unsigned kind, const char *source);
+ void command_vendor_tc_launch(struct st_context *st, struct gl_program *prog,
+-- 
+2.54.0 (Apple Git-157)
+

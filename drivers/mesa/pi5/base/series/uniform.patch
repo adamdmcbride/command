@@ -1,0 +1,69 @@
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -60,19 +60,34 @@
+     return nir_load_ssbo(b,1,32,nir_imm_int(b,2),addr,.access=ACCESS_NON_WRITEABLE,.align_mul=4);
+ }
+ 
+-// The draw is allocated at the no-restart upper bound. Suppress the
+-// entire workgroup for a discarded patch, including all user barriers.
+-// Zero factors make the existing generator emit a zero-count command.
++// Keep top-level TCS barriers uniform for direct restart, guarding only user work.
+ static inline void guard_patches(nir_function_impl *fn,const Grid &g,unsigned table,bool tcs) {
+     if(!g.restart)return;
+-    nir_cf_list body;
+-    nir_cf_list_extract(&body,&fn->body);
++    std::vector<nir_instr *> fences;
++    bool split=tcs && !g.stored_ids();
++    if(split){
++        nir_foreach_block(block,fn) nir_foreach_instr(ins,block){
++            if(ins->type==nir_instr_type_jump)split=false;
++            if(ins->type!=nir_instr_type_intrinsic ||
++               nir_instr_as_intrinsic(ins)->intrinsic!=nir_intrinsic_barrier)continue;
++            if(block->cf_node.parent!=&fn->cf_node)split=false;
++            fences.push_back(ins);
++        }
++    }
++    if(!split)fences.clear();
++    std::vector<nir_cf_list> phases(fences.size()+1);
++    for(size_t i=0;i<fences.size();++i){
++        nir_cf_extract(&phases[i],nir_before_impl(fn),nir_before_instr(fences[i]));
++        nir_instr_remove(fences[i]);
++    }
++    nir_cf_list_extract(&phases.back(),&fn->body);
+     auto b=nir_builder_at(nir_before_impl(fn));
+     auto c=[&](unsigned v){return nir_imm_int(&b,v);};
+     auto group=nir_load_workgroup_id(&b);
+     auto x=nir_channel(&b,group,0);
+     auto count=nir_load_ssbo(&b,1,32,c(table),c(g.commands?28:0),.access=ACCESS_NON_WRITEABLE,.align_mul=4);
+-    auto live=nir_push_if(&b,nir_ult(&b,nir_iadd_imm(&b,x,g.first_patch),count));
++    auto enabled=nir_ult(&b,nir_iadd_imm(&b,x,g.first_patch),count);
++    auto live=nir_push_if(&b,enabled);
+     if(tcs&&g.stored_ids()){
+         auto lane=nir_channel(&b,nir_load_local_invocation_id(&b),0);
+         auto writer=nir_push_if(&b,nir_ieq_imm(&b,lane,0));
+@@ -81,7 +96,13 @@
+                        .write_mask=1,.access=ACCESS_NON_READABLE,.align_mul=4);
+         nir_pop_if(&b,writer);
+     }
+-    b.cursor=nir_cf_reinsert(&body,b.cursor);
++    for(size_t i=0;i<fences.size();++i){
++        b.cursor=nir_cf_reinsert(&phases[i],b.cursor);
++        nir_pop_if(&b,live);
++        nir_builder_instr_insert(&b,fences[i]);
++        live=nir_push_if(&b,enabled);
++    }
++    b.cursor=nir_cf_reinsert(&phases.back(),b.cursor);
+     if(tcs){
+         nir_push_else(&b,live);
+         auto lane=nir_channel(&b,nir_load_local_invocation_id(&b),0);
+@@ -100,6 +121,10 @@
+         nir_pop_if(&b,writer);
+     }
+     nir_pop_if(&b,live);
++    if(!fences.empty()){
++        nir_progress(true,fn,nir_metadata_none);
++        nir_repair_ssa_impl(fn);
++    }
+ }
+ 
+ // User patch variables occupy a separate namespace from per-vertex

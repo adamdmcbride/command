@@ -1,0 +1,462 @@
+--- a/drivers/gpu/drm/v3d/Makefile
++++ b/drivers/gpu/drm/v3d/Makefile
+@@ -17,6 +17,7 @@
+ 	v3d_submit.o
+ 
+ v3d-$(CONFIG_DEBUG_FS) += v3d_debugfs.o
++v3d-$(CONFIG_DRM_V3D_GPUVM) += v3d_gpuvm_mock.o
+ 
+ obj-$(CONFIG_DRM_V3D)  += v3d.o
+ 
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -179,6 +179,10 @@
+ 	/* Unplugged before PTE removal. Never eligible for a retry. */
+ 	struct list_head stranded;
+ 	struct mutex flush_lock;
++#if IS_BUILTIN(CONFIG_DRM_V3D) && defined(CONFIG_PM)
++	atomic_t mock_fail_flush;
++	atomic_t mock_fail_close_pm;
++#endif
+ #endif
+ 
+ 	struct work_struct overflow_mem_work;
+@@ -291,6 +295,10 @@
+ 	bool deferred;
+ 	bool bound;
+ 	struct list_head retired_link;
++#if IS_BUILTIN(CONFIG_DRM_V3D) && defined(CONFIG_PM)
++#define V3D_GPUVM_QEMU_MOCK
++	bool mock_fail_pin;
++#endif
+ #endif
+ 
+ 	/* List entry for the BO's position in
+--- a/drivers/gpu/drm/v3d/v3d_bo.c
++++ b/drivers/gpu/drm/v3d/v3d_bo.c
+@@ -118,7 +118,12 @@
+ 	int ret;
+ 	bool powered;
+ 
+-	ret = v3d_pm_runtime_get(v3d);
++#ifdef V3D_GPUVM_QEMU_MOCK
++	if (atomic_xchg(&v3d->mock_fail_close_pm, 0))
++		ret = -EIO;
++	else
++#endif
++		ret = v3d_pm_runtime_get(v3d);
+ 	powered = !ret;
+ 	mutex_lock(&v3d->retire_lock);
+ 	v3d_mmu_clear_ptes(bo);
+@@ -293,7 +298,20 @@
+ #ifdef CONFIG_DRM_V3D_GPUVM
+ 	if (bo->deferred) {
+ 		/* The shmem helper takes the reservation lock and can sleep. */
+-		sgt = drm_gem_shmem_get_pages_sgt(&bo->base);
++#ifdef V3D_GPUVM_QEMU_MOCK
++		extern const struct drm_driver v3d_gpuvm_mock_driver;
++
++		if (v3d->drm.driver == &v3d_gpuvm_mock_driver &&
++		    (!pm_runtime_active(obj->dev->dev) ||
++		     !atomic_read(&obj->dev->dev->power.usage_count) ||
++		     !drm_mm_node_allocated(&bo->node))) {
++			sgt = ERR_PTR(-EIO);
++		} else if (bo->mock_fail_pin) {
++			bo->mock_fail_pin = false;
++			sgt = ERR_PTR(-ENOMEM);
++		} else
++#endif
++			sgt = drm_gem_shmem_get_pages_sgt(&bo->base);
+ 		if (IS_ERR(sgt)) {
+ 			spin_lock(&v3d->mm_lock);
+ 			drm_gpuva_remove(&bo->va);
+--- a/drivers/gpu/drm/v3d/v3d_mmu.c
++++ b/drivers/gpu/drm/v3d/v3d_mmu.c
+@@ -53,6 +53,18 @@
+ 	guard(mutex)(&v3d->flush_lock);
+ 	wmb();
+ #endif
++#ifdef V3D_GPUVM_QEMU_MOCK
++	{
++		extern const struct drm_driver v3d_gpuvm_mock_driver;
++
++		if (v3d->drm.driver == &v3d_gpuvm_mock_driver) {
++			if (!pm_runtime_active(v3d->drm.dev) ||
++			    atomic_read(&v3d->drm.dev->power.usage_count) <= 0)
++				return -EIO;
++			return atomic_xchg(&v3d->mock_fail_flush, 0) ? -ETIMEDOUT : 0;
++		}
++	}
++#endif
+ 
+ 	V3D_WRITE(V3D_MMUC_CONTROL, V3D_MMUC_CONTROL_FLUSH |
+ 		  V3D_MMUC_CONTROL_ENABLE);
+@@ -129,6 +141,20 @@
+ 	struct scatterlist *sgl;
+ 	unsigned int count;
+ 
++#ifdef V3D_GPUVM_QEMU_MOCK
++	{
++		extern const struct drm_driver v3d_gpuvm_mock_driver;
++
++		/* Bind must still own an active PM reference at PTE install. */
++		if (v3d->drm.driver == &v3d_gpuvm_mock_driver && bo->deferred &&
++		    (!pm_runtime_active(v3d->drm.dev) ||
++		     atomic_read(&v3d->drm.dev->power.usage_count) <= 0)) {
++			drm_err(&v3d->drm, "mock: deferred PTE install without active PM reference\n");
++			return -EIO;
++		}
++	}
++#endif
++
+ 	for_each_sgtable_dma_sg(shmem_obj->sgt, sgl, count) {
+ 		dma_addr_t dma_addr = sg_dma_address(sgl);
+ 		u32 pfn = dma_addr >> V3D_MMU_PAGE_SHIFT;
+--- /dev/null
++++ b/drivers/gpu/drm/v3d/v3d_gpuvm_mock.c
+@@ -0,0 +1,345 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Isolated QEMU kernel only. Built-in, opt-in and deliberately no submission. */
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/module.h>
++#include <linux/vmalloc.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_file.h>
++#include <drm/drm_ioctl.h>
++#include <drm/drm_managed.h>
++#include "v3d_drv.h"
++
++#ifdef V3D_GPUVM_QEMU_MOCK
++static bool gpuvm_mock_fail_register;
++module_param(gpuvm_mock_fail_register, bool, 0400);
++static bool gpuvm_mock;
++module_param(gpuvm_mock, bool, 0400);
++
++#define MOCK_PAGES BIT(32 - V3D_MMU_PAGE_SHIFT)
++
++/* Test ABI only. Serialized caller, no in-flight VM operations. With a
++ * handle, compare each page to the actual pinned DMA scatterlist. With
++ * handle zero, require a hole. Never disclose a PFN to userspace.
++ */
++struct mock_check {
++	__u32 handle, va, offset, size;
++};
++
++#define DRM_IOCTL_V3D_MOCK_CHECK DRM_IOW(DRM_COMMAND_BASE + 0x3f, struct mock_check)
++
++static int mock_check(struct drm_device *dev, void *data, struct drm_file *file)
++{
++	struct mock_check *a = data;
++	struct v3d_dev *v3d = to_v3d_dev(dev);
++	struct drm_gem_object *obj;
++	struct scatterlist *sg;
++	u32 page = a->va >> 12, left = a->size >> 12, skip = a->offset >> 12;
++	unsigned int i;
++	int ret = -EIO;
++
++	if (!left || ((a->va | a->offset | a->size) & (SZ_4K - 1)) ||
++	    left > MOCK_PAGES - page)
++		return -EINVAL;
++	if (!a->handle) {
++		if (skip)
++			return -EINVAL;
++		while (left--)
++			if (READ_ONCE(v3d->pt[page++]))
++				return -EIO;
++		return 0;
++	}
++
++	obj = drm_gem_object_lookup(file, a->handle);
++	if (!obj)
++		return -ENOENT;
++	if ((u64)a->offset + a->size > obj->size || !to_v3d_bo(obj)->base.sgt) {
++		ret = -EINVAL;
++		goto out;
++	}
++	for_each_sgtable_dma_sg(to_v3d_bo(obj)->base.sgt, sg, i) {
++		u32 n = sg_dma_len(sg) >> 12;
++		u32 pfn = sg_dma_address(sg) >> 12;
++
++		if (skip >= n) {
++			skip -= n;
++			continue;
++		}
++		while (skip < n) {
++			u32 pte = READ_ONCE(v3d->pt[page++]);
++
++			/* Mask only the optional big/superpage selectors. */
++			if ((pte & GENMASK(29, 0)) != (BIT(29) | BIT(28) | (pfn + skip)))
++				goto out;
++			if (!--left) {
++				ret = 0;
++				goto out;
++			}
++			skip++;
++		}
++		skip = 0;
++	}
++out:
++	drm_gem_object_put(obj);
++	return ret;
++}
++
++/* Advertise only the lab UAPI. No hardware parameter reads. */
++static int mock_param(struct drm_device *dev, void *data, struct drm_file *file)
++{
++	struct drm_v3d_get_param *p = data;
++
++	if (p->pad || p->param != DRM_V3D_PARAM_SUPPORTS_VM_BIND || p->value)
++		return -EINVAL;
++	p->value = 1;
++	return 0;
++}
++
++/* DRM_IOW 0x3e only exists in the private driver. Never retain a BO. */
++struct mock_control {
++	__u32 handle, op;
++};
++
++#define DRM_IOCTL_V3D_MOCK_CONTROL DRM_IOW(DRM_COMMAND_BASE + 0x3e, struct mock_control)
++
++static int mock_wait_idle(struct device *dev)
++{
++	unsigned long flags;
++	int i;
++
++	for (i = 0; i < 100; i++) {
++		bool idle;
++
++		spin_lock_irqsave(&dev->power.lock, flags);
++		idle = pm_runtime_suspended(dev) && !atomic_read(&dev->power.usage_count);
++		spin_unlock_irqrestore(&dev->power.lock, flags);
++		if (idle)
++			return 0;
++		usleep_range(1000, 2000);
++	}
++	return -ETIMEDOUT;
++}
++
++/* No live operations during these snapshot assertions. The GEM refcount
++ * has already reached zero. Never take a new reference to this object.
++ */
++static int mock_retired(struct v3d_dev *v3d, unsigned int expected)
++{
++	struct v3d_bo *bo;
++	struct drm_gpuva *va;
++	u64 i;
++	unsigned int seen = 0;
++	int ret = -EIO;
++
++	mutex_lock(&v3d->retire_lock);
++	if (!list_empty(&v3d->stranded))
++		goto out;
++	list_for_each_entry(bo, &v3d->retired, retired_link) {
++		bool found = false;
++
++		if (!bo->deferred || !bo->base.sgt || !bo->base.pages ||
++		    kref_read(&bo->base.base.refcount) ||
++		    !drm_mm_node_allocated(&bo->node) || !bo->node.start ||
++		    bo->va.va.addr != bo->node.start << V3D_MMU_PAGE_SHIFT ||
++		    bo->va.va.range != bo->base.base.size ||
++		    bo->node.size != bo->base.base.size >> V3D_MMU_PAGE_SHIFT)
++			goto out;
++		for (i = bo->node.start; i < bo->node.start + bo->node.size; i++)
++			if (v3d->pt[i])
++				goto out;
++		spin_lock(&v3d->mm_lock);
++		drm_gpuvm_for_each_va(va, &v3d->gpuvm) {
++			if (va == &bo->va && va->gem.obj == &bo->base.base) {
++				found = true;
++				break;
++			}
++		}
++		spin_unlock(&v3d->mm_lock);
++		if (!found || ++seen > expected)
++			goto out;
++	}
++	if (seen == expected)
++		ret = 0;
++out:
++	mutex_unlock(&v3d->retire_lock);
++	return ret;
++}
++
++/* Quiescent guest assertion only. No parallel allocators or outstanding
++ * destructors. An empty retry list alone does not prove final release.
++ */
++static int mock_quiescent(struct v3d_dev *v3d)
++{
++	struct drm_gpuva *va;
++	bool busy;
++	u32 i;
++
++	if (mock_retired(v3d, 0))
++		return -EBUSY;
++	mutex_lock(&v3d->bo_lock);
++	busy = v3d->bo_stats.num_allocated || v3d->bo_stats.pages_allocated;
++	mutex_unlock(&v3d->bo_lock);
++	if (busy)
++		return -EBUSY;
++
++	spin_lock(&v3d->mm_lock);
++	busy = !drm_mm_clean(&v3d->mm);
++	drm_gpuvm_for_each_va(va, &v3d->gpuvm) {
++		busy = true;
++		break;
++	}
++	spin_unlock(&v3d->mm_lock);
++	if (busy)
++		return -EBUSY;
++
++	for (i = 0; i < MOCK_PAGES; i++)
++		if (READ_ONCE(v3d->pt[i]))
++			return -EBUSY;
++	return 0;
++}
++
++static int mock_control(struct drm_device *dev, void *data, struct drm_file *file)
++{
++	struct mock_control *a = data;
++	struct v3d_dev *v3d = to_v3d_dev(dev);
++	struct drm_gem_object *obj;
++	struct v3d_bo *bo;
++	struct drm_gpuva *va;
++	int ret = -EINVAL;
++
++	if (a->op == 9)
++		return a->handle ? -EINVAL : mock_quiescent(v3d);
++	if (!a->handle && a->op == 4)
++		return atomic_xchg(&v3d->mock_fail_flush, 1) ? -EBUSY : 0;
++	if (!a->handle && (a->op == 5 || a->op == 6))
++		return mock_retired(v3d, a->op == 5);
++	if (!a->handle && a->op == 8)
++		return mock_retired(v3d, 2);
++	if (!a->handle && a->op == 7)
++		return atomic_xchg(&v3d->mock_fail_close_pm, 1) ? -EBUSY : 0;
++	if (a->op == 3)
++		return a->handle ? -EINVAL : mock_wait_idle(dev->dev);
++	if (a->op != 1 && a->op != 2)
++		return -EINVAL;
++	obj = drm_gem_object_lookup(file, a->handle);
++	if (!obj)
++		return -ENOENT;
++	bo = to_v3d_bo(obj);
++	if (!bo->deferred)
++		goto out;
++	mutex_lock(&bo->bind_lock);
++	ret = -EIO;
++	if (bo->bound || bo->base.sgt || bo->mock_fail_pin ||
++	    drm_mm_node_allocated(&bo->node))
++		goto unlock;
++	spin_lock(&v3d->mm_lock);
++	drm_gpuvm_for_each_va(va, &v3d->gpuvm) {
++		if (va == &bo->va) {
++			spin_unlock(&v3d->mm_lock);
++			goto unlock;
++		}
++	}
++	spin_unlock(&v3d->mm_lock);
++	bo->mock_fail_pin = a->op == 1;
++	ret = 0;
++unlock:
++	mutex_unlock(&bo->bind_lock);
++out:
++	drm_gem_object_put(obj);
++	return ret;
++}
++
++static const struct drm_ioctl_desc mock_ioctls[] = {
++	DRM_IOCTL_DEF_DRV(V3D_MOCK_CONTROL, mock_control, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(V3D_GET_PARAM, mock_param, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(V3D_WAIT_BO, v3d_wait_bo_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(V3D_CREATE_BO, v3d_create_bo_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(V3D_MMAP_BO, v3d_mmap_bo_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(V3D_GET_BO_OFFSET, v3d_get_bo_offset_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(V3D_VM_BIND, v3d_vm_bind_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(V3D_MOCK_CHECK, mock_check, DRM_RENDER_ALLOW),
++};
++
++DEFINE_DRM_GEM_FOPS(mock_fops);
++
++const struct drm_driver v3d_gpuvm_mock_driver = {
++	.driver_features = DRIVER_GEM | DRIVER_RENDER,
++	.gem_create_object = v3d_create_object,
++	.ioctls = mock_ioctls,
++	.num_ioctls = ARRAY_SIZE(mock_ioctls),
++	.fops = &mock_fops,
++	.name = "v3d-mock",
++	.desc = "QEMU V3D GPUVM UAPI test",
++	.major = 3,
++};
++
++static int __init mock_init(void)
++{
++	struct device *dev;
++	struct v3d_dev *v3d;
++	int ret;
++
++	if (!gpuvm_mock)
++		return 0;
++	dev = root_device_register("v3d-gpuvm-test");
++	if (IS_ERR(dev))
++		return PTR_ERR(dev);
++	ret = dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(36));
++	if (ret)
++		goto fail;
++	v3d = devm_drm_dev_alloc(dev, &v3d_gpuvm_mock_driver, struct v3d_dev, drm);
++	if (IS_ERR(v3d)) {
++		ret = PTR_ERR(v3d);
++		goto fail;
++	}
++	v3d->ver = V3D_GEN_71;
++	spin_lock_init(&v3d->mm_lock);
++	ret = drmm_mutex_init(&v3d->drm, &v3d->bo_lock);
++	if (ret)
++		goto fail;
++	v3d->pt = vzalloc(MOCK_PAGES * sizeof(u32));
++	if (!v3d->pt) {
++		ret = -ENOMEM;
++		goto fail;
++	}
++	drm_mm_init(&v3d->mm, 1, (SZ_16M >> V3D_MMU_PAGE_SHIFT) - 1);
++	ret = v3d_gpuvm_init(v3d);
++	if (ret)
++		goto free_mm;
++
++	/* Never rely on a final DRM release to put the GPUVM: it owns a
++	 * reference back to this device. Success is built-in for guest life.
++	 */
++	pm_runtime_no_callbacks(dev);
++	ret = pm_runtime_set_active(dev);
++	if (ret)
++		goto free_vm;
++	pm_runtime_get_noresume(dev);
++	pm_runtime_set_autosuspend_delay(dev, 1);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_enable(dev);
++	ret = pm_runtime_put_sync_suspend(dev);
++	if (ret < 0)
++		goto disable;
++	ret = mock_wait_idle(dev);
++	if (ret)
++		goto disable;
++	ret = gpuvm_mock_fail_register ? -ECANCELED : drm_dev_register(&v3d->drm, 0);
++	if (!ret)
++		return 0;
++disable:
++	pm_runtime_disable(dev);
++	pm_runtime_dont_use_autosuspend(dev);
++	pm_runtime_set_suspended(dev);
++free_vm:
++	v3d_gpuvm_fini(v3d);
++free_mm:
++	drm_mm_takedown(&v3d->mm);
++	vfree((void *)v3d->pt);
++fail:
++	pr_err("v3d-mock: init failed: %d\n", ret);
++	root_device_unregister(dev);
++	return ret;
++}
++late_initcall(mock_init);
++#endif

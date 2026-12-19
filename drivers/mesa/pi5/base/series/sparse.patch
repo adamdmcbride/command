@@ -1,0 +1,121 @@
+--- a/src/mesa/state_tracker/st_draw.c
++++ b/src/mesa/state_tracker/st_draw.c
+@@ -61,6 +61,7 @@
+ #include "util/u_draw.h"
+ #include "util/u_upload_mgr.h"
+ #include "util/u_threaded_context.h"
++#include "util/u_vbuf.h"
+ #include "util/perf/cpu_trace.h"
+ #include "draw/draw_context.h"
+ #include "cso_cache/cso_context.h"
+@@ -158,6 +159,30 @@
+    return true;
+ }
+ 
++/* Expanding sparse indexed input into a compact non-indexed draw changes
++ * shader-visible IDs and discards the signed base vertex. Scope the request
++ * to this CSO call, including any translated indirect subdraws.
++ */
++static inline void
++st_draw_index_aware(struct gl_context *ctx, struct cso_context *cso,
++                    const struct pipe_draw_info *info, unsigned drawid_offset,
++                    const struct pipe_draw_indirect_info *indirect,
++                    const struct pipe_draw_start_count_bias *draws,
++                    unsigned num_draws)
++{
++   struct u_vbuf *mgr = ctx->st->pipe->vbuf;
++   const struct gl_program *vp = ctx->VertexProgram._Current;
++   bool protect = mgr && info->index_size &&
++      (!vp || BITSET_TEST(vp->info.system_values_read, SYSTEM_VALUE_VERTEX_ID) ||
++       BITSET_TEST(vp->info.system_values_read, SYSTEM_VALUE_VERTEX_ID_ZERO_BASE) ||
++       BITSET_TEST(vp->info.system_values_read, SYSTEM_VALUE_BASE_VERTEX) ||
++       BITSET_TEST(vp->info.system_values_read, SYSTEM_VALUE_FIRST_VERTEX));
++   bool previous = protect && u_vbuf_exchange_preserve_indices(mgr, true);
++   cso_draw_vbo(cso, info, drawid_offset, indirect, draws, num_draws);
++   if (protect)
++      u_vbuf_exchange_preserve_indices(mgr, previous);
++}
++
+ void
+ st_draw_gallium_prepared(struct gl_context *ctx,
+                          struct pipe_draw_info *info,
+@@ -171,7 +196,7 @@
+    if (!st_prepare_index_bounds(ctx, info, indirect, draws, num_draws))
+       return;
+ 
+-   cso_draw_vbo(st->cso_context, info, drawid_offset, indirect, draws, num_draws);
++   st_draw_index_aware(ctx, st->cso_context, info, drawid_offset, indirect, draws, num_draws);
+ }
+ 
+ void
+@@ -226,7 +251,7 @@
+    for (i = 0, first = 0; i <= num_draws; i++) {
+       if (i == num_draws || mode[i] != mode[first]) {
+          info->mode = mode[first];
+-         cso_draw_vbo(cso, info, 0, NULL, &draws[first], i - first);
++         st_draw_index_aware(ctx, cso, info, 0, NULL, &draws[first], i - first);
+          first = i;
+       }
+    }
+@@ -525,8 +550,8 @@
+ 
+    if (st_draw_hw_select_prepare_common(ctx, &releasebuf) &&
+        st_draw_hw_select_prepare_mode(ctx, info)) {
+-      cso_draw_vbo(st->cso_context, info, drawid_offset, indirect, draws,
+-                   num_draws);
++      st_draw_index_aware(ctx, st->cso_context, info, drawid_offset, indirect,
++                          draws, num_draws);
+    }
+ 
+    pipe_resource_release(st->pipe, releasebuf);
+@@ -559,7 +584,7 @@
+          info->mode = mode[first];
+ 
+          if (st_draw_hw_select_prepare_mode(ctx, info))
+-            cso_draw_vbo(cso, info, 0, NULL, &draws[first], i - first);
++            st_draw_index_aware(ctx, cso, info, 0, NULL, &draws[first], i - first);
+ 
+          first = i;
+       }
+--- a/src/gallium/auxiliary/util/u_vbuf.h
++++ b/src/gallium/auxiliary/util/u_vbuf.h
+@@ -77,6 +77,7 @@
+ void u_vbuf_destroy(struct u_vbuf *mgr);
+ 
+ /* State and draw functions. */
++bool u_vbuf_exchange_preserve_indices(struct u_vbuf *mgr, bool preserve);
+ void u_vbuf_set_flatshade_first(struct u_vbuf *mgr, bool flatshade_first);
+ void u_vbuf_set_vertex_elements(struct u_vbuf *mgr,
+                                 const struct cso_velems_state *velems);
+--- a/src/gallium/auxiliary/util/u_vbuf.c
++++ b/src/gallium/auxiliary/util/u_vbuf.c
+@@ -160,6 +160,7 @@
+ struct u_vbuf {
+    struct u_vbuf_caps caps;
+    bool has_signed_vb_offset;
++   bool preserve_indices;
+ 
+    struct pipe_context *pipe;
+    struct translate_cache *translate_cache;
+@@ -433,6 +434,13 @@
+    mgr->ve = u_vbuf_set_vertex_elements_internal(mgr, velems);
+ }
+ 
++bool u_vbuf_exchange_preserve_indices(struct u_vbuf *mgr, bool preserve)
++{
++   bool previous = mgr->preserve_indices;
++   mgr->preserve_indices = preserve;
++   return previous;
++}
++
+ void u_vbuf_set_flatshade_first(struct u_vbuf *mgr, bool flatshade_first)
+ {
+    mgr->flatshade_first = flatshade_first;
+@@ -1679,6 +1687,7 @@
+             /* Use some heuristic to see if unrolling indices improves
+              * performance. */
+             if (!indirect &&
++                !mgr->preserve_indices &&
+                 !new_info.primitive_restart &&
+                 util_is_vbo_upload_ratio_too_large(new_draw.count, num_vertices) &&
+                 !u_vbuf_mapping_vertex_buffer_blocks(mgr, misaligned)) {

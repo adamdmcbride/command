@@ -1,0 +1,104 @@
+--- a/src/gallium/drivers/v3d/images.cpp
++++ b/src/gallium/drivers/v3d/images.cpp
+@@ -127,8 +127,35 @@
+         nir_def_rewrite_uses(&op->def, result);
+     nir_instr_remove(&op->instr);
+ }
++
++// Gallium image views identify a layer interval but have no target field.
++// A cube array and a 2D array can alias the same storage. Only the shader
++// knows whether imageSize wants raw layers or complete cubes.
++bool cube_count(nir_builder *b, nir_intrinsic_instr *op, void *) {
++    if (op->intrinsic != nir_intrinsic_image_size || !nir_intrinsic_image_array(op) ||
++        nir_intrinsic_image_dim(op) != GLSL_SAMPLER_DIM_CUBE)
++        return false;
++
++    assert(op->def.num_components == 3 && op->def.bit_size == 32);
++    b->cursor = nir_after_instr(&op->instr);
++    auto size = &op->def;
++    // A view has 16-bit layer endpoints, hence at most 65536 faces.
++    // Use ceil(2^18 / 6). The excess is at most 1/12 after shifting,
++    // below the 1/6 gap to the next quotient. The product fits in u32.
++    // This avoids expanding a full-width division in every invocation.
++    constexpr uint32_t scale = ((1u << 18) + 5) / 6;
++    static_assert(uint64_t{65536} * scale <= UINT32_MAX);
++    auto cubes = nir_ushr_imm(b, nir_imul_imm(b, nir_channel(b, size, 2), scale), 18);
++    auto result = nir_vec3(b, nir_channel(b, size, 0), nir_channel(b, size, 1), cubes);
++    nir_def_rewrite_uses_after(size, result);
++    return true;
++}
+ } // namespace
+ 
++extern "C" void command_image_cube_count(nir_shader *shader) {
++    nir_shader_intrinsics_pass(shader, cube_count, nir_metadata_control_flow, nullptr);
++}
++
+ extern "C" uint64_t command_image_mask(nir_shader *shader) {
+     uint64_t mask = 0;
+     auto n = slots(shader);
+--- a/src/gallium/drivers/v3d/images.h
++++ b/src/gallium/drivers/v3d/images.h
+@@ -9,6 +9,7 @@
+     uint64_t readable, writable, four_samples;
+     uint16_t format[PIPE_MAX_SHADER_IMAGES];
+ };
++void command_image_cube_count(nir_shader *);
+ uint64_t command_image_mask(nir_shader *);
+ void command_image_digest(const struct command_images *, unsigned char *);
+ void command_image_lower(nir_shader *, const struct command_images *);
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -377,6 +377,10 @@
+ 
+         if (v3d->screen->devinfo.ver == 71)
+                 command_cube_gradients(s);
++
++        /* Lower before optimization and before hashing the NIR. */
++        if (s->info.num_images || !BITSET_IS_EMPTY(s->info.images_used))
++                command_image_cube_count(s);
+ 
+         NIR_PASS(_, s, nir_normalize_cubemap_coords);
+ 
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -71,16 +71,15 @@
+                 assert(texture->target != PIPE_BUFFER);
+                 return u_minify(texture->texture->depth0,
+                                 texture->u.tex.first_level);
+-        case QUNIFORM_TEXTURE_ARRAY_SIZE:
++        case QUNIFORM_TEXTURE_ARRAY_SIZE: {
+                 assert(texture->target != PIPE_BUFFER);
+-                if (texture->target != PIPE_TEXTURE_CUBE_ARRAY) {
+-                        return texture->texture->array_size;
+-                } else {
+-                        unsigned layers = texture->u.tex.last_layer -
+-                                          texture->u.tex.first_layer + 1;
+-                        assert(layers % 6 == 0);
+-                        return layers / 6;
+-                }
++                unsigned layers = texture->u.tex.last_layer -
++                                  texture->u.tex.first_layer + 1;
++                if (texture->target != PIPE_TEXTURE_CUBE_ARRAY)
++                        return layers;
++                assert(layers % 6 == 0);
++                return layers / 6;
++        }
+         case QUNIFORM_TEXTURE_LEVELS:
+                 assert(texture->target != PIPE_BUFFER);
+                 return (texture->u.tex.last_level -
+@@ -116,12 +115,9 @@
+                                 image->base.u.tex.level);
+         case QUNIFORM_IMAGE_ARRAY_SIZE:
+                 assert(image->base.resource->target != PIPE_BUFFER);
+-                if (image->base.resource->target != PIPE_TEXTURE_CUBE_ARRAY) {
+-                        return image->base.resource->array_size;
+-                } else {
+-                        assert(image->base.resource->array_size % 6 == 0);
+-                        return image->base.resource->array_size / 6;
+-                }
++                /* command_image_cube_count handles cube-array queries. */
++                return image->base.u.tex.last_layer -
++                       image->base.u.tex.first_layer + 1;
+         default:
+                 UNREACHABLE("Bad texture size field");
+         }

@@ -1,0 +1,142 @@
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index cd9749c..25f94f4 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -134,7 +134,7 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+         case nir_intrinsic_load_tess_coord_xy:{
+             auto texel=fetch(&b,0,nir_ushr_imm(&b,index,1));
+             auto pair=nir_bcsel(&b,nir_test_mask(&b,index,1),nir_channels(&b,texel,12),nir_channels(&b,texel,3));
+-            v=nir_fmul_imm(&b,nir_u2f32(&b,pair),1.f/65536);break;
++            v=nir_fmul_imm(&b,nir_u2f32(&b,pair),1.f/control::coordinate_unit);break;
+         }
+         case nir_intrinsic_load_tess_level_outer:
+         case nir_intrinsic_load_tess_level_inner:
+diff --git a/src/gallium/drivers/v3d/patches/mesh.hpp b/src/gallium/drivers/v3d/patches/mesh.hpp
+index 871cccf..70a9e3a 100644
+--- a/src/gallium/drivers/v3d/patches/mesh.hpp
++++ b/src/gallium/drivers/v3d/patches/mesh.hpp
+@@ -12,7 +12,9 @@ static_assert(4*max_level+63*63<=coord_stride);
+ static_assert((2*62*62+4*62+4*64)*3<=index_stride);
+ struct Generator {
+     using D=nir_def*;
+-    struct Axis {D f,n;};
++    static constexpr unsigned unit=control::coordinate_unit;
++    static constexpr unsigned half=unit/2;
++    struct Axis {D n,step;};
+     nir_builder B;
+     nir_builder *b=&B;
+     Spacing spacing;
+@@ -73,22 +75,32 @@ struct Generator {
+         auto n=nir_f2u32(b,nir_fceil(b,f));
+         if(spacing==Spacing::Even)n=nir_iand_imm(b,inc(n),~1u);
+         if(spacing==Spacing::Odd)n=nir_ior_imm(b,n,1);
+-        return {f,n};
++        if(spacing==Spacing::Equal)return {n,nullptr};
++
++        // In half-units choose one integer step for all full segments.
++        // Leave at least one quantum at either end. If an inner odd level
++        // of one is promoted to three, the same bound gives step=half-1.
++        auto rounded=nir_f2u32(b,nir_fround_even(b,nir_fdiv(b,nir_imm_float(b,half),f)));
++        auto min_step=inc(nir_udiv(b,c(half-1),n));
++        auto denom=inc(nir_umax(b,n,c(3)),-2);
++        auto max_step=nir_udiv(b,c(half-1),denom);
++        auto step=nir_umin(b,max_step,nir_umax(b,min_step,rounded));
++        return {n,step};
+     }
+     D coordinate(Axis a,D i){
+-        // Evaluate only the lower half then reflect in unsigned 16.16,
+-        // so a shared edge agrees exactly in opposite directions.
++        // Reflect the same integer lattice at the midpoint. Measuring
++        // fractional positions from the center prevents rounding drift.
+         D rev=sub(a.n,i);
+         D k=nir_umin(b,i,rev);
+-        D fk=nir_u2f32(b,k),fn=nir_u2f32(b,a.n);
+-        if(spacing!=Spacing::Equal){
+-            auto half=nir_fmul_imm(b,nir_fsub(b,fn,a.f),0.5f);
+-            fk=nir_fsub(b,fk,half);fn=a.f;
++        D u;
++        if(a.step){
++            D inward=times(sub(a.n,scale(k,2)),a.step);
++            u=choose(eq(k,0),c(0),sub(c(half),inward));
++        }else{
++            auto rounded=plus(scale(k,unit),nir_ushr_imm(b,a.n,1));
++            u=nir_udiv(b,rounded,a.n);
+         }
+-        auto x=nir_fdiv(b,nir_fmul_imm(b,nir_fmax_imm(b,fk,0),65536),fn);
+-        auto u=nir_f2u32(b,nir_fround_even(b,x));
+-        u=choose(eq(k,0),c(0),nir_umax(b,c(1),u));
+-        return choose(nir_ult(b,rev,i),sub(c(65536),u),u);
++        return choose(nir_ult(b,rev,i),sub(c(unit),u),u);
+     }
+     void args(D n){
+         auto first=nir_push_if(b,eq(lane,0));
+@@ -105,7 +117,7 @@ struct Generator {
+         D one=nir_iand(b,eq(u.n,1),eq(v.n,1));
+         for(auto a:edge)one=nir_iand(b,one,eq(a.n,1));
+         auto special=nir_push_if(b,one);
+-        each(c(4),[&](D i){xy(i,scale(nir_iand_imm(b,i,1),65536),scale(nir_ushr_imm(b,i,1),65536));});
++        each(c(4),[&](D i){xy(i,scale(nir_iand_imm(b,i,1),unit),scale(nir_ushr_imm(b,i,1),unit));});
+         auto first=nir_push_if(b,eq(lane,0));
+         tri(c(0),c(0),c(1),c(3));tri(c(1),c(0),c(3),c(2));
+         nir_pop_if(b,first);args(c(points?4:6));
+@@ -130,8 +142,8 @@ struct Generator {
+             each(total,[&](D i){
+                 auto vertex=nir_push_if(b,nir_ult(b,i,a.n));
+                 D k=coordinate(a,i);
+-                if(side>=2)k=sub(c(65536),k);
+-                D fixed=c(side==1||side==2?65536:0);
++                if(side>=2)k=sub(c(unit),k);
++                D fixed=c(side==1||side==2?unit:0);
+                 xy(plus(border,i),(side&1)?fixed:k,(side&1)?k:fixed);
+                 nir_pop_if(b,vertex);
+                 auto j=nir_udiv(b,times(i,a.n),total);
+@@ -159,8 +171,7 @@ struct Generator {
+         D cols=inc(u.n);
+         each(times(rows,cols),[&](D i){
+             D x=nir_umod(b,i,cols),y=nir_udiv(b,i,cols);
+-            auto v=nir_fdiv(b,nir_u2f32(b,scale(y,65536)),nir_u2f32(b,rows));
+-            xy(i,coordinate(u,x),nir_f2u32(b,nir_fround_even(b,v)));
++            xy(i,coordinate(u,x),coordinate({rows,nullptr},y));
+             if(points)return;
+             auto segment=nir_push_if(b,nir_ult(b,x,u.n));
+             auto j=plus(i,vertex_base);
+@@ -180,7 +191,7 @@ struct Generator {
+         for(unsigned side=0;side<3;side++){
+             auto a=outer[side];
+             each(a.n,[&](D i){
+-                auto q=coordinate(a,i),rev=sub(c(65536),q);
++                auto q=coordinate(a,i),rev=sub(c(unit),q);
+                 xy(plus(border,i),side==0?q:side==1?rev:c(0),side==0?c(0):side==1?q:rev);
+             });
+             border=plus(border,a.n);
+@@ -206,7 +217,7 @@ struct Generator {
+             D off=nir_udiv_imm(b,inc(scale(coordinate(mid,ring),2)),3);
+             D last=eq(s,0);
+             auto center=nir_push_if(b,nir_iand(b,last,eq(lane,0)));
+-            xy(rb,c(21845),c(21845));nir_pop_if(b,center);
++            xy(rb,c(unit/3),c(unit/3));nir_pop_if(b,center);
+             for(unsigned side=0;side<3;++side){
+                 D old=choose(first_ring,outer[side].n,prior);
+                 D total=plus(old,s);
+@@ -215,7 +226,7 @@ struct Generator {
+                     auto write=nir_push_if(b,nir_ult(b,i,s));
+                     auto location=coordinate(mid,plus(ring,i));
+                     D t=choose(eq(i,0),off,sub(location,nir_ushr_imm(b,inc(off),1)));
+-                    D other=sub(sub(c(65536),off),t);
++                    D other=sub(sub(c(unit),off),t);
+                     xy(plus(row,i),side==0?t:side==1?other:off,side==0?off:side==1?t:other);
+                     nir_pop_if(b,write);
+                     auto j=nir_udiv(b,times(i,old),total);
+diff --git a/src/gallium/drivers/v3d/patches/tess/control.hpp b/src/gallium/drivers/v3d/patches/tess/control.hpp
+index ea5be42..b0db479 100644
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -9,6 +9,8 @@
+ #include <vector>
+ 
+ namespace control {
++// All normalized coordinates and their complements are exact in binary32.
++constexpr uint32_t coordinate_unit=1u<<24;
+ struct Grid {
+     uint32_t in, out, patches, instances;
+     uint32_t patch_slots=1, first_patch=0, first_instance=0;

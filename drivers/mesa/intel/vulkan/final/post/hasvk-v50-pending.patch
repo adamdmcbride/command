@@ -1,0 +1,100 @@
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 8bbbe55..2afcba9 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -331,6 +331,7 @@ get_device_extensions(const struct anv_physical_device *device,
+       .KHR_zero_initialize_workgroup_memory  = true,
+       /* Command HasVK Batch 7 */
+       .EXT_legacy_dithering                  = true,
++      .EXT_shader_uniform_buffer_unsized_array = true,
+       .EXT_depth_bias_control                = true,
+       .EXT_attachment_feedback_loop_layout   = true,
+       .EXT_attachment_feedback_loop_dynamic_state =
+@@ -637,6 +638,11 @@ get_features(const struct anv_physical_device *pdevice,
+       /* VK_EXT_legacy_dithering */
+       .legacyDithering = true,
+ 
++      /* VK_EXT_shader_uniform_buffer_unsized_array: UBO loads are bounded by
++       * the descriptor range (robustness) and push-range analysis only takes
++       * constant offsets, so a runtime-sized last member needs nothing more. */
++      .shaderUniformBufferUnsizedArray = true,
++
+       /* VK_EXT_attachment_feedback_loop_layout: the layout maps to
+        * attachment+input+sampled usage, which selects pass-through or
+        * resolved aux in anv_layout_to_aux_state (no HiZ/CCS_D while sampled). */
+diff --git a/src/intel/vulkan_hasvk/anv_hsw_rt_pipeline.cpp b/src/intel/vulkan_hasvk/anv_hsw_rt_pipeline.cpp
+index 02bb7ef..8a9f4c6 100644
+--- a/src/intel/vulkan_hasvk/anv_hsw_rt_pipeline.cpp
++++ b/src/intel/vulkan_hasvk/anv_hsw_rt_pipeline.cpp
+@@ -331,6 +331,20 @@ preprocess_stage(nir_shader *src, void *mem_ctx)
+    NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+    NIR_PASS(_, nir, nir_opt_dce);
+ 
++   /* Ray queries inside ray-tracing stages: lower them here, while their
++    * variables are still plain derefs.  The explicit-type lowering below
++    * turns function temporaries into scratch offsets, after which
++    * anv_hsw_lower_ray_queries can no longer find the query variable
++    * (null hash entry: the crash in
++    * ray_query.acceleration_structures.flags...chit_shader...). */
++   /* info.ray_queries is not gathered on the clone yet: run always (no
++    * query variables means no progress). */
++   {
++      NIR_PASS(_, nir, anv_hsw_lower_ray_queries);
++      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++      NIR_PASS(_, nir, nir_opt_dce);
++   }
++
+    assert(!nir->scratch_size);
+    if (st == MESA_SHADER_ANY_HIT || st == MESA_SHADER_CLOSEST_HIT || st == MESA_SHADER_INTERSECTION)
+       nir->scratch_size = HIT_ATTRIBS_SIZE;
+diff --git a/src/intel/vulkan_hasvk/anv_hsw_rt_query.cpp b/src/intel/vulkan_hasvk/anv_hsw_rt_query.cpp
+index d1894b2..bdc9521 100644
+--- a/src/intel/vulkan_hasvk/anv_hsw_rt_query.cpp
++++ b/src/intel/vulkan_hasvk/anv_hsw_rt_query.cpp
+@@ -1236,11 +1236,16 @@ anv_hsw_lower_ray_queries(struct nir_shader *shader)
+                ray_query_deref = nir_def_as_deref(ray_query_deref->parent.ssa);
+             }
+ 
+-            assert(ray_query_deref->deref_type == nir_deref_type_var);
+ 
+-            struct ray_query_vars *vars =
+-               (struct ray_query_vars *)_mesa_hash_table_search(query_ht, ray_query_deref->var)
+-                  ->data;
++            struct hash_entry *qe =
++               ray_query_deref->deref_type == nir_deref_type_var
++                  ? _mesa_hash_table_search(query_ht, ray_query_deref->var)
++                  : NULL;
++            /* A query whose variable is no longer a plain deref was lowered
++             * earlier (per ray-tracing stage); never dereference a miss. */
++            if (!qe)
++               continue;
++            struct ray_query_vars *vars = (struct ray_query_vars *)qe->data;
+ 
+             builder.cursor = nir_before_instr(instr);
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index 71a0cab..b89a6ac 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -172,6 +172,21 @@ anv_hsw_finish_stage_nir(struct anv_device *device, nir_shader *nir)
+       }
+    }
+    if (pdevice->info.platform == INTEL_PLATFORM_HSW) {
++      /* Boolean subgroup reductions: ELK lowers them (lower_boolean_reduce
++       * on HSW) after this point, and for cluster size 4 that lowering emits
++       * quad_vote_all/any, which ELK has no instruction for (the clustered
++       * and/or bool CTS cases failed; xor, which has no quad shortcut,
++       * passed).  Lower the boolean reductions here instead (one pass to
++       * scalarize, one to lower: new instructions are not revisited), so
++       * the quad votes they produce meet the quad-vote lowering below. */
++      const nir_lower_subgroups_options bool_reduce = {
++         .ballot_bit_size = 32,
++         .ballot_components = 1,
++         .lower_to_scalar = true,
++         .lower_boolean_reduce = true,
++      };
++      NIR_PASS(_, nir, nir_lower_subgroups, &bool_reduce);
++      NIR_PASS(_, nir, nir_lower_subgroups, &bool_reduce);
+       const nir_lower_subgroups_options quad_vote = {
+          .ballot_bit_size = 32,
+          .ballot_components = 1,

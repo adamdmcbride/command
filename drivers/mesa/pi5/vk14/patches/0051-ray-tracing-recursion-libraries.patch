@@ -1,0 +1,1164 @@
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index d9654b2..882c8fb 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -237,6 +237,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_ray_query                        = rt_supported(device),
+       .KHR_ray_tracing_pipeline             = rt_supported(device),
+       .KHR_ray_tracing_maintenance1         = rt_supported(device),
++      .KHR_pipeline_library                 = rt_supported(device),
+       .KHR_buffer_device_address            = true,
+       .KHR_copy_commands2                   = true,
+       .KHR_create_renderpass2               = true,
+@@ -602,7 +603,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+ 
+       /* VK_KHR_ray_tracing_pipeline (v3dv_ray_tracing_pipeline.cpp) */
+       .rayTracingPipeline = rt_supported(physical_device),
+-      .rayTracingPipelineShaderGroupHandleCaptureReplay = false,
++      .rayTracingPipelineShaderGroupHandleCaptureReplay = rt_supported(physical_device),
+       .rayTracingPipelineShaderGroupHandleCaptureReplayMixed = false,
+       .rayTracingPipelineTraceRaysIndirect = rt_supported(physical_device),
+       .rayTraversalPrimitiveCulling = rt_supported(physical_device),
+@@ -1445,10 +1446,11 @@ get_device_properties(const struct v3dv_physical_device *device,
+       .minAccelerationStructureScratchOffsetAlignment = 64,
+ 
+       /* VK_KHR_ray_tracing_pipeline: every stage is inlined into one compute
+-       * kernel (no calls on V3D), so rays do not recurse.
++       * kernel (no calls on V3D); recursion runs in its scheduler loop, whose
++       * size does not depend on the depth (only the scratch stack does).
+        */
+       .shaderGroupHandleSize = 32,
+-      .maxRayRecursionDepth = 1,
++      .maxRayRecursionDepth = 31,
+       .maxShaderGroupStride = 4096,
+       .shaderGroupBaseAlignment = 64,
+       .shaderGroupHandleCaptureReplaySize = 32,
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index f0f171e..851b670 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -5202,6 +5202,24 @@ v3dv_rt_pipeline_data(VkPipeline _pipeline)
+    return pipeline ? pipeline->rt : NULL;
+ }
+ 
++VkResult
++v3dv_rt_create_library(VkDevice _device, const VkAllocationCallbacks *alloc,
++                       void *rt, VkPipeline *out)
++{
++   V3DV_FROM_HANDLE(v3dv_device, device, _device);
++   struct v3dv_pipeline *pipeline =
++      vk_object_zalloc(&device->vk, alloc, sizeof(*pipeline),
++                       VK_OBJECT_TYPE_PIPELINE);
++   if (pipeline == NULL)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   pipeline->device = device;
++   pipeline->flags = VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR;
++   pipeline->rt = rt;
++   *out = v3dv_pipeline_to_handle(pipeline);
++   return VK_SUCCESS;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ v3dv_CreateComputePipelines(VkDevice _device,
+                             VkPipelineCache pipelineCache,
+diff --git a/src/broadcom/vulkan/v3dv_ray_tracing_pipeline.cpp b/src/broadcom/vulkan/v3dv_ray_tracing_pipeline.cpp
+index 78a7a55..03936be 100644
+--- a/src/broadcom/vulkan/v3dv_ray_tracing_pipeline.cpp
++++ b/src/broadcom/vulkan/v3dv_ray_tracing_pipeline.cpp
+@@ -13,11 +13,34 @@
+  * handles in the shader binding tables. Payloads, callable data and hit
+  * attributes live in per-invocation scratch frames. The V3DV parts:
+  *
+- * - V3D has no function calls: the kernel is inlined into one function, so
+- *   rays do not recurse (maxRayRecursionDepth 1). traceRayEXT is lowered in
+- *   raygen only (one from a hit or miss stage would exceed depth 1, which
+- *   is undefined, and does nothing); executeCallableEXT is lowered in
+- *   raygen, closest-hit and miss (one from a callable does nothing).
++ * - V3D has no function calls: every function of the kernel is inlined.
++ *   Two kernel shapes:
++ *   - inline (no recursion: the pipeline's chit/miss stages trace no rays
++ *     or maxPipelineRayRecursionDepth is 1, and callables neither trace nor
++ *     call): traceRayEXT in raygen and executeCallableEXT in raygen, chit
++ *     and miss are inlined where they are made, as Lavapipe's calls would
++ *     be. traceRayEXT from chit/miss at depth 1 does nothing (past the
++ *     pipeline's maximum, undefined).
++ *   - scheduler (recursion, nested callables): nir_lower_shader_calls splits
++ *     raygen, chit, miss and callable stages at their traceRayEXT and
++ *     executeCallableEXT into resume parts (live values spilled to the
++ *     frame). The kernel is a loop that runs one part, or the traversal (with
++ *     the intersection and any-hit stages inlined in it), per iteration, by
++ *     an id in a register: a call stores its resume id and the ray depth in
++ *     a 16-byte slot at the end of the caller's frame and starts the callee's
++ *     frame past it; a returning chit/miss/callable continues at the id in
++ *     the slot below its frame. Every part and the traversal are in the
++ *     kernel once, so its size does not depend on the depth; the scratch
++ *     stack does: raygen + depth x (largest hit/miss/traversal frame) +
++ *     max(8, depth + 1) x (largest callable frame). A traceRayEXT at depth
++ *     maxPipelineRayRecursionDepth (undefined) and any call whose frame
++ *     would not fit (callables nested past that bound) do nothing.
++ * - any-hit runs in a frame past the largest intersection frame (it runs
++ *   inside one) and finds its hit attributes below it, so stages compile
++ *   without knowing the other stages: pipeline libraries keep their stages'
++ *   NIR and groups (handles too) and the linking pipeline builds the kernel.
++ * - shader group handles are device-unique indices (capture/replay reuses
++ *   the captured ones; replayed indices are never handed out again).
+  * - the RT pipeline is a V3DV compute pipeline of the kernel with the
+  *   application's layout (v3dv_rt_create_pipeline); vkCmdTraceRays*
+  *   dispatch it with the ray tracing bind point's descriptor sets
+@@ -29,7 +52,8 @@
+  *   launches need no workgroup counts on the CPU: they dispatch a fixed
+  *   number of workgroups and the size stays in application memory.
+  * - global memory takes V3D's 32-bit addresses (gload).
+- * - no pipeline libraries, no capture/replay handles.
++ * - the scratch stack is sized when the pipeline is built:
++ *   vkCmdSetRayTracingPipelineStackSizeKHR changes nothing.
+  */
+ 
+ #include <algorithm>
+@@ -64,12 +88,50 @@ constexpr uint32_t HIT_ATTRIBS_SIZE = 32;
+ /* Workgroups of an indirect launch: several times what the QPUs hold */
+ constexpr uint32_t INDIRECT_GROUPS = 512;
+ constexpr uint32_t MAX_GROUPS = 65535;
++/* maxRayRecursionDepth (the scheduler kernel's size does not depend on it) */
++constexpr uint32_t MAX_RECURSION = 31;
++/* Callables on the scheduler's stack at once: at least this many, or one
++ * per ray level when the pipeline traces deeper.
++ */
++constexpr uint32_t CALLABLE_DEPTH = 8;
++
++/* Scheduler ids: nothing left (next launch id), return to the caller, the
++ * traversal, then one per stage part.
++ */
++constexpr uint32_t ID_DONE = 0;
++constexpr uint32_t ID_POP = 1;
++constexpr uint32_t ID_TRAVERSAL = 2;
++constexpr uint32_t ID_FIRST = 3;
++
++/* A call's frame: the caller's stack up to the call, then the slot with the
++ * resume id and the ray depth.
++ */
++uint32_t
++call_frame(uint32_t stack_size)
++{
++   return align(stack_size, 16) + 16;
++}
+ 
+ /* Shader group handles: the first word is a device-unique index the kernel
+- * compares the binding table entries with; 0 matches no group.
++ * compares the binding table entries with; 0 matches no group. Replayed
++ * indices move the allocator past them.
+  */
+ std::atomic<uint32_t> next_handle{0};
+ 
++uint32_t
++new_handle()
++{
++   return ++next_handle;
++}
++
++void
++reserve_handle(uint32_t handle)
++{
++   uint32_t cur = next_handle.load();
++   while (cur < handle && !next_handle.compare_exchange_weak(cur, handle))
++      ;
++}
++
+ struct rt_group {
+    uint32_t handle;
+    /* general or closest-hit, any-hit, intersection: stage indices */
+@@ -80,13 +142,44 @@ struct rt_group {
+ struct rt_pipeline {
+    std::vector<rt_group> groups;
+    std::vector<uint32_t> stack_size; /* scratch frame of each stage */
++   /* libraries: every stage (imported ones too), compiled */
++   std::vector<nir_shader *> nir;
++
++   ~rt_pipeline()
++   {
++      for (nir_shader *s : nir)
++         ralloc_free(s);
++   }
+ };
+ 
++bool
++is_caller_stage(mesa_shader_stage stage)
++{
++   return stage == MESA_SHADER_RAYGEN || stage == MESA_SHADER_CLOSEST_HIT ||
++          stage == MESA_SHADER_MISS || stage == MESA_SHADER_CALLABLE;
++}
++
++bool
++has_intrinsic(nir_shader *shader, nir_intrinsic_op op)
++{
++   nir_foreach_function_impl (impl, shader) {
++      nir_foreach_block (block, impl) {
++         nir_foreach_instr (instr, block) {
++            if (instr->type == nir_instr_type_intrinsic &&
++                nir_instr_as_intrinsic(instr)->intrinsic == op)
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
+ /* --- stages ----------------------------------------------------------- */
+ 
+ /* Lavapipe's lvp_lower_ray_tracing_derefs: incoming payloads and callable
+  * data at the frame offset the caller gives, hit attributes at the start
+- * of the frame.
++ * of the frame (any-hit: below its frame, at load_ray_tracing_stack_base_lvp,
++ * the kernel's -offset of the any-hit frame).
+  */
+ bool
+ lower_rt_derefs(nir_shader *shader)
+@@ -98,6 +191,8 @@ lower_rt_derefs(nir_shader *shader)
+    nir_builder *b = &_b;
+ 
+    nir_def *arg_offset = nir_load_shader_call_data_offset_lvp(b);
++   nir_def *attrib_offset = shader->info.stage == MESA_SHADER_ANY_HIT ?
++                            nir_load_ray_tracing_stack_base_lvp(b) : nir_imm_int(b, 0);
+ 
+    nir_foreach_block (block, impl) {
+       nir_foreach_instr_safe (instr, block) {
+@@ -116,7 +211,7 @@ lower_rt_derefs(nir_shader *shader)
+ 
+          if (deref->deref_type == nir_deref_type_var) {
+             b->cursor = nir_before_instr(&deref->instr);
+-            nir_def *offset = is_shader_call_data ? arg_offset : nir_imm_int(b, 0);
++            nir_def *offset = is_shader_call_data ? arg_offset : attrib_offset;
+             nir_deref_instr *replacement =
+                nir_build_deref_cast(b, offset, nir_var_function_temp, deref->var->type, 0);
+             nir_def_replace(&deref->def, &replacement->def);
+@@ -140,11 +235,27 @@ lower_global_addr32(nir_builder *b, nir_intrinsic_instr *intr, void *)
+    return true;
+ }
+ 
+-/* Lavapipe's lvp_move_ray_tracing_intrinsic: ray state at stage entry */
++/* Lavapipe's lvp_move_ray_tracing_intrinsic: ray state at stage entry. In
++ * stages that call (data: true) every value of the ray and its hit, so the
++ * scheduler keeps them over traceRayEXT and executeCallableEXT.
++ */
+ bool
+-move_rt_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *)
++move_rt_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *data)
+ {
++   const bool caller = data != nullptr;
+    switch (instr->intrinsic) {
++   case nir_intrinsic_load_ray_instance_custom_index:
++   case nir_intrinsic_load_primitive_id:
++   case nir_intrinsic_load_ray_geometry_index:
++   case nir_intrinsic_load_instance_id:
++   case nir_intrinsic_load_ray_hit_kind:
++   case nir_intrinsic_load_ray_world_to_object:
++   case nir_intrinsic_load_ray_object_to_world:
++   case nir_intrinsic_load_cull_mask:
++      if (!caller)
++         return false;
++      nir_instr_move(nir_before_impl(b->impl), &instr->instr);
++      return true;
+    case nir_intrinsic_load_shader_record_ptr:
+    case nir_intrinsic_load_ray_flags:
+    case nir_intrinsic_load_ray_object_origin:
+@@ -161,15 +272,13 @@ move_rt_intrinsic(nir_builder *b, nir_intrinsic_instr *instr, void *)
+ }
+ 
+ /* One stage to a function body whose memory is a scratch frame: hit
+- * attributes first (any-hit, closest-hit, intersection), then outgoing
+- * payloads and callable data, then the locals that stay in memory. Any-hit
+- * frames start past the largest intersection frame (frame_base): any-hit
+- * runs inside an intersection shader's frame.
++ * attributes first (closest-hit, intersection), then outgoing payloads and
++ * callable data, then the locals that stay in memory. The frame does not
++ * depend on the pipeline's other stages (libraries keep this NIR).
+  */
+ VkResult
+ compile_stage(struct vk_device *dev, VkPipelineCreateFlags2KHR flags,
+-              const VkPipelineShaderStageCreateInfo *info, uint32_t frame_base,
+-              nir_shader **out)
++              const VkPipelineShaderStageCreateInfo *info, nir_shader **out)
+ {
+    nir_shader *nir;
+    VkResult result = vk_pipeline_shader_stage_to_nir(dev, flags, info, v3dv_rt_spirv_options(),
+@@ -187,11 +296,12 @@ compile_stage(struct vk_device *dev, VkPipelineCreateFlags2KHR flags,
+    NIR_PASS(_, nir, nir_opt_dce);
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp | nir_var_shader_temp, NULL);
+ 
++   NIR_PASS(_, nir, nir_lower_continue_constructs);
++
+    assert(!nir->scratch_size);
+-   if (nir->info.stage == MESA_SHADER_ANY_HIT ||
+-       nir->info.stage == MESA_SHADER_CLOSEST_HIT ||
++   if (nir->info.stage == MESA_SHADER_CLOSEST_HIT ||
+        nir->info.stage == MESA_SHADER_INTERSECTION)
+-      nir->scratch_size = MAX2(frame_base, HIT_ATTRIBS_SIZE);
++      nir->scratch_size = HIT_ATTRIBS_SIZE;
+ 
+    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
+             nir_var_function_temp | nir_var_shader_call_data_out | nir_var_shader_call_data_in |
+@@ -212,7 +322,7 @@ compile_stage(struct vk_device *dev, VkPipelineCreateFlags2KHR flags,
+             NULL);
+ 
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, move_rt_intrinsic, nir_metadata_control_flow,
+-            NULL);
++            is_caller_stage(nir->info.stage) ? nir : NULL);
+ 
+    *out = nir;
+    return VK_SUCCESS;
+@@ -264,6 +374,10 @@ struct rt_state {
+    nir_variable *terminate;
+    nir_variable *opaque;
+ 
++   /* scheduler: the next id, the ray depth */
++   nir_variable *next;
++   nir_variable *depth;
++
+    struct traversal_state traversal;
+ };
+ 
+@@ -286,6 +400,22 @@ struct rt_compiler {
+    uint32_t isec_size = 0;
+    uint32_t callable_size = 0;
+ 
++   /* any-hit frames start this far past the traversal's (largest
++    * intersection frame)
++    */
++   uint32_t ahit_base = 0;
++
++   /* scheduler */
++   bool scheduler = false;
++   uint32_t max_depth = 1;
++   uint32_t hit_frame = 0;  /* largest frame a traceRayEXT starts */
++   uint32_t call_frame = 0; /* largest frame an executeCallableEXT starts */
++   uint32_t stack_total = 0;
++   /* each stage's parts (main, resumes) and their ids */
++   std::vector<std::vector<nir_shader *>> parts;
++   std::vector<std::vector<uint32_t>> part_ids;
++   std::unordered_map<const nir_shader *, uint32_t> part_stage;
++
+    nir_shader *stage(uint32_t index) const { return (*stages)[index]; }
+ };
+ 
+@@ -384,6 +514,9 @@ rt_state_init(nir_shader *nir, rt_state *state)
+    state->accept = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "accept");
+    state->terminate = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "terminate");
+    state->opaque = nir_variable_create(nir, nir_var_shader_temp, glsl_bool_type(), "opaque");
++
++   state->next = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "next");
++   state->depth = nir_variable_create(nir, nir_var_shader_temp, glsl_uint_type(), "depth");
+ }
+ 
+ void
+@@ -446,14 +579,31 @@ call_stage(nir_builder *b, rt_compiler *c, nir_shader *stage)
+       c->function_stage.emplace(function, stage);
+    }
+ 
++   /* any-hit: its frame past the intersection frames, the payload and hit
++    * attributes (load_ray_tracing_stack_base_lvp) below it
++    */
++   const uint32_t bump = stage->info.stage == MESA_SHADER_ANY_HIT ? c->ahit_base : 0;
++   nir_def *sp = NULL, *arg = NULL;
++   if (bump) {
++      sp = nir_load_var(b, c->state.stack_ptr);
++      arg = nir_load_var(b, c->state.shader_call_data_offset);
++      nir_store_var(b, c->state.stack_ptr, nir_iadd_imm(b, sp, bump), 0x1);
++      nir_store_var(b, c->state.shader_call_data_offset, nir_iadd_imm(b, arg, -(int64_t)bump), 0x1);
++   }
++
+    nir_build_call(b, function, 0, NULL);
+ 
++   if (bump) {
++      nir_store_var(b, c->state.stack_ptr, sp, 0x1);
++      nir_store_var(b, c->state.shader_call_data_offset, arg, 0x1);
++   }
++
+    switch (stage->info.stage) {
+    case MESA_SHADER_RAYGEN:
+       c->raygen_size = MAX2(c->raygen_size, stage->scratch_size);
+       break;
+    case MESA_SHADER_ANY_HIT:
+-      c->ahit_size = MAX2(c->ahit_size, stage->scratch_size);
++      c->ahit_size = MAX2(c->ahit_size, c->ahit_base + stage->scratch_size);
+       break;
+    case MESA_SHADER_CLOSEST_HIT:
+       c->chit_size = MAX2(c->chit_size, stage->scratch_size);
+@@ -747,42 +897,39 @@ call_group_stages(nir_builder *b, rt_compiler *c, nir_def *value, mesa_shader_st
+    }
+ }
+ 
++/* The ray of a trace_ray or rt_trace_ray (the same sources) to the state */
+ void
+-trace_ray(nir_builder *b, rt_compiler *c, nir_intrinsic_instr *instr)
++store_ray_args(nir_builder *b, rt_state *state, nir_intrinsic_instr *instr)
+ {
+-   rt_state *state = &c->state;
+-
+-   nir_def *accel_struct = instr->src[0].ssa;
+-   nir_def *flags = instr->src[1].ssa;
+-   nir_def *cull_mask = instr->src[2].ssa;
+-   nir_def *sbt_offset = nir_iand_imm(b, instr->src[3].ssa, 0xF);
+-   nir_def *sbt_stride = nir_iand_imm(b, instr->src[4].ssa, 0xF);
+-   nir_def *miss_index = nir_iand_imm(b, instr->src[5].ssa, 0xFFFF);
+-   nir_def *origin = instr->src[6].ssa;
+-   nir_def *tmin = instr->src[7].ssa;
+-   nir_def *dir = instr->src[8].ssa;
+-   nir_def *tmax = instr->src[9].ssa;
+-   nir_def *payload = instr->src[10].ssa;
++   nir_store_var(b, state->bvh_base, instr->src[0].ssa, 0x1);
++   nir_store_var(b, state->flags, instr->src[1].ssa, 0x1);
++   nir_store_var(b, state->cull_mask, instr->src[2].ssa, 0x1);
++   nir_store_var(b, state->sbt_offset, nir_iand_imm(b, instr->src[3].ssa, 0xF), 0x1);
++   nir_store_var(b, state->sbt_stride, nir_iand_imm(b, instr->src[4].ssa, 0xF), 0x1);
++   nir_store_var(b, state->miss_index, nir_iand_imm(b, instr->src[5].ssa, 0xFFFF), 0x1);
++   nir_store_var(b, state->origin, instr->src[6].ssa, 0x7);
++   nir_store_var(b, state->tmin, instr->src[7].ssa, 0x1);
++   nir_store_var(b, state->dir, instr->src[8].ssa, 0x7);
++   nir_store_var(b, state->tmax, instr->src[9].ssa, 0x1);
++}
+ 
+-   uint32_t frame = stack_size(c, b->impl->function);
+-   nir_def *stack_ptr = nir_load_var(b, state->stack_ptr);
+-   nir_store_var(b, state->stack_ptr, nir_iadd_imm(b, stack_ptr, frame), 0x1);
++/* The traversal of the ray in the state (the any-hit and intersection
++ * stages inlined); traversal.hit tells whether it hit.
++ */
++void
++build_traversal(nir_builder *b, rt_compiler *c)
++{
++   rt_state *state = &c->state;
+ 
+-   nir_store_var(b, state->shader_call_data_offset, nir_iadd_imm(b, payload, -(int64_t)frame), 0x1);
++   nir_def *accel_struct = nir_load_var(b, state->bvh_base);
++   nir_def *flags = nir_load_var(b, state->flags);
++   nir_def *cull_mask = nir_load_var(b, state->cull_mask);
++   nir_def *origin = nir_load_var(b, state->origin);
++   nir_def *tmin = nir_load_var(b, state->tmin);
++   nir_def *dir = nir_load_var(b, state->dir);
+ 
+    traversal_state_init(b->impl, &state->traversal);
+ 
+-   nir_store_var(b, state->bvh_base, accel_struct, 0x1);
+-   nir_store_var(b, state->flags, flags, 0x1);
+-   nir_store_var(b, state->cull_mask, cull_mask, 0x1);
+-   nir_store_var(b, state->sbt_offset, sbt_offset, 0x1);
+-   nir_store_var(b, state->sbt_stride, sbt_stride, 0x1);
+-   nir_store_var(b, state->miss_index, miss_index, 0x1);
+-   nir_store_var(b, state->origin, origin, 0x7);
+-   nir_store_var(b, state->tmin, tmin, 0x1);
+-   nir_store_var(b, state->dir, dir, 0x7);
+-   nir_store_var(b, state->tmax, tmax, 0x1);
+-
+    nir_store_var(b, state->traversal.bvh_base, accel_struct, 0x1);
+    nir_store_var(b, state->traversal.origin, origin, 0x7);
+    nir_store_var(b, state->traversal.dir, dir, 0x7);
+@@ -825,10 +972,29 @@ trace_ray(nir_builder *b, rt_compiler *c, nir_intrinsic_instr *instr)
+    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
+    rq_build_ray_traversal(b, &args);
+    nir_pop_if(b, NULL);
++}
++
++/* inline: the traversal and the chit or miss stage where traceRayEXT is */
++void
++trace_ray(nir_builder *b, rt_compiler *c, nir_intrinsic_instr *instr)
++{
++   rt_state *state = &c->state;
++
++   nir_def *payload = instr->src[10].ssa;
++
++   uint32_t frame = stack_size(c, b->impl->function);
++   nir_def *stack_ptr = nir_load_var(b, state->stack_ptr);
++   nir_store_var(b, state->stack_ptr, nir_iadd_imm(b, stack_ptr, frame), 0x1);
++
++   nir_store_var(b, state->shader_call_data_offset, nir_iadd_imm(b, payload, -(int64_t)frame), 0x1);
++
++   store_ray_args(b, state, instr);
++   build_traversal(b, c);
+ 
+    nir_push_if(b, nir_load_var(b, state->traversal.hit));
+    {
+-      nir_def *skip_chit = nir_test_mask(b, flags, SpvRayFlagsSkipClosestHitShaderKHRMask);
++      nir_def *skip_chit = nir_test_mask(b, nir_load_var(b, state->flags),
++                                         SpvRayFlagsSkipClosestHitShaderKHRMask);
+       nir_push_if(b, nir_inot(b, skip_chit));
+ 
+       sbt_entry chit_entry =
+@@ -842,7 +1008,8 @@ trace_ray(nir_builder *b, rt_compiler *c, nir_intrinsic_instr *instr)
+    nir_push_else(b, NULL);
+    {
+       sbt_entry miss_entry =
+-         load_sbt_entry(b, miss_index, offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableAddress));
++         load_sbt_entry(b, nir_load_var(b, state->miss_index),
++                        offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableAddress));
+       nir_store_var(b, state->shader_record_ptr, miss_entry.shader_record_ptr, 0x1);
+       call_group_stages(b, c, miss_entry.value, MESA_SHADER_MISS);
+    }
+@@ -851,6 +1018,146 @@ trace_ray(nir_builder *b, rt_compiler *c, nir_intrinsic_instr *instr)
+    nir_store_var(b, state->stack_ptr, stack_ptr, 0x1);
+ }
+ 
++/* --- the scheduler ----------------------------------------------------- */
++
++/* The id of the main part of the group's stage (of kind which) whose
++ * handle is value, else dflt
++ */
++nir_def *
++select_part(nir_builder *b, rt_compiler *c, nir_def *value, mesa_shader_stage which, nir_def *dflt)
++{
++   nir_def *id = dflt;
++   for (const rt_group &group : c->pipeline->groups) {
++      if (group.recursive == VK_SHADER_UNUSED_KHR || c->stage(group.recursive)->info.stage != which)
++         continue;
++      id = nir_bcsel(b, nir_ieq_imm(b, value, group.handle),
++                     nir_imm_int(b, c->part_ids[group.recursive][0]), id);
++   }
++   return id;
++}
++
++/* The id of the resume part a call of the part being lowered continues in */
++uint32_t
++resume_id(const rt_compiler *c, const nir_function *f, uint32_t call_idx)
++{
++   const nir_shader *part = function_stage(c, f);
++   assert(part);
++   const std::vector<uint32_t> &ids = c->part_ids[c->part_stage.at(part)];
++   assert(call_idx + 1 < ids.size());
++   return ids[call_idx + 1];
++}
++
++/* A call: the resume id and the ray depth in the slot past the caller's
++ * stack, the callee's frame past it. Returns the callee's stack pointer.
++ */
++nir_def *
++push_call(nir_builder *b, rt_compiler *c, nir_intrinsic_instr *call, nir_def *payload)
++{
++   rt_state *state = &c->state;
++   const uint32_t frame = call_frame(nir_intrinsic_stack_size(call));
++   const uint32_t resume = resume_id(c, b->impl->function, nir_intrinsic_call_idx(call));
++
++   nir_def *sp = nir_load_var(b, state->stack_ptr);
++   abs_store_scratch(b, c, nir_vec2(b, nir_imm_int(b, resume), nir_load_var(b, state->depth)),
++                     nir_iadd_imm(b, sp, frame - 16));
++   nir_def *callee_sp = nir_iadd_imm(b, sp, frame);
++   nir_store_var(b, state->stack_ptr, callee_sp, 0x1);
++   nir_store_var(b, state->shader_call_data_offset, nir_iadd_imm(b, payload, -(int64_t)frame), 0x1);
++   return callee_sp;
++}
++
++/* rt_trace_ray: the ray to the state, the traversal next (nothing past the
++ * pipeline's depth or the stack: the resume part next)
++ */
++void
++sched_trace_ray(nir_builder *b, rt_compiler *c, nir_intrinsic_instr *call)
++{
++   rt_state *state = &c->state;
++   const uint32_t resume = resume_id(c, b->impl->function, nir_intrinsic_call_idx(call));
++
++   nir_def *depth = nir_load_var(b, state->depth);
++   nir_def *callee_sp = push_call(b, c, call, call->src[10].ssa);
++   store_ray_args(b, state, call);
++   nir_store_var(b, state->depth, nir_iadd_imm(b, depth, 1), 0x1);
++
++   nir_def *ok = nir_iand(b, nir_ult(b, depth, nir_imm_int(b, c->max_depth)),
++                          nir_uge(b, nir_imm_int(b, c->stack_total),
++                                  nir_iadd_imm(b, callee_sp, c->hit_frame)));
++   nir_store_var(b, state->next,
++                 nir_bcsel(b, ok, nir_imm_int(b, ID_TRAVERSAL), nir_imm_int(b, resume)), 0x1);
++}
++
++/* rt_execute_callable: the callable of the binding table entry next (none,
++ * or no room on the stack: the resume part next)
++ */
++void
++sched_execute_callable(nir_builder *b, rt_compiler *c, nir_intrinsic_instr *call)
++{
++   rt_state *state = &c->state;
++   const uint32_t resume = resume_id(c, b->impl->function, nir_intrinsic_call_idx(call));
++
++   nir_def *callee_sp = push_call(b, c, call, call->src[1].ssa);
++
++   sbt_entry entry = load_sbt_entry(b, call->src[0].ssa,
++                                    offsetof(VkTraceRaysIndirectCommand2KHR, callableShaderBindingTableAddress));
++   nir_store_var(b, state->shader_record_ptr, entry.shader_record_ptr, 0x1);
++
++   nir_def *callee = select_part(b, c, entry.value, MESA_SHADER_CALLABLE, nir_imm_int(b, resume));
++   nir_def *ok = nir_uge(b, nir_imm_int(b, c->stack_total), nir_iadd_imm(b, callee_sp, c->call_frame));
++   nir_store_var(b, state->next, nir_bcsel(b, ok, callee, nir_imm_int(b, resume)), 0x1);
++}
++
++/* rt_resume: the ray depth from the slot, the caller's stack pointer */
++void
++sched_resume(nir_builder *b, rt_compiler *c, nir_intrinsic_instr *resume)
++{
++   rt_state *state = &c->state;
++   nir_def *sp = nir_load_var(b, state->stack_ptr);
++   nir_def *slot = abs_load_scratch(b, c, 2, nir_iadd_imm(b, sp, -16));
++   nir_store_var(b, state->depth, nir_channel(b, slot, 1), 0x1);
++   nir_store_var(b, state->stack_ptr,
++                 nir_iadd_imm(b, sp, -(int64_t)call_frame(nir_intrinsic_stack_size(resume))), 0x1);
++}
++
++/* The traversal part: the ray, then its closest-hit or miss part (none:
++ * back to the caller)
++ */
++void
++sched_traversal(nir_builder *b, rt_compiler *c)
++{
++   rt_state *state = &c->state;
++
++   build_traversal(b, c);
++
++   nir_store_var(b, state->next, nir_imm_int(b, ID_POP), 0x1);
++   nir_push_if(b, nir_load_var(b, state->traversal.hit));
++   {
++      nir_def *skip_chit = nir_test_mask(b, nir_load_var(b, state->flags),
++                                         SpvRayFlagsSkipClosestHitShaderKHRMask);
++      nir_push_if(b, nir_inot(b, skip_chit));
++
++      sbt_entry chit_entry =
++         load_sbt_entry(b, nir_load_var(b, state->sbt_index),
++                        offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress));
++      nir_store_var(b, state->shader_record_ptr, chit_entry.shader_record_ptr, 0x1);
++      nir_store_var(b, state->next,
++                    select_part(b, c, chit_entry.value, MESA_SHADER_CLOSEST_HIT, nir_imm_int(b, ID_POP)),
++                    0x1);
++
++      nir_pop_if(b, NULL);
++   }
++   nir_push_else(b, NULL);
++   {
++      sbt_entry miss_entry =
++         load_sbt_entry(b, nir_load_var(b, state->miss_index),
++                        offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableAddress));
++      nir_store_var(b, state->shader_record_ptr, miss_entry.shader_record_ptr, 0x1);
++      nir_store_var(b, state->next,
++                    select_part(b, c, miss_entry.value, MESA_SHADER_MISS, nir_imm_int(b, ID_POP)), 0x1);
++   }
++   nir_pop_if(b, NULL);
++}
++
+ /* Lavapipe's lvp_lower_ray_tracing_instr, over every function of the
+  * kernel (functions made while lowering are visited too).
+  */
+@@ -881,17 +1188,32 @@ lower_rt_instr(nir_builder *b, nir_instr *instr, void *data)
+ 
+    switch (intr->intrinsic) {
+    /* Ray tracing instructions */
++   /* inline kernel (the scheduler's stages have rt_* calls) */
+    case nir_intrinsic_execute_callable:
+-      /* no nested callables (no recursion on V3D) */
++      /* callables do not call in the inline kernel */
+       if (caller == MESA_SHADER_RAYGEN || caller == MESA_SHADER_CLOSEST_HIT ||
+           caller == MESA_SHADER_MISS)
+          execute_callable(b, c, intr);
+       break;
+    case nir_intrinsic_trace_ray:
+-      /* maxRayRecursionDepth 1: rays from raygen only */
++      /* depth 1: rays from raygen only */
+       if (caller == MESA_SHADER_RAYGEN)
+          trace_ray(b, c, intr);
+       break;
++   /* scheduler kernel */
++   case nir_intrinsic_rt_trace_ray:
++      sched_trace_ray(b, c, intr);
++      break;
++   case nir_intrinsic_rt_execute_callable:
++      sched_execute_callable(b, c, intr);
++      break;
++   case nir_intrinsic_rt_resume:
++      sched_resume(b, c, intr);
++      break;
++   case nir_intrinsic_load_ray_tracing_stack_base_lvp:
++      /* any-hit: its hit attributes, below its frame */
++      def = nir_imm_int(b, -(int)c->ahit_base);
++      break;
+    case nir_intrinsic_ignore_ray_intersection: {
+       nir_store_var(b, state->accept, nir_imm_false(b), 0x1);
+ 
+@@ -1028,12 +1350,220 @@ lower_rt_instr(nir_builder *b, nir_instr *instr, void *data)
+    return true;
+ }
+ 
++/* Whether the pipeline needs the scheduler kernel: rays that recurse,
++ * callables that call (V3DV_RT_SCHED=1: always)
++ */
++bool
++needs_scheduler(const rt_pipeline *pipeline, const std::vector<nir_shader *> &stages,
++                uint32_t max_depth)
++{
++   const char *force = getenv("V3DV_RT_SCHED");
++   if (force && force[0] == '1')
++      return true;
++
++   for (const rt_group &group : pipeline->groups) {
++      if (group.recursive == VK_SHADER_UNUSED_KHR)
++         continue;
++      nir_shader *stage = stages[group.recursive];
++      const bool traces = has_intrinsic(stage, nir_intrinsic_trace_ray);
++      switch (stage->info.stage) {
++      case MESA_SHADER_CALLABLE:
++         if (traces || has_intrinsic(stage, nir_intrinsic_execute_callable))
++            return true;
++         break;
++      case MESA_SHADER_CLOSEST_HIT:
++      case MESA_SHADER_MISS:
++         if (traces && max_depth > 1)
++            return true;
++         break;
++      default:
++         break;
++      }
++   }
++   return false;
++}
++
++/* Spills of 8- and 16-bit values (nir_lower_shader_calls packs them by
++ * their size) to dword accesses: V3D's scratch is dword-granular. The frame
++ * is the invocation's own, so a read-modify-write is safe.
++ */
++bool
++widen_scratch(nir_builder *b, nir_intrinsic_instr *intr, void *)
++{
++   const bool load = intr->intrinsic == nir_intrinsic_load_scratch;
++   if (!load && intr->intrinsic != nir_intrinsic_store_scratch)
++      return false;
++   nir_def *value = load ? &intr->def : intr->src[0].ssa;
++   const unsigned bits = value->bit_size;
++   nir_src *offset = nir_get_io_offset_src(intr);
++   if (bits >= 32 || !nir_src_is_const(*offset))
++      return false;
++
++   const uint32_t base = nir_src_as_uint(*offset);
++   b->cursor = nir_before_instr(&intr->instr);
++   if (load) {
++      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++      for (unsigned j = 0; j < value->num_components; j++) {
++         const uint32_t addr = base + j * bits / 8;
++         nir_def *word = nir_load_scratch(b, 1, 32, nir_imm_int(b, addr & ~3u), .align_mul = 4);
++         comps[j] = nir_u2uN(b, nir_ushr_imm(b, word, (addr & 3) * 8), bits);
++      }
++      nir_def_replace(&intr->def, nir_vec(b, comps, value->num_components));
++   } else {
++      const unsigned mask = nir_intrinsic_write_mask(intr);
++      for (unsigned j = 0; j < value->num_components; j++) {
++         if (!(mask & (1u << j)))
++            continue;
++         const uint32_t addr = base + j * bits / 8;
++         const uint32_t shift = (addr & 3) * 8;
++         nir_def *word = nir_load_scratch(b, 1, 32, nir_imm_int(b, addr & ~3u), .align_mul = 4);
++         nir_def *v = nir_ishl_imm(b, nir_u2u32(b, nir_channel(b, value, j)), shift);
++         word = nir_ior(b, nir_iand_imm(b, word, ~(BITFIELD_MASK(bits) << shift)), v);
++         nir_store_scratch(b, word, nir_imm_int(b, addr & ~3u), .align_mul = 4);
++      }
++      nir_instr_remove(&intr->instr);
++   }
++   return true;
++}
++
++/* Scheduler: the raygen, chit, miss and callable stages to parts (split at
++ * their calls), their ids, the frames and the stack they need
++ */
++void
++split_stages(rt_compiler *c, rt_pipeline *pipeline, std::vector<nir_shader *> &stages, void *mem_ctx)
++{
++   c->parts.assign(stages.size(), {});
++   c->part_ids.assign(stages.size(), {});
++
++   const nir_lower_shader_calls_options opts = {
++      .address_format = nir_address_format_32bit_offset,
++      .stack_alignment = 16,
++      .localized_loads = true,
++   };
++
++   uint32_t id = ID_FIRST;
++   for (const rt_group &group : pipeline->groups) {
++      const uint32_t r = group.recursive;
++      if (r == VK_SHADER_UNUSED_KHR || !c->parts[r].empty())
++         continue;
++
++      nir_shader **resume = NULL;
++      uint32_t count = 0;
++      nir_lower_shader_calls(stages[r], &opts, &resume, &count, mem_ctx);
++
++      c->parts[r].push_back(stages[r]);
++      for (uint32_t i = 0; i < count; i++)
++         c->parts[r].push_back(resume[i]);
++      for (nir_shader *part : c->parts[r]) {
++         NIR_PASS(_, part, nir_shader_intrinsics_pass, widen_scratch, nir_metadata_control_flow, NULL);
++         c->part_ids[r].push_back(id++);
++         c->part_stage[part] = r;
++      }
++   }
++
++   uint32_t raygen = 0, callable = 0;
++   bool callables = false;
++   c->hit_frame = HIT_ATTRIBS_SIZE;
++   for (uint32_t r = 0; r < stages.size(); r++) {
++      uint32_t frame = 0;
++      for (nir_shader *part : c->parts[r])
++         frame = MAX2(frame, call_frame(part->scratch_size));
++      if (c->parts[r].empty())
++         continue;
++      pipeline->stack_size[r] = frame;
++      switch (stages[r]->info.stage) {
++      case MESA_SHADER_RAYGEN:
++         raygen = MAX2(raygen, frame);
++         break;
++      case MESA_SHADER_CALLABLE:
++         callable = MAX2(callable, frame);
++         callables = true;
++         break;
++      default:
++         c->hit_frame = MAX2(c->hit_frame, frame);
++         break;
++      }
++   }
++   for (const rt_group &group : pipeline->groups) {
++      if (group.isec != VK_SHADER_UNUSED_KHR)
++         c->hit_frame = MAX2(c->hit_frame, stages[group.isec]->scratch_size);
++      if (group.ahit != VK_SHADER_UNUSED_KHR)
++         c->hit_frame = MAX2(c->hit_frame, c->ahit_base + stages[group.ahit]->scratch_size);
++   }
++   c->hit_frame = align(c->hit_frame, 16);
++   c->call_frame = callable;
++   c->stack_total = raygen + c->max_depth * c->hit_frame +
++                    (callables ? MAX2(CALLABLE_DEPTH, c->max_depth + 1) * callable : 0);
++}
++
++/* The scheduler loop: a new launch id when the last one is done, a return
++ * to the caller, the traversal, then the part the id names
++ */
++void
++build_scheduler(nir_builder *b, rt_compiler *c, nir_def *count, nir_def *width, nir_def *height,
++                nir_def *stride)
++{
++   rt_state *state = &c->state;
++
++   sbt_entry raygen_entry =
++      load_sbt_entry(b, NULL, offsetof(VkTraceRaysIndirectCommand2KHR, raygenShaderRecordAddress));
++   nir_def *raygen = select_part(b, c, raygen_entry.value, MESA_SHADER_RAYGEN, nir_imm_int(b, ID_DONE));
++
++   nir_variable *index = nir_local_variable_create(b->impl, glsl_uint_type(), "launch_index");
++   nir_store_var(b, index, nir_isub(b, nir_channel(b, nir_load_global_invocation_id(b, 32), 0), stride), 0x1);
++   nir_store_var(b, state->next, nir_imm_int(b, ID_DONE), 0x1);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_push_if(b, nir_ieq_imm(b, nir_load_var(b, state->next), ID_DONE));
++      {
++         nir_def *i = nir_iadd(b, nir_load_var(b, index), stride);
++         nir_store_var(b, index, i, 0x1);
++         nir_break_if(b, nir_uge(b, i, count));
++
++         nir_def *row = nir_udiv(b, i, width);
++         nir_def *id = nir_vec3(b, nir_umod(b, i, width), nir_umod(b, row, height), nir_udiv(b, row, height));
++         nir_store_var(b, state->launch_id, id, 0x7);
++         nir_store_var(b, state->stack_ptr, nir_imm_int(b, 0), 0x1);
++         nir_store_var(b, state->depth, nir_imm_int(b, 0), 0x1);
++         nir_store_var(b, state->shader_record_ptr, raygen_entry.shader_record_ptr, 0x1);
++         nir_store_var(b, state->next, raygen, 0x1);
++      }
++      nir_pop_if(b, NULL);
++
++      nir_push_if(b, nir_ieq_imm(b, nir_load_var(b, state->next), ID_POP));
++      {
++         nir_def *sp = nir_load_var(b, state->stack_ptr);
++         nir_store_var(b, state->next, abs_load_scratch(b, c, 1, nir_iadd_imm(b, sp, -16)), 0x1);
++      }
++      nir_pop_if(b, NULL);
++
++      nir_push_if(b, nir_ieq_imm(b, nir_load_var(b, state->next), ID_TRAVERSAL));
++      sched_traversal(b, c);
++      nir_pop_if(b, NULL);
++
++      nir_def *cur = nir_load_var(b, state->next);
++      for (uint32_t r = 0; r < c->parts.size(); r++) {
++         for (uint32_t k = 0; k < c->parts[r].size(); k++) {
++            nir_shader *part = c->parts[r][k];
++            nir_push_if(b, nir_ieq_imm(b, cur, c->part_ids[r][k]));
++            nir_store_var(b, state->next,
++                          nir_imm_int(b, part->info.stage == MESA_SHADER_RAYGEN ? ID_DONE : ID_POP), 0x1);
++            call_stage(b, c, part);
++            nir_pop_if(b, NULL);
++         }
++      }
++   }
++   nir_pop_loop(b, loop);
++}
++
+ /* The kernel: 16-wide workgroups walk the launch grid (row-major) and run
+- * the raygen group the record names for each launch id.
++ * the raygen group the record names for each launch id. Fills the stages'
++ * stack sizes.
+  */
+ nir_shader *
+-build_kernel(struct vk_device *dev, const rt_pipeline *pipeline,
+-             const std::vector<nir_shader *> &stages, VkPipelineCreateFlags2KHR flags)
++build_kernel(struct vk_device *dev, rt_pipeline *pipeline, std::vector<nir_shader *> &stages,
++             VkPipelineCreateFlags2KHR flags, uint32_t max_depth, void *mem_ctx)
+ {
+    nir_builder _b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, v3dv_rt_nir_options(dev),
+                                                    "v3dv ray tracing");
+@@ -1046,8 +1576,21 @@ build_kernel(struct vk_device *dev, const rt_pipeline *pipeline,
+    c.pipeline = pipeline;
+    c.stages = &stages;
+    c.flags = flags;
++   c.max_depth = max_depth;
+    rt_state_init(b->shader, &c.state);
+ 
++   pipeline->stack_size.assign(stages.size(), 0);
++   for (uint32_t i = 0; i < stages.size(); i++)
++      pipeline->stack_size[i] = stages[i]->scratch_size;
++   for (const rt_group &group : pipeline->groups) {
++      if (group.isec != VK_SHADER_UNUSED_KHR)
++         c.ahit_base = MAX2(c.ahit_base, align(stages[group.isec]->scratch_size, 16));
++   }
++
++   c.scheduler = needs_scheduler(pipeline, stages, max_depth);
++   if (c.scheduler)
++      split_stages(&c, pipeline, stages, mem_ctx);
++
+    nir_def *slot = launch_slot(b);
+    nir_def *size = gload(b, 3, 32, nir_channel(b, slot, 2));
+    nir_store_var(b, c.state.launch_size, size, 0x7);
+@@ -1056,27 +1599,31 @@ build_kernel(struct vk_device *dev, const rt_pipeline *pipeline,
+    nir_def *count = nir_imul(b, nir_imul(b, width, height), nir_channel(b, size, 2));
+    nir_def *stride = nir_imul_imm(b, nir_channel(b, nir_load_num_workgroups(b), 0), V3DV_RT_WG_SIZE);
+ 
+-   nir_variable *index = nir_local_variable_create(b->impl, glsl_uint_type(), "launch_index");
+-   nir_store_var(b, index, nir_channel(b, nir_load_global_invocation_id(b, 32), 0), 0x1);
++   if (c.scheduler) {
++      build_scheduler(b, &c, count, width, height, stride);
++   } else {
++      nir_variable *index = nir_local_variable_create(b->impl, glsl_uint_type(), "launch_index");
++      nir_store_var(b, index, nir_channel(b, nir_load_global_invocation_id(b, 32), 0), 0x1);
+ 
+-   nir_loop *loop = nir_push_loop(b);
+-   {
+-      nir_def *i = nir_load_var(b, index);
+-      nir_break_if(b, nir_uge(b, i, count));
++      nir_loop *loop = nir_push_loop(b);
++      {
++         nir_def *i = nir_load_var(b, index);
++         nir_break_if(b, nir_uge(b, i, count));
+ 
+-      nir_def *row = nir_udiv(b, i, width);
+-      nir_def *id = nir_vec3(b, nir_umod(b, i, width), nir_umod(b, row, height), nir_udiv(b, row, height));
+-      nir_store_var(b, c.state.launch_id, id, 0x7);
+-      nir_store_var(b, c.state.stack_ptr, nir_imm_int(b, 0), 0x1);
++         nir_def *row = nir_udiv(b, i, width);
++         nir_def *id = nir_vec3(b, nir_umod(b, i, width), nir_umod(b, row, height), nir_udiv(b, row, height));
++         nir_store_var(b, c.state.launch_id, id, 0x7);
++         nir_store_var(b, c.state.stack_ptr, nir_imm_int(b, 0), 0x1);
+ 
+-      sbt_entry raygen_entry =
+-         load_sbt_entry(b, NULL, offsetof(VkTraceRaysIndirectCommand2KHR, raygenShaderRecordAddress));
+-      nir_store_var(b, c.state.shader_record_ptr, raygen_entry.shader_record_ptr, 0x1);
+-      call_group_stages(b, &c, raygen_entry.value, MESA_SHADER_RAYGEN);
++         sbt_entry raygen_entry =
++            load_sbt_entry(b, NULL, offsetof(VkTraceRaysIndirectCommand2KHR, raygenShaderRecordAddress));
++         nir_store_var(b, c.state.shader_record_ptr, raygen_entry.shader_record_ptr, 0x1);
++         call_group_stages(b, &c, raygen_entry.value, MESA_SHADER_RAYGEN);
+ 
+-      nir_store_var(b, index, nir_iadd(b, i, stride), 0x1);
++         nir_store_var(b, index, nir_iadd(b, i, stride), 0x1);
++      }
++      nir_pop_loop(b, loop);
+    }
+-   nir_pop_loop(b, loop);
+ 
+    /* Until done: control flow made for an instruction can hide the ones
+     * after it from the walk. Lowered scratch accesses are not lowered again.
+@@ -1096,15 +1643,31 @@ build_kernel(struct vk_device *dev, const rt_pipeline *pipeline,
+    NIR_PASS(_, b->shader, nir_remove_dead_variables,
+             nir_var_function_temp | nir_var_shader_temp, NULL);
+ 
+-   /* The frames: raygen, then a hit or miss stage and a callable from it,
+-    * or an intersection stage and its any-hit (which starts past it).
+-    */
+-   b->shader->scratch_size =
+-      c.raygen_size + std::max({ c.chit_size + c.callable_size, c.miss_size + c.callable_size,
+-                                 c.isec_size, c.ahit_size, c.callable_size });
++   if (c.scheduler) {
++      b->shader->scratch_size = c.stack_total;
++   } else {
++      /* The frames: raygen, then a hit or miss stage and a callable from
++       * it, or an intersection stage and its any-hit (past it).
++       */
++      b->shader->scratch_size =
++         c.raygen_size + std::max({ c.chit_size + c.callable_size, c.miss_size + c.callable_size,
++                                    c.isec_size, c.ahit_size, c.callable_size });
++   }
+ 
+    if (getenv("V3DV_RT_NIR"))
+       nir_print_shader(b->shader, stderr);
++   if (getenv("V3DV_RT_STATS")) {
++      uint32_t parts = 0, instrs = 0;
++      for (const auto &p : c.parts)
++         parts += p.size();
++      nir_foreach_block (block, nir_shader_get_entrypoint(b->shader)) {
++         nir_foreach_instr (instr, block)
++            instrs++;
++      }
++      fprintf(stderr, "v3dv rt kernel: %s, depth %u, %u parts, %u NIR instructions, scratch %u"
++              " (frames: hit %u callable %u)\n", c.scheduler ? "scheduler" : "inline", max_depth,
++              parts, instrs, b->shader->scratch_size, c.hit_frame, c.call_frame);
++   }
+ 
+    return b->shader;
+ }
+@@ -1131,15 +1694,12 @@ create_pipeline(VkDevice _device, VkPipelineCache cache,
+    VK_FROM_HANDLE(vk_device, dev, _device);
+    const int64_t start = os_time_get_nano();
+    const VkPipelineCreateFlags2KHR flags = vk_rt_pipeline_create_flags(info);
+-
+-   /* VK_KHR_pipeline_library is not supported */
+-   if ((flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
+-       (info->pLibraryInfo && info->pLibraryInfo->libraryCount))
+-      return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT, "ray tracing pipeline libraries");
++   const bool library = flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR;
++   const bool replay = flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SHADER_GROUP_HANDLE_CAPTURE_REPLAY_BIT_KHR;
+ 
+    rt_pipeline *rt = new rt_pipeline;
+ 
+-   /* groups */
++   /* the pipeline's own groups (handles: new, or the replayed ones) */
+    for (uint32_t i = 0; i < info->groupCount; i++) {
+       const VkRayTracingShaderGroupCreateInfoKHR *g = &info->pGroups[i];
+       rt_group dst = {};
+@@ -1163,38 +1723,72 @@ create_pipeline(VkDevice _device, VkPipelineCache cache,
+       default:
+          UNREACHABLE("Unimplemented VkRayTracingShaderGroupTypeKHR");
+       }
+-      dst.handle = ++next_handle;
++      dst.handle = 0;
++      if (replay && g->pShaderGroupCaptureReplayHandle)
++         memcpy(&dst.handle, g->pShaderGroupCaptureReplayHandle, sizeof(uint32_t));
++      if (dst.handle)
++         reserve_handle(dst.handle);
++      else
++         dst.handle = new_handle();
+       rt->groups.push_back(dst);
+    }
+ 
+-   /* stages: intersection frames first, any-hit frames past the largest */
++   /* the pipeline's own stages */
+    std::vector<nir_shader *> stages(info->stageCount, nullptr);
+-   rt->stack_size.assign(info->stageCount, 0);
+    VkResult result = VK_SUCCESS;
+-   uint32_t isec_frame = 0;
+-   for (int pass = 0; pass < 2 && result == VK_SUCCESS; pass++) {
+-      for (uint32_t i = 0; i < info->stageCount; i++) {
+-         const bool ahit = info->pStages[i].stage == VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+-         if (ahit != (pass == 1))
++   for (uint32_t i = 0; i < info->stageCount && result == VK_SUCCESS; i++)
++      result = compile_stage(dev, flags, &info->pStages[i], &stages[i]);
++
++   /* VK_KHR_pipeline_library: the libraries' stages and groups (handles
++    * kept) after the pipeline's own
++    */
++   if (result == VK_SUCCESS && info->pLibraryInfo) {
++      for (uint32_t l = 0; l < info->pLibraryInfo->libraryCount; l++) {
++         const rt_pipeline *lib =
++            static_cast<const rt_pipeline *>(v3dv_rt_pipeline_data(info->pLibraryInfo->pLibraries[l]));
++         if (!lib)
+             continue;
+-         result = compile_stage(dev, flags, &info->pStages[i], ahit ? isec_frame : 0, &stages[i]);
+-         if (result != VK_SUCCESS)
+-            break;
+-         rt->stack_size[i] = stages[i]->scratch_size;
+-         if (stages[i]->info.stage == MESA_SHADER_INTERSECTION)
+-            isec_frame = MAX2(isec_frame, stages[i]->scratch_size);
++         const uint32_t base = stages.size();
++         for (nir_shader *s : lib->nir)
++            stages.push_back(nir_shader_clone(NULL, s));
++         for (rt_group g : lib->groups) {
++            for (uint32_t *index : { &g.recursive, &g.ahit, &g.isec, &g.general, &g.closest }) {
++               if (*index != VK_SHADER_UNUSED_KHR)
++                  *index += base;
++            }
++            rt->groups.push_back(g);
++         }
++      }
++   }
++
++   if (result == VK_SUCCESS && library) {
++      /* the kernel is built where the library is linked */
++      rt->stack_size.assign(stages.size(), 0);
++      for (uint32_t i = 0; i < stages.size(); i++)
++         rt->stack_size[i] = stages[i] ? stages[i]->scratch_size : 0;
++      rt->nir = stages;
++      stages.clear();
++      result = v3dv_rt_create_library(_device, alloc, rt, out);
++      if (result != VK_SUCCESS) {
++         delete rt;
++         return result;
+       }
++      creation_feedback(info, start);
++      return VK_SUCCESS;
+    }
+ 
+    nir_shader *kernel = NULL;
++   void *mem_ctx = ralloc_context(NULL);
+    if (result == VK_SUCCESS) {
+-      kernel = build_kernel(dev, rt, stages, flags);
++      const uint32_t max_depth = MIN2(info->maxPipelineRayRecursionDepth, MAX_RECURSION);
++      kernel = build_kernel(dev, rt, stages, flags, max_depth, mem_ctx);
+       result = v3dv_rt_create_pipeline(_device, cache, flags, info->layout, kernel, alloc, rt, out);
+    }
+ 
+    for (nir_shader *s : stages)
+       ralloc_free(s);
+    ralloc_free(kernel);
++   ralloc_free(mem_ctx);
+ 
+    if (result != VK_SUCCESS) {
+       delete rt;
+@@ -1255,14 +1849,16 @@ v3dv_GetRayTracingShaderGroupHandlesKHR(VkDevice device, VkPipeline pipeline, ui
+    return VK_SUCCESS;
+ }
+ 
+-/* rayTracingPipelineShaderGroupHandleCaptureReplay is not supported */
++/* Capture/replay: the handles themselves (device-unique indices, reused
++ * by pipelines created with them)
++ */
+ VKAPI_ATTR VkResult VKAPI_CALL
+ v3dv_GetRayTracingCaptureReplayShaderGroupHandlesKHR(VkDevice device, VkPipeline pipeline,
+                                                      uint32_t firstGroup, uint32_t groupCount,
+                                                      size_t dataSize, void *pData)
+ {
+-   memset(pData, 0, dataSize);
+-   return VK_SUCCESS;
++   return v3dv_GetRayTracingShaderGroupHandlesKHR(device, pipeline, firstGroup, groupCount, dataSize,
++                                                  pData);
+ }
+ 
+ VKAPI_ATTR VkDeviceSize VKAPI_CALL
+@@ -1291,7 +1887,9 @@ v3dv_GetRayTracingShaderGroupStackSizeKHR(VkDevice device, VkPipeline pipeline,
+    return stage < rt->stack_size.size() ? rt->stack_size[stage] : 0;
+ }
+ 
+-/* The kernel's scratch covers the deepest frames (static sizes) */
++/* The kernel's scratch covers the deepest frames the pipeline's depth and
++ * the callable bound allow (sized when it is built)
++ */
+ VKAPI_ATTR void VKAPI_CALL
+ v3dv_CmdSetRayTracingPipelineStackSizeKHR(VkCommandBuffer commandBuffer, uint32_t pipelineStackSize)
+ {
+diff --git a/src/broadcom/vulkan/v3dv_rt.h b/src/broadcom/vulkan/v3dv_rt.h
+index 204def5..ef35f9a 100644
+--- a/src/broadcom/vulkan/v3dv_rt.h
++++ b/src/broadcom/vulkan/v3dv_rt.h
+@@ -79,6 +79,11 @@ VkResult v3dv_rt_create_pipeline(VkDevice device, VkPipelineCache cache,
+                                  struct nir_shader *nir, const VkAllocationCallbacks *alloc,
+                                  void *rt, VkPipeline *out);
+ void *v3dv_rt_pipeline_data(VkPipeline pipeline);
++/* A ray tracing pipeline library: a pipeline object with no kernel that
++ * owns rt (VK_KHR_pipeline_library)
++ */
++VkResult v3dv_rt_create_library(VkDevice device, const VkAllocationCallbacks *alloc, void *rt,
++                                VkPipeline *out);
+ 
+ /* v3dv_xfb.c: size bytes of data in driver memory that lives as long as
+  * the command buffer; its GPU address (0 on OOM). The next v3dv_rt_cmd_trace

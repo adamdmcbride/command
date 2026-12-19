@@ -1,0 +1,408 @@
+--- a/libavcodec/h264_mb.c
++++ b/libavcodec/h264_mb.c
+@@ -32,6 +32,7 @@
+ #include "libavutil/intreadwrite.h"
+ #include "avcodec.h"
+ #include "h264dec.h"
++#include "h264gpu_hook.h"
+ #include "h264_ps.h"
+ #include "qpeldsp.h"
+ #include "rectangle.h"
+@@ -796,6 +797,66 @@
+ #undef  SIMPLE
+ #define SIMPLE 0
+ #include "h264_mb_template.c"
++
++const H264GpuHooks *ff_h264gpu_hooks;
++
++static void h264gpu_mb(const H264Context *h, H264SliceContext *sl)
++{
++    const int mb_type = h->cur_pic.mb_type[sl->mb_xy];
++    H264GpuMb m;
++    int i, list;
++
++    m.mb_x  = sl->mb_x;
++    m.mb_y  = sl->mb_y;
++    m.flags = (IS_INTRA4x4(mb_type)   ? H264GPU_MB_INTRA4x4   : 0) |
++              (IS_INTRA16x16(mb_type) ? H264GPU_MB_INTRA16x16 : 0) |
++              (IS_INTRA_PCM(mb_type)  ? H264GPU_MB_PCM        : 0) |
++              (IS_INTER(mb_type)      ? H264GPU_MB_INTER      : 0) |
++              (IS_8x8DCT(mb_type)     ? H264GPU_MB_8x8DCT     : 0) |
++              (MB_FIELD(sl)           ? H264GPU_MB_FIELD      : 0) |
++              (sl->qscale == 0 && h->ps.sps->transform_bypass ? H264GPU_MB_BYPASS : 0);
++    m.qp          = sl->qscale;
++    m.cqp[0]      = sl->chroma_qp[0];
++    m.cqp[1]      = sl->chroma_qp[1];
++    m.cbp         = sl->cbp;
++    m.i16_mode    = sl->intra16x16_pred_mode;
++    m.chroma_mode = sl->chroma_pred_mode;
++    m.topleft_avail  = sl->topleft_samples_available;
++    m.topright_avail = sl->topright_samples_available;
++    for (i = 0; i < 16; i++)
++        m.intra4x4[i] = sl->intra4x4_pred_mode_cache[scan8[i]];
++    for (list = 0; list < 2; list++) {
++        for (i = 0; i < 16; i++) {
++            const int x = i & 3, y = i >> 2, n = scan8[0] + x + 8 * y;
++            int used;
++            if (!IS_INTER(mb_type) || list >= sl->list_count) {
++                m.ref[list][i] = -1;
++                m.mv[list][i][0] = m.mv[list][i][1] = 0;
++                continue;
++            }
++            if (IS_16X16(mb_type))
++                used = IS_DIR(mb_type, 0, list);
++            else if (IS_16X8(mb_type))
++                used = IS_DIR(mb_type, y >> 1, list);
++            else if (IS_8X16(mb_type))
++                used = IS_DIR(mb_type, x >> 1, list);
++            else
++                used = IS_DIR(sl->sub_mb_type[(x >> 1) + 2 * (y >> 1)], 0, list);
++            m.ref[list][i]   = used ? sl->ref_cache[list][n] : -1;
++            m.mv[list][i][0] = sl->mv_cache[list][n][0];
++            m.mv[list][i][1] = sl->mv_cache[list][n][1];
++        }
++    }
++    m.coef    = sl->mb;
++    m.luma_dc = sl->mb_luma_dc[0];
++    m.pcm     = IS_INTRA_PCM(mb_type) ? sl->intra_pcm_ptr : NULL;
++    ff_h264gpu_hooks->mb(ff_h264gpu_hooks->opaque, &m);
++    /* The reconstruction normally clears the coefficients it consumed. */
++    if (sl->cbp || IS_INTRA16x16(mb_type)) {
++        memset(sl->mb, 0, sizeof(sl->mb));
++        memset(sl->mb_luma_dc, 0, sizeof(sl->mb_luma_dc));
++    }
++}
+ 
+ void ff_h264_hl_decode_mb(const H264Context *h, H264SliceContext *sl)
+ {
+@@ -804,6 +865,11 @@
+     int is_complex    = CONFIG_SMALL || sl->is_complex ||
+                         IS_INTRA_PCM(mb_type) || sl->qscale == 0;
+ 
++    if (ff_h264gpu_hooks) {
++        h264gpu_mb(h, sl);
++        return;
++    }
++
+     if (CHROMA444(h)) {
+         if (is_complex || h->pixel_shift)
+             hl_decode_mb_444_complex(h, sl);
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -38,6 +38,7 @@
+ #include "avcodec.h"
+ #include "h264.h"
+ #include "h264dec.h"
++#include "h264gpu_hook.h"
+ #include "h264data.h"
+ #include "h264chroma.h"
+ #include "h264_ps.h"
+@@ -48,6 +49,9 @@
+ #include "refstruct.h"
+ #include "thread.h"
+ #include "threadframe.h"
++
++static void h264gpu_override_lf(H264DSPContext *c);
++static void h264gpu_slice_begin(const H264Context *h, const H264SliceContext *sl);
+ 
+ static const uint8_t field_scan[16+1] = {
+     0 + 0 * 4, 0 + 1 * 4, 1 + 0 * 4, 0 + 2 * 4,
+@@ -1014,6 +1018,8 @@
+ 
+     ff_h264dsp_init(&h->h264dsp, sps->bit_depth_luma,
+                     sps->chroma_format_idc);
++    if (ff_h264gpu_hooks)
++        h264gpu_override_lf(&h->h264dsp);
+     ff_h264chroma_init(&h->h264chroma, sps->bit_depth_chroma);
+     ff_h264qpel_init(&h->h264qpel, sps->bit_depth_luma);
+     ff_h264_pred_init(&h->hpc, AV_CODEC_ID_H264, sps->bit_depth_luma,
+@@ -2437,8 +2443,94 @@
+     }
+ 
+     return 0;
++}
++
++
++/* h264gpu: the loop filter's pixel operations go to the hook. */
++#define H264GPU_LF(name, kind)                                                    \
++static void h264gpu_##name(uint8_t *pix, ptrdiff_t stride, int alpha, int beta,  \
++                           int8_t *tc0)                                           \
++{                                                                                 \
++    ff_h264gpu_hooks->edge(ff_h264gpu_hooks->opaque, kind, pix, stride, alpha,    \
++                           beta, tc0);                                            \
+ }
++#define H264GPU_LF_INTRA(name, kind)                                              \
++static void h264gpu_##name(uint8_t *pix, ptrdiff_t stride, int alpha, int beta)  \
++{                                                                                 \
++    ff_h264gpu_hooks->edge(ff_h264gpu_hooks->opaque, kind, pix, stride, alpha,    \
++                           beta, NULL);                                           \
++}
++H264GPU_LF(v_luma, H264GPU_EDGE_V_LUMA)
++H264GPU_LF(h_luma, H264GPU_EDGE_H_LUMA)
++H264GPU_LF(h_luma_mbaff, H264GPU_EDGE_H_LUMA_MBAFF)
++H264GPU_LF_INTRA(v_luma_intra, H264GPU_EDGE_V_LUMA_INTRA)
++H264GPU_LF_INTRA(h_luma_intra, H264GPU_EDGE_H_LUMA_INTRA)
++H264GPU_LF_INTRA(h_luma_mbaff_intra, H264GPU_EDGE_H_LUMA_MBAFF_INTRA)
++H264GPU_LF(v_chroma, H264GPU_EDGE_V_CHROMA)
++H264GPU_LF(h_chroma, H264GPU_EDGE_H_CHROMA)
++H264GPU_LF(h_chroma_mbaff, H264GPU_EDGE_H_CHROMA_MBAFF)
++H264GPU_LF_INTRA(v_chroma_intra, H264GPU_EDGE_V_CHROMA_INTRA)
++H264GPU_LF_INTRA(h_chroma_intra, H264GPU_EDGE_H_CHROMA_INTRA)
++H264GPU_LF_INTRA(h_chroma_mbaff_intra, H264GPU_EDGE_H_CHROMA_MBAFF_INTRA)
+ 
++static void h264gpu_override_lf(H264DSPContext *c)
++{
++    c->h264_v_loop_filter_luma               = h264gpu_v_luma;
++    c->h264_h_loop_filter_luma               = h264gpu_h_luma;
++    c->h264_h_loop_filter_luma_mbaff         = h264gpu_h_luma_mbaff;
++    c->h264_v_loop_filter_luma_intra         = h264gpu_v_luma_intra;
++    c->h264_h_loop_filter_luma_intra         = h264gpu_h_luma_intra;
++    c->h264_h_loop_filter_luma_mbaff_intra   = h264gpu_h_luma_mbaff_intra;
++    c->h264_v_loop_filter_chroma             = h264gpu_v_chroma;
++    c->h264_h_loop_filter_chroma             = h264gpu_h_chroma;
++    c->h264_h_loop_filter_chroma_mbaff       = h264gpu_h_chroma_mbaff;
++    c->h264_v_loop_filter_chroma_intra       = h264gpu_v_chroma_intra;
++    c->h264_h_loop_filter_chroma_intra       = h264gpu_h_chroma_intra;
++    c->h264_h_loop_filter_chroma_mbaff_intra = h264gpu_h_chroma_mbaff_intra;
++    c->h264_loop_filter_strength             = NULL;
++}
++
++static void h264gpu_slice_begin(const H264Context *h, const H264SliceContext *sl)
++{
++    H264GpuSlice s;
++    int l, i;
++
++    memset(&s, 0, sizeof(s));
++    s.cur               = h->cur_pic_ptr->f;
++    s.picture_structure = h->picture_structure;
++    s.mbaff             = FRAME_MBAFF(h);
++    s.slice_type_nos    = sl->slice_type_nos;
++    s.list_count        = sl->list_count;
++    for (l = 0; l < sl->list_count; l++) {
++        const int n = sl->ref_count[l];
++        s.ref_count[l] = n;
++        for (i = 0; i < 48; i++) {
++            const H264Ref *r = &sl->ref_list[l][i];
++            if (i < 16 ? i >= n : (!FRAME_MBAFF(h) || i - 16 >= 2 * n))
++                continue;
++            if (r->parent && r->parent->f && r->parent->f->buf[0]) {
++                s.ref_frame[l][i]     = r->parent->f;
++                s.ref_reference[l][i] = r->reference & 3;
++            }
++        }
++    }
++    s.use_weight               = sl->pwt.use_weight;
++    s.use_weight_chroma        = sl->pwt.use_weight_chroma;
++    s.luma_log2_weight_denom   = sl->pwt.luma_log2_weight_denom;
++    s.chroma_log2_weight_denom = sl->pwt.chroma_log2_weight_denom;
++    s.luma_weight              = sl->pwt.luma_weight;
++    s.chroma_weight            = sl->pwt.chroma_weight;
++    s.implicit_weight          = sl->pwt.implicit_weight;
++    s.dq4                      = h->ps.pps->gpu_dq4;
++    s.dq8                      = h->ps.pps->gpu_dq8;
++    s.bit_depth                = h->ps.sps->bit_depth_luma;
++    s.chroma_format_idc        = h->ps.sps->chroma_format_idc;
++    s.mb_width                 = h->mb_width;
++    s.mb_height                = h->mb_height;
++    s.constrained_intra_pred   = h->ps.pps->constrained_intra_pred;
++    ff_h264gpu_hooks->slice_begin(ff_h264gpu_hooks->opaque, &s);
++}
++
+ static void loop_filter(const H264Context *h, H264SliceContext *sl, int start_x, int end_x)
+ {
+     uint8_t *dest_y, *dest_cb, *dest_cr;
+@@ -2493,6 +2585,8 @@
+                 sl->chroma_qp[0] = get_chroma_qp(h->ps.pps, 0, h->cur_pic.qscale_table[mb_xy]);
+                 sl->chroma_qp[1] = get_chroma_qp(h->ps.pps, 1, h->cur_pic.qscale_table[mb_xy]);
+ 
++                if (ff_h264gpu_hooks)
++                    ff_h264gpu_hooks->lf_mb(ff_h264gpu_hooks->opaque, mb_x, mb_y);
+                 if (FRAME_MBAFF(h)) {
+                     ff_h264_filter_mb(h, sl, mb_x, mb_y, dest_y, dest_cb, dest_cr,
+                                       linesize, uvlinesize);
+@@ -2582,6 +2676,9 @@
+ 
+     sl->mb_skip_run = -1;
+ 
++    if (ff_h264gpu_hooks)
++        h264gpu_slice_begin(h, sl);
++
+     av_assert0(h->block_offset[15] == (4 * ((scan8[15] - scan8[0]) & 7) << h->pixel_shift) + 4 * sl->linesize * ((scan8[15] - scan8[0]) >> 3));
+ 
+     if (h->postpone_filter)
+--- a/libavcodec/h264_ps.c
++++ b/libavcodec/h264_ps.c
+@@ -33,6 +33,7 @@
+ #include "h264data.h"
+ #include "h2645_vui.h"
+ #include "h264_ps.h"
++#include "h264gpu_hook.h"
+ #include "golomb.h"
+ #include "refstruct.h"
+ 
+@@ -660,6 +661,21 @@
+             for (i = 0; i < 6; i++)
+                 for (x = 0; x < 64; x++)
+                     pps->dequant8_coeff[i][0][x] = 1 << 6;
++    }
++    if (ff_h264gpu_hooks) {
++        int q;
++        for (i = 0; i < 6; i++) {
++            memcpy(pps->gpu_dq4[i], pps->dequant4_coeff[i], sizeof(pps->gpu_dq4[i]));
++            if (pps->transform_8x8_mode)
++                memcpy(pps->gpu_dq8[i], pps->dequant8_coeff[i], sizeof(pps->gpu_dq8[i]));
++        }
++        for (i = 0; i < 6; i++)
++            for (q = 0; q < QP_MAX_NUM + 1; q++) {
++                for (x = 0; x < 16; x++)
++                    pps->dequant4_buffer[i][q][x] = 1 << 6;
++                for (x = 0; x < 64; x++)
++                    pps->dequant8_buffer[i][q][x] = 1 << 6;
++            }
+     }
+ }
+ 
+--- a/libavcodec/h264_ps.h
++++ b/libavcodec/h264_ps.h
+@@ -138,6 +138,11 @@
+     uint32_t(*dequant4_coeff[6])[16];
+     uint32_t(*dequant8_coeff[6])[64];
+ 
++    /* h264gpu: real tables (8-bit qp range) when ff_h264gpu_hooks is set;
++     * dequant4/8_coeff are then all 1 << 6 so parsing keeps raw levels. */
++    uint32_t gpu_dq4[6][52][16];
++    uint32_t gpu_dq8[6][52][64];
++
+     const SPS   *sps; ///< RefStruct reference
+ } PPS;
+ 
+--- a/libavcodec/h264_picture.c
++++ b/libavcodec/h264_picture.c
+@@ -30,6 +30,7 @@
+ #include "error_resilience.h"
+ #include "avcodec.h"
+ #include "h264dec.h"
++#include "h264gpu_hook.h"
+ #include "hwaccel_internal.h"
+ #include "mpegutils.h"
+ #include "refstruct.h"
+@@ -193,6 +194,9 @@
+     int err = 0;
+     h->mb_y = 0;
+ 
++    if (ff_h264gpu_hooks && !avctx->hwaccel)
++        ff_h264gpu_hooks->pic_end(ff_h264gpu_hooks->opaque, cur->f, h->picture_structure);
++
+     if (in_setup || !(avctx->active_thread_type & FF_THREAD_FRAME)) {
+         if (!h->droppable) {
+             err = ff_h264_execute_ref_pic_marking(h);
+--- /dev/null
++++ b/libavcodec/h264gpu_hook.h
+@@ -0,0 +1,107 @@
++/*
++ * h264gpu hook interface: lets an external reconstruction backend (h264gpu,
++ * Vulkan compute) take over everything after entropy decoding. When
++ * ff_h264gpu_hooks is NULL the decoder behaves exactly as upstream.
++ * With hooks set:
++ *  - parsing stores raw coefficient levels (dequantisation moves to the hook
++ *    user; the real tables are in H264GpuSlice.dq4/dq8);
++ *  - ff_h264_hl_decode_mb() hands each macroblock to hooks->mb and writes
++ *    no pixels;
++ *  - the loop filter still derives edges and strengths on the CPU, but every
++ *    pixel filter call goes to hooks->edge instead of the DSP functions.
++ * Single-threaded decoding only. Shared by C (FFmpeg) and C++ (h264gpu).
++ *
++ * This file is part of FFmpeg (LGPL-2.1-or-later), added for h264gpu.
++ */
++#ifndef AVCODEC_H264GPU_HOOK_H
++#define AVCODEC_H264GPU_HOOK_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct AVFrame;
++
++enum {
++    H264GPU_MB_INTRA4x4   = 1 << 0,
++    H264GPU_MB_INTRA16x16 = 1 << 1,
++    H264GPU_MB_PCM        = 1 << 2,
++    H264GPU_MB_INTER      = 1 << 3,
++    H264GPU_MB_8x8DCT     = 1 << 4,
++    H264GPU_MB_FIELD      = 1 << 5,  /* field macroblock in an MBAFF frame */
++    H264GPU_MB_BYPASS     = 1 << 6,  /* qpprime_y_zero_transform_bypass and qp 0 */
++};
++
++typedef struct H264GpuMb {
++    int mb_x, mb_y;
++    uint32_t flags;
++    int qp, cqp[2], cbp;
++    int i16_mode, chroma_mode;          /* FFmpeg h264pred mode numbers (remapped for availability) */
++    unsigned topleft_avail, topright_avail;  /* sl->*_samples_available */
++    int8_t intra4x4[16];                /* per 4x4 block, decode order */
++    int8_t ref[2][16];                  /* per 4x4 block, raster order; <0: list not used */
++    int16_t mv[2][16][2];               /* per 4x4 block, raster order, quarter pel */
++    const int16_t *coef;                /* sl->mb: luma 0..255, Cb 256..319, Cr 512..575 (raw levels) */
++    const int16_t *luma_dc;             /* 16 raw levels (Intra16x16) */
++    const uint8_t *pcm;                 /* 384 bytes (I_PCM, 8-bit 4:2:0) */
++} H264GpuMb;
++
++typedef struct H264GpuSlice {
++    struct AVFrame *cur;
++    int picture_structure;              /* 1 top, 2 bottom, 3 frame */
++    int mbaff;
++    int slice_type_nos;                 /* AV_PICTURE_TYPE_I/P/B */
++    int list_count;
++    int ref_count[2];
++    struct AVFrame *ref_frame[2][48];   /* parent frame of each ref (frame refs 0..15, field refs 16..47) */
++    int ref_reference[2][48];           /* PICT_* parity of each ref */
++    int use_weight, use_weight_chroma;
++    int luma_log2_weight_denom, chroma_log2_weight_denom;
++    const int (*luma_weight)[2][2];     /* [48][list][weight, offset] */
++    const int (*chroma_weight)[2][2][2];/* [48][list][cb/cr][weight, offset] */
++    const int (*implicit_weight)[48][2];/* [ref0][ref1][field parity] */
++    const uint32_t (*dq4)[52][16];      /* [6 lists][qp][coef], real dequant tables (8-bit qp range) */
++    const uint32_t (*dq8)[52][64];
++    int bit_depth, chroma_format_idc;
++    int mb_width, mb_height;
++    int constrained_intra_pred;
++} H264GpuSlice;
++
++typedef struct H264GpuHooks {
++    void *opaque;
++    void (*slice_begin)(void *opaque, const H264GpuSlice *s);
++    void (*mb)(void *opaque, const H264GpuMb *m);
++    void (*lf_mb)(void *opaque, int mb_x, int mb_y);
++    /* kind: H264GPU_EDGE_*; pix points at q0 of the first line, as in h264dsp */
++    void (*edge)(void *opaque, int kind, uint8_t *pix, ptrdiff_t stride,
++                 int alpha, int beta, const int8_t *tc0);
++    void (*pic_end)(void *opaque, struct AVFrame *cur, int picture_structure);
++} H264GpuHooks;
++
++enum {
++    H264GPU_EDGE_V_LUMA = 0,        /* horizontal edge, 16 columns, tc0 per 4 */
++    H264GPU_EDGE_H_LUMA,            /* vertical edge, 16 rows, tc0 per 4 */
++    H264GPU_EDGE_H_LUMA_MBAFF,      /* vertical edge, 8 rows, tc0 per 2 */
++    H264GPU_EDGE_V_LUMA_INTRA,
++    H264GPU_EDGE_H_LUMA_INTRA,
++    H264GPU_EDGE_H_LUMA_MBAFF_INTRA,
++    H264GPU_EDGE_V_CHROMA,          /* horizontal edge, 8 columns, tc0 per 2 */
++    H264GPU_EDGE_H_CHROMA,          /* vertical edge, 8 rows, tc0 per 2 */
++    H264GPU_EDGE_H_CHROMA_MBAFF,    /* vertical edge, 4 rows, tc0 per 1 */
++    H264GPU_EDGE_V_CHROMA_INTRA,
++    H264GPU_EDGE_H_CHROMA_INTRA,
++    H264GPU_EDGE_H_CHROMA_MBAFF_INTRA,
++    H264GPU_EDGE_KINDS
++};
++
++/* Set before avcodec_open2(); NULL selects the upstream decoder. */
++extern const H264GpuHooks *ff_h264gpu_hooks;
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* AVCODEC_H264GPU_HOOK_H */

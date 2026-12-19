@@ -1,0 +1,109 @@
+diff --git a/src/gallium/drivers/v3d/patches/constants.hpp b/src/gallium/drivers/v3d/patches/constants.hpp
+index 89bbfc036ef..d623963e63f 100644
+--- a/src/gallium/drivers/v3d/patches/constants.hpp
++++ b/src/gallium/drivers/v3d/patches/constants.hpp
+@@ -3,6 +3,7 @@
+ #include "dispatch.h"
+ #include "compiler/nir/nir_builder.h"
+ #include "pipe/p_screen.h"
++#include "wide_loads.hpp"
+ 
+ namespace mesh {
+ // Keep the original GL block number. Gallium constant slot 0 is reserved
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 4e0d103fda3..5a8cc6a1e54 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "route.hpp"
++#include "wide_loads.hpp"
+ #include "indexed.hpp"
+ #include "fused_nir.hpp"
+ #include "binary32_nir.hpp"
+@@ -191,6 +192,8 @@ nir_shader *normalize(nir_shader *s) {
+     // values. Split masked control writes so only live lanes reach the SSBO.
+     if(s->info.stage==MESA_SHADER_TESS_CTRL)
+         nir_lower_io_to_scalar(s,nir_var_shader_out,nullptr,nullptr);
++    // The stage validators take 32-bit UBO loads within one TMU word.
++    split_ubo_loads(s);
+     for (unsigned i=0;i<8;i++) {
+         bool p=nir_opt_copy_prop(s);
+         p|=nir_opt_constant_folding(s);
+diff --git a/src/gallium/drivers/v3d/patches/vertex.hpp b/src/gallium/drivers/v3d/patches/vertex.hpp
+index 1b6ee0a8dd4..fbad3326197 100644
+--- a/src/gallium/drivers/v3d/patches/vertex.hpp
++++ b/src/gallium/drivers/v3d/patches/vertex.hpp
+@@ -2,6 +2,7 @@
+ // Vertex fetch follows the ID ordering in Mesa Poly's poly_nir_lower_vs.c
+ // (Valve Corporation 2023, MIT). This variant uses bounded SSBO reads on V3D.
+ #pragma once
++#include "wide_loads.hpp"
+ #include "stages.hpp"
+ #include "dispatch.h"
+ #include "compiler/nir/nir_format_convert.h"
+@@ -177,6 +178,7 @@ struct Fetch {
+            !grid.fits(UINT32_MAX,UINT32_MAX) ||
+            !exec_list_is_empty(&orig->variables)) return {};
+         Program s(nir_shader_clone(nullptr,orig));
++        split_ubo_loads(s.get());
+         auto fn=nir_shader_get_entrypoint(s.get());
+         unsigned writes=0;
+         bool partial=false;
+diff --git a/src/gallium/drivers/v3d/patches/wide_loads.hpp b/src/gallium/drivers/v3d/patches/wide_loads.hpp
+new file mode 100644
+index 00000000000..958ee64f46a
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/wide_loads.hpp
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "compiler/nir/nir_builder.h"
++
++namespace mesh {
++// The emulated stages' validators and Constants take 32-bit UBO loads within
++// one 16-byte TMU word. Split any other UBO load (fp64 values, dvec/dmat columns, vectors that cross
++// a word) into 32-bit scalar loads, repacking 64-bit values, instead of
++// refusing the draw.
++inline bool split_ubo_loads(nir_shader *s) {
++    auto impl=nir_shader_get_entrypoint(s);
++    auto b=nir_builder_create(impl);
++    bool progress=false;
++    nir_foreach_block(block,impl) nir_foreach_instr_safe(ins,block) {
++        if(ins->type!=nir_instr_type_intrinsic)continue;
++        auto op=nir_instr_as_intrinsic(ins);
++        if(op->intrinsic!=nir_intrinsic_load_ubo)continue;
++        const unsigned bits=op->def.bit_size,n=op->def.num_components;
++        if(bits!=32&&bits!=64)continue;
++        const unsigned bytes=n*bits/8;
++        const bool konst=nir_src_is_const(op->src[1]);
++        if(bits==32&&konst){
++            const unsigned offset=nir_src_as_uint(op->src[1]);
++            if(!(offset&3)&&(offset&15)+bytes<=16)continue;
++        }
++        if(bits==32&&!konst){
++            const unsigned align=nir_intrinsic_align_mul(op),mod=nir_intrinsic_align_offset(op);
++            if(align>=4&&!(mod%4)&&mod%MIN2(align,16u)+bytes<=MIN2(align,16u))continue;
++        }
++        b.cursor=nir_before_instr(ins);
++        nir_def *word[16];
++        const unsigned words=bytes/4;
++        for(unsigned k=0;k<words;k++){
++            nir_def *offset=konst?nir_imm_int(&b,nir_src_as_uint(op->src[1])+4*k):
++                                  nir_iadd_imm(&b,op->src[1].ssa,4*k);
++            word[k]=nir_load_ubo(&b,1,32,op->src[0].ssa,offset,nir_intrinsic_access(op),4,0,
++                                 nir_intrinsic_range_base(op),nir_intrinsic_range(op));
++        }
++        nir_def *value;
++        if(bits==64){
++            nir_def *c[NIR_MAX_VEC_COMPONENTS];
++            for(unsigned i=0;i<n;i++)c[i]=nir_pack_64_2x32_split(&b,word[2*i],word[2*i+1]);
++            value=nir_vec(&b,c,n);
++        }else value=nir_vec(&b,word,n);
++        nir_def_replace(&op->def,value);
++        progress=true;
++    }
++    if(progress)nir_progress(true,impl,nir_metadata_control_flow);
++    return progress;
++}
++}

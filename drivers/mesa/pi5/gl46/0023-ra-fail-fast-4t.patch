@@ -1,0 +1,64 @@
+diff --git a/src/broadcom/compiler/vir_register_allocate.c b/src/broadcom/compiler/vir_register_allocate.c
+index 8864924..a2b4b18 100644
+--- a/src/broadcom/compiler/vir_register_allocate.c
++++ b/src/broadcom/compiler/vir_register_allocate.c
+@@ -1276,6 +1276,45 @@ tmu_spilling_allowed(struct v3d_compile *c)
+         return c->spills + c->fills < c->max_tmu_spills;
+ }
+ 
++/* With TMU spilling off (the 4-thread strategies, or a candidate capped at
++ * zero spills), only uniform and reconstructible temps can leave their
++ * registers. If more of the other temps are live at one point than the
++ * thread has registers, allocation cannot succeed whatever is spilled, so
++ * fail before building the interference graph and running a spill loop that
++ * can only end in failure. Same result, much sooner, for shaders far over
++ * the 4-thread budget (software fp64: minutes and gigabytes per attempt).
++ */
++static bool
++cannot_fit_without_tmu_spills(struct v3d_compile *c)
++{
++        const uint32_t budget = (PHYS_COUNT >> c->thread_index) +
++                                (c->devinfo->has_accumulators ? ACC_COUNT : 0);
++        int max_ip = 0;
++        vir_for_each_inst_inorder(inst, c)
++                max_ip++;
++
++        /* Live counts as in vir_get_max_temps(): half-open [start, end). */
++        int *delta = calloc(max_ip + 1, sizeof(*delta));
++        for (uint32_t t = 0; t < c->num_temps; t++) {
++                const int start = c->temp_start[t];
++                const int end = MIN2(c->temp_end[t], max_ip);
++                if (start < 0 || start >= max_ip || end <= start)
++                        continue;
++                if (get_spill_type_for_temp(c, t) != SPILL_TYPE_TMU)
++                        continue;
++                delta[start]++;
++                delta[end]--;
++        }
++        bool over = false;
++        int live = 0;
++        for (int ip = 0; ip < max_ip && !over; ip++) {
++                live += delta[ip];
++                over = live > (int)budget;
++        }
++        free(delta);
++        return over;
++}
++
+ static bool
+ reg_is_payload(struct v3d_compile *c, struct qreg reg)
+ {
+@@ -1614,6 +1653,13 @@ v3d_register_allocate(struct v3d_compile *c)
+         if (c->thread_index >= 1)
+                 c->thread_index--;
+ 
++        if (c->max_tmu_spills == 0 && cannot_fit_without_tmu_spills(c)) {
++                ralloc_free(c->nodes.info);
++                c->nodes.info = NULL;
++                c->nodes.alloc_count = 0;
++                return NULL;
++        }
++
+         c->g = ra_alloc_interference_graph(c->compiler->regs, num_ra_nodes);
+         ra_set_select_reg_callback(c->g, v3d_ra_select_callback, &callback_data);
+ 

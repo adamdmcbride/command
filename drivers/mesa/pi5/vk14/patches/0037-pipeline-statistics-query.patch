@@ -1,0 +1,1220 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index 8ced6b0..423530a 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -33,6 +33,7 @@ libbroadcom_compiler_files = files(
+   'v3d_nir_lower_txf_buffer_rgb32.c',
+   'v3d_nir_lower_texel_buffer_offset.c',
+   'v3d_nir_lower_sampler_reduction.c',
++  'v3d_nir_lower_pipeline_stats.c',
+   'v3d_nir_lower_txf_ms.c',
+   'v3d_nir_lower_load_output.c',
+   'v3d_packing.c',
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index e735bec..c6e6d2e 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2192,7 +2192,7 @@ emit_frag_end(struct v3d_compile *c)
+          * since that would cause the shader to read its own writes.
+          */
+         if (c->output_position_index == -1 &&
+-            !c->s->info.writes_memory &&
++            (!c->s->info.writes_memory || c->fs_stats_only_writes) &&
+             !c->reads_tlb_zs &&
+             !c->fs_key->sample_alpha_to_coverage &&
+             c->output_sample_mask_index == -1) {
+@@ -4136,6 +4136,12 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                               vir_uniform(c, QUNIFORM_VA_SWAP_RB_MASK, 0));
+                 break;
+ 
++        case nir_intrinsic_load_pipeline_stats_addr_v3d:
++                ntq_store_def(c, &instr->def, 0,
++                              vir_uniform(c, QUNIFORM_PIPELINE_STATS_ADDR,
++                                          nir_intrinsic_base(instr)));
++                break;
++
+         case nir_intrinsic_load_sampler_state_addr_v3d:
+                 ntq_store_def(c, &instr->def, 0,
+                               vir_uniform(c, QUNIFORM_SAMPLER_STATE_ADDR,
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index d25f403..b4490cc 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -364,6 +364,12 @@ enum quniform_contents {
+          * map index): load_sampler_state_addr_v3d.
+          */
+         QUNIFORM_SAMPLER_STATE_ADDR,
++
++        /* GPU address of the counter of pipeline statistic "data" (a
++         * VkQueryPipelineStatisticFlagBits bit index) of the active query,
++         * or 0: load_pipeline_stats_addr_v3d.
++         */
++        QUNIFORM_PIPELINE_STATS_ADDR,
+ };
+ 
+ /* Bindless texture and image handles (nir_tex_src_texture_handle,
+@@ -447,6 +453,10 @@ struct v3d_key {
+          * (v3d_nir_lower_sampler_reduction.c).
+          */
+         bool sampler_reduction;
++        /* pipelineStatisticsQuery: count invocations and geometry shader
++         * primitives (v3d_nir_lower_pipeline_stats.c).
++         */
++        bool pipeline_stats;
+         uint32_t command_cube_mask;
+ 
+         bool is_last_geometry_stage;
+@@ -704,6 +714,12 @@ struct v3d_ra_node_info {
+ };
+ 
+ struct v3d_compile {
++        /* The only memory the fragment shader writes is the pipeline
++         * statistics counter (v3d_nir_lower_pipeline_stats.c), which does
++         * not keep it from early fragment tests.
++         */
++        bool fs_stats_only_writes;
++
+         const struct v3d_device_info *devinfo;
+         nir_shader *s;
+         nir_function_impl *impl;
+@@ -1334,6 +1350,7 @@ bool v3d_nir_lower_txf_ms(nir_shader *s);
+ bool v3d_nir_lower_txf_buffer_rgb32(nir_shader *s, uint32_t sampler_mask);
+ bool v3d_nir_lower_texel_buffer_offset(nir_shader *s);
+ bool v3d_nir_lower_sampler_reduction(nir_shader *s);
++bool v3d_nir_lower_pipeline_stats(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_image_load_store(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_null_descriptors(nir_shader *s);
+ bool v3d_nir_lower_global_2x32(nir_shader *s);
+diff --git a/src/broadcom/compiler/v3d_nir_lower_pipeline_stats.c b/src/broadcom/compiler/v3d_nir_lower_pipeline_stats.c
+new file mode 100644
+index 0000000..f27159b
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_nir_lower_pipeline_stats.c
+@@ -0,0 +1,133 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * Pipeline statistics queries. Shaders count their own invocations into the
++ * active query: each load_pipeline_stats_addr_v3d uniform is the address of
++ * one counter of the query that is active when the draw or dispatch is
++ * recorded, or 0 when no query counts it. One lane per subgroup adds the
++ * count of its subgroup's lanes.
++ *
++ *  - vertex shader invocations: the coordinate shader (binning), which runs
++ *    once per vertex the binner fetches;
++ *  - geometry shader invocations and primitives: the binning geometry
++ *    shader; a primitive is counted for each vertex emitted that completes
++ *    one of the output strip (1, 2 or 3 vertices since the last
++ *    EndPrimitive). These primitives are also the ones the clipper gets;
++ *  - fragment shader invocations: lanes that are not helpers;
++ *  - compute shader invocations.
++ *
++ * Input assembly and, without a geometry shader, clipping counts come from
++ * the draw parameters (the driver, v3dv_query.c).
++ */
++
++#include "v3d_compiler.h"
++#include "compiler/nir/nir_builder.h"
++
++/* VkQueryPipelineStatisticFlagBits bit indices */
++#define STAT_VS_INVOCATIONS   2
++#define STAT_GS_INVOCATIONS   3
++#define STAT_GS_PRIMITIVES    4
++#define STAT_CLIP_INVOCATIONS 5
++#define STAT_CLIP_PRIMITIVES  6
++#define STAT_FS_INVOCATIONS   7
++#define STAT_CS_INVOCATIONS   10
++
++static void
++add(nir_builder *b, unsigned stat, nir_def *n)
++{
++        nir_def *addr = nir_load_pipeline_stats_addr_v3d(b, 32, .base = stat);
++        nir_push_if(b, nir_ine_imm(b, addr, 0));
++        {
++                nir_def *total = nir_reduce(b, n, .reduction_op = nir_op_iadd);
++                nir_push_if(b, nir_elect(b, 1));
++                nir_global_atomic(b, 32, addr, total,
++                                  .atomic_op = nir_atomic_op_iadd);
++                nir_pop_if(b, NULL);
++        }
++        nir_pop_if(b, NULL);
++}
++
++static void
++count_gs_primitives(nir_builder *b, nir_function_impl *impl, unsigned per_prim)
++{
++        nir_variable *run = nir_local_variable_create(impl, glsl_uint_type(), "run");
++        nir_variable *prims = nir_local_variable_create(impl, glsl_uint_type(), "prims");
++        b->cursor = nir_before_impl(impl);
++        nir_store_var(b, run, nir_imm_int(b, 0), 1);
++        nir_store_var(b, prims, nir_imm_int(b, 0), 1);
++
++        nir_foreach_block(block, impl) {
++                nir_foreach_instr_safe(instr, block) {
++                        if (instr->type != nir_instr_type_intrinsic)
++                                continue;
++                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                        if (intr->intrinsic == nir_intrinsic_emit_vertex) {
++                                b->cursor = nir_before_instr(instr);
++                                nir_def *r = nir_iadd_imm(b, nir_load_var(b, run), 1);
++                                nir_store_var(b, run, r, 1);
++                                nir_def *p = nir_load_var(b, prims);
++                                nir_store_var(b, prims,
++                                              nir_iadd(b, p, nir_b2i32(b, nir_uge_imm(b, r, per_prim))),
++                                              1);
++                        } else if (intr->intrinsic == nir_intrinsic_end_primitive) {
++                                b->cursor = nir_before_instr(instr);
++                                nir_store_var(b, run, nir_imm_int(b, 0), 1);
++                        }
++                }
++        }
++
++        b->cursor = nir_after_impl(impl);
++        nir_def *p = nir_load_var(b, prims);
++        add(b, STAT_GS_PRIMITIVES, p);
++        add(b, STAT_CLIP_INVOCATIONS, p);
++        add(b, STAT_CLIP_PRIMITIVES, p);
++}
++
++bool
++v3d_nir_lower_pipeline_stats(nir_shader *s, struct v3d_compile *c)
++{
++        nir_function_impl *impl = nir_shader_get_entrypoint(s);
++        nir_builder b = nir_builder_create(impl);
++
++        switch (s->info.stage) {
++        case MESA_SHADER_VERTEX:
++                if (!c->vs_key->is_coord)
++                        return nir_no_progress(impl);
++                b.cursor = nir_before_impl(impl);
++                add(&b, STAT_VS_INVOCATIONS, nir_imm_int(&b, 1));
++                break;
++        case MESA_SHADER_GEOMETRY: {
++                if (!c->gs_key->is_coord)
++                        return nir_no_progress(impl);
++                unsigned per_prim;
++                switch (s->info.gs.output_primitive) {
++                case MESA_PRIM_POINTS: per_prim = 1; break;
++                case MESA_PRIM_LINE_STRIP: per_prim = 2; break;
++                default: per_prim = 3; break;
++                }
++                count_gs_primitives(&b, impl, per_prim);
++                b.cursor = nir_before_impl(impl);
++                add(&b, STAT_GS_INVOCATIONS, nir_imm_int(&b, 1));
++                break;
++        }
++        case MESA_SHADER_FRAGMENT:
++                c->fs_stats_only_writes = !s->info.writes_memory;
++                b.cursor = nir_before_impl(impl);
++                add(&b, STAT_FS_INVOCATIONS,
++                    nir_b2i32(&b, nir_inot(&b, nir_load_helper_invocation(&b, 1))));
++                break;
++        case MESA_SHADER_COMPUTE:
++        case MESA_SHADER_KERNEL:
++                b.cursor = nir_before_impl(impl);
++                add(&b, STAT_CS_INVOCATIONS, nir_imm_int(&b, 1));
++                break;
++        default:
++                return nir_no_progress(impl);
++        }
++
++        /* the counting runs before nir_lower_vars_to_ssa in v3d_optimize */
++        return nir_progress(true, impl, nir_metadata_none);
++}
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index d6e5746..7a0053b 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2140,6 +2140,13 @@ v3d_attempt_compile(struct v3d_compile *c)
+                 break;
+         }
+ 
++        if (c->key->pipeline_stats) {
++                bool stats = false;
++                NIR_PASS(stats, c->s, v3d_nir_lower_pipeline_stats, c);
++                if (stats)
++                        NIR_PASS(_, c->s, nir_lower_vars_to_ssa);
++        }
++
+         NIR_PASS(_, c->s, v3d_nir_lower_io, c);
+         NIR_PASS(_, c->s, v3d_nir_lower_txf_ms);
+         NIR_PASS(_, c->s, v3d_nir_lower_txf_buffer_rgb32,
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index 43dc9cc..2cb2699 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -62,6 +62,7 @@ libv3dv_files = files(
+   'v3dv_pipeline_binary.c',
+   'v3dv_nir_lower_cooperative_matrix.c',
+   'v3dv_query.c',
++  'v3dv_query_stats.c',
+   'v3dv_xfb.c',
+   'v3dv_query.h',
+   'v3dv_queue.c',
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 8c8eb74..ebfc36b 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -292,6 +292,9 @@ cmd_buffer_free_resources(struct v3dv_cmd_buffer *cmd_buffer)
+    if (cmd_buffer->state.attachments)
+       vk_free(&cmd_buffer->vk.pool->alloc, cmd_buffer->state.attachments);
+ 
++   for (uint32_t i = 0; i < cmd_buffer->state.query.end.used_count; i++)
++      util_dynarray_fini(&cmd_buffer->state.query.end.states[i].stats.indirect);
++   util_dynarray_fini(&cmd_buffer->state.query.active_query.stats.indirect);
+    if (cmd_buffer->state.query.end.alloc_count > 0)
+       vk_free(&cmd_buffer->device->vk.alloc, cmd_buffer->state.query.end.states);
+ 
+@@ -633,6 +636,9 @@ cmd_buffer_add_pending_jobs(struct v3dv_cmd_buffer *cmd_buffer)
+        if (info->pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
+          v3dv_cmd_buffer_emit_set_query_availability(cmd_buffer, info->pool,
+                                                      info->query, info->count, 1);
++      } else if (info->pool->query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
++         v3dv_cmd_buffer_stats_flush(cmd_buffer, info->pool, info->query,
++                                     info->count, &info->stats);
+       } else {
+          cmd_buffer_emit_end_query_cpu(cmd_buffer, info->pool,
+                                        info->query, info->count);
+@@ -2529,6 +2535,7 @@ v3dv_cmd_buffer_meta_state_push(struct v3dv_cmd_buffer *cmd_buffer,
+                                 bool push_descriptor_state)
+ {
+    cmd_buffer->state.cond.meta_depth++;
++   cmd_buffer->state.query.stats_off++;
+    struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
+ 
+    /* Attachment state.
+@@ -2613,6 +2620,8 @@ v3dv_cmd_buffer_meta_state_pop(struct v3dv_cmd_buffer *cmd_buffer,
+ {
+    assert(cmd_buffer->state.cond.meta_depth > 0);
+    cmd_buffer->state.cond.meta_depth--;
++   assert(cmd_buffer->state.query.stats_off > 0);
++   cmd_buffer->state.query.stats_off--;
+    struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
+ 
+    /* Attachment state */
+@@ -3327,6 +3336,7 @@ cmd_buffer_draw(struct v3dv_cmd_buffer *cmd_buffer,
+    uint32_t vertex_count =
+       info->vertex_count * info->instance_count;
+ 
++   v3dv_cmd_buffer_stats_draw(cmd_buffer, info->vertex_count, info->instance_count);
+    cmd_buffer_set_draw_params(cmd_buffer, draw_id, info->first_vertex, NULL, 0);
+ 
+    struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+@@ -3353,6 +3363,7 @@ cmd_buffer_draw_indexed(struct v3dv_cmd_buffer *cmd_buffer,
+ {
+    uint32_t vertex_count = indexCount * instanceCount;
+ 
++   v3dv_cmd_buffer_stats_draw(cmd_buffer, indexCount, instanceCount);
+    cmd_buffer_set_draw_params(cmd_buffer, draw_id, vertexOffset, NULL, 0);
+ 
+    struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+@@ -3417,6 +3428,14 @@ cmd_buffer_draw_multi(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+    cmd_buffer_set_draw_params(cmd_buffer, 0, 0, NULL, 0);
+ 
++   const uint8_t *s = draws;
++   for (uint32_t i = 0; i < draw_count; i++, s += stride) {
++      v3dv_cmd_buffer_stats_draw(cmd_buffer,
++         indexed ? ((const VkMultiDrawIndexedInfoEXT *) s)->indexCount :
++                   ((const VkMultiDrawInfoEXT *) s)->vertexCount,
++         instance_count);
++   }
++
+    while (view_mask) {
+       const uint32_t view = u_bit_scan(&view_mask);
+       cmd_buffer_set_view_index(cmd_buffer, pass->multiview_enabled ? view : 0);
+@@ -3588,6 +3607,9 @@ cmd_buffer_draw_indirect_common(struct v3dv_cmd_buffer *cmd_buffer,
+    const uint32_t packets = split ? drawCount : 1;
+    const uint32_t per_packet = split ? 1 : drawCount;
+ 
++   v3dv_cmd_buffer_stats_draw_indirect(cmd_buffer, buffer, offset, NULL, 0,
++                                       drawCount, stride);
++
+    for (uint32_t i = 0; i < packets; i++) {
+       const VkDeviceSize record = offset + (VkDeviceSize)i * stride;
+       cmd_buffer_set_draw_params(cmd_buffer, i, 0, buffer->mem->bo,
+@@ -3646,6 +3668,8 @@ cmd_buffer_draw_indirect_count(struct v3dv_cmd_buffer *cmd_buffer,
+       offsetof(VkDrawIndirectCommand, firstVertex);
+    if (max_draws == 1)
+       stride = record_size;
++   v3dv_cmd_buffer_stats_draw_indirect(cmd_buffer, buffer, offset, count_buffer,
++                                       count_offset, max_draws, stride);
+    const bool split = (p & V3DV_DRAW_PARAMS_FIRST_VERTEX) ||
+                       ((p & V3DV_DRAW_PARAMS_DRAW_ID) && max_draws > 1) ||
+                       stride > 255 * 4;
+@@ -5004,6 +5028,9 @@ v3dv_cmd_buffer_begin_query(struct v3dv_cmd_buffer *cmd_buffer,
+       }
+       break;
+    }
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++      v3dv_cmd_buffer_stats_begin(cmd_buffer, pool, query);
++      break;
+    default:
+       UNREACHABLE("Unsupported query type");
+    }
+@@ -5142,6 +5169,9 @@ void v3dv_cmd_buffer_end_query(struct v3dv_cmd_buffer *cmd_buffer,
+    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
+       v3dv_cmd_buffer_end_performance_query(cmd_buffer, pool, query);
+       break;
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++      v3dv_cmd_buffer_stats_end(cmd_buffer, pool, query);
++      break;
+    default:
+       UNREACHABLE("Unsupported query type");
+    }
+@@ -5396,8 +5426,10 @@ v3dv_cmd_buffer_create_internal_csd_groups(struct v3dv_cmd_buffer *cmd_buffer,
+    memcpy(state->push_constants_data, push, push_size);
+    state->compute.pipeline = pipeline;
+ 
++   state->query.stats_off++;
+    struct v3dv_job *job =
+       cmd_buffer_create_csd_job(cmd_buffer, 0, 0, 0, x, y, z, NULL, NULL);
++   state->query.stats_off--;
+    if (job) {
+       job->serialize = V3DV_BARRIER_ALL;
+       list_addtail(&job->list_link, &cmd_buffer->jobs);
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 26020c6..68ba19a 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -32,6 +32,7 @@
+ #include "vk_command_buffer.h"
+ #include "vk_command_pool.h"
+ #include "vk_sync.h"
++#include "util/u_dynarray.h"
+ #include "util/set.h"
+ 
+ struct v3dv_buffer;
+@@ -94,12 +95,29 @@ struct v3dv_reset_query_cpu_job_info {
+    uint32_t count;
+ };
+ 
++/* An indirect draw inside a pipeline statistics query: its input assembly
++ * counts are added from the indirect records when the query ends.
++ */
++struct v3dv_stats_indirect {
++   struct v3dv_bo *bo, *count_bo;
++   uint32_t addr, count_addr, max_draws, stride, mode;
++};
++
++/* Pipeline statistics query state while the query is active */
++struct v3dv_stats_state {
++   uint32_t verts, prims, clip;
++   struct util_dynarray indirect; /* struct v3dv_stats_indirect */
++};
++
+ struct v3dv_end_query_info {
+    struct v3dv_query_pool *pool;
+    uint32_t query;
+ 
+    /* This is one unless multiview is used */
+    uint32_t count;
++
++   /* Pipeline statistics queries ending inside a render pass */
++   struct v3dv_stats_state stats;
+ };
+ 
+ struct v3dv_copy_query_results_cpu_job_info {
+@@ -648,7 +666,17 @@ struct v3dv_cmd_buffer_state {
+ 
+          /* This pointer is not NULL if we have an active performance query */
+          struct v3dv_perf_query *perf;
++
++         /* Active pipeline statistics query (pool is NULL if none) */
++         struct v3dv_query_pool *stats_pool;
++         uint32_t stats_query;
++         struct v3dv_stats_state stats;
+       } active_query;
++
++      /* Non-zero while the driver records its own work: shaders do not
++       * count it in pipeline statistics.
++       */
++      uint32_t stats_off;
+    } query;
+ 
+    /* This is dynamic state since VK_EXT_extended_dynamic_state. */
+@@ -691,7 +719,39 @@ bool v3dv_xfb_has_pending(struct v3dv_cmd_buffer *cmd_buffer);
+ void v3dv_xfb_flush_pending(struct v3dv_cmd_buffer *cmd_buffer);
+ void v3dv_cond_pre_draw(struct v3dv_cmd_buffer *cmd_buffer);
+ #define V3DV_DRIVER_OP_DRAWCOUNT (1u << 6)
++#define V3DV_DRIVER_OP_STATS_RESET (1u << 7)
++#define V3DV_DRIVER_OP_STATS_END   (1u << 8)
++#define V3DV_DRIVER_OP_STATS_COPY  (1u << 9)
++#define V3DV_DRIVER_OP_STATS (V3DV_DRIVER_OP_STATS_RESET | \
++                              V3DV_DRIVER_OP_STATS_END | \
++                              V3DV_DRIVER_OP_STATS_COPY)
+ struct v3dv_xfb_op;
++
++/* v3dv_query_stats.c */
++struct v3dv_buffer;
++void v3dv_cmd_buffer_stats_draw(struct v3dv_cmd_buffer *cmd_buffer,
++                                uint32_t vertex_count, uint32_t instance_count);
++void v3dv_cmd_buffer_stats_draw_indirect(struct v3dv_cmd_buffer *cmd_buffer,
++                                         struct v3dv_buffer *buffer,
++                                         VkDeviceSize offset,
++                                         struct v3dv_buffer *count_buffer,
++                                         VkDeviceSize count_offset,
++                                         uint32_t max_draws, uint32_t stride);
++void v3dv_cmd_buffer_stats_reset(struct v3dv_cmd_buffer *cmd_buffer,
++                                 struct v3dv_query_pool *pool,
++                                 uint32_t first, uint32_t count);
++void v3dv_cmd_buffer_stats_copy(struct v3dv_cmd_buffer *cmd_buffer,
++                                struct v3dv_query_pool *pool,
++                                uint32_t first, uint32_t count,
++                                struct v3dv_buffer *dst, VkDeviceSize offset,
++                                VkDeviceSize stride, VkQueryResultFlags flags);
++void v3dv_cmd_buffer_stats_begin(struct v3dv_cmd_buffer *cmd_buffer,
++                                 struct v3dv_query_pool *pool, uint32_t query);
++void v3dv_cmd_buffer_stats_end(struct v3dv_cmd_buffer *cmd_buffer,
++                               struct v3dv_query_pool *pool, uint32_t query);
++void v3dv_cmd_buffer_stats_flush(struct v3dv_cmd_buffer *cmd_buffer,
++                                 struct v3dv_query_pool *pool, uint32_t query,
++                                 uint32_t count, struct v3dv_stats_state *s);
+ uint32_t v3dv_driver_alloc(struct v3dv_cmd_buffer *cmd_buffer, uint32_t size,
+                            uint32_t alignment, struct v3dv_bo **bo, void **map);
+ struct v3dv_job *
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 94c1d13..6260e59 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -421,7 +421,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+        */
+       .textureCompressionBC = true,
+       .occlusionQueryPrecise = true,
+-      .pipelineStatisticsQuery = false,
++      .pipelineStatisticsQuery = true,
+       .vertexPipelineStoresAndAtomics = true,
+       .fragmentStoresAndAtomics = true,
+       .shaderTessellationAndGeometryPointSize = true,
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 7b71d1b..992834d 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -2313,6 +2313,8 @@ pipeline_populate_v3d_key(struct v3d_key *key,
+    key->texel_buffer_offset = true;
+    key->sampler_reduction = p_stage->pipeline->device->devinfo.ver >= 71 &&
+       p_stage->pipeline->device->vk.enabled_features.samplerFilterMinmax;
++   key->pipeline_stats =
++      p_stage->pipeline->device->vk.enabled_features.pipelineStatisticsQuery;
+    key->robust_image_access_2 =
+       p_stage->robustness.images == robust_image2_enabled;
+    key->null_descriptor =
+diff --git a/src/broadcom/vulkan/v3dv_query.c b/src/broadcom/vulkan/v3dv_query.c
+index ea3feb6..150927b 100644
+--- a/src/broadcom/vulkan/v3dv_query.c
++++ b/src/broadcom/vulkan/v3dv_query.c
+@@ -252,7 +252,8 @@ v3dv_CreateQueryPool(VkDevice _device,
+ 
+    assert(pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION ||
+           pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP ||
+-          pCreateInfo->queryType == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR);
++          pCreateInfo->queryType == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR ||
++          pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS);
+    assert(pCreateInfo->queryCount > 0);
+ 
+    struct v3dv_query_pool *pool =
+@@ -316,6 +317,24 @@ v3dv_CreateQueryPool(VkDevice _device,
+       assert(pool->perfmon.nperfmons <= V3DV_MAX_PERFMONS);
+       break;
+    }
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
++      pool->stats.flags = pCreateInfo->pipelineStatistics;
++      const uint32_t bo_size = pool->query_count * V3DV_STATS_RECORD_SIZE;
++      pool->stats.bo = v3dv_bo_alloc(device, bo_size, "query:s", true,
++                                     VK_OBJECT_TYPE_QUERY_POOL,
++                                     vk_object_to_u64_handle(&pool->base));
++      if (!pool->stats.bo) {
++         result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         goto fail;
++      }
++      if (!v3dv_bo_map(device, pool->stats.bo, bo_size)) {
++         result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         goto fail;
++      }
++      /* BOs can come from the cache: queries start unavailable */
++      memset(pool->stats.bo->map, 0, bo_size);
++      break;
++   }
+    case VK_QUERY_TYPE_TIMESTAMP: {
+       /* 8 bytes per query used for the timestamp value. We have all
+        * timestamps tightly packed first in the buffer.
+@@ -366,6 +385,8 @@ v3dv_CreateQueryPool(VkDevice _device,
+          kperfmon_create(device, pool, query_idx);
+          break;
+          }
++      case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++         break;
+       default:
+          UNREACHABLE("Unsupported query type");
+       }
+@@ -401,6 +422,8 @@ fail:
+       v3dv_bo_free(device, pool->occlusion.bo, 0);
+    if (pool->timestamp.bo)
+       v3dv_bo_free(device, pool->timestamp.bo, 0);
++   if (pool->stats.bo)
++      v3dv_bo_free(device, pool->stats.bo, 0);
+    if (pool->queries)
+       vk_free2(&device->vk.alloc, pAllocator, pool->queries);
+    pool_destroy_meta_resources(device, pool);
+@@ -426,6 +449,9 @@ v3dv_DestroyQueryPool(VkDevice _device,
+    if (pool->timestamp.bo)
+       v3dv_bo_free(device, pool->timestamp.bo, 0);
+ 
++   if (pool->stats.bo)
++      v3dv_bo_free(device, pool->stats.bo, 0);
++
+    if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+       for (uint32_t i = 0; i < pool->query_count; i++)
+          vk_sync_destroy(&device->vk, pool->queries[i].timestamp.sync);
+@@ -482,6 +508,18 @@ query_wait_available(struct v3dv_device *device,
+       return VK_SUCCESS;
+    }
+ 
++   if (pool->query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
++      volatile uint32_t *avail = (uint32_t *) pool->stats.bo->map +
++         query_idx * V3DV_STATS_RECORD_SIZE / 4 + V3DV_STATS_AVAIL_WORD;
++      while (*avail == 0) {
++         VkResult status = vk_device_check_status(&device->vk);
++         if (status != VK_SUCCESS)
++            return status;
++         usleep(250);
++      }
++      return VK_SUCCESS;
++   }
++
+    if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+       if (vk_sync_wait(&device->vk, q->timestamp.sync,
+                        0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX) != VK_SUCCESS) {
+@@ -546,6 +584,12 @@ query_check_available(struct v3dv_device *device,
+       return (*q_addr != 0) ? VK_SUCCESS : VK_NOT_READY;
+    }
+ 
++   if (pool->query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
++      const volatile uint32_t *avail = (uint32_t *) pool->stats.bo->map +
++         query_idx * V3DV_STATS_RECORD_SIZE / 4 + V3DV_STATS_AVAIL_WORD;
++      return *avail ? VK_SUCCESS : VK_NOT_READY;
++   }
++
+    /* For timestamp queries, we need to check if the relevant job
+     * has completed.
+     */
+@@ -679,6 +723,30 @@ write_performance_query_result(struct v3dv_device *device,
+    return VK_SUCCESS;
+ }
+ 
++static VkResult
++write_stats_query_result(struct v3dv_device *device,
++                         struct v3dv_query_pool *pool,
++                         uint32_t query,
++                         bool do_64bit,
++                         void *data,
++                         uint32_t slot)
++{
++   if (vk_device_is_lost(&device->vk))
++      return VK_ERROR_DEVICE_LOST;
++
++   const uint32_t *rec = (const uint32_t *) pool->stats.bo->map +
++      query * V3DV_STATS_RECORD_SIZE / 4;
++   u_foreach_bit(i, pool->stats.flags)
++      write_to_buffer(data, slot++, do_64bit, (uint64_t) rec[i]);
++   return VK_SUCCESS;
++}
++
++uint32_t
++v3dv_stats_record_address(const struct v3dv_query_pool *pool, uint32_t query)
++{
++   return pool->stats.bo->offset + query * V3DV_STATS_RECORD_SIZE;
++}
++
+ static VkResult
+ write_query_result(struct v3dv_device *device,
+                    struct v3dv_query_pool *pool,
+@@ -697,6 +765,9 @@ write_query_result(struct v3dv_device *device,
+    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
+       return write_performance_query_result(device, pool, query, do_64bit,
+                                             data, slot);
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++      return write_stats_query_result(device, pool, query, do_64bit,
++                                      data, slot);
+    default:
+       UNREACHABLE("Unsupported query type");
+    }
+@@ -711,6 +782,8 @@ get_query_result_count(struct v3dv_query_pool *pool)
+       return 1;
+    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
+       return pool->perfmon.ncounters;
++   case VK_QUERY_TYPE_PIPELINE_STATISTICS:
++      return util_bitcount(pool->stats.flags);
+    default:
+       UNREACHABLE("Unsupported query type");
+    }
+@@ -981,6 +1054,8 @@ v3dv_CmdResetQueryPool(VkCommandBuffer commandBuffer,
+     */
+    if (pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
+       cmd_buffer_emit_reset_query_pool(cmd_buffer, pool, firstQuery, queryCount);
++   } else if (pool->query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
++      v3dv_cmd_buffer_stats_reset(cmd_buffer, pool, firstQuery, queryCount);
+    } else {
+       cmd_buffer_emit_reset_query_pool_cpu(cmd_buffer, pool,
+                                            firstQuery, queryCount);
+@@ -1259,6 +1334,9 @@ v3dv_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer,
+                                               firstQuery, queryCount,
+                                               dst, (uint32_t) dstOffset,
+                                               (uint32_t) stride, flags);
++   } else if (pool->query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
++      v3dv_cmd_buffer_stats_copy(cmd_buffer, pool, firstQuery, queryCount,
++                                 dst, dstOffset, stride, flags);
+    } else {
+       cmd_buffer_emit_copy_query_pool_results_cpu(cmd_buffer, pool,
+                                                   firstQuery, queryCount,
+@@ -1316,6 +1394,14 @@ v3dv_reset_query_pool_cpu(struct v3dv_device *device,
+       return;
+    }
+ 
++   if (pool->query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
++      assert(first + count <= pool->query_count);
++      memset((uint8_t *) pool->stats.bo->map + first * V3DV_STATS_RECORD_SIZE,
++             0, count * V3DV_STATS_RECORD_SIZE);
++      mtx_unlock(&device->query_mutex);
++      return;
++   }
++
+    for (uint32_t i = first; i < first + count; i++) {
+       assert(i < pool->query_count);
+       struct v3dv_query *q = &pool->queries[i];
+diff --git a/src/broadcom/vulkan/v3dv_query.h b/src/broadcom/vulkan/v3dv_query.h
+index 9e59d91..24760bf 100644
+--- a/src/broadcom/vulkan/v3dv_query.h
++++ b/src/broadcom/vulkan/v3dv_query.h
+@@ -114,11 +114,26 @@ struct v3dv_query_pool {
+       uint8_t nperfmons;
+    } perfmon;
+ 
++   /* Only used with pipeline statistics queries: one V3DV_STATS_RECORD_SIZE
++    * record per query, word i the counter of statistic bit i, word
++    * V3DV_STATS_AVAIL_WORD the availability (v3dv_query_stats.c).
++    */
++   struct {
++      struct v3dv_bo *bo;
++      VkQueryPipelineStatisticFlags flags;
++   } stats;
++
+    VkQueryType query_type;
+    uint32_t query_count;
+    struct v3dv_query *queries;
+ };
+ 
++#define V3DV_STATS_RECORD_SIZE 64
++#define V3DV_STATS_AVAIL_WORD 15
++
++uint32_t v3dv_stats_record_address(const struct v3dv_query_pool *pool,
++                                   uint32_t query);
++
+ struct v3dv_event {
+    struct vk_object_base base;
+ 
+diff --git a/src/broadcom/vulkan/v3dv_query_stats.c b/src/broadcom/vulkan/v3dv_query_stats.c
+new file mode 100644
+index 0000000..5dc2397
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_query_stats.c
+@@ -0,0 +1,271 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Pipeline statistics queries (pipelineStatisticsQuery).
++ *
++ * Each query has a V3DV_STATS_RECORD_SIZE record in the pool BO: word i is
++ * the counter of statistic bit i (VkQueryPipelineStatisticFlagBits), word
++ * V3DV_STATS_AVAIL_WORD the availability.
++ *
++ * - Shaders count their own invocations, and geometry shaders the
++ *   primitives they emit, with atomics into the record of the active query
++ *   (v3d_nir_lower_pipeline_stats.c): the counter addresses are uniforms,
++ *   0 when no query is active, so work recorded outside a query adds
++ *   nothing. Driver work (meta operations, driver compute jobs) is not
++ *   counted.
++ * - Input assembly vertices and primitives, and without a geometry shader
++ *   the primitives the clipper gets, come from the draw parameters: direct
++ *   draws add up while recording, indirect draws are read from their
++ *   buffers when the query ends.
++ * - Reset, end (adding the input assembly counts and making the query
++ *   available) and copies are driver compute jobs (V3DV_DRIVER_OP_STATS_*
++ *   in v3dv_xfb.c) that wait for the GPU work before them.
++ *
++ * Counts:
++ * - vertex shader invocations are those of the binning (coordinate) shader;
++ * - clipping primitives are the primitives the clipper gets (V3D clips
++ *   against a guard band and does not report what it drops);
++ * - with primitive restart, input assembly primitives count the indices as
++ *   one strip or list;
++ * - no tessellation (the counters stay 0);
++ * - draws in secondary command buffers are not counted.
++ */
++
++#include "v3dv_cmd_buffer.h"
++#include "v3dv_device.h"
++#include "v3dv_image.h"
++#include "v3dv_pipeline.h"
++#include "v3dv_query.h"
++
++/* primitives of n vertices: n >= c ? (n - b) / a : 0, as a | b << 8 | c << 16 */
++static uint32_t
++topology_formula(VkPrimitiveTopology t)
++{
++   switch (t) {
++   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:                    return 1;
++   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:                     return 2;
++   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:                    return 1 | 1 << 8 | 2 << 16;
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:                 return 3;
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:                  return 1 | 2 << 8 | 3 << 16;
++   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:      return 4;
++   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:     return 1 | 3 << 8 | 4 << 16;
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:  return 6;
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return 2 | 4 << 8 | 6 << 16;
++   default:                                                  return 1;
++   }
++}
++
++static uint32_t
++primitives(uint32_t f, uint32_t n)
++{
++   const uint32_t a = MAX2(f & 0xff, 1), b = (f >> 8) & 0xff, c = (f >> 16) & 0xff;
++   return n >= c ? (n - b) / a : 0;
++}
++
++static uint32_t
++draw_views(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
++   if (!pass || !pass->multiview_enabled)
++      return 1;
++   return util_bitcount(pass->subpasses[cmd_buffer->state.subpass_idx].view_mask);
++}
++
++/* draw mode: topology formula, bit 24 if the clipper gets these primitives */
++static uint32_t
++draw_mode(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
++   const VkPrimitiveTopology t =
++      cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology;
++   return topology_formula(t) |
++          ((pipeline && pipeline->has_gs) ? 0 : 1u << 24);
++}
++
++static bool
++stats_counting(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   return cmd_buffer->state.query.active_query.stats_pool &&
++          !cmd_buffer->state.query.stats_off;
++}
++
++void
++v3dv_cmd_buffer_stats_draw(struct v3dv_cmd_buffer *cmd_buffer,
++                           uint32_t vertex_count, uint32_t instance_count)
++{
++   if (!stats_counting(cmd_buffer))
++      return;
++   struct v3dv_stats_state *s = &cmd_buffer->state.query.active_query.stats;
++   const uint32_t mode = draw_mode(cmd_buffer);
++   const uint32_t n = instance_count * draw_views(cmd_buffer);
++   const uint32_t prims = primitives(mode, vertex_count) * n;
++   s->verts += vertex_count * n;
++   s->prims += prims;
++   if (mode & (1u << 24))
++      s->clip += prims;
++}
++
++void
++v3dv_cmd_buffer_stats_draw_indirect(struct v3dv_cmd_buffer *cmd_buffer,
++                                    struct v3dv_buffer *buffer,
++                                    VkDeviceSize offset,
++                                    struct v3dv_buffer *count_buffer,
++                                    VkDeviceSize count_offset,
++                                    uint32_t max_draws, uint32_t stride)
++{
++   if (!stats_counting(cmd_buffer) || max_draws == 0)
++      return;
++   struct v3dv_stats_state *s = &cmd_buffer->state.query.active_query.stats;
++   const uint32_t views = draw_views(cmd_buffer);
++   for (uint32_t v = 0; v < views; v++) {
++      struct v3dv_stats_indirect r = {
++         .bo = buffer->mem->bo,
++         .addr = buffer->mem->bo->offset + buffer->mem_offset + offset,
++         .count_bo = count_buffer ? count_buffer->mem->bo : NULL,
++         .count_addr = count_buffer ? count_buffer->mem->bo->offset +
++                       count_buffer->mem_offset + count_offset : 0,
++         .max_draws = max_draws,
++         .stride = stride,
++         .mode = draw_mode(cmd_buffer),
++      };
++      util_dynarray_append(&s->indirect, r);
++   }
++}
++
++static void
++stats_run(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_xfb_op *op,
++          struct v3dv_query_pool *pool, struct v3dv_bo *bo0, struct v3dv_bo *bo1)
++{
++   struct v3dv_bo *bos[3] = { pool->stats.bo, bo0, bo1 };
++   cmd_buffer->state.query.stats_off++;
++   v3dv_driver_op_run(cmd_buffer, op, bos, 3);
++   cmd_buffer->state.query.stats_off--;
++}
++
++void
++v3dv_cmd_buffer_stats_reset(struct v3dv_cmd_buffer *cmd_buffer,
++                            struct v3dv_query_pool *pool,
++                            uint32_t first, uint32_t count)
++{
++   struct v3dv_xfb_op op = { 0 };
++   op.flags = V3DV_DRIVER_OP_STATS_RESET;
++   op.rec_addr = v3dv_stats_record_address(pool, first);
++   op.mask = count;
++   stats_run(cmd_buffer, &op, pool, NULL, NULL);
++
++   /* Draws and dispatches after the reset count from zero */
++   VkMemoryBarrier2 barrier = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++   };
++   VkDependencyInfo info = {
++      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++      .memoryBarrierCount = 1,
++      .pMemoryBarriers = &barrier,
++   };
++   v3dv_cmd_buffer_emit_pipeline_barrier(cmd_buffer, &info);
++}
++
++void
++v3dv_cmd_buffer_stats_copy(struct v3dv_cmd_buffer *cmd_buffer,
++                           struct v3dv_query_pool *pool,
++                           uint32_t first, uint32_t count,
++                           struct v3dv_buffer *dst, VkDeviceSize offset,
++                           VkDeviceSize stride, VkQueryResultFlags flags)
++{
++   struct v3dv_xfb_op op = { 0 };
++   op.flags = V3DV_DRIVER_OP_STATS_COPY;
++   op.rec_addr = v3dv_stats_record_address(pool, first);
++   op.sub_addr = dst->mem->bo->offset + dst->mem_offset + offset;
++   op.mask = count;
++   op.size[0] = stride;
++   op.size[1] = flags;
++   op.size[2] = pool->stats.flags;
++   stats_run(cmd_buffer, &op, pool, dst->mem->bo, NULL);
++}
++
++void
++v3dv_cmd_buffer_stats_begin(struct v3dv_cmd_buffer *cmd_buffer,
++                            struct v3dv_query_pool *pool, uint32_t query)
++{
++   struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
++   assert(!state->query.active_query.stats_pool);
++   state->query.active_query.stats_pool = pool;
++   state->query.active_query.stats_query = query;
++   struct v3dv_stats_state *s = &state->query.active_query.stats;
++   s->verts = s->prims = s->clip = 0;
++   util_dynarray_clear(&s->indirect);
++   /* the counter addresses are uniforms */
++   state->dirty |= V3DV_CMD_DIRTY_PIPELINE;
++}
++
++/* Adds the input assembly counts and makes count queries from query
++ * available. Outside a render pass.
++ */
++void
++v3dv_cmd_buffer_stats_flush(struct v3dv_cmd_buffer *cmd_buffer,
++                            struct v3dv_query_pool *pool, uint32_t query,
++                            uint32_t count, struct v3dv_stats_state *s)
++{
++   struct v3dv_xfb_op op = { 0 };
++   op.flags = V3DV_DRIVER_OP_STATS_END;
++   op.rec_addr = v3dv_stats_record_address(pool, query);
++
++   util_dynarray_foreach(&s->indirect, struct v3dv_stats_indirect, r) {
++      op.mask = 0;
++      op.cnt[0] = r->addr;
++      op.cnt[1] = r->count_addr;
++      op.cnt[2] = r->max_draws;
++      op.cnt[3] = r->stride;
++      op.size[3] = r->mode;
++      stats_run(cmd_buffer, &op, pool, r->bo, r->count_bo);
++   }
++   util_dynarray_fini(&s->indirect);
++
++   memset(op.cnt, 0, sizeof(op.cnt));
++   op.size[0] = s->verts;
++   op.size[1] = s->prims;
++   op.size[2] = s->clip;
++   op.size[3] = 0;
++   op.mask = count;
++   stats_run(cmd_buffer, &op, pool, NULL, NULL);
++}
++
++void
++v3dv_cmd_buffer_stats_end(struct v3dv_cmd_buffer *cmd_buffer,
++                          struct v3dv_query_pool *pool, uint32_t query)
++{
++   struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
++   assert(state->query.active_query.stats_pool == pool);
++   struct v3dv_stats_state s = state->query.active_query.stats;
++   state->query.active_query.stats_pool = NULL;
++   util_dynarray_init(&state->query.active_query.stats.indirect, NULL);
++   state->dirty |= V3DV_CMD_DIRTY_PIPELINE;
++
++   if (!state->pass) {
++      v3dv_cmd_buffer_stats_flush(cmd_buffer, pool, query, 1, &s);
++      return;
++   }
++
++   /* Inside a render pass: when the job ends (cmd_buffer_add_pending_jobs).
++    * With multiview the query uses one index per view; all of the counts go
++    * to the first.
++    */
++   v3dv_cmd_buffer_ensure_array_state(cmd_buffer,
++                                      sizeof(struct v3dv_end_query_info),
++                                      state->query.end.used_count,
++                                      &state->query.end.alloc_count,
++                                      (void **) &state->query.end.states);
++   v3dv_return_if_oom(cmd_buffer, NULL);
++   struct v3dv_end_query_info *info =
++      &state->query.end.states[state->query.end.used_count++];
++   memset(info, 0, sizeof(*info));
++   info->pool = pool;
++   info->query = query;
++   info->count = draw_views(cmd_buffer);
++   info->stats = s;
++}
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index 76e5924..4d5872e 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -709,6 +709,21 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+          cl_aligned_u32(&uniforms, job->cmd_buffer->state.first_vertex);
+          break;
+ 
++      case QUNIFORM_PIPELINE_STATS_ADDR: {
++         struct v3dv_query_pool *sp =
++            cmd_buffer->state.query.active_query.stats_pool;
++         uint32_t addr = 0;
++         if (sp && !cmd_buffer->state.query.stats_off &&
++             (sp->stats.flags & (1u << data))) {
++            addr = v3dv_stats_record_address(sp,
++                      cmd_buffer->state.query.active_query.stats_query) +
++                   4 * data;
++            v3dv_job_add_bo(job, sp->stats.bo);
++         }
++         cl_aligned_u32(&uniforms, addr);
++         break;
++      }
++
+       case QUNIFORM_SAMPLER_STATE_ADDR: {
+          struct v3dv_descriptor_state *ds =
+             v3dv_cmd_buffer_get_descriptor_state(cmd_buffer, pipeline);
+diff --git a/src/broadcom/vulkan/v3dv_xfb.c b/src/broadcom/vulkan/v3dv_xfb.c
+index d39a0d5..74ae3cb 100644
+--- a/src/broadcom/vulkan/v3dv_xfb.c
++++ b/src/broadcom/vulkan/v3dv_xfb.c
+@@ -92,6 +92,159 @@ flag(nir_builder *b, nir_def *flags, uint32_t bit)
+    return nir_ine_imm(b, nir_iand_imm(b, flags, bit), 0);
+ }
+ 
++/* Pipeline statistics queries (v3dv_query_stats.c): records of
++ * V3DV_STATS_RECORD_SIZE bytes, word i the counter of statistic bit i, word
++ * V3DV_STATS_AVAIL_WORD the availability.
++ */
++static void
++build_stats(nir_builder *b, nir_def *flags)
++{
++   nir_def *rec = push_word(b, offsetof(struct v3dv_xfb_op, rec_addr));
++   nir_def *mask = push_word(b, offsetof(struct v3dv_xfb_op, mask));
++   nir_variable *j = nir_local_variable_create(b->impl, glsl_uint_type(), "sj");
++
++   nir_push_if(b, flag(b, flags, V3DV_DRIVER_OP_STATS_RESET));
++   {
++      /* mask records from rec, all zero */
++      nir_store_var(b, j, nir_imm_int(b, 0), 1);
++      nir_push_loop(b);
++      {
++         nir_def *jv = nir_load_var(b, j);
++         nir_break_if(b, nir_uge(b, jv, nir_imul_imm(b, mask, V3DV_STATS_RECORD_SIZE / 4)));
++         store_word(b, nir_iadd(b, rec, nir_ishl_imm(b, jv, 2)), nir_imm_int(b, 0));
++         nir_store_var(b, j, nir_iadd_imm(b, jv, 1), 1);
++      }
++      nir_pop_loop(b, NULL);
++   }
++   nir_push_else(b, NULL);
++   nir_push_if(b, flag(b, flags, V3DV_DRIVER_OP_STATS_END));
++   {
++      /* Input assembly and clipping counts: size[0..2] (vertices,
++       * primitives, clipper primitives) plus, if cnt[0], the draws of an
++       * indirect buffer: cnt[2] records (or the count at cnt[1] if lower)
++       * cnt[3] bytes apart. size[3]: primitives of n vertices are
++       * n >= c ? (n - b) / a : 0 (a, b, c bytes 0-2), bit 24 adds them to the
++       * clipper counts. Then mask queries from rec become available.
++       */
++      nir_variable *v = nir_local_variable_create(b->impl, glsl_uint_type(), "sv");
++      nir_variable *p = nir_local_variable_create(b->impl, glsl_uint_type(), "sp");
++      nir_variable *cl = nir_local_variable_create(b->impl, glsl_uint_type(), "sc");
++      nir_store_var(b, v, push_word(b, offsetof(struct v3dv_xfb_op, size[0])), 1);
++      nir_store_var(b, p, push_word(b, offsetof(struct v3dv_xfb_op, size[1])), 1);
++      nir_store_var(b, cl, push_word(b, offsetof(struct v3dv_xfb_op, size[2])), 1);
++      nir_def *ind = push_word(b, offsetof(struct v3dv_xfb_op, cnt[0]));
++      nir_push_if(b, nir_ine_imm(b, ind, 0));
++      {
++         nir_def *count_addr = push_word(b, offsetof(struct v3dv_xfb_op, cnt[1]));
++         nir_def *max = push_word(b, offsetof(struct v3dv_xfb_op, cnt[2]));
++         nir_def *stride = push_word(b, offsetof(struct v3dv_xfb_op, cnt[3]));
++         nir_def *mode = push_word(b, offsetof(struct v3dv_xfb_op, size[3]));
++         nir_def *fa = nir_umax(b, nir_iand_imm(b, mode, 0xff), nir_imm_int(b, 1));
++         nir_def *fb = nir_iand_imm(b, nir_ushr_imm(b, mode, 8), 0xff);
++         nir_def *fc = nir_iand_imm(b, nir_ushr_imm(b, mode, 16), 0xff);
++         nir_def *add_clip = nir_ine_imm(b, nir_iand_imm(b, mode, 1u << 24), 0);
++         nir_push_if(b, nir_ine_imm(b, count_addr, 0));
++         nir_def *counted = nir_umin(b, load_word(b, count_addr), max);
++         nir_pop_if(b, NULL);
++         nir_def *draws = nir_if_phi(b, counted, max);
++         nir_store_var(b, j, nir_imm_int(b, 0), 1);
++         nir_push_loop(b);
++         {
++            nir_def *jv = nir_load_var(b, j);
++            nir_break_if(b, nir_uge(b, jv, draws));
++            nir_def *r = nir_iadd(b, ind, nir_imul(b, jv, stride));
++            nir_def *n = load_word(b, r);
++            nir_def *inst = load_word(b, nir_iadd_imm(b, r, 4));
++            nir_def *prims = nir_bcsel(b, nir_uge(b, n, fc),
++                                       nir_udiv(b, nir_isub(b, n, fb), fa),
++                                       nir_imm_int(b, 0));
++            prims = nir_imul(b, prims, inst);
++            nir_store_var(b, v, nir_iadd(b, nir_load_var(b, v), nir_imul(b, n, inst)), 1);
++            nir_store_var(b, p, nir_iadd(b, nir_load_var(b, p), prims), 1);
++            nir_store_var(b, cl, nir_iadd(b, nir_load_var(b, cl),
++                                          nir_bcsel(b, add_clip, prims, nir_imm_int(b, 0))), 1);
++            nir_store_var(b, j, nir_iadd_imm(b, jv, 1), 1);
++         }
++         nir_pop_loop(b, NULL);
++      }
++      nir_pop_if(b, NULL);
++
++      /* bits 0, 1: input assembly vertices, primitives; 5, 6: clipping
++       * invocations, primitives. Other GPU work that counts has finished
++       * (the job waits for it).
++       */
++      const unsigned words[4] = { 0, 1, 5, 6 };
++      nir_variable *vars[4] = { v, p, cl, cl };
++      for (unsigned i = 0; i < 4; i++) {
++         nir_def *a = nir_iadd_imm(b, rec, 4 * words[i]);
++         store_word(b, a, nir_iadd(b, load_word(b, a), nir_load_var(b, vars[i])));
++      }
++
++      nir_store_var(b, j, nir_imm_int(b, 0), 1);
++      nir_push_loop(b);
++      {
++         nir_def *jv = nir_load_var(b, j);
++         nir_break_if(b, nir_uge(b, jv, mask));
++         store_word(b, nir_iadd(b, rec, nir_iadd_imm(b, nir_imul_imm(b, jv, V3DV_STATS_RECORD_SIZE),
++                                                     4 * V3DV_STATS_AVAIL_WORD)),
++                    nir_imm_int(b, 1));
++         nir_store_var(b, j, nir_iadd_imm(b, jv, 1), 1);
++      }
++      nir_pop_loop(b, NULL);
++   }
++   nir_push_else(b, NULL);
++   {
++      /* COPY: mask queries from rec to sub_addr, size[0] bytes apart,
++       * VkQueryResultFlags size[1], statistics size[2].
++       */
++      nir_def *dst0 = push_word(b, offsetof(struct v3dv_xfb_op, sub_addr));
++      nir_def *stride = push_word(b, offsetof(struct v3dv_xfb_op, size[0]));
++      nir_def *qflags = push_word(b, offsetof(struct v3dv_xfb_op, size[1]));
++      nir_def *stats = push_word(b, offsetof(struct v3dv_xfb_op, size[2]));
++      nir_def *is64 = nir_ine_imm(b, nir_iand_imm(b, qflags, VK_QUERY_RESULT_64_BIT), 0);
++      nir_def *with_avail = nir_ine_imm(b, nir_iand_imm(b, qflags, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT), 0);
++      nir_def *partial = nir_ine_imm(b, nir_iand_imm(b, qflags, VK_QUERY_RESULT_PARTIAL_BIT), 0);
++      nir_def *elem_shift = nir_bcsel(b, is64, nir_imm_int(b, 3), nir_imm_int(b, 2));
++
++      nir_store_var(b, j, nir_imm_int(b, 0), 1);
++      nir_push_loop(b);
++      {
++         nir_def *jv = nir_load_var(b, j);
++         nir_break_if(b, nir_uge(b, jv, mask));
++         nir_def *r = nir_iadd(b, rec, nir_imul_imm(b, jv, V3DV_STATS_RECORD_SIZE));
++         nir_def *dst = nir_iadd(b, dst0, nir_imul(b, jv, stride));
++         nir_def *avail = load_word(b, nir_iadd_imm(b, r, 4 * V3DV_STATS_AVAIL_WORD));
++         nir_def *write = nir_ior(b, nir_ine_imm(b, avail, 0), partial);
++         for (unsigned bit = 0; bit < 11; bit++) {
++            nir_def *on = nir_ine_imm(b, nir_iand_imm(b, stats, 1u << bit), 0);
++            nir_push_if(b, nir_iand(b, on, write));
++            {
++               nir_def *slot = nir_bit_count(b, nir_iand_imm(b, stats, (1u << bit) - 1));
++               nir_def *a = nir_iadd(b, dst, nir_ishl(b, slot, elem_shift));
++               store_word(b, a, load_word(b, nir_iadd_imm(b, r, 4 * bit)));
++               nir_push_if(b, is64);
++               store_word(b, nir_iadd_imm(b, a, 4), nir_imm_int(b, 0));
++               nir_pop_if(b, NULL);
++            }
++            nir_pop_if(b, NULL);
++         }
++         nir_push_if(b, with_avail);
++         {
++            nir_def *a = nir_iadd(b, dst, nir_ishl(b, nir_bit_count(b, stats), elem_shift));
++            store_word(b, a, nir_b2i32(b, nir_ine_imm(b, avail, 0)));
++            nir_push_if(b, is64);
++            store_word(b, nir_iadd_imm(b, a, 4), nir_imm_int(b, 0));
++            nir_pop_if(b, NULL);
++         }
++         nir_pop_if(b, NULL);
++         nir_store_var(b, j, nir_iadd_imm(b, jv, 1), 1);
++      }
++      nir_pop_loop(b, NULL);
++   }
++   nir_pop_if(b, NULL);
++   nir_pop_if(b, NULL);
++}
++
+ static nir_shader *
+ get_xfb_cs(const nir_shader_compiler_options *options)
+ {
+@@ -107,6 +260,9 @@ get_xfb_cs(const nir_shader_compiler_options *options)
+    nir_def *sub_addr = push_word(&b, offsetof(struct v3dv_xfb_op, sub_addr));
+    nir_def *mask = push_word(&b, offsetof(struct v3dv_xfb_op, mask));
+ 
++   nir_push_if(&b, flag(&b, flags, V3DV_DRIVER_OP_STATS));
++   build_stats(&b, flags);
++   nir_push_else(&b, NULL);
+    nir_push_if(&b, flag(&b, flags, V3DV_DRIVER_OP_DRAWCOUNT));
+    {
+       /* Indirect count draws: n = min(count, maxDrawCount); "mask" table
+@@ -228,6 +384,7 @@ get_xfb_cs(const nir_shader_compiler_options *options)
+    nir_pop_if(&b, NULL);
+    nir_pop_if(&b, NULL);
+    nir_pop_if(&b, NULL);
++   nir_pop_if(&b, NULL);
+ 
+    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+    return b.shader;
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index f68a779..e42f48e 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -2582,6 +2582,12 @@ intrinsic("load_texel_buffer_offset_v3d", dest_comp=1, indices=[BASE],
+ intrinsic("load_sampler_state_addr_v3d", dest_comp=1, indices=[BASE],
+           flags=[CAN_ELIMINATE, CAN_REORDER])
+ 
++# V3D pipeline statistics queries: GPU address of the counter for statistic
++# BASE (VkQueryPipelineStatisticFlagBits bit index) of the active query, or 0
++# (v3d_nir_lower_pipeline_stats.c).
++intrinsic("load_pipeline_stats_addr_v3d", dest_comp=1, indices=[BASE],
++          flags=[CAN_ELIMINATE, CAN_REORDER])
++
+ # Active invocation index within the subgroup.
+ # Equivalent to popcount(ballot(true) & ((1 << subgroup_invocation) - 1))
+ intrinsic("load_active_subgroup_invocation_agx", dest_comp=1, flags=[CAN_ELIMINATE])

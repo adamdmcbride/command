@@ -1,0 +1,56 @@
+--- a/src/intel/vulkan_hasvk/anv_hsw_rt_pipeline.cpp
++++ b/src/intel/vulkan_hasvk/anv_hsw_rt_pipeline.cpp
+@@ -1083,9 +1083,10 @@
+    nir_def *oob = nir_ior(b, nir_ige(b, nir_channel(b, launch_id, 0), nir_channel(b, launch_size, 0)),
+                           nir_ige(b, nir_channel(b, launch_id, 1), nir_channel(b, launch_size, 1)));
+    oob = nir_ior(b, oob, nir_ige(b, nir_channel(b, launch_id, 2), nir_channel(b, launch_size, 2)));
+-   nir_push_if(b, oob);
+-   nir_jump(b, nir_jump_return);
+-   nir_pop_if(b, NULL);
++   /* No early return: nir_lower_returns would put the whole dispatcher in
++    * the ELSE of this IF, a jump longer than Gen7's 16-bit JIP.  An
++    * out-of-range lane instead starts with next == DONE (no raygen picked
++    * below), so the loop runs neither block and exits at once. */
+ 
+    rt_state *s = &c.s;
+    nir_store_var(b, s->stack_ptr, nir_imm_int(b, 0), 0x1);
+@@ -1103,7 +1104,7 @@
+       if (grp->general == VK_SHADER_UNUSED_KHR ||
+           c.stage_nir[grp->general]->info.stage != MESA_SHADER_RAYGEN)
+          continue;
+-      nir_push_if(b, nir_ieq_imm(b, rg.value, grp->handle));
++      nir_push_if(b, nir_iand(b, nir_inot(b, oob), nir_ieq_imm(b, rg.value, grp->handle)));
+       nir_store_var(b, s->next, nir_imm_int(b, c.stage_state[grp->general]), 0x1);
+       nir_pop_if(b, NULL);
+    }
+@@ -1136,12 +1137,19 @@
+ 
+    nir_push_loop(b);
+    {
++      /* Gen7 jumps are 16-bit (16K instructions): no IF, ELSE or BREAK may
++       * span the whole dispatcher.  So the traversal and the shader bodies
++       * are two sibling IFs on the state read at the top (n), not an
++       * IF/ELSE, and the loop exits at the bottom, next to its WHILE (ELK
++       * gives the WHILE landing pads).  Same behaviour: n == DONE runs
++       * neither block and leaves next == DONE, which exits. */
+       nir_def *n = nir_load_var(b, s->next);
+-      nir_break_if(b, nir_ieq_imm(b, n, STATE_DONE));
+ 
+       nir_push_if(b, nir_ieq_imm(b, n, STATE_TRAVERSE));
+       build_traverse_state(b, &c);
+-      nir_push_else(b, NULL);
++      nir_pop_if(b, NULL);
++
++      nir_push_if(b, nir_uge_imm(b, n, STATE_POP));
+       {
+          nir_store_var(b, s->next, nir_imm_int(b, STATE_POP), 0x1);
+          for (rt_body &body : c.bodies) {
+@@ -1180,6 +1188,8 @@
+          nir_store_var(b, s->callables, nir_channel(b, link, 3), 0x1);
+       }
+       nir_pop_if(b, NULL);
++
++      nir_break_if(b, nir_ieq_imm(b, nir_load_var(b, s->next), STATE_DONE));
+    }
+    nir_pop_loop(b, NULL);
+ 

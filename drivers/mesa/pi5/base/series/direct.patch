@@ -1,0 +1,113 @@
+--- a/src/gallium/auxiliary/util/u_vbuf.c
++++ b/src/gallium/auxiliary/util/u_vbuf.c
+@@ -1171,8 +1171,10 @@
+                        mgr->has_signed_vb_offset ? 0 : offset,
+                        size, 4, ptr + offset, &real_vb->buffer_offset,
+                        &real_vb->buffer.resource, &releasebufs[rcount]);
+-         if (!real_vb->buffer.resource)
++         if (!real_vb->buffer.resource) {
++            *release_count = rcount;
+             return PIPE_ERROR_OUT_OF_MEMORY;
++         }
+ 
+          if (releasebufs[rcount])
+             rcount++;
+@@ -1235,8 +1237,10 @@
+                     mgr->has_signed_vb_offset ? 0 : start,
+                     end - start, 4,
+                     ptr + start, &real_vb->buffer_offset, &real_vb->buffer.resource, &releasebufs[rcount]);
+-      if (!real_vb->buffer.resource)
++      if (!real_vb->buffer.resource) {
++         *release_count = rcount;
+          return PIPE_ERROR_OUT_OF_MEMORY;
++      }
+ 
+       if (releasebufs[rcount])
+          rcount++;
+@@ -1442,15 +1446,11 @@
+    int start_vertex;
+    unsigned min_index;
+    unsigned num_vertices;
+-   bool unroll_indices = false;
+    const uint32_t used_vb_mask = mgr->ve->used_vb_mask;
+-   uint32_t user_vb_mask = mgr->user_vb_mask & used_vb_mask;
++   const uint32_t users = mgr->user_vb_mask & used_vb_mask;
+    unsigned fixed_restart_index = info->index_size ? util_prim_restart_index_from_size(info->index_size) : 0;
+    const bool rewrite_marker = mgr->caps.rewrite_restart_index &&
+       !(info->mode == MESA_PRIM_PATCHES && pipe->screen->caps.patch_restart_on_gpu);
+-   struct pipe_resource *releasebuf = NULL;
+-   struct pipe_resource *releasebufs[PIPE_MAX_ATTRIBS];
+-   unsigned release_count = 0;
+ 
+    uint32_t misaligned = 0;
+    if (!mgr->caps.attrib_element_unaligned) {
+@@ -1464,7 +1464,7 @@
+    /* Normal draw. No fallback and no user buffers. */
+    if (!incompatible_vb_mask &&
+        !mgr->ve->incompatible_elem_mask &&
+-       !user_vb_mask &&
++       !users &&
+        (info->index_size != 1 || !mgr->caps.rewrite_ubyte_ibs) &&
+        (!info->primitive_restart ||
+         info->restart_index == fixed_restart_index ||
+@@ -1482,6 +1482,20 @@
+    }
+ 
+    for (unsigned d = 0; d < num_draws; d++) {
++      /* A direct empty record advances the draw ID, but cannot terminate
++       * a batch. Keep translation and upload state local to each draw.
++       */
++      if (!indirect && !draws[d].count) {
++         if (info->increment_draw_id)
++            drawid_offset++;
++         continue;
++      }
++      bool unroll_indices = false;
++      uint32_t user_vb_mask = users;
++      struct pipe_resource *releasebuf = NULL;
++      struct pipe_resource *releasebufs[PIPE_MAX_ATTRIBS];
++      unsigned release_count = 0;
++      bool submitted = false;
+       struct pipe_draw_info new_info = *info;
+       struct pipe_draw_start_count_bias new_draw = draws[d];
+       unsigned ends[PIPE_MAX_ATTRIBS];
+@@ -1651,9 +1665,8 @@
+             if (new_draw.start == ~0u || !new_draw.count || !new_info.instance_count)
+                return;
+          }
+-      } else {
+-         if ((!indirect && !new_draw.count) || !new_info.instance_count)
+-            return;
++      } else if (!new_info.instance_count) {
++         return;
+       }
+ 
+       if (new_info.index_size) {
+@@ -1770,18 +1783,19 @@
+          util_primconvert_draw_vbo(mgr->pc, &new_info, drawid_offset, indirect, &new_draw, 1);
+       } else
+          pipe->draw_vbo(pipe, &new_info, drawid_offset, indirect, &new_draw, 1);
++      submitted = true;
+       if (info->increment_draw_id)
+          drawid_offset++;
+-   }
+-
+-   if (mgr->using_translate) {
+-      u_vbuf_translate_end(mgr);
+-   }
+ 
+ out:
+-   pipe_resource_release(pipe, releasebuf);
+-   for (unsigned i = 0; i < release_count; i++)
+-      pipe_resource_release(pipe, releasebufs[i]);
++      if (mgr->using_translate)
++         u_vbuf_translate_end(mgr);
++      pipe_resource_release(pipe, releasebuf);
++      for (unsigned i = 0; i < release_count; i++)
++         pipe_resource_release(pipe, releasebufs[i]);
++      if (!submitted)
++         return;
++   }
+ }
+ 
+ void u_vbuf_draw_vbo_primconvert(struct u_vbuf *mgr,

@@ -1,0 +1,219 @@
+From f9a8db1782ceaaa550ca9b3f854d556f77134fa3 Mon Sep 17 00:00:00 2001
+From: intel-vk <lane@local>
+Date: Fri, 18 Dec 2026 23:05:19 -0500
+Subject: [PATCH] hasvk: batch 1 (clustered subgroups, quad control, KHR
+ aliases, load_store_op_none, maintenance7/9, swapchain_maintenance1,
+ A4B4G4R4)
+
+---
+ src/intel/vulkan_hasvk/anv_device.c      | 69 ++++++++++++++++++++++--
+ src/intel/vulkan_hasvk/anv_formats.c     |  2 +-
+ src/intel/vulkan_hasvk/anv_pipeline.c    |  8 +++
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 15 +++++-
+ 4 files changed, 86 insertions(+), 8 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index f2e3404..d893c82 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -134,6 +134,8 @@ static const struct vk_instance_extension_table instance_extensions = {
+ #ifdef ANV_USE_WSI_PLATFORM
+    .KHR_get_surface_capabilities2            = true,
+    .KHR_surface                              = true,
++   .KHR_surface_maintenance1                 = true,
++   .EXT_surface_maintenance1                 = true,
+    .KHR_surface_protected_capabilities       = true,
+ #endif
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+@@ -185,6 +187,19 @@ get_device_extensions(const struct anv_physical_device *device,
+       .KHR_descriptor_update_template        = true,
+       .KHR_device_group                      = true,
+       .KHR_draw_indirect_count               = true,
++      .KHR_compute_shader_derivatives        = true,
++      .KHR_depth_clamp_zero_one              = true,
++      .KHR_index_type_uint8                  = true,
++      .KHR_line_rasterization                = true,
++      .KHR_load_store_op_none                = true,
++      .KHR_maintenance7                      = device->info.platform == INTEL_PLATFORM_HSW,
++      .KHR_maintenance9                      = device->info.platform == INTEL_PLATFORM_HSW,
++      .KHR_shader_maximal_reconvergence      = device->info.platform == INTEL_PLATFORM_HSW,
++      .KHR_shader_quad_control               = device->info.platform == INTEL_PLATFORM_HSW,
++      .KHR_vertex_attribute_divisor          = true,
++      .EXT_load_store_op_none                = true,
++      .EXT_mutable_descriptor_type           = true,
++      .EXT_dynamic_rendering_unused_attachments = device->info.platform == INTEL_PLATFORM_HSW,
+       .KHR_driver_properties                 = true,
+       .KHR_dynamic_rendering                 = true,
+       .KHR_extended_flags                    = device->info.platform == INTEL_PLATFORM_HSW,
+@@ -239,7 +254,7 @@ get_device_extensions(const struct anv_physical_device *device,
+       .KHR_shader_integer_dot_product        = true,
+       .KHR_shader_non_semantic_info          = true,
+       .KHR_shader_relaxed_extended_instruction = true,
+-      .KHR_shader_subgroup_extended_types    = device->info.ver >= 8,
++      .KHR_shader_subgroup_extended_types    = device->info.ver >= 8 || device->info.platform == INTEL_PLATFORM_HSW,
+       .KHR_shader_subgroup_uniform_control_flow = true,
+       .KHR_shader_subgroup_rotate            = device->info.platform == INTEL_PLATFORM_HSW,
+       .KHR_shader_terminate_invocation       = true,
+@@ -248,6 +263,8 @@ get_device_extensions(const struct anv_physical_device *device,
+ #ifdef ANV_USE_WSI_PLATFORM
+       .KHR_swapchain                         = true,
+       .KHR_swapchain_mutable_format          = true,
++      .KHR_swapchain_maintenance1            = true,
++      .EXT_swapchain_maintenance1            = true,
+ #endif
+       .KHR_synchronization2                  = true,
+       .KHR_timeline_semaphore                = true,
+@@ -276,9 +293,11 @@ get_device_extensions(const struct anv_physical_device *device,
+       .EXT_external_memory_dma_buf           = true,
+       .EXT_external_memory_host              = device->info.has_userptr_uapi,
+       .EXT_external_semaphore_drm_syncobj    = true,
+-      .EXT_global_priority                   = device->max_context_priority >=
++      .EXT_global_priority                   = device->info.platform == INTEL_PLATFORM_HSW ||
++                                               device->max_context_priority >=
+                                                INTEL_CONTEXT_MEDIUM_PRIORITY,
+-      .EXT_global_priority_query             = device->max_context_priority >=
++      .EXT_global_priority_query             = device->info.platform == INTEL_PLATFORM_HSW ||
++                                               device->max_context_priority >=
+                                                INTEL_CONTEXT_MEDIUM_PRIORITY,
+       .EXT_host_query_reset                  = true,
+       .EXT_image_2d_view_of_3d               = true,
+@@ -491,7 +510,7 @@ get_features(const struct anv_physical_device *pdevice,
+ 
+       /* VK_EXT_4444_formats */
+       .formatA4R4G4B4 = true,
+-      .formatA4B4G4R4 = false,
++      .formatA4B4G4R4 = pdevice->info.platform == INTEL_PLATFORM_HSW,
+ 
+       /* VK_EXT_border_color_swizzle */
+       .borderColorSwizzle = true,
+@@ -640,6 +659,20 @@ get_features(const struct anv_physical_device *pdevice,
+       /* VK_EXT_multi_draw */
+       .multiDraw = true,
+ 
++      /* VK_KHR_maintenance7, VK_KHR_maintenance9 */
++      .maintenance7 = pdevice->info.platform == INTEL_PLATFORM_HSW,
++      .maintenance9 = pdevice->info.platform == INTEL_PLATFORM_HSW,
++
++      /* VK_KHR_shader_maximal_reconvergence, VK_KHR_shader_quad_control */
++      .shaderMaximalReconvergence = pdevice->info.platform == INTEL_PLATFORM_HSW,
++      .shaderQuadControl = pdevice->info.platform == INTEL_PLATFORM_HSW,
++
++      /* VK_EXT_dynamic_rendering_unused_attachments */
++      .dynamicRenderingUnusedAttachments = pdevice->info.platform == INTEL_PLATFORM_HSW,
++
++      /* VK_KHR_swapchain_maintenance1 */
++      .swapchainMaintenance1 = true,
++
+       /* VK_EXT_non_seamless_cube_map */
+       .nonSeamlessCubeMap = true,
+ 
+@@ -745,7 +778,8 @@ get_properties_1_1(const struct anv_physical_device *pdevice,
+       p->subgroupSupportedOperations |= VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR |
+                                        VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR;
+    if (pdevice->info.platform == INTEL_PLATFORM_HSW)
+-      p->subgroupSupportedOperations |= VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
++      p->subgroupSupportedOperations |= VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
++                                        VK_SUBGROUP_FEATURE_CLUSTERED_BIT;
+    if (pdevice->info.ver >= 8) {
+       /* TODO: There's no technical reason why these can't be made to
+        * work on gfx7 but they don't at the moment so it's best to leave
+@@ -1252,6 +1286,31 @@ get_properties(const struct anv_physical_device *pdevice,
+       }
+    }
+ 
++   /* VK_KHR_compute_shader_derivatives */
++   {
++      props->meshAndTaskShaderDerivatives = false;
++   }
++
++   /* VK_KHR_maintenance7 */
++   {
++      props->robustFragmentShadingRateAttachmentAccess = false;
++      props->separateDepthStencilAttachmentAccess = true;
++      props->maxDescriptorSetTotalUniformBuffersDynamic = MAX_DYNAMIC_BUFFERS;
++      props->maxDescriptorSetTotalStorageBuffersDynamic = MAX_DYNAMIC_BUFFERS;
++      props->maxDescriptorSetTotalBuffersDynamic = MAX_DYNAMIC_BUFFERS;
++      props->maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic = 0;
++      props->maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = 0;
++      props->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = 0;
++   }
++
++   /* VK_KHR_maintenance9: unbound vertex attributes read (0,0,0,0), see
++    * emit_vertex_input (VFCOMP_STORE_0 elements). */
++   {
++      props->image2DViewOf3DSparse = false;
++      props->defaultVertexAttributeValue =
++         VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ZERO_KHR;
++   }
++
+    /* VK_EXT_custom_border_color */
+    {
+       props->maxCustomBorderColorSamplers = MAX_CUSTOM_BORDER_COLORS;
+diff --git a/src/intel/vulkan_hasvk/anv_formats.c b/src/intel/vulkan_hasvk/anv_formats.c
+index d0038f1..d2ffd73 100644
+--- a/src/intel/vulkan_hasvk/anv_formats.c
++++ b/src/intel/vulkan_hasvk/anv_formats.c
+@@ -337,7 +337,7 @@ static const struct anv_format main_formats[] = {
+ 
+ static const struct anv_format _4444_formats[] = {
+    fmt1(VK_FORMAT_A4R4G4B4_UNORM_PACK16, ISL_FORMAT_B4G4R4A4_UNORM),
+-   fmt_unsupported(VK_FORMAT_A4B4G4R4_UNORM_PACK16),
++   swiz_fmt1(VK_FORMAT_A4B4G4R4_UNORM_PACK16, ISL_FORMAT_B4G4R4A4_UNORM, BGRA),
+ };
+ 
+ static const struct anv_format ycbcr_formats[] = {
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index c5d364d..8e510b5 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -124,6 +124,14 @@ anv_shader_stage_to_nir(struct anv_device *device,
+          }
+       }
+    }
++   if (pdevice->info.platform == INTEL_PLATFORM_HSW) {
++      const nir_lower_subgroups_options quad_vote = {
++         .ballot_bit_size = 32,
++         .ballot_components = 1,
++         .lower_quad_vote = true,
++      };
++      NIR_PASS(_, nir, nir_lower_subgroups, &quad_vote);
++   }
+    elk_preprocess_nir(compiler, nir, &opts);
+ 
+    return nir;
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index d69dc1a..258701f 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -1996,8 +1996,18 @@ cmd_buffer_barrier(struct anv_cmd_buffer *cmd_buffer,
+ 
+          uint32_t base_layer, layer_count;
+          if (image->vk.image_type == VK_IMAGE_TYPE_3D) {
+-            base_layer = 0;
+-            layer_count = u_minify(image->vk.extent.depth, range->baseMipLevel);
++            const uint32_t depth_at_base_mip =
++               u_minify(image->vk.extent.depth, range->baseMipLevel);
++            if ((image->vk.create_flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) &&
++                cmd_buffer->device->vk.enabled_features.maintenance9) {
++               base_layer = range->baseArrayLayer;
++               layer_count = range->layerCount == VK_REMAINING_ARRAY_LAYERS ?
++                             (depth_at_base_mip - range->baseArrayLayer) :
++                             range->layerCount;
++            } else {
++               base_layer = 0;
++               layer_count = depth_at_base_mip;
++            }
+          } else {
+             base_layer = range->baseArrayLayer;
+             layer_count = vk_image_subresource_layer_count(&image->vk, range);
+@@ -5376,6 +5386,7 @@ void genX(CmdBeginRendering)(
+       add_surface_state_relocs(cmd_buffer, gfx->color_att[i].surface_state);
+ 
+       if ((att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ||
++           att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE_KHR ||
+            (gfx->rendering_flags & VK_RENDERING_RESUMING_BIT)) &&
+           iview->image->planes[0].aux_usage != ISL_AUX_USAGE_NONE &&
+           iview->planes[0].isl.base_level == 0 &&
+-- 
+2.54.0 (Apple Git-157)
+

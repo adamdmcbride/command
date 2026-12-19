@@ -1,0 +1,134 @@
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index cfcfb24..e2cd9b0 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -10,6 +10,7 @@ files_libv3d = files(
+   'view_array.cpp',
+   'cube_nir.cpp',
+   'fixed_compute.cpp',
++  'shader_clock.cpp',
+   'images.cpp',
+   'cl_samplers.c',
+   'geometry.cpp',
+diff --git a/src/gallium/drivers/v3d/shader_clock.cpp b/src/gallium/drivers/v3d/shader_clock.cpp
+new file mode 100644
+index 0000000..d64dd24
+--- /dev/null
++++ b/src/gallium/drivers/v3d/shader_clock.cpp
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: MIT
++// ARB_shader_clock / EXT_shader_clock on V3D 7.1, whose QPU has no readable
++// time source. The spec allows it: "The units of time are not defined and
++// need not be constant", and time must be dynamically uniform only across a
++// sub-group, "where sub-group is implementation dependent and may be just one
++// invocation". Each invocation keeps a counter that every clock read
++// advances, so reads are strictly increasing in program order. In stages
++// with 16-lane subgroups (fragment, compute) the active lanes take the
++// maximum first, so all active lanes of a subgroup read the same value even
++// after divergent control flow. Other stages define the sub-group as one
++// invocation, as the spec permits.
++#include "compiler/nir/nir_builder.h"
++#include "shader_clock.hpp"
++
++namespace {
++bool lanes_share_clock(mesa_shader_stage stage)
++{
++    return stage == MESA_SHADER_FRAGMENT || stage == MESA_SHADER_COMPUTE;
++}
++
++bool has_clock(nir_function_impl *impl)
++{
++    nir_foreach_block(block, impl) {
++        nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_intrinsic &&
++                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_shader_clock)
++                return true;
++        }
++    }
++    return false;
++}
++}
++
++extern "C" bool command_lower_shader_clock(nir_shader *s)
++{
++    bool progress = false;
++    const bool wide = lanes_share_clock(s->info.stage);
++    nir_foreach_function_impl(impl, s) {
++        if (!has_clock(impl))
++            continue;
++        auto b = nir_builder_at(nir_before_impl(impl));
++        auto counter = nir_local_variable_create(impl, glsl_uint_type(), "shader_clock");
++        nir_store_var(&b, counter, nir_imm_int(&b, 0), 1);
++        nir_foreach_block(block, impl) {
++            nir_foreach_instr_safe(instr, block) {
++                if (instr->type != nir_instr_type_intrinsic)
++                    continue;
++                auto intr = nir_instr_as_intrinsic(instr);
++                if (intr->intrinsic != nir_intrinsic_shader_clock)
++                    continue;
++                b.cursor = nir_before_instr(instr);
++                nir_def *now = nir_load_var(&b, counter);
++                if (wide)
++                    now = nir_reduce(&b, now, .reduction_op = nir_op_umax);
++                now = nir_iadd_imm(&b, now, 1);
++                nir_store_var(&b, counter, now, 1);
++                nir_def_replace(&intr->def, nir_vec2(&b, now, nir_imm_int(&b, 0)));
++            }
++        }
++        nir_progress(true, impl, nir_metadata_none);
++        progress = true;
++    }
++    if (progress)
++        NIR_PASS(_, s, nir_lower_vars_to_ssa);
++    return progress;
++}
+diff --git a/src/gallium/drivers/v3d/shader_clock.hpp b/src/gallium/drivers/v3d/shader_clock.hpp
+new file mode 100644
+index 0000000..bbb8267
+--- /dev/null
++++ b/src/gallium/drivers/v3d/shader_clock.hpp
+@@ -0,0 +1,10 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "compiler/nir/nir.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++bool command_lower_shader_clock(nir_shader *shader);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index ca7663c..aaafcfe 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -40,6 +40,7 @@
+ #include "cube_variant.hpp"
+ #include "v3d_point.h"
+ #include "fixed_compute.hpp"
++#include "shader_clock.hpp"
+ #include "images.h"
+ #include "geometry.h"
+ /* packets here are the same across V3D versions. */
+@@ -437,6 +438,8 @@ command_uncompiled(struct pipe_context *pctx,
+ 
+         NIR_PASS(_, s, nir_lower_var_copies);
+ 
++        command_lower_shader_clock(s);
++
+         /* Get rid of base CS sys vals */
+         if (s->info.stage == MESA_SHADER_COMPUTE) {
+                 command_lower_fixed_compute(&v3d->screen->devinfo, s);
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 3361fe4..2aa23f6 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -476,6 +476,8 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+               PIPE_SHADER_SUBGROUP_FEATURE_ROTATE |
+               PIPE_SHADER_SUBGROUP_FEATURE_ROTATE_CLUSTERED;
+            caps->shader_subgroup_quad_all_stages = false;
++           /* No QPU time source: shader_clock.cpp counts reads. */
++           caps->shader_clock = true;
+    }
+ }
+ 

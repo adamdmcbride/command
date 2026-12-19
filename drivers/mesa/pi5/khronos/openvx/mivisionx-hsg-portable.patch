@@ -1,0 +1,83 @@
+diff --git a/amd_openvx/openvx/ago/ago_haf_gpu_special_filters.cpp b/amd_openvx/openvx/ago/ago_haf_gpu_special_filters.cpp
+index 272234a..3ce9821 100644
+--- a/amd_openvx/openvx/ago/ago_haf_gpu_special_filters.cpp
++++ b/amd_openvx/openvx/ago/ago_haf_gpu_special_filters.cpp
+@@ -22,6 +22,7 @@ THE SOFTWARE.
+ 
+ 
+ #include "ago_haf_gpu.h"
++#include <cstring>
+ 
+ #if ENABLE_OPENCL
+ 
+@@ -1455,9 +1456,29 @@ int HafGpu_ScaleGaussianHalf(AgoNode * node)
+ 	node->opencl_code = item;
+ 	int srcImageBufferSize = (int) node->paramList[1]->size;
+ 	// load input image into local
++	size_t loadStart = node->opencl_code.size();
+ 	if (HafGpu_Load_Local_ImageSize(work_group_width, work_group_height, LMemStride, work_group_height * 2 - 1 + LMemSideTB * 2, LMemSideLR, LMemSideTB, node->opencl_code, srcImageBufferSize, true) < 0) {
+ 		return -1;
+ 	}
++	{
++		// Command OS (portable OpenCL): gbuf starts one byte before the image row (the "- 1" above), so the
++		// generated global loads through (__global uint/uint2 *) are misaligned. That is undefined in OpenCL C:
++		// AMD hardware tolerates it, Mesa rusticl (crocus, v3d) aligns the address down and every k=3/5 output
++		// is wrong. Load the same bytes with uchar vector loads (vloadn on a uchar pointer needs no alignment).
++		std::string load = node->opencl_code.substr(loadStart);
++		const char * from[] = {
++			"*(__global uint2 *)(gbuf + goffset_t)", "*(__global uint2 *)(gbuf + goffset)",
++			"*(__global uint *)(gbuf + goffset_t)", "*(__global uint *)(gbuf + goffset)",
++			"vload2(0, (__global uint *)(gbuf + goffset_t))", "vload2(0, (__global uint *)(gbuf + goffset))" };
++		const char * to[] = {
++			"as_uint2(vload8(0, gbuf + goffset_t))", "as_uint2(vload8(0, gbuf + goffset))",
++			"as_uint(vload4(0, gbuf + goffset_t))", "as_uint(vload4(0, gbuf + goffset))",
++			"as_uint2(vload8(0, gbuf + goffset_t))", "as_uint2(vload8(0, gbuf + goffset))" };
++		for (int i = 0; i < 6; i++)
++			for (size_t pos; (pos = load.find(from[i])) != std::string::npos; )
++				load.replace(pos, strlen(from[i]), to[i]);
++		node->opencl_code = node->opencl_code.substr(0, loadStart) + load;
++	}
+ 	// perform filtering
+ 	if (N == 3) {
+ 		snprintf(item, sizeof(item),
+@@ -1504,7 +1525,7 @@ int HafGpu_ScaleGaussianHalf(AgoNode * node)
+ 			"  v = amd_unpack1(L0.s3); sum.s3 += v;\n"
+ 			"  L0.s0 = (uint)sum.s0 + (((uint)sum.s1) << 16);\n"
+ 			"  L0.s1 = (uint)sum.s2 + (((uint)sum.s3) << 16);\n"
+-			"  *(__local uint2 *)lbuf_ptr = L0.s01;\n"
++			"  uint2 R0 = L0.s01;\n"
+ 			"  L0 = vload4(0, (__local uint *)&lbuf_ptr[%d]);\n" // LMemStride*16
+ 			"  v = amd_unpack3(L0.s0);                                             sum.s0 = v;\n"
+ 			"  v = amd_unpack0(L0.s1);                                             sum.s0 = mad(v, 4.0f, sum.s0);\n"
+@@ -1519,7 +1540,7 @@ int HafGpu_ScaleGaussianHalf(AgoNode * node)
+ 			"  v = amd_unpack1(L0.s3); sum.s3 += v;\n"
+ 			"  L0.s0 = (uint)sum.s0 + (((uint)sum.s1) << 16);\n"
+ 			"  L0.s1 = (uint)sum.s2 + (((uint)sum.s3) << 16);\n"
+-			"  *(__local uint2 *)&lbuf_ptr[%d] = L0.s01;\n" // LMemStride*16
++			"  uint2 R1 = L0.s01; uint2 R2 = (uint2)0;\n" // LMemStride*16 (store after the barrier)
+ 			"  if (ly < 3) {\n"
+ 			"    L0 = vload4(0, (__local uint *)&lbuf_ptr[%d]);\n" // LMemStride*32
+ 			"    v = amd_unpack3(L0.s0);                                             sum.s0 = v;\n"
+@@ -1535,9 +1556,12 @@ int HafGpu_ScaleGaussianHalf(AgoNode * node)
+ 			"    v = amd_unpack1(L0.s3); sum.s3 += v;\n"
+ 			"    L0.s0 = (uint)sum.s0 + (((uint)sum.s1) << 16);\n"
+ 			"    L0.s1 = (uint)sum.s2 + (((uint)sum.s3) << 16);\n"
+-			"    *(__local uint2 *)&lbuf_ptr[%d] = L0.s01;\n" // LMemStride*32
++			"    R2 = L0.s01;\n" // LMemStride*32 (store after the barrier)
+ 			"  }\n"
+ 			"  barrier(CLK_LOCAL_MEM_FENCE);\n"
++			"  *(__local uint2 *)lbuf_ptr = R0; *(__local uint2 *)&lbuf_ptr[%d] = R1;\n" // LMemStride*16
++			"  if (ly < 3) *(__local uint2 *)&lbuf_ptr[%d] = R2;\n" // LMemStride*32
++			"  barrier(CLK_LOCAL_MEM_FENCE);\n"
+ 			"  lbuf_ptr += ly * %d;\n" // LMemStride
+ 			"  L0.s01 = vload2(0, (__local uint *) lbuf_ptr);\n"
+ 			"  sum.s0 = (float)(L0.s0 & 0xffff); sum.s1 = (float)(L0.s0 >> 16); sum.s2 = (float)(L0.s1 & 0xffff); sum.s3 = (float)(L0.s1 >> 16);\n"
+@@ -1555,7 +1579,7 @@ int HafGpu_ScaleGaussianHalf(AgoNode * node)
+ 			"  }\n"
+ 			"}\n"
+ 			)
+-			, LMemStride, LMemStride * 16, LMemStride * 16, LMemStride * 32, LMemStride * 32, LMemStride, LMemStride, LMemStride * 2, LMemStride * 3, LMemStride * 4);
++			, LMemStride, LMemStride * 16, LMemStride * 32, LMemStride * 16, LMemStride * 32, LMemStride, LMemStride, LMemStride * 2, LMemStride * 3, LMemStride * 4);
+ 		node->opencl_code += item;
+ 	}
+ 

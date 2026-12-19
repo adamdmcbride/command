@@ -1,0 +1,127 @@
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -45,6 +45,8 @@
+     PATCH_IDLE, PATCH_OK, PATCH_EMPTY, PATCH_BAD_DRAW, PATCH_BAD_STAGE,
+     PATCH_BAD_BINDING, PATCH_CAPACITY, PATCH_ALLOC, PATCH_COMPILE, PATCH_NO_REPLY
+ };
++unsigned v3d_capture_cursor(unsigned cursor, unsigned rows, unsigned instances,
++                            unsigned words, unsigned bytes, enum mesa_prim mode);
+ enum capture_plan { CAPTURE_BAD, CAPTURE_DIRECT, CAPTURE_PACK };
+ enum capture_plan v3d_pack_stream_output(const struct pipe_stream_output_info *,
+                                          struct pipe_stream_output_info *);
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -15,6 +15,11 @@
+ #include <cstdint>
+ #include <limits>
+ 
++extern "C" unsigned v3d_capture_cursor(unsigned cursor,unsigned rows,unsigned instances,
++                                       unsigned words,unsigned bytes,enum mesa_prim mode){
++    return mesh::feedback::advance_cursor(cursor,rows,instances,words,bytes,mode);
++}
++
+ extern "C" capture_plan v3d_pack_stream_output(const pipe_stream_output_info *src,
+                                               pipe_stream_output_info *dst){
+     mesh::feedback::Packing plan;
+--- a/src/gallium/drivers/v3d/patches/interleave.hpp
++++ b/src/gallium/drivers/v3d/patches/interleave.hpp
+@@ -3,6 +3,18 @@
+ #include "scatter.hpp"
+ 
+ namespace mesh::feedback {
++// Direct (non-GS, no restart) writes one record per decomposed vertex,
++// per instance. Clamp to the last whole primitive before byte conversion.
++inline unsigned advance_cursor(unsigned cursor,unsigned rows,unsigned instances,
++                               unsigned words,unsigned bytes,enum mesa_prim mode){
++    if(!words||words>64)return cursor;
++    const unsigned width=mode==MESA_PRIM_POINTS?1:mode==MESA_PRIM_LINES?2:3;
++    const unsigned capacity=bytes/(4*words);
++    const unsigned space=capacity-std::min(capacity,cursor);
++    return std::min(capacity,cursor)+unsigned(std::min<uint64_t>(
++        space-space%width,uint64_t(rows)*instances));
++}
++
+ // Gallium buffer numbers may be sparse. V3D writes packed contiguous
+ // words. Keep the public bindings in slot[] and number only live outputs.
+ struct Packing {
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -913,15 +913,15 @@
+ static void
+ v3d_update_primitives_generated_counter(struct v3d_context *v3d,
+                                         const struct pipe_draw_info *info,
+-                                        const struct pipe_draw_start_count_bias *draw)
++                                        unsigned vertex_count)
+ {
+         assert(!v3d->prog.gs);
+ 
+         if (!v3d->active_queries)
+                 return;
+ 
+-        uint32_t prims = u_prims_for_vertices(info->mode, draw->count);
+-        v3d->prims_generated += prims;
++        uint32_t prims = u_prims_for_vertices(info->mode, vertex_count);
++        v3d->prims_generated += prims * info->instance_count;
+ }
+ 
+ static void
+@@ -1342,8 +1342,12 @@
+ 
+         v3d->prim_restart = info->primitive_restart;
+ 
++        unsigned vertex_count = draws[0].count;
++        if (indirect && indirect->count_from_stream_output)
++                vertex_count = v3d_stream_output_target_get_vertex_count(
++                        indirect->count_from_stream_output);
+         if (!v3d->prog.gs && !v3d->prim_restart)
+-                v3d_update_primitives_generated_counter(v3d, info, &draws[0]);
++                v3d_update_primitives_generated_counter(v3d, info, vertex_count);
+ 
+         uint32_t hw_prim_type = v3d_hw_prim_type(info->mode);
+         if (info->index_size) {
+@@ -1459,8 +1463,13 @@
+                 for (int i = 0; i < v3d->streamout.num_targets; i++) {
+                         if (!v3d->streamout.targets[i])
+                                 continue;
+-                        v3d_stream_output_target(v3d->streamout.targets[i])->offset +=
+-                                u_stream_outputs_for_vertices(info->mode, draws[0].count);
++                        struct pipe_stream_output_target *pt = v3d->streamout.targets[i];
++                        struct v3d_stream_output_target *so = v3d_stream_output_target(pt);
++                        unsigned rows = u_stream_outputs_for_vertices(info->mode, vertex_count);
++                        unsigned words = v3d->prog.bind_vs->base.stream_output.stride[i];
++                        so->offset = v3d_capture_cursor(so->offset, rows, info->instance_count,
++                                                        words, pt->buffer_size,
++                                                        v3d->patches.capture_mode);
+                 }
+         }
+ 
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -1359,7 +1359,6 @@
+         unsigned i;
+ 
+         assert(num_targets <= ARRAY_SIZE(so->targets));
+-        ctx->patches.capture_mode = output_prim;
+ 
+         /* Update recorded vertex counts when we are ending the recording of
+          * transform feedback. We do this when we switch primitive types
+@@ -1385,6 +1384,7 @@
+                 pipe_so_target_reference(&so->targets[i], NULL);
+ 
+         so->num_targets = num_targets;
++        ctx->patches.capture_mode = output_prim;
+ 
+         /* Create primitive counters BO if needed */
+         if (num_targets > 0)
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -168,7 +168,8 @@
+         if (prims_before == prims_after)
+                 return;
+ 
+-        enum mesa_prim prim_type = u_base_prim_type(v3d->prim_mode);
++        enum mesa_prim prim_type = v3d->streamout.num_targets ?
++                v3d->patches.capture_mode : u_base_prim_type(v3d->prim_mode);
+         uint32_t num_verts = u_vertices_for_prims(prim_type,
+                                                   prims_after - prims_before);
+         for (int i = 0; i < v3d->streamout.num_targets; i++) {

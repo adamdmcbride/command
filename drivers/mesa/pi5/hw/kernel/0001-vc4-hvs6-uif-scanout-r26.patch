@@ -1,0 +1,148 @@
+--- a/drivers/gpu/drm/vc4/vc4_plane.c
++++ b/drivers/gpu/drm/vc4/vc4_plane.c
+@@ -27,6 +27,49 @@
+ #include <drm/drm_print.h>
+ 
+ #include "vc4_drv.h"
++
++/*
++ * HVS6 (BCM2712) UIF scanout, experimental (Command hw lane, LOG E15).
++ *
++ * SCALER6_CTL0_ADDR_MODE_UIF exists in the HVS6 display list but no
++ * published driver uses it, so the encoding of Pointer Word 2 for UIF is
++ * not known. uif_pitch_mode picks one reading, to be settled by a scanout
++ * test:
++ *   0: column height in lines (the SAND modes put lines there)
++ *   1: column height in UIF blocks (lines / 8)
++ *   2: the raster byte stride (fb->pitches[0])
++ *   3: the column stride in bytes (column height in lines * 128)
++ */
++static int vc4_uif_pitch_mode;
++module_param_named(uif_pitch_mode, vc4_uif_pitch_mode, int, 0644);
++MODULE_PARM_DESC(uif_pitch_mode, "HVS6 UIF Pointer Word 2 encoding (0-3, experimental)");
++
++/*
++ * Column height of a 32bpp UIF image in lines, as Mesa's v3d driver lays it
++ * out (src/gallium/drivers/v3d/v3d_resource.c, v3d_get_ub_pad()): the height
++ * is aligned to 8-line UIF blocks, then padded so that it does not sit just
++ * past a multiple of the 32-block-row page cache. Returns 0 when Mesa would
++ * choose the XOR layout, which this code does not handle.
++ */
++static u32 vc6_uif_column_lines(u32 height)
++{
++	u32 ub = DIV_ROUND_UP(height, 8);
++	u32 in_pc = ub % 32;
++
++	if (in_pc == 0)
++		return 0;	/* Mesa uses UIF XOR here */
++	if (in_pc < 6) {
++		if (ub >= 32)
++			ub += 6 - in_pc;
++	} else if (in_pc > 26) {
++		ub += 32 - in_pc;
++	}
++
++	if (ub % 32 == 0)
++		return 0;
++
++	return ub * 8;
++}
+ #include "vc4_regs.h"
+ 
+ static const struct hvs_format {
+@@ -1805,9 +1848,47 @@
+ 		for (i = 0; i < num_planes; i++) {
+ 			offsets[i] += src_y / (i ? v_subsample : 1) * fb->pitches[i];
+ 			offsets[i] += src_x / (i ? h_subsample : 1) * fb->format->cpp[i];
++		}
++
++		break;
++
++	case DRM_FORMAT_MOD_BROADCOM_UIF: {
++		u32 col_lines = vc6_uif_column_lines(fb->height);
++
++		/* 32bpp only, whole-buffer scanout from the origin: the UIF
++		 * start-pixel addressing is not known.
++		 */
++		if (fb->format->cpp[0] != 4 || num_planes != 1 || !col_lines ||
++		    src_x || (vc4_state->src_y >> 16) ||
++		    (rotation & DRM_MODE_REFLECT_Y)) {
++			DRM_DEBUG_KMS("Unsupported UIF plane\n");
++			return -EINVAL;
+ 		}
+ 
++		if ((u64)fb->pitches[0] * col_lines >
++		    drm_fb_dma_get_gem_obj(fb, 0)->base.size - fb->offsets[0]) {
++			DRM_DEBUG_KMS("UIF buffer too small\n");
++			return -EINVAL;
++		}
++
++		tiling = SCALER6_CTL0_ADDR_MODE_UIF;
++		switch (vc4_uif_pitch_mode) {
++		case 1:
++			pitch0 = col_lines / 8;
++			break;
++		case 2:
++			pitch0 = fb->pitches[0];
++			break;
++		case 3:
++			pitch0 = col_lines * 128;
++			break;
++		default:
++			pitch0 = col_lines;
++			break;
++		}
++		pitch0 = VC4_SET_FIELD(pitch0, SCALER6_PTR2_PITCH);
+ 		break;
++	}
+ 
+ 	case DRM_FORMAT_MOD_BROADCOM_SAND128:
+ 	case DRM_FORMAT_MOD_BROADCOM_SAND256: {
+@@ -2007,7 +2088,8 @@
+ 
+ 		/* Pointer Word 2 */
+ 		if (base_format_mod != DRM_FORMAT_MOD_BROADCOM_SAND128 &&
+-		    base_format_mod != DRM_FORMAT_MOD_BROADCOM_SAND256) {
++		    base_format_mod != DRM_FORMAT_MOD_BROADCOM_SAND256 &&
++		    base_format_mod != DRM_FORMAT_MOD_BROADCOM_UIF) {
+ 			vc4_dlist_write(vc4_state,
+ 					VC4_SET_FIELD(fb->pitches[i],
+ 						      SCALER6_PTR2_PITCH));
+@@ -2429,6 +2511,29 @@
+ 				     uint32_t format,
+ 				     uint64_t modifier)
+ {
++	struct vc4_dev *vc4 = to_vc4_dev(plane->dev);
++
++	/* HVS6 has no T-format address mode (SCALER6_CTL0_ADDR_MODE is
++	 * LINEAR, 128B, 256B, MAP8 or UIF), so it offers UIF for 32bpp RGB
++	 * instead of T_TILED.
++	 */
++	if (vc4->gen >= VC4_GEN_6_C) {
++		switch (fourcc_mod_broadcom_mod(modifier)) {
++		case DRM_FORMAT_MOD_BROADCOM_VC4_T_TILED:
++			return false;
++		case DRM_FORMAT_MOD_BROADCOM_UIF:
++			return format == DRM_FORMAT_XRGB8888 ||
++			       format == DRM_FORMAT_ARGB8888 ||
++			       format == DRM_FORMAT_ABGR8888 ||
++			       format == DRM_FORMAT_XBGR8888;
++		default:
++			break;
++		}
++	} else if (fourcc_mod_broadcom_mod(modifier) ==
++		   DRM_FORMAT_MOD_BROADCOM_UIF) {
++		return false;
++	}
++
+ 	/* Support T_TILING for RGB formats only. */
+ 	switch (format) {
+ 	case DRM_FORMAT_XRGB8888:
+@@ -2510,6 +2615,7 @@
+ 	unsigned i;
+ 	static const uint64_t modifiers[] = {
+ 		DRM_FORMAT_MOD_BROADCOM_VC4_T_TILED,
++		DRM_FORMAT_MOD_BROADCOM_UIF,
+ 		DRM_FORMAT_MOD_BROADCOM_SAND128,
+ 		DRM_FORMAT_MOD_BROADCOM_SAND64,
+ 		DRM_FORMAT_MOD_BROADCOM_SAND256,

@@ -1,0 +1,349 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// h264gpu: intra macroblocks (Intra4x4, Intra8x8, Intra16x16, chroma), one
+// workgroup per macroblock. Macroblocks of one wavefront (mb_x + 2*mb_y) run
+// in one dispatch; their neighbours are already reconstructed and not yet
+// deblocked. Prediction mode numbers are FFmpeg's (h264pred.h), already
+// remapped for neighbour availability by the parser.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+layout(local_size_x = 64) in;
+#include "common.glsl"
+#include "resid.glsl"
+
+shared uint rec[48];
+shared int cy[17 * 25];       // luma: row -1 (x -1..23), rows 0..15 (x -1..15)
+shared int cc[2 * 9 * 9];     // chroma: row -1 (x -1..7), rows 0..7 (x -1..7)
+shared int T[33];             // block edge, T[k + 1] = sample (k, -1)
+shared int L[17];             // L[k + 1] = sample (-1, k)
+shared int blk[64];           // per-block residual (4x4 or 8x8)
+
+int Y(int x, int y) { return cy[(y + 1) * 25 + x + 1]; }
+int Cs(uint c, int x, int y) { return cc[c * 81u + uint((y + 1) * 9 + x + 1)]; }
+int Te(int k) { return T[k + 1]; }
+int Le(int k) { return L[k + 1]; }
+
+// 4x4 / 8x8 directional prediction from T/L (H.264 8.3.1.2, 8.3.2.2).
+int pred_nxn(int mode, int x, int y, int N) {
+  int lg = N == 4 ? 2 : 3;
+  if (mode == 0) return Te(x);
+  if (mode == 1) return Le(y);
+  if (mode == 2 || mode == 9 || mode == 10) {
+    int st = 0, sl = 0;
+    for (int k = 0; k < N; k++) {
+      st += Te(k);
+      sl += Le(k);
+    }
+    if (mode == 2) return (st + sl + N) >> (lg + 1);
+    if (mode == 9) return (sl + (N >> 1)) >> lg;
+    return (st + (N >> 1)) >> lg;
+  }
+  if (mode == 11) return 128;
+  if (mode == 3) {
+    if (x == N - 1 && y == N - 1) return (Te(2 * N - 2) + 3 * Te(2 * N - 1) + 2) >> 2;
+    return (Te(x + y) + 2 * Te(x + y + 1) + Te(x + y + 2) + 2) >> 2;
+  }
+  if (mode == 4) {
+    if (x > y) return (Te(x - y - 2) + 2 * Te(x - y - 1) + Te(x - y) + 2) >> 2;
+    if (x < y) return (Le(y - x - 2) + 2 * Le(y - x - 1) + Le(y - x) + 2) >> 2;
+    return (Te(0) + 2 * Te(-1) + Le(0) + 2) >> 2;
+  }
+  if (mode == 5) {
+    int z = 2 * x - y;
+    if (z >= 0 && (z & 1) == 0) return (Te(x - (y >> 1) - 1) + Te(x - (y >> 1)) + 1) >> 1;
+    if (z > 0) return (Te(x - (y >> 1) - 2) + 2 * Te(x - (y >> 1) - 1) + Te(x - (y >> 1)) + 2) >> 2;
+    if (z == -1) return (Le(0) + 2 * Le(-1) + Te(0) + 2) >> 2;
+    return (Le(y - 2 * x - 1) + 2 * Le(y - 2 * x - 2) + Le(y - 2 * x - 3) + 2) >> 2;
+  }
+  if (mode == 6) {
+    int z = 2 * y - x;
+    if (z >= 0 && (z & 1) == 0) return (Le(y - (x >> 1) - 1) + Le(y - (x >> 1)) + 1) >> 1;
+    if (z > 0) return (Le(y - (x >> 1) - 2) + 2 * Le(y - (x >> 1) - 1) + Le(y - (x >> 1)) + 2) >> 2;
+    if (z == -1) return (Le(0) + 2 * Le(-1) + Te(0) + 2) >> 2;
+    return (Te(x - 2 * y - 1) + 2 * Te(x - 2 * y - 2) + Te(x - 2 * y - 3) + 2) >> 2;
+  }
+  if (mode == 7) {
+    int k = x + (y >> 1);
+    if ((y & 1) == 0) return (Te(k) + Te(k + 1) + 1) >> 1;
+    return (Te(k) + 2 * Te(k + 1) + Te(k + 2) + 2) >> 2;
+  }
+  // mode 8: horizontal-up
+  int z = x + 2 * y;
+  int k = y + (x >> 1);
+  if (z < 2 * N - 3) {
+    if ((z & 1) == 0) return (Le(k) + Le(k + 1) + 1) >> 1;
+    return (Le(k) + 2 * Le(k + 1) + Le(k + 2) + 2) >> 2;
+  }
+  if (z == 2 * N - 3) return (Le(N - 2) + 3 * Le(N - 1) + 2) >> 2;
+  return Le(N - 1);
+}
+
+// 16x16 luma (FFmpeg pred16x16 modes).
+int pred16(int mode, int x, int y) {
+  if (mode == 1) return Y(-1, y);
+  if (mode == 2) return Y(x, -1);
+  if (mode == 3) {
+    int H = 0, V = 0;
+    for (int k = 1; k <= 8; k++) {
+      H += k * (Y(7 + k, -1) - Y(7 - k, -1));
+      V += k * (Y(-1, 7 + k) - Y(-1, 7 - k));
+    }
+    H = (5 * H + 32) >> 6;
+    V = (5 * V + 32) >> 6;
+    int a = 16 * (Y(-1, 15) + Y(15, -1) + 1) - 7 * (V + H);
+    return clip255((a + V * y + H * x) >> 5);
+  }
+  if (mode == 6) return 128;
+  int st = 0, sl = 0;
+  for (int k = 0; k < 16; k++) {
+    st += Y(k, -1);
+    sl += Y(-1, k);
+  }
+  if (mode == 0) return (st + sl + 16) >> 5;
+  if (mode == 4) return (sl + 8) >> 4;
+  return (st + 8) >> 4;   // 5: top DC
+}
+
+// 8x8 chroma (FFmpeg pred8x8 modes, including the constrained-intra
+// "ALZHEIMER" DC variants 7..10).
+int chroma_dc_q(uint c, int qx, int qy, int kind) {
+  // kind 0: top+left, 1: left only, 2: top only
+  int st = 0, sl = 0;
+  for (int k = 0; k < 4; k++) {
+    st += Cs(c, qx * 4 + k, -1);
+    sl += Cs(c, -1, qy * 4 + k);
+  }
+  if (kind == 0) return (st + sl + 4) >> 3;
+  if (kind == 1) return (sl + 2) >> 2;
+  return (st + 2) >> 2;
+}
+int pred_dc8(uint c, int qx, int qy) {   // pred8x8_dc
+  if (qx == qy) return chroma_dc_q(c, qx, qy, 0);
+  return qx == 1 ? chroma_dc_q(c, qx, qy, 2) : chroma_dc_q(c, qx, qy, 1);
+}
+int pred8c(uint c, int mode, int x, int y) {
+  int qx = x >> 2, qy = y >> 2;
+  if (mode == 1) return Cs(c, -1, y);
+  if (mode == 2) return Cs(c, x, -1);
+  if (mode == 3) {
+    int H = 0, V = 0;
+    for (int k = 1; k <= 4; k++) {
+      H += k * (Cs(c, 3 + k, -1) - Cs(c, 3 - k, -1));
+      V += k * (Cs(c, -1, 3 + k) - Cs(c, -1, 3 - k));
+    }
+    H = (17 * H + 16) >> 5;
+    V = (17 * V + 16) >> 5;
+    int a = 16 * (Cs(c, -1, 7) + Cs(c, 7, -1) + 1) - 3 * (V + H);
+    return clip255((a + V * y + H * x) >> 5);
+  }
+  if (mode == 0) return pred_dc8(c, qx, qy);
+  if (mode == 4) return chroma_dc_q(c, qx, qy, 1);
+  if (mode == 5) return chroma_dc_q(c, qx, qy, 2);
+  if (mode == 6) return 128;
+  if (mode == 7) return (qx == 0 && qy == 0) ? chroma_dc_q(c, 0, 0, 0) : chroma_dc_q(c, qx, qy, 2);
+  if (mode == 8) return (qx == 0 && qy == 0) ? chroma_dc_q(c, 0, 0, 2) : pred_dc8(c, qx, qy);
+  if (mode == 9) return qy == 1 ? 128 : chroma_dc_q(c, qx, qy, 1);
+  return qy == 0 ? 128 : chroma_dc_q(c, qx, qy, 1);   // 10
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  uint mb = listw[pc.list_off + gl_WorkGroupID.x];
+  if (t < 48u) rec[t] = mbrec[mb * MB_WORDS + t];
+  barrier();
+  uint flags = rec[0] & 0xFFu;
+  uint cbp = (rec[0] >> 8) & 0xFFu;
+  int i16mode = int((rec[0] >> 16) & 0xFu);
+  int cmode = int((rec[0] >> 20) & 0xFu);
+  uint sl = rec[2];
+  uint coff = rec[3];
+  uint tl_av = rec[4] & 0xFFFFu, tr_av = rec[4] >> 16;
+  int mbx = int(rec[47] & 0xFFFFu), mby = int(rec[47] >> 16);
+  uint dset = slicew[sl + 1u];
+  uint qp = rec[1] & 0xFFu, cqp0 = (rec[1] >> 8) & 0xFFu, cqp1 = (rec[1] >> 16) & 0xFFu;
+  bool has_coef = coff != 0xFFFFFFFFu;
+  // Rows of this macroblock (MBAFF field macroblocks take every other row);
+  // neighbours are read in the macroblock's own sampling grid, as FFmpeg does.
+  bool fieldmb = (flags & MBF_FIELD) != 0u;
+  ivec2 ry = mb_rows(mby, fieldmb, 16), rc = mb_rows(mby, fieldmb, 8);
+
+  // neighbours (unfiltered: deblocking runs after all reconstruction)
+  for (uint i = t; i < 17u * 25u; i += 64u) {
+    int x = int(i % 25u) - 1, y = int(i / 25u) - 1;
+    int gx = mbx * 16 + x, gy = ry.x + y * ry.y;
+    int v = 0;
+    bool inside = (y < 0 || x < 0) && gx >= 0 && gy >= 0 && gx < int(pc.mbw) * 16 && (y < 0 || x < 16);
+    if (inside) v = int(get_px(pc.cur_y, pc.ystride, gx, gy));
+    cy[i] = v;
+  }
+  for (uint i = t; i < 2u * 81u; i += 64u) {
+    uint c = i / 81u, q = i % 81u;
+    int x = int(q % 9u) - 1, y = int(q / 9u) - 1;
+    int gx = mbx * 8 + x, gy = rc.x + y * rc.y;
+    int v = 0;
+    if ((y < 0 || x < 0) && gx >= 0 && gy >= 0)
+      v = int(get_px(c == 0u ? pc.cur_cb : pc.cur_cr, pc.cstride, gx, gy));
+    cc[i] = v;
+  }
+  resid_clear(t);
+  barrier();
+
+  // chroma prediction into cc (both planes, 128 samples)
+  int cp[2];
+  for (uint k = 0u; k < 2u; k++) {
+    uint i = t + 64u * k;
+    uint c = i >> 6, q = i & 63u;
+    cp[k] = gray() ? 128 : pred8c(c, cmode, int(q & 7u), int(q >> 3));
+  }
+  // luma
+  if ((flags & MBF_INTRA16x16) != 0u) {
+    int p[4];
+    for (uint k = 0u; k < 4u; k++) {
+      uint i = t + 64u * k;
+      p[k] = pred16(i16mode, int(i & 15u), int(i >> 4));
+    }
+    if (has_coef) {
+      if (t == 0u) luma_dc(coff, dq4(dset, 0u, qp, 0u));
+      barrier();
+      resid_luma4x4(t, coff, dset, 0u, qp, true);
+    }
+    for (uint k = 0u; k < 4u; k++) {
+      uint i = t + 64u * k;
+      cy[(i >> 4) * 25u + 25u + (i & 15u) + 1u] = clip255(p[k] + res[i]);
+    }
+  } else if ((flags & MBF_8x8DCT) != 0u) {
+    for (uint b = 0u; b < 4u; b++) {
+      int ox = int(b & 1u) * 8, oy = int(b >> 1) * 8;
+      int mode = int((rec[5u + (b >> 1)] >> (16u * (b & 1u))) & 0xFu);
+      bool htl = ((tl_av << (4u * b)) & 0x8000u) != 0u;
+      bool htr = ((tr_av << (4u * b)) & 0x4000u) != 0u;
+      // filtered edge samples (FFmpeg PREDICT_8x8_LOAD_*)
+      if (t < 16u) {
+        int k = int(t);
+        int v;
+        if (k < 8) {
+          int left = k == 0 ? (htl ? Y(ox - 1, oy - 1) : Y(ox, oy - 1)) : Y(ox + k - 1, oy - 1);
+          int right = k == 7 ? (htr ? Y(ox + 8, oy - 1) : Y(ox + 7, oy - 1)) : Y(ox + k + 1, oy - 1);
+          v = (left + 2 * Y(ox + k, oy - 1) + right + 2) >> 2;
+        } else if (htr) {
+          v = k == 15 ? (Y(ox + 14, oy - 1) + 3 * Y(ox + 15, oy - 1) + 2) >> 2
+                      : (Y(ox + k - 1, oy - 1) + 2 * Y(ox + k, oy - 1) + Y(ox + k + 1, oy - 1) + 2) >> 2;
+        } else {
+          v = Y(ox + 7, oy - 1);
+        }
+        T[k + 1] = v;
+      } else if (t < 24u) {
+        int k = int(t) - 16;
+        int v;
+        if (k == 0)
+          v = ((htl ? Y(ox - 1, oy - 1) : Y(ox - 1, oy)) + 2 * Y(ox - 1, oy) + Y(ox - 1, oy + 1) + 2) >> 2;
+        else if (k == 7)
+          v = (Y(ox - 1, oy + 6) + 3 * Y(ox - 1, oy + 7) + 2) >> 2;
+        else
+          v = (Y(ox - 1, oy + k - 1) + 2 * Y(ox - 1, oy + k) + Y(ox - 1, oy + k + 1) + 2) >> 2;
+        L[k + 1] = v;
+      } else if (t == 24u) {
+        int lt = (Y(ox - 1, oy) + 2 * Y(ox - 1, oy - 1) + Y(ox, oy - 1) + 2) >> 2;
+        T[0] = lt;
+        L[0] = lt;
+      }
+      barrier();
+      int x = int(t & 7u), y = int(t >> 3);
+      int p = pred_nxn(mode, x, y, 8);
+      // residual: column pass, row pass
+      if (has_coef && t < 8u) {
+        uint j = t;
+        int c[8];
+        for (uint k = 0u; k < 8u; k++) {
+          uint s = j + 8u * k;
+          int v = deq(coef(coff, 64u * b + s), dq8(dset, 0u, qp, s));
+          if (s == 0u) v = s16(v + 32);
+          c[k] = v;
+        }
+        int o[8];
+        idct8_1d(c, o);
+        for (uint k = 0u; k < 8u; k++) tmp[j + 8u * k] = s16(o[k]);
+      }
+      barrier();
+      if (has_coef && t < 8u) {
+        uint r = t;
+        int c[8];
+        for (uint k = 0u; k < 8u; k++) c[k] = tmp[8u * r + k];
+        int o[8];
+        idct8_1d(c, o);
+        for (uint k = 0u; k < 8u; k++) blk[k * 8u + r] = o[k] >> 6;
+      }
+      barrier();
+      int rv = has_coef ? blk[t] : 0;
+      cy[(oy + y + 1) * 25 + ox + x + 1] = clip255(p + rv);
+      barrier();
+    }
+  } else if ((flags & MBF_INTRA4x4) != 0u) {
+    for (uint i = 0u; i < 16u; i++) {
+      ivec2 o = blk4_pos(i);
+      int mode = int((rec[5u + (i >> 3)] >> (4u * (i & 7u))) & 0xFu);
+      if (t < 8u) {
+        int k = int(t);
+        int v = Y(o.x + k, o.y - 1);
+        if (k >= 4 && ((tr_av << i) & 0x8000u) == 0u) v = Y(o.x + 3, o.y - 1);
+        T[k + 1] = v;
+      } else if (t < 12u) {
+        int k = int(t) - 8;
+        L[k + 1] = Y(o.x - 1, o.y + k);
+      } else if (t == 12u) {
+        T[0] = Y(o.x - 1, o.y - 1);
+        L[0] = T[0];
+      }
+      if (has_coef && t >= 16u && t < 20u) {
+        uint j = t - 16u;
+        int c[4];
+        for (uint k = 0u; k < 4u; k++) {
+          uint s = j + 4u * k;
+          int v = deq(coef(coff, 16u * i + s), dq4(dset, 0u, qp, s));
+          if (s == 0u) v = s16(v + 32);
+          c[k] = v;
+        }
+        int o0, o1, o2, o3;
+        idct4_1d(c[0], c[1], c[2], c[3], o0, o1, o2, o3);
+        tmp[j] = s16(o0);
+        tmp[j + 4u] = s16(o1);
+        tmp[j + 8u] = s16(o2);
+        tmp[j + 12u] = s16(o3);
+      }
+      barrier();
+      if (t < 16u) {
+        int x = int(t & 3u), y = int(t >> 2);
+        int p = pred_nxn(mode, x, y, 4);
+        int rv = 0;
+        if (has_coef) {
+          int z[4];
+          idct4_1d(tmp[4 * x + 0], tmp[4 * x + 1], tmp[4 * x + 2], tmp[4 * x + 3], z[0], z[1], z[2], z[3]);
+          rv = z[y] >> 6;
+        }
+        cy[(o.y + y + 1) * 25 + o.x + x + 1] = clip255(p + rv);
+      }
+      barrier();
+    }
+  }
+
+  // chroma residual
+  if (has_coef && (cbp & 0x30u) != 0u) resid_chroma(t, coff, dset, true, cqp0, cqp1);
+  barrier();
+  for (uint k = 0u; k < 2u; k++) {
+    uint i = t + 64u * k;
+    uint c = i >> 6, q = i & 63u;
+    cc[c * 81u + ((q >> 3) + 1u) * 9u + (q & 7u) + 1u] = clip255(cp[k] + res[256u + i]);
+  }
+  barrier();
+  {
+    uint y = t >> 2, xw = t & 3u;
+    uint v = 0u;
+    for (uint k = 0u; k < 4u; k++) v |= uint(Y(int(xw * 4u + k), int(y))) << (8u * k);
+    pool[pc.cur_y + uint(ry.x + int(y) * ry.y) * pc.ystride + uint(mbx * 4) + xw] = v;
+  }
+  if (t < 32u) {
+    uint c = t >> 4, q = t & 15u, y = q >> 1, xw = q & 1u;
+    uint v = 0u;
+    for (uint k = 0u; k < 4u; k++) v |= uint(Cs(c, int(xw * 4u + k), int(y))) << (8u * k);
+    pool[(c == 0u ? pc.cur_cb : pc.cur_cr) + uint(rc.x + int(y) * rc.y) * pc.cstride + uint(mbx * 2) + xw] = v;
+  }
+}

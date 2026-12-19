@@ -1,0 +1,183 @@
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 62d8651..e0b186e 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -436,6 +436,7 @@ struct v3d_fs_key {
+          *   fragment shader.
+          */
+         bool has_gs;
++        uint32_t command_cube_mask;
+ };
+ 
+ struct v3d_gs_key {
+diff --git a/src/gallium/drivers/v3d/cube_nir.cpp b/src/gallium/drivers/v3d/cube_nir.cpp
+new file mode 100644
+index 0000000..ce63671
+--- /dev/null
++++ b/src/gallium/drivers/v3d/cube_nir.cpp
+@@ -0,0 +1,88 @@
++// Private V3D experiment. Run on a shader clone only, with the mask taken
++// from the variant key. A bit means the sampler wants legacy face-local
++// filtering and its ordinary cube view exposes the six faces as layers.
++#include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_builtin_builder.h"
++
++static nir_def *project_cube(nir_builder *b, nir_def *direction) {
++    auto x = nir_channel(b,direction,0);
++    auto y = nir_channel(b,direction,1);
++    auto z = nir_channel(b,direction,2);
++    auto ax = nir_fabs(b,x);
++    auto ay = nir_fabs(b,y);
++    auto az = nir_fabs(b,z);
++    // Stable ties Z, Y, X. Select the face before remapping to (s,t).
++    auto useZ = nir_fge(b,az,nir_fmax(b,ax,ay));
++    auto useY = nir_fge(b,ay,ax);
++    auto pick = [&](nir_def *a,nir_def *c,nir_def *d) {
++        return nir_bcsel(b,useZ,d,nir_bcsel(b,useY,c,a));
++    };
++    auto major = pick(x,y,z);
++    auto negative = nir_flt_imm(b,major,0);
++    auto signed_component = [&](nir_def *v) {
++        return nir_bcsel(b,negative,nir_fneg(b,v),v);
++    };
++    auto s = pick(signed_component(nir_fneg(b,z)),x,signed_component(x));
++    auto t = nir_bcsel(b,nir_iand(b,nir_inot(b,useZ),useY),
++                       signed_component(z),nir_fneg(b,y));
++    auto scale = nir_fmul_imm(b,nir_frcp(b,nir_fabs(b,major)),0.5f);
++    auto half = nir_imm_float(b,0.5f);
++    auto face = pick(nir_imm_float(b,0),nir_imm_float(b,2),nir_imm_float(b,4));
++    return nir_vec3(b,nir_fadd(b,nir_fmul(b,s,scale),half),nir_fadd(b,nir_fmul(b,t,scale),half),
++                    nir_fadd(b,face,nir_b2f32(b,negative)));
++}
++
++static bool lower(nir_builder *b,nir_tex_instr *tex,void *data) {
++    if(tex->sampler_dim!=GLSL_SAMPLER_DIM_CUBE || tex->is_array ||
++       tex->is_shadow || tex->is_sparse || tex->coord_components!=3 ||
++       tex->texture_index>=32 || tex->texture_index!=tex->sampler_index ||
++       !(*static_cast<const uint32_t*>(data)&(1u<<tex->texture_index)))return false;
++    auto coord=nir_get_tex_src(tex,nir_tex_src_coord);
++    if(!coord || coord->bit_size!=32 || coord->num_components!=3)return false;
++    b->cursor=nir_before_instr(&tex->instr);
++    if(tex->op==nir_texop_txl) {
++        if(tex->num_srcs!=2 || !nir_get_tex_src(tex,nir_tex_src_lod))return false;
++    } else {
++        bool biased=tex->op==nir_texop_txb;
++        if(b->shader->info.stage!=MESA_SHADER_FRAGMENT ||
++           (biased ? tex->num_srcs!=2 || !nir_get_tex_src(tex,nir_tex_src_bias)
++                   : tex->op!=nir_texop_tex || tex->num_srcs!=1))return false;
++        // Keep the LOD query in cube space. Adjacent pixels can select
++        // different faces, making derivatives of array UVs discontinuous.
++        auto level=nir_get_texture_lod(b,tex);
++        if(biased){
++            auto bias=nir_steal_tex_src(tex,nir_tex_src_bias);
++            level=nir_fadd(b,level,nir_f2f32(b,bias));
++        }
++        nir_tex_instr_add_src(tex,nir_tex_src_lod,level);
++        tex->op=nir_texop_txl;
++    }
++    auto mapped=project_cube(b,coord);
++    nir_src_rewrite(&tex->src[nir_tex_instr_src_index(tex,nir_tex_src_coord)].src,mapped);
++    tex->sampler_dim=GLSL_SAMPLER_DIM_2D;
++    tex->is_array=true;
++    return true;
++}
++
++extern "C" bool command_v3d_lower_cube_lod(nir_shader *shader,uint32_t mask) {
++    return mask && nir_shader_tex_pass(shader,lower,nir_metadata_control_flow,&mask);
++}
++
++#include "cube_variant.hpp"
++uint32_t command_cube_mask(const pipe_sampler_view *view,
++                           const pipe_sampler_state *state,unsigned unit) {
++    if(!view || !state || unit>=32 || view->target!=PIPE_TEXTURE_CUBE ||
++       view->u.tex.last_layer!=view->u.tex.first_layer+5 ||
++       state->seamless_cube_map || state->compare_mode ||
++       state->max_anisotropy>1 || state->lod_bias!=0)return 0;
++    return 1u<<unit;
++}
++
++nir_shader *command_cube_variant(nir_shader *base,uint32_t mask) {
++    if(!mask || base->info.stage!=MESA_SHADER_FRAGMENT)return nullptr;
++    auto shader=nir_shader_clone(nullptr,base);
++    if(!command_v3d_lower_cube_lod(shader,mask)){
++        ralloc_free(shader);return nullptr;
++    }
++    return shader;
++}
+diff --git a/src/gallium/drivers/v3d/cube_variant.hpp b/src/gallium/drivers/v3d/cube_variant.hpp
+new file mode 100644
+index 0000000..200399b
+--- /dev/null
++++ b/src/gallium/drivers/v3d/cube_variant.hpp
+@@ -0,0 +1,13 @@
++#pragma once
++#include "pipe/p_state.h"
++#include "compiler/nir/nir.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++uint32_t command_cube_mask(const struct pipe_sampler_view *view,
++                           const struct pipe_sampler_state *state,
++                           unsigned unit);
++nir_shader *command_cube_variant(nir_shader *base, uint32_t mask);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index d228bdd..35c121b 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -2,6 +2,7 @@
+ # SPDX-License-Identifier: MIT
+ 
+ files_libv3d = files(
++  'cube_nir.cpp',
+   'v3d_blit.c',
+   'v3d_bufmgr.c',
+   'v3d_bufmgr.h',
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 7040ed1..49c838d 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -37,6 +37,7 @@
+ #include "nir/tgsi_to_nir.h"
+ #include "compiler/v3d_compiler.h"
+ #include "v3d_context.h"
++#include "cube_variant.hpp"
+ /* packets here are the same across V3D versions. */
+ #include "broadcom/cle/v3d_packet_v42_pack.h"
+ 
+@@ -508,12 +509,19 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                 int program_id = uncompiled->program_id;
+                 uint64_t *qpu_insts;
+ 
++                nir_shader *variant = NULL;
++                if (s->info.stage == MESA_SHADER_FRAGMENT) {
++                        const struct v3d_fs_key *fs = (const struct v3d_fs_key *)key;
++                        variant = command_cube_variant(s, fs->command_cube_mask);
++                }
+                 qpu_insts = v3d_compile(v3d->screen->compiler, key,
+-                                        &shader->prog_data.base, s,
++                                        &shader->prog_data.base, variant ? variant : s,
+                                         v3d_shader_debug_output,
+                                         v3d,
+                                         program_id, variant_id,
+                                         &shader->qpu_size);
++                if (variant)
++                        ralloc_free(variant);
+ 
+                 /* qpu_insts being NULL can happen if the register allocation
+                  * failed. At this point we can't really trigger an OpenGL API
+@@ -659,6 +667,12 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+ 
+         memset(key, 0, sizeof(*key));
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_FRAGMENT]);
++        if (v3d->screen->devinfo.ver == 71) {
++                const struct v3d_texture_stateobj *tex = &v3d->tex[MESA_SHADER_FRAGMENT];
++                for (unsigned i = 0; i < MIN2(tex->num_textures, tex->num_samplers); i++)
++                        key->command_cube_mask |= command_cube_mask(tex->textures[i],
++                                                                  tex->samplers[i], i);
++        }
+         key->ucp_enables = v3d->rasterizer->base.clip_plane_enable;
+         key->is_points = v3d_rasterizes_points(v3d, prim_mode);
+         key->is_lines = v3d_rasterizes_lines(v3d, prim_mode);

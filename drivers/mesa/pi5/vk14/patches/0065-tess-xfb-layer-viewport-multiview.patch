@@ -1,0 +1,213 @@
+diff --git a/src/broadcom/compiler/v3d_nir_lower_io.c b/src/broadcom/compiler/v3d_nir_lower_io.c
+index cdc12e4..98fe285 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_io.c
++++ b/src/broadcom/compiler/v3d_nir_lower_io.c
+@@ -297,8 +297,11 @@ v3d_nir_lower_vpm_output(struct v3d_compile *c, nir_builder *b,
+         if (location == VARYING_SLOT_VIEWPORT && state->viewport)
+                 nir_store_var(b, state->viewport, src, 1);
+ 
+-        if (location == VARYING_SLOT_LAYER) {
+-                assert(c->s->info.stage == MESA_SHADER_GEOMETRY);
++        /* A VS or TES writing gl_Layer feeds the passthrough geometry
++         * shader (v3dv): there it is a plain varying.
++         */
++        if (location == VARYING_SLOT_LAYER &&
++            c->s->info.stage == MESA_SHADER_GEOMETRY) {
+                 nir_def *header = nir_load_var(b, state->gs.header_var);
+                 header = nir_iand_imm(b, header, 0xff00ffff);
+ 
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index e8653c4..9ce750e 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -523,8 +523,8 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .storageInputOutput16 = false,
+       .multiview = true,
+       .multiviewGeometryShader = true,
+-      /* Multiview with tessellation is not supported. */
+-      .multiviewTessellationShader = false,
++      /* The passthrough geometry shader follows the TES (v3dv_pipeline.c). */
++      .multiviewTessellationShader = true,
+       .variablePointersStorageBuffer = true,
+       /* FIXME: this needs support for non-constant index on UBO/SSBO */
+       .variablePointers = true,
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 4c45d5f..b294ac8 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -2055,7 +2055,9 @@ v3dv_pipeline_get_xfb(const struct v3dv_pipeline *pipeline)
+       return NULL;
+    const enum broadcom_shader_stage s =
+       pipeline->shared_data->variants[BROADCOM_SHADER_GEOMETRY_BIN] ?
+-         BROADCOM_SHADER_GEOMETRY : BROADCOM_SHADER_VERTEX;
++         BROADCOM_SHADER_GEOMETRY :
++      pipeline->shared_data->variants[BROADCOM_SHADER_TESS_EVAL_BIN] ?
++         BROADCOM_SHADER_TESS_EVAL : BROADCOM_SHADER_VERTEX;
+    const struct v3dv_descriptor_maps *maps = pipeline->shared_data->maps[s];
+    return maps && maps->xfb.num_specs ? &maps->xfb : NULL;
+ }
+@@ -2423,10 +2425,18 @@ pipeline_output_topology(const struct v3dv_pipeline *pipeline)
+          pipeline->stages[BROADCOM_SHADER_TESS_EVAL];
+       assert(p_stage_tes);
+       const struct shader_info *info = &p_stage_tes->nir->info;
+-
+-      if (info->tess.point_mode)
++      /* SPIR-V may declare the modes on the TCS instead (HLSL hull shaders) */
++      const struct v3dv_pipeline_stage *p_stage_tcs =
++         pipeline->stages[BROADCOM_SHADER_TESS_CTRL];
++      const struct shader_info *tcs_info =
++         p_stage_tcs && p_stage_tcs->nir ? &p_stage_tcs->nir->info : NULL;
++      enum tess_primitive_mode mode = info->tess._primitive_mode;
++      if (mode == TESS_PRIMITIVE_UNSPECIFIED && tcs_info)
++         mode = tcs_info->tess._primitive_mode;
++
++      if (info->tess.point_mode || (tcs_info && tcs_info->tess.point_mode))
+          return MESA_PRIM_POINTS;
+-      if (info->tess._primitive_mode == TESS_PRIMITIVE_ISOLINES)
++      if (mode == TESS_PRIMITIVE_ISOLINES)
+          return MESA_PRIM_LINES;
+       return MESA_PRIM_TRIANGLES;
+    }
+@@ -2774,7 +2784,12 @@ pipeline_populate_v3d_tes_key(struct v3d_tes_key *key,
+ 
+    if (key->is_coord) {
+       if (key->base.is_last_geometry_stage) {
+-         key->num_used_outputs = 0;
++         /* Output varyings in the last binning shader are only used for
++          * transform feedback.
++          */
++         key->num_used_outputs = pipeline->xfb_layout.num_slots;
++         memcpy(key->used_outputs, pipeline->xfb_layout.slots,
++                sizeof(key->used_outputs[0]) * key->num_used_outputs);
+       } else {
+          assert(pipeline->stages[BROADCOM_SHADER_GEOMETRY]);
+          struct v3dv_shader_variant *gs_bin_variant =
+@@ -3640,6 +3655,11 @@ pipeline_compile_tess_eval_shader(struct v3dv_pipeline *pipeline,
+       return vk_result;
+ 
+    pipeline_populate_v3d_tes_key(&key, p_stage_tes_bin);
++   if (key.base.is_last_geometry_stage) {
++      pipeline_pack_xfb_specs(pipeline,
++                              pipeline->shared_data->maps[BROADCOM_SHADER_TESS_EVAL],
++                              key.per_vertex_point_size);
++   }
+    pipeline->shared_data->variants[BROADCOM_SHADER_TESS_EVAL_BIN] =
+       pipeline_compile_shader_variant(p_stage_tes_bin, &key.base, sizeof(key),
+                                       pAllocator, &vk_result);
+@@ -3658,12 +3678,15 @@ pipeline_compile_fragment_shader(struct v3dv_pipeline *pipeline,
+       pipeline->stages[BROADCOM_SHADER_FRAGMENT];
+    struct v3dv_pipeline_stage *p_stage_gs =
+       pipeline->stages[BROADCOM_SHADER_GEOMETRY];
++   struct v3dv_pipeline_stage *p_stage_tes =
++      pipeline->stages[BROADCOM_SHADER_TESS_EVAL];
+ 
+    struct v3d_fs_key key;
+    pipeline_populate_v3d_fs_key(&key, state, &pipeline->rendering_info,
+                                 p_stage_fs, p_stage_gs != NULL,
+                                 get_ucp_enable_mask(p_stage_gs ? p_stage_gs :
+-                                                                 p_stage_vs));
++                                                    p_stage_tes ? p_stage_tes :
++                                                                  p_stage_vs));
+ 
+    if (key.is_points) {
+       assert(key.point_coord_upper_left);
+@@ -4014,7 +4037,7 @@ write_creation_feedback(struct v3dv_pipeline *pipeline,
+ static enum mesa_prim
+ multiview_gs_input_primitive_from_pipeline(struct v3dv_pipeline *pipeline)
+ {
+-   switch (pipeline->topology) {
++   switch (pipeline_output_topology(pipeline)) {
+    case MESA_PRIM_POINTS:
+       return MESA_PRIM_POINTS;
+    case MESA_PRIM_LINES:
+@@ -4035,7 +4058,7 @@ multiview_gs_input_primitive_from_pipeline(struct v3dv_pipeline *pipeline)
+ static enum mesa_prim
+ multiview_gs_output_primitive_from_pipeline(struct v3dv_pipeline *pipeline)
+ {
+-   switch (pipeline->topology) {
++   switch (pipeline_output_topology(pipeline)) {
+    case MESA_PRIM_POINTS:
+       return MESA_PRIM_POINTS;
+    case MESA_PRIM_LINES:
+@@ -4098,10 +4121,21 @@ pipeline_add_passthrough_gs(struct v3dv_pipeline *pipeline,
+                             const VkAllocationCallbacks *pAllocator,
+                             bool multiview)
+ {
+-   /* Create the passthrough GS from the VS output interface */
++   /* Create the passthrough GS from the output interface of the last
++    * pre-rasterization stage: the TES with tessellation (its primitive mode
++    * may be declared on the TCS, so both are needed), else the VS.
++    */
+    struct v3dv_pipeline_stage *p_stage_vs = pipeline->stages[BROADCOM_SHADER_VERTEX];
++   VkResult vk_result;
++   if (pipeline->has_tess) {
++      vk_result = pipeline_stage_init_nir(pipeline->stages[BROADCOM_SHADER_TESS_CTRL],
++                                          pipeline, cache);
++      if (vk_result != VK_SUCCESS)
++         return vk_result;
++      p_stage_vs = pipeline->stages[BROADCOM_SHADER_TESS_EVAL];
++   }
+ 
+-   VkResult vk_result = pipeline_stage_init_nir(p_stage_vs, pipeline, cache);
++   vk_result = pipeline_stage_init_nir(p_stage_vs, pipeline, cache);
+    if (vk_result != VK_SUCCESS)
+       return vk_result;
+ 
+@@ -4117,8 +4151,13 @@ pipeline_add_passthrough_gs(struct v3dv_pipeline *pipeline,
+    nir->info.inputs_read = vs_nir->info.outputs_written;
+    nir->info.outputs_written = vs_nir->info.outputs_written |
+                                (multiview ? VARYING_BIT_LAYER : 0);
++   /* The copied clip/cull distance array keeps its planes (FS ucp_enables,
++    * pipeline_lower_cull_distance_out).
++    */
++   nir->info.clip_distance_array_size = vs_nir->info.clip_distance_array_size;
++   nir->info.cull_distance_array_size = vs_nir->info.cull_distance_array_size;
+ 
+-   uint32_t vertex_count = mesa_vertices_per_prim(pipeline->topology);
++   uint32_t vertex_count = mesa_vertices_per_prim(pipeline_output_topology(pipeline));
+    nir->info.gs.input_primitive =
+       multiview_gs_input_primitive_from_pipeline(pipeline);
+    nir->info.gs.output_primitive =
+@@ -4460,17 +4499,19 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+    VkResult vk_result;
+ 
+    const uint32_t view_mask = pipeline->multiview_info.view_mask;
+-   /* multiviewTessellationShader is not advertised. */
+-   assert(!view_mask || !pipeline->has_tess);
++   /* multiviewTessellationShader: the passthrough GS follows the TES. */
+    if (view_mask && !pipeline->stages[BROADCOM_SHADER_GEOMETRY]) {
+       vk_result = pipeline_add_passthrough_gs(pipeline, cache, pAllocator, true);
+       if (vk_result != VK_SUCCESS)
+          return vk_result;
+-   } else if (!pipeline->stages[BROADCOM_SHADER_GEOMETRY] && !pipeline->has_tess &&
+-              vs_writes_layer_or_viewport(pipeline->stages[BROADCOM_SHADER_VERTEX])) {
+-      /* VK_EXT_shader_viewport_index_layer: V3D takes the layer and the
+-       * viewport index only from a geometry shader, so a vertex shader that
+-       * writes them gets a passthrough one (as for multiview).
++   } else if (!pipeline->stages[BROADCOM_SHADER_GEOMETRY] &&
++              vs_writes_layer_or_viewport(
++                 pipeline->stages[pipeline->has_tess ? BROADCOM_SHADER_TESS_EVAL :
++                                                       BROADCOM_SHADER_VERTEX])) {
++      /* VK_EXT_shader_viewport_index_layer / Vulkan 1.2 shaderOutputLayer:
++       * V3D takes the layer and the viewport index only from a geometry
++       * shader, so a vertex or tessellation evaluation shader that writes
++       * them gets a passthrough one (as for multiview).
+        */
+       vk_result = pipeline_add_passthrough_gs(pipeline, cache, pAllocator, false);
+       if (vk_result != VK_SUCCESS)
+@@ -4595,12 +4636,9 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+    /* VK_EXT_transform_feedback: collect the captured outputs of the last
+     * pre-rasterization stage while its output variables are intact.
+     */
+-   /* (with tessellation and no geometry shader the TES is the last
+-    * pre-rasterization stage; transform feedback from it is not wired yet)
+-    */
+-   if (p_stage_gs || !p_stage_tes)
+-      pipeline_gather_xfb_layout(pipeline, p_stage_gs ? p_stage_gs->nir :
+-                                                        p_stage_vs->nir);
++   pipeline_gather_xfb_layout(pipeline, p_stage_gs ? p_stage_gs->nir :
++                                        p_stage_tes ? p_stage_tes->nir :
++                                                      p_stage_vs->nir);
+ 
+    /* multiViewport: the geometry shader moves each vertex into the viewport
+     * it selects and the fragment shader drops what falls outside that

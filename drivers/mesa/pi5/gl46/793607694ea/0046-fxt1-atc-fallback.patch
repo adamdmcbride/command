@@ -1,0 +1,260 @@
+diff --git a/src/mesa/main/texcompress.c b/src/mesa/main/texcompress.c
+index f06b9273904..1915e5331ea 100644
+--- a/src/mesa/main/texcompress.c
++++ b/src/mesa/main/texcompress.c
+@@ -38,6 +38,7 @@
+ #include "context.h"
+ #include "texcompress.h"
+ #include "texcompress_fxt1.h"
++#include "util/format/u_format_fxt1.h"
+ #include "texcompress_rgtc.h"
+ #include "texcompress_s3tc.h"
+ #include "texcompress_etc.h"
+@@ -948,3 +949,126 @@ _mesa_decompress_image(mesa_format format, GLuint width, GLuint height,
+       }
+    }
+ }
++
++
++/*
++ * FXT1 and ATC unpacking to RGBA8, for the state tracker's compressed
++ * format fallbacks (drivers without these formats in hardware).
++ *
++ * ATC follows the decoder in AMD's Compressonator (MIT licence,
++ * cmp_compressonatorlib/ati/compressonatori_tc.c and atc/codec_atc.cpp):
++ * the colour half is two 32-bit words, colours in the first (low 16 bits:
++ * colour 0 as 1555 whose top bit picks the mode, high 16 bits: colour 3 as
++ * 565) and 2-bit indices in the second, read from the lowest bits in
++ * raster order. The alpha half comes first in the RGBA formats and is laid
++ * out like the DXT3 (explicit) or DXT5 (interpolated) alpha block.
++ */
++void
++_mesa_unpack_fxt1(uint8_t *dst_row, unsigned dst_stride,
++                  const uint8_t *src_row, unsigned src_stride,
++                  unsigned src_width, unsigned src_height,
++                  mesa_format format)
++{
++   if (format == MESA_FORMAT_RGB_FXT1)
++      util_format_fxt1_rgb_unpack_rgba_8unorm(dst_row, dst_stride, src_row,
++                                              src_stride, src_width,
++                                              src_height);
++   else
++      util_format_fxt1_rgba_unpack_rgba_8unorm(dst_row, dst_stride, src_row,
++                                               src_stride, src_width,
++                                               src_height);
++}
++
++static uint32_t
++atc_word(const uint8_t *p)
++{
++   return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static void
++atc_colors(const uint8_t *block, uint8_t rgb[16][3])
++{
++   uint32_t colors = atc_word(block), bits = atc_word(block + 4);
++   unsigned c0 = colors & 0xffff, c3 = colors >> 16;
++   uint8_t pal[4][3];
++
++   pal[0][0] = ((c0 & 0x7c00) >> 7) | ((c0 & 0x7000) >> 12);
++   pal[0][1] = ((c0 & 0x03e0) >> 2) | ((c0 & 0x0380) >> 7);
++   pal[0][2] = ((c0 & 0x001f) << 3) | ((c0 & 0x001c) >> 2);
++   pal[3][0] = ((c3 & 0xf800) >> 8) | ((c3 & 0xe000) >> 13);
++   pal[3][1] = ((c3 & 0x07e0) >> 3) | ((c3 & 0x0600) >> 9);
++   pal[3][2] = ((c3 & 0x001f) << 3) | ((c3 & 0x001c) >> 2);
++   for (unsigned c = 0; c < 3; c++) {
++      if (c0 & 0x8000) {
++         /* black, colour 0 minus a quarter of colour 3, colour 0, colour 3 */
++         pal[2][c] = pal[0][c];
++         int v = pal[2][c] - (pal[3][c] >> 2);
++         pal[1][c] = v > 0 ? v : 0;
++         pal[0][c] = 0;
++      } else {
++         pal[2][c] = (pal[3][c] * 5 + pal[0][c] * 3) >> 3;
++         pal[1][c] = (pal[3][c] * 3 + pal[0][c] * 5) >> 3;
++      }
++   }
++   for (unsigned i = 0; i < 16; i++, bits >>= 2)
++      memcpy(rgb[i], pal[bits & 3], 3);
++}
++
++static void
++atc_alpha(const uint8_t *block, bool interpolated, uint8_t a[16])
++{
++   if (!interpolated) {
++      for (unsigned i = 0; i < 16; i++) {
++         unsigned v = (block[i / 2] >> (4 * (i & 1))) & 0xf;
++         a[i] = v << 4 | v;
++      }
++      return;
++   }
++   uint8_t ramp[8];
++   ramp[0] = block[0];
++   ramp[1] = block[1];
++   if (ramp[0] > ramp[1]) {
++      for (unsigned i = 1; i < 7; i++)
++         ramp[i + 1] = ((7 - i) * ramp[0] + i * ramp[1] + 3) / 7;
++   } else {
++      for (unsigned i = 1; i < 5; i++)
++         ramp[i + 1] = ((5 - i) * ramp[0] + i * ramp[1] + 2) / 5;
++      ramp[6] = 0;
++      ramp[7] = 255;
++   }
++   uint64_t idx = 0;
++   for (unsigned i = 0; i < 6; i++)
++      idx |= (uint64_t)block[2 + i] << (8 * i);
++   for (unsigned i = 0; i < 16; i++)
++      a[i] = ramp[(idx >> (3 * i)) & 7];
++}
++
++void
++_mesa_unpack_atc(uint8_t *dst_row, unsigned dst_stride,
++                 const uint8_t *src_row, unsigned src_stride,
++                 unsigned src_width, unsigned src_height,
++                 mesa_format format)
++{
++   const unsigned block = format == MESA_FORMAT_ATC_RGB ? 8 : 16;
++
++   for (unsigned by = 0; by < src_height; by += 4) {
++      const uint8_t *src = src_row + (by / 4) * src_stride;
++      for (unsigned bx = 0; bx < src_width; bx += 4, src += block) {
++         uint8_t rgb[16][3], a[16];
++         if (block == 8) {
++            atc_colors(src, rgb);
++            memset(a, 255, sizeof a);
++         } else {
++            atc_alpha(src, format == MESA_FORMAT_ATC_RGBA_INTERPOLATED, a);
++            atc_colors(src + 8, rgb);
++         }
++         for (unsigned y = 0; y < 4 && by + y < src_height; y++) {
++            uint8_t *dst = dst_row + (by + y) * dst_stride + bx * 4;
++            for (unsigned x = 0; x < 4 && bx + x < src_width; x++, dst += 4) {
++               memcpy(dst, rgb[4 * y + x], 3);
++               dst[3] = a[4 * y + x];
++            }
++         }
++      }
++   }
++}
+diff --git a/src/mesa/main/texcompress.h b/src/mesa/main/texcompress.h
+index aa4bea0362a..e2f42a52041 100644
+--- a/src/mesa/main/texcompress.h
++++ b/src/mesa/main/texcompress.h
+@@ -57,6 +57,18 @@ typedef void (*compressed_fetch_func)(const GLubyte *map,
+ extern compressed_fetch_func
+ _mesa_get_compressed_fetch_func(mesa_format format);
+ 
++void
++_mesa_unpack_fxt1(uint8_t *dst_row, unsigned dst_stride,
++                  const uint8_t *src_row, unsigned src_stride,
++                  unsigned src_width, unsigned src_height,
++                  mesa_format format);
++
++void
++_mesa_unpack_atc(uint8_t *dst_row, unsigned dst_stride,
++                 const uint8_t *src_row, unsigned src_stride,
++                 unsigned src_width, unsigned src_height,
++                 mesa_format format);
++
+ 
+ extern void
+ _mesa_decompress_image(mesa_format format, GLuint width, GLuint height,
+diff --git a/src/mesa/state_tracker/st_cb_texture.c b/src/mesa/state_tracker/st_cb_texture.c
+index 891a3656401..de87c702c6d 100644
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -524,6 +524,10 @@ st_compressed_format_fallback(struct st_context *st, mesa_format format)
+       return !st->has_latc;
+    case MESA_FORMAT_LAYOUT_BPTC:
+       return !st->has_bptc;
++   case MESA_FORMAT_LAYOUT_FXT1:
++      return !st->has_fxt1;
++   case MESA_FORMAT_LAYOUT_ATC:
++      return !st->has_atc;
+    case MESA_FORMAT_LAYOUT_ASTC:
+       return st_astc_format_fallback(st, format);
+    default:
+@@ -914,6 +918,20 @@ st_UnmapTextureImage(struct gl_context *ctx,
+                                  itransfer->temp_stride,
+                                  transfer->box.width, transfer->box.height,
+                                  texImage->TexFormat);
++            } else if (_mesa_get_format_layout(texImage->TexFormat) ==
++                       MESA_FORMAT_LAYOUT_FXT1) {
++               _mesa_unpack_fxt1(map, transfer->stride,
++                                 itransfer->temp_data,
++                                 itransfer->temp_stride,
++                                 transfer->box.width, transfer->box.height,
++                                 texImage->TexFormat);
++            } else if (_mesa_get_format_layout(texImage->TexFormat) ==
++                       MESA_FORMAT_LAYOUT_ATC) {
++               _mesa_unpack_atc(map, transfer->stride,
++                                itransfer->temp_data,
++                                itransfer->temp_stride,
++                                transfer->box.width, transfer->box.height,
++                                texImage->TexFormat);
+             } else {
+                UNREACHABLE("unexpected format for a compressed format fallback");
+             }
+diff --git a/src/mesa/state_tracker/st_context.c b/src/mesa/state_tracker/st_context.c
+index aaf0b33a672..6782373c5ee 100644
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -606,6 +606,12 @@ st_create_context_priv(struct gl_context *ctx, struct pipe_context *pipe,
+    st->has_latc = screen->is_format_supported(screen, PIPE_FORMAT_LATC2_UNORM,
+                                               PIPE_TEXTURE_2D, 0, 0,
+                                               PIPE_BIND_SAMPLER_VIEW);
++   st->has_fxt1 = screen->is_format_supported(screen, PIPE_FORMAT_FXT1_RGBA,
++                                              PIPE_TEXTURE_2D, 0, 0,
++                                              PIPE_BIND_SAMPLER_VIEW);
++   st->has_atc = screen->is_format_supported(screen, PIPE_FORMAT_ATC_RGBA_INTERPOLATED,
++                                             PIPE_TEXTURE_2D, 0, 0,
++                                             PIPE_BIND_SAMPLER_VIEW);
+    st->has_bptc = screen->is_format_supported(screen, PIPE_FORMAT_BPTC_SRGBA,
+                                               PIPE_TEXTURE_2D, 0, 0,
+                                               PIPE_BIND_SAMPLER_VIEW);
+diff --git a/src/mesa/state_tracker/st_context.h b/src/mesa/state_tracker/st_context.h
+index f24b05c734c..75a6b1c9ad9 100644
+--- a/src/mesa/state_tracker/st_context.h
++++ b/src/mesa/state_tracker/st_context.h
+@@ -153,6 +153,8 @@ struct st_context
+    bool has_s3tc;
+    bool has_rgtc;
+    bool has_latc;
++   bool has_fxt1;
++   bool has_atc;
+    bool has_bptc;
+    bool prefer_blit_based_texture_transfer;
+    bool allow_compute_based_texture_transfer;
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index dac0020f75c..37faa89a933 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1029,6 +1029,10 @@ void st_init_extensions(struct pipe_screen *screen,
+ 
+       { { o(ATI_texture_compression_3dc) },
+         { PIPE_FORMAT_L8A8_UNORM } },
++
++      { { o(TDFX_texture_compression_FXT1),
++          o(AMD_compressed_ATC_texture) },
++        { PIPE_FORMAT_R8G8B8A8_UNORM } },
+    };
+ 
+    /* Required: vertex fetch support. */
+diff --git a/src/mesa/state_tracker/st_format.c b/src/mesa/state_tracker/st_format.c
+index f7d09226264..bce35fa4a36 100644
+--- a/src/mesa/state_tracker/st_format.c
++++ b/src/mesa/state_tracker/st_format.c
+@@ -158,6 +158,12 @@ st_mesa_format_to_pipe_format(const struct st_context *st,
+       }
+    }
+ 
++   if ((_mesa_get_format_layout(mesaFormat) == MESA_FORMAT_LAYOUT_FXT1 &&
++        !st->has_fxt1) ||
++       (_mesa_get_format_layout(mesaFormat) == MESA_FORMAT_LAYOUT_ATC &&
++        !st->has_atc))
++      return PIPE_FORMAT_R8G8B8A8_UNORM;
++
+    if (_mesa_is_format_bptc(mesaFormat) && !st->has_bptc) {
+       switch (mesaFormat) {
+       case MESA_FORMAT_BPTC_RGB_SIGNED_FLOAT:

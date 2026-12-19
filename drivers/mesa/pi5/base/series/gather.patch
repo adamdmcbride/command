@@ -1,0 +1,139 @@
+--- a/src/gallium/drivers/v3d/v3d_point.cpp
++++ b/src/gallium/drivers/v3d/v3d_point.cpp
+@@ -157,7 +157,7 @@
+     if ((!rect && !cube && !tail && shape!=POINT_SQUARE && shape!=POINT_WIDE && shape!=POINT_TALL) ||
+         (s->info.stage!=MESA_SHADER_COMPUTE && s->info.stage!=MESA_SHADER_FRAGMENT))
+         return POINT_DENY;
+-    bool found = false, linear = false;
++    bool found = false, linear = false, gather = false;
+     nir_foreach_function_impl(fn, s) nir_foreach_block(block, fn) nir_foreach_instr(ins, block) {
+         if (ins->type != nir_instr_type_tex)
+             continue;
+@@ -170,6 +170,17 @@
+         // A cube here has just level zero and identical min/mag filters.
+         // Gradients cannot affect the selection, even across a face edge.
+         const unsigned width = cube ? 3 : 2;
++        if (cube && t->op == nir_texop_tg4) {
++            if (t->sampler_index || t->num_srcs != 1 || t->coord_components != width ||
++                t->src[0].src_type != nir_tex_src_coord ||
++                t->src[0].src.ssa->bit_size != 32 || t->src[0].src.ssa->num_components != width ||
++                t->dest_type != nir_type_float32 || t->def.bit_size != 32 ||
++                t->def.num_components != 4 || t->is_gather_implicit_lod ||
++                nir_tex_instr_has_explicit_tg4_offsets(t))
++                return POINT_DENY;
++            found = linear = gather = true;
++            continue;
++        }
+         if ((chain || rect || cube) && t->op == nir_texop_tex && s->info.stage == MESA_SHADER_FRAGMENT) {
+             const int uv = nir_tex_instr_src_index(t, nir_tex_src_coord);
+             if (t->sampler_index || t->num_srcs != 1 || t->coord_components != width ||
+@@ -275,7 +286,7 @@
+     // Seamless filtering ignores wrap state. Nearest always clamps to this face.
+     if (cube)
+         return static_cast<v3d_point_mode>(shape | POINT_LINEAR | extra |
+-                                           (seamless && !extra ? POINT_SEAMLESS : 0));
++                                           (seamless && (!extra || gather) ? POINT_SEAMLESS : 0));
+     return static_cast<v3d_point_mode>(shape | POINT_LINEAR | extra |
+         (sampler->wrap_s == PIPE_TEX_WRAP_MIRROR_REPEAT ? POINT_MIRROR_S : 0) |
+         (sampler->wrap_t == PIPE_TEX_WRAP_MIRROR_REPEAT ? POINT_MIRROR_T : 0) |
+@@ -406,7 +417,7 @@
+ // Anchor at the nearest in-face texel. Only the second tap on each
+ // axis can cross an edge. Keep even speculative addresses in bounds.
+ struct CubeAxis {
+-    nir_def *primary, *other, *outside, *weight;
++    nir_def *primary, *other, *outside, *weight, *primary_high;
+ };
+ 
+ static CubeAxis cube_axis(nir_builder *b, nir_def *u)
+@@ -414,16 +425,27 @@
+     auto *pos = nir_fmul_imm(b, nir_fsat(b,u), 16384.f);
+     auto *i = nir_umin(b, nir_f2u32(b,pos), nir_imm_int(b,16383));
+     auto *delta = nir_fsub(b,pos,nir_fadd_imm(b,nir_u2f32(b,i),0.5f));
+-    auto *step = nir_bcsel(b,nir_flt(b,delta,nir_imm_float(b,0)),
++    auto *primary_high = nir_flt(b,delta,nir_imm_float(b,0));
++    auto *step = nir_bcsel(b,primary_high,
+                             nir_imm_int(b,-1),nir_imm_int(b,1));
+     auto *j = nir_iadd(b,i,step);
+     auto *cross = nir_uge(b,j,nir_imm_int(b,16384));
+-    return {i,nir_bcsel(b,cross,i,j),cross,nir_fabs(b,delta)};
++    return {i,nir_bcsel(b,cross,i,j),cross,nir_fabs(b,delta),primary_high};
+ }
+ 
++// GL 4.6 and ES 3.2 section 8.14. The footprint is always linear,
++// even if ordinary samples from this same sampler use nearest.
+ static nir_def *
+-seamless_cube(nir_builder *b, nir_def *uv, nir_def *face, unsigned mode)
++cube_gather(nir_builder *b, unsigned c, nir_def *p00, nir_def *p10,
++            nir_def *p01, nir_def *p11)
+ {
++    return nir_vec4(b,nir_channel(b,p01,c),nir_channel(b,p11,c),
++                    nir_channel(b,p10,c),nir_channel(b,p00,c));
++}
++
++static nir_def *
++seamless_cube(nir_builder *b, nir_def *uv, nir_def *face, unsigned mode, int component)
++{
+     const auto s = cube_axis(b,nir_channel(b,uv,0));
+     const auto t = cube_axis(b,nir_channel(b,uv,1));
+     auto *last = nir_imm_int(b,16383);
+@@ -470,6 +492,20 @@
+     // At a corner there is no fourth face. Average the other three texels.
+     auto *avg = nir_fmul_imm(b,nir_fadd(b,nir_fadd(b,p,q),r),1.f/3.f);
+     d = nir_bcsel(b,nir_iand(b,s.outside,t.outside),avg,d);
++    if (component >= 0) {
++        // Convert the nearest-anchored taps to low/high order on the
++        // original face, after resolving all cross-face addresses.
++        auto swap_if = [&](nir_def *reverse, nir_def *&a, nir_def *&c) {
++            auto *old = a;
++            a = nir_bcsel(b,reverse,c,old);
++            c = nir_bcsel(b,reverse,old,c);
++        };
++        swap_if(s.primary_high,p,q);
++        swap_if(s.primary_high,r,d);
++        swap_if(t.primary_high,p,r);
++        swap_if(t.primary_high,q,d);
++        return cube_gather(b,component,p,q,r,d);
++    }
+     auto mix = [&](nir_def *a,nir_def *c,nir_def *f) {
+         return nir_fadd(b,a,nir_fmul(b,nir_fsub(b,c,a),f));
+     };
+@@ -500,9 +536,11 @@
+             return nir_fadd_imm(b,nir_fmul_imm(b,nir_fmul(b,p,inv),0.5f),0.5f);
+         };
+         uv=nir_vec2(b,norm(u),norm(v));
+-        if (mode & (POINT_SEAMLESS | POINT_MIN_NEAREST)) {
++        const bool gather = t->op == nir_texop_tg4;
++        const bool nearest = !gather && (mode & POINT_MIN_NEAREST);
++        if (nearest || (mode & POINT_SEAMLESS)) {
+             auto *full = nir_imm_int(b,16384);
+-            auto *value = (mode & POINT_SEAMLESS) ? seamless_cube(b,uv,face,mode)
++            auto *value = !nearest ? seamless_cube(b,uv,face,mode,gather ? int(t->component) : -1)
+                 : base_fetch(b,nearest_axis(b,nir_channel(b,uv,0),full,false),
+                              nearest_axis(b,nir_channel(b,uv,1),full,false),false,face,mode);
+             nir_def_rewrite_uses(&t->def,value);
+@@ -527,6 +565,8 @@
+         auto *p10 = tap(x.high,y.low);
+         auto *p01 = tap(x.low,y.high);
+         auto *p11 = tap(x.high,y.high);
++        if (t->op == nir_texop_tg4)
++            return cube_gather(b,t->component,p00,p10,p01,p11);
+         auto *row0 = mix(p00,p10,x.weight);
+         auto *row1 = mix(p01,p11,x.weight);
+         return mix(row0,row1,y.weight);
+@@ -606,6 +646,7 @@
+     const auto mode = opt.mode;
+     const auto extent = opt.extent;
+     if (t->op != nir_texop_txf && t->op != nir_texop_txl &&
++        !((mode & POINT_CUBE) && t->op == nir_texop_tg4) &&
+         !((extent || (mode & POINT_CUBE)) && (t->op == nir_texop_tex || t->op == nir_texop_txd)))
+         return false;
+     if ((mode & POINT_CHAIN) == POINT_TAIL) return false;
+@@ -698,7 +739,7 @@
+ {
+     blake3_hasher h;
+     _mesa_blake3_init(&h);
+-    constexpr char version[] = "v3d-71-point-fragment-fetch-v11";
++    constexpr char version[] = "v3d-71-point-fragment-fetch-v12";
+     _mesa_blake3_update(&h,version,sizeof version);
+     _mesa_blake3_update(&h,key,BLAKE3_KEY_LEN);
+     _mesa_blake3_update(&h,&mode,sizeof mode);

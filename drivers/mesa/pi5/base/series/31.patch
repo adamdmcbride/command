@@ -1,0 +1,302 @@
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index f0a55bb..676847d 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -12,6 +12,8 @@ files_libv3d = files(
+   'v3d_bufmgr.h',
+   'v3d_cl.c',
+   'v3d_cl.h',
++  'v3d_clear_plan.cpp',
++  'v3d_clear_plan.h',
+   'v3d_context.c',
+   'v3d_context.h',
+   'v3d_disk_cache.c',
+diff --git a/src/gallium/drivers/v3d/v3d_clear_plan.cpp b/src/gallium/drivers/v3d/v3d_clear_plan.cpp
+new file mode 100644
+index 0000000..d2c91a0
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_clear_plan.cpp
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: MIT
++#include "v3d_clear_plan.h"
++#include "pipe/p_state.h"
++extern "C" {
++#include "broadcom/common/v3d_tiling.h"
++}
++#include "v3d_resource.h"
++#include "broadcom/common/v3d_limits.h"
++#include <algorithm>
++#include <cstdint>
++
++namespace {
++// Align to an even pair of UIF columns and an entire XOR period. This
++// also preserves the origin of every smaller LT and UBLINEAR tile.
++constexpr unsigned step = 7168;
++static_assert(step <= V3D_MAX_FRAMEBUFFER_SIZE(71) && step % 512 == 0);
++
++struct Layout {
++    unsigned utile_w, utile_h;
++    unsigned columns = 0, rows = 0;
++    bool linear_tile = false;
++
++    bool validate(const v3d_resource_slice &s, unsigned w, unsigned h, unsigned cpp)
++    {
++        unsigned padded_w, padded_h;
++        const unsigned bw = 2 * utile_w, bh = 2 * utile_h;
++        if (w <= utile_w || h <= utile_h) {
++            if (s.tiling != V3D_TILING_LINEARTILE || s.ub_pad)
++                return false;
++            linear_tile = true;
++            padded_w = align(w, utile_w);
++            padded_h = align(h, utile_h);
++        } else if (w <= 2 * bw) {
++            columns = w <= bw ? 1 : 2;
++            if (s.tiling != (columns == 1 ? V3D_TILING_UBLINEAR_1_COLUMN :
++                                             V3D_TILING_UBLINEAR_2_COLUMN) ||
++                s.ub_pad)
++                return false;
++            padded_w = columns * bw;
++            padded_h = align(h, bh);
++        } else {
++            padded_w = align(w, 4 * bw);
++            padded_h = align(h, bh) + s.ub_pad * bh;
++            rows = padded_h / bh;
++            if (s.tiling != (rows % 32 == 0 ? V3D_TILING_UIF_XOR :
++                                             V3D_TILING_UIF_NO_XOR))
++                return false;
++        }
++        return s.stride == padded_w * cpp && s.padded_height == padded_h &&
++               s.size == uint64_t(s.stride) * padded_h;
++    }
++
++    // All offsets are relative to the start of this face and mip.
++    unsigned offset(unsigned x, unsigned y) const
++    {
++        if (linear_tile)
++            return (x / utile_w + y / utile_h) * 64;
++        if (columns)
++            return y / (2 * utile_h) * columns * 256;
++        return (x / (8 * utile_w) * rows + y / (2 * utile_h)) * 1024;
++    }
++};
++}
++
++extern "C" unsigned
++v3d_plan_color_clear(const pipe_framebuffer_state *fb, uint32_t bo_base,
++                     uint32_t bo_size, v3d_clear_window *out, unsigned capacity)
++{
++    if (!out || !fb || fb->nr_cbufs != 1 || fb->samples || fb->zsbuf.texture ||
++        fb->viewmask || fb->downscale_cbufs || fb->pls_enabled)
++        return 0;
++    const auto &surf = fb->cbufs[0];
++    auto *image = surf.texture;
++    if (!image || surf.nr_samples || surf.first_layer != surf.last_layer ||
++        surf.first_layer >= image->array_size || image->depth0 != 1 ||
++        image->nr_samples > 1 || image->nr_storage_samples > 1 ||
++        (image->target != PIPE_TEXTURE_2D && image->target != PIPE_TEXTURE_CUBE) ||
++        (image->target == PIPE_TEXTURE_CUBE ?
++             (image->array_size != 6 || image->width0 != image->height0) :
++             image->array_size != 1) ||
++        image->format != surf.format || !(image->bind & PIPE_BIND_RENDER_TARGET) ||
++        (image->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)))
++        return 0;
++
++    const auto *r = v3d_resource(image);
++    // Only the first two levels can exceed 7680. Mesa uses unrounded
++    // dimensions for both before adding tiling and page padding.
++    if (!r->tiled || !image->width0 || !image->height0 ||
++        image->width0 > 16384 || image->height0 > 16384 ||
++        image->last_level >= ARRAY_SIZE(r->slices) ||
++        surf.level > image->last_level || surf.level > 1 ||
++        fb->width != u_minify(image->width0, surf.level) ||
++        fb->height != u_minify(image->height0, surf.level) ||
++        std::max(fb->width, fb->height) <= V3D_MAX_FRAMEBUFFER_SIZE(71))
++        return 0;
++    const auto &s = r->slices[surf.level];
++    const auto pitch = r->cube_map_stride;
++    if (pitch >= (1u << 30) || pitch % 64 ||
++        uint64_t(pitch) * image->array_size != r->size ||
++        uint64_t(s.offset) + s.size > pitch ||
++        (surf.level && uint64_t(s.offset) + s.size > r->slices[0].offset) ||
++        (surf.level < image->last_level &&
++         uint64_t(r->slices[surf.level+1].offset) + r->slices[surf.level+1].size > s.offset) ||
++        r->size > bo_size || uint64_t(bo_base) + bo_size > (uint64_t(1) << 32))
++        return 0;
++    const auto origin = uint64_t(bo_base) + uint64_t(pitch) * surf.first_layer + s.offset;
++    if (origin % (s.tiling == V3D_TILING_LINEARTILE ? 64 : 256))
++        return 0;
++    if ((surf.format != PIPE_FORMAT_R8_UNORM &&
++         surf.format != PIPE_FORMAT_R8G8_UNORM &&
++         surf.format != PIPE_FORMAT_R8G8B8A8_UNORM) ||
++        unsigned(r->cpp) != util_format_get_blocksize(surf.format))
++        return 0;
++
++    Layout layout{v3d_utile_width(r->cpp), v3d_utile_height(r->cpp)};
++    if (!layout.validate(s, fb->width, fb->height, r->cpp))
++        return 0;
++
++    v3d_clear_window pending[V3D_CLEAR_MAX_WINDOWS]{};
++    unsigned count = 0;
++    for (unsigned y = 0; y < fb->height; y += step) {
++        for (unsigned x = 0; x < fb->width; x += step) {
++            const auto start = layout.offset(x, y);
++            if (start >= s.size || count == capacity || count == ARRAY_SIZE(pending))
++                return 0;
++            pending[count++] = {std::min(step, fb->width - x),
++                                std::min(step, fb->height - y), start};
++        }
++    }
++    std::copy_n(pending, count, out);
++    return count;
++}
+diff --git a/src/gallium/drivers/v3d/v3d_clear_plan.h b/src/gallium/drivers/v3d/v3d_clear_plan.h
+new file mode 100644
+index 0000000..b29353d
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_clear_plan.h
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct v3d_clear_window {
++   uint32_t width, height, relative_offset;
++};
++enum { V3D_CLEAR_MAX_WINDOWS = 9 };
++struct pipe_framebuffer_state;
++/* Plan all stores before the first submission. The caller verifies BO
++ * ownership, device revision, synchronization and clear masks.
++ */
++unsigned v3d_plan_color_clear(const struct pipe_framebuffer_state *fb,
++                              uint32_t bo_base, uint32_t bo_size,
++                              struct v3d_clear_window *out, unsigned capacity);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 27b685b..3baa65c 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -448,6 +448,8 @@ struct v3d_job {
+          * Width/height of the color framebuffer being rendered to,
+          * for V3D_TILE_RENDERING_MODE_CONFIG.
+          */
++        /* Zero except for a standalone single-color UIF clear job. */
++        uint32_t clear_window_offset;
+         uint32_t draw_width;
+         uint32_t draw_height;
+         uint32_t num_layers;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index c553387..2258c8a 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -34,6 +34,7 @@
+ 
+ #include "v3d_context.h"
+ #include "v3d_resource.h"
++#include "v3d_clear_plan.h"
+ #include "geometry.h"
+ #include "v3d_cl.h"
+ #include "broadcom/compiler/v3d_compiler.h"
+@@ -1875,6 +1876,64 @@ v3d_tlb_clear(struct v3d_job *job, unsigned buffers,
+         return buffers;
+ }
+ 
++#if V3D_VERSION == 71
++/* Restricted to full color clears. This prototype does not expose larger
++ * framebuffer limits. Draws and partial clears require separate lowering.
++ */
++static bool
++v3d_clear_large_color(struct v3d_context *v3d, unsigned buffers, unsigned mask,
++                    const struct pipe_scissor_state *scissor,
++                    const union pipe_color_union *color)
++{
++        struct pipe_framebuffer_state *fb = &v3d->framebuffer;
++        const struct v3d_device_info *devinfo = &v3d->screen->devinfo;
++        if (devinfo->ver != 71 || devinfo->rev != 10 || devinfo->compat_rev != 2 ||
++            (fb->width <= V3D_MAX_FRAMEBUFFER_SIZE(71) &&
++             fb->height <= V3D_MAX_FRAMEBUFFER_SIZE(71)) ||
++            !color || buffers != PIPE_CLEAR_COLOR0 || (mask & 15) != 15 ||
++            scissor || v3d->cond_query || fb->nr_cbufs != 1 || fb->samples ||
++            fb->zsbuf.texture || util_framebuffer_get_num_layers(fb) != 1)
++                return false;
++
++        struct pipe_resource *image = fb->cbufs[0].texture;
++        if (!image)
++                return false;
++
++        struct v3d_bo *bo = v3d_resource(image)->bo;
++        if (!bo || !bo->private)
++                return false;
++
++        struct v3d_clear_window pieces[V3D_CLEAR_MAX_WINDOWS];
++        const unsigned w = fb->width, h = fb->height;
++        unsigned count = v3d_plan_color_clear(fb, bo->offset, bo->size, pieces,
++                                               ARRAY_SIZE(pieces));
++        if (!count)
++                return false;
++
++        /* The cache keys identify the surface, not an offset within it.
++         * Finish prior work before giving each window its own job.
++         */
++        if (v3d->job)
++                v3d_job_submit(v3d, v3d->job);
++        v3d_flush_jobs_reading_resource(v3d, image, V3D_FLUSH_ALWAYS, false);
++        for (unsigned i = 0; i < count; ++i) {
++                fb->width = pieces[i].width;
++                fb->height = pieces[i].height;
++                struct v3d_job *job = v3d_get_job_for_fbo(v3d);
++                job->does_rasterization = true;
++                job->clear_window_offset = pieces[i].relative_offset;
++                unsigned cleared = v3d_tlb_clear(job, buffers, color, 0, 0);
++                assert(cleared == buffers && !job->load);
++                v3d_job_submit(v3d, job);
++                fb->width = w;
++                fb->height = h;
++                if (cleared != buffers)
++                        return false;
++        }
++        return true;
++}
++#endif
++
+ static void
+ v3d_clear(struct pipe_context *pctx, unsigned buffers,
+           uint32_t color_clear_mask, uint8_t stencil_clear_mask,
+@@ -1882,6 +1941,15 @@ v3d_clear(struct pipe_context *pctx, unsigned buffers,
+           const union pipe_color_union *color, double depth, unsigned stencil)
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
++#if V3D_VERSION == 71
++        if (v3d->framebuffer.width > V3D_MAX_FRAMEBUFFER_SIZE(71) ||
++            v3d->framebuffer.height > V3D_MAX_FRAMEBUFFER_SIZE(71)) {
++                if (!v3d_clear_large_color(v3d, buffers, color_clear_mask,
++                                         scissor_state, color))
++                        mesa_loge("Unsupported oversized V3D clear");
++                return;
++        }
++#endif
+         struct v3d_job *job = v3d_get_job_for_fbo(v3d);
+ 
+         /* If the clear call reaches the drives implies that rasterizer
+diff --git a/src/gallium/drivers/v3d/v3dx_rcl.c b/src/gallium/drivers/v3d/v3dx_rcl.c
+index f74b4de..6541930 100644
+--- a/src/gallium/drivers/v3d/v3dx_rcl.c
++++ b/src/gallium/drivers/v3d/v3dx_rcl.c
+@@ -135,7 +135,13 @@ store_general(struct v3d_job *job,
+ 
+         cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
+                 store.buffer_to_store = buffer;
+-                store.address = cl_address(rsc->bo, layer_offset);
++                /* A split clear has exactly one color target and no loads.
++                 * Keep the selected slice's layout and original column pitch.
++                 */
++                assert(!job->clear_window_offset ||
++                       (buffer == RENDER_TARGET_0 && !layer && !job->load));
++                store.address = cl_address(rsc->bo, layer_offset +
++                                          job->clear_window_offset);
+ 
+                 store.clear_buffer_being_stored = false;
+ 

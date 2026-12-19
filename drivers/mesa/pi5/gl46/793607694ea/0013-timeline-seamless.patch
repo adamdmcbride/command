@@ -1,0 +1,94 @@
+diff --git a/src/gallium/drivers/v3d/v3d_fence.c b/src/gallium/drivers/v3d/v3d_fence.c
+index 0d980cbabb6..9e73fe03e91 100644
+--- a/src/gallium/drivers/v3d/v3d_fence.c
++++ b/src/gallium/drivers/v3d/v3d_fence.c
+@@ -162,7 +162,11 @@ v3d_fence_create_fd(struct pipe_context *pctx, struct pipe_fence_handle **pf,
+         struct v3d_context *v3d = (struct v3d_context *)pctx;
+         struct v3d_fence **fence = (struct v3d_fence **)pf;
+ 
+-        if (type == PIPE_FD_TYPE_SYNCOBJ) {
++        /* NV_timeline_semaphore: a timeline fd is a DRM syncobj too (DRM
++         * syncobj timelines are generic DRM; the values are its points).
++         */
++        if (type == PIPE_FD_TYPE_SYNCOBJ ||
++            type == PIPE_FD_TYPE_TIMELINE_SEMAPHORE_VK) {
+                 uint32_t syncobj;
+                 *fence = NULL;
+                 if (drmSyncobjFDToHandle(v3d->fd, fd, &syncobj))
+@@ -204,11 +208,18 @@ v3d_fence_server_signal(struct pipe_context *pctx,
+         struct v3d_context *v3d = (struct v3d_context *)pctx;
+         struct v3d_fence *fence = (struct v3d_fence *)pfence;
+         int fd = -1;
+-        assert(!value);
+ 
+         MESA_TRACE_FUNC();
+ 
+         v3d_flush(pctx);
++        if (value) {
++                /* Timeline: the point becomes the last job's completion. */
++                assert(fence->syncobj);
++                if (drmSyncobjTransfer(v3d->fd, fence->syncobj, value,
++                                       v3d->out_sync, 0, 0))
++                        drmSyncobjTimelineSignal(v3d->fd, &fence->syncobj, &value, 1);
++                return;
++        }
+         if (drmSyncobjExportSyncFile(v3d->fd, v3d->out_sync, &fd) || fd < 0) {
+                 mesa_loge("Failed to export the context fence to signal");
+                 return;
+@@ -231,10 +242,28 @@ v3d_fence_server_sync(struct pipe_context *pctx,
+ {
+         struct v3d_context *v3d = (struct v3d_context*)pctx;
+         struct v3d_fence *fence = (struct v3d_fence *)pfence;
+-        assert(!value);
+ 
+         MESA_TRACE_FUNC();
+ 
++        if (fence->syncobj && value) {
++                /* Timeline point: move that point's fence into a binary
++                 * syncobj and wait on its sync file.
++                 */
++                uint32_t tmp;
++                int fd = -1;
++                if (drmSyncobjCreate(v3d->fd, 0, &tmp))
++                        return;
++                if (drmSyncobjTransfer(v3d->fd, tmp, 0, fence->syncobj, value, 0) == 0 &&
++                    drmSyncobjExportSyncFile(v3d->fd, tmp, &fd) == 0 && fd >= 0) {
++                        sync_accumulate("v3d", &v3d->in_fence_fd, fd);
++                        close(fd);
++                }
++                drmSyncobjDestroy(v3d->fd, tmp);
++                v3d_external_epoch_bump(&v3d->screen->ext_epoch);
++                return;
++        }
++        assert(!value);
++
+         if (fence->syncobj) {
+                 int fd = -1;
+                 /* A binary semaphore with no submitted signal has nothing
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 870f12ecb04..1c155c8d97d 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -326,6 +326,10 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->frontend_noop = true;
+         caps->string_marker = true;
+         caps->query_memory_info = true;
++        /* NV_timeline_semaphore: DRM syncobj timelines, as v3dv. */
++        uint64_t timeline = 0;
++        if (drmGetCap(screen->fd, DRM_CAP_SYNCOBJ_TIMELINE, &timeline) == 0 && timeline)
++                caps->max_timeline_semaphore_difference = UINT64_MAX;
+         /* MESA_texture_const_bandwidth: V3D never compresses surfaces, so
+          * every layout already has constant bandwidth.
+          */
+@@ -347,6 +351,11 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->seamless_cube_map = screen->devinfo.ver == 71 &&
+                                   screen->devinfo.rev == 10 &&
+                                   screen->devinfo.compat_rev == 2;
++        /* The non-seamless cube path is chosen per sampler state
++         * (command_cube_mask), so AMD/ARB_seamless_cubemap_per_texture only
++         * routes the texture's own flag there.
++         */
++        caps->seamless_cube_map_per_texture = caps->seamless_cube_map;
+         caps->texture_barrier = true;
+         caps->polygon_offset_clamp = true;
+         caps->texture_query_lod = true;

@@ -1,0 +1,38 @@
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 200a47fbab1..613df5fd59f 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -4291,9 +4291,11 @@ emit_load_local_invocation_index(struct v3d_compile *c)
+ static enum v3d_qpu_cond
+ setup_subgroup_control_flow_condition(struct v3d_compile *c)
+ {
+-        assert(c->s->info.stage == MESA_SHADER_FRAGMENT ||
+-               c->s->info.stage == MESA_SHADER_COMPUTE);
+-
++        /* Any stage: the gl46 series exposes subgroup operations to the
++         * vertex, tessellation and geometry stages too (ARB_shader_ballot,
++         * 0008/0040). Only fragment shaders have terminated lanes; every
++         * stage limits non-uniform control flow to the execution mask.
++         */
+         enum v3d_qpu_cond cond = V3D_QPU_COND_NONE;
+ 
+         /* We need to make sure that terminated lanes in fragment shaders are
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 1cab05b73aa..32d3fd487f7 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -3067,6 +3067,14 @@ v3d_attempt_compile(struct v3d_compile *c)
+                         NIR_PASS(_, c->s, nir_lower_vars_to_ssa);
+         }
+ 
++        /* Hardware TCS/TES keep indirect input indexing (the compute route
++         * needs it, see v3d_patch_control_options), but LDVPMG takes a
++         * constant row: turn indirect slot offsets into direct loads.
++         */
++        if (c->s->info.stage == MESA_SHADER_TESS_CTRL ||
++            c->s->info.stage == MESA_SHADER_TESS_EVAL)
++                NIR_PASS(_, c->s, nir_lower_io_indirect_loads, nir_var_shader_in,
++                         (nir_lower_io_indirect_loads_options)0);
+         NIR_PASS(_, c->s, v3d_nir_lower_io, c);
+         if ((c->s->info.stage == MESA_SHADER_VERTEX && c->vs_key->is_coord) ||
+             (c->s->info.stage == MESA_SHADER_GEOMETRY && c->gs_key->is_coord)) {

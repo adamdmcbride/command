@@ -1,0 +1,349 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index 04f3dca..23b4616 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -31,6 +31,7 @@ libbroadcom_compiler_files = files(
+   'v3d_nir_lower_null_descriptors.c',
+   'v3d_nir_lower_scratch.c',
+   'v3d_nir_lower_txf_buffer_rgb32.c',
++  'v3d_nir_lower_texel_buffer_offset.c',
+   'v3d_nir_lower_txf_ms.c',
+   'v3d_nir_lower_load_output.c',
+   'v3d_packing.c',
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 4ddfd06..534b0c7 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -4136,6 +4136,12 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                               vir_uniform(c, QUNIFORM_VA_SWAP_RB_MASK, 0));
+                 break;
+ 
++        case nir_intrinsic_load_texel_buffer_offset_v3d:
++                ntq_store_def(c, &instr->def, 0,
++                              vir_uniform(c, QUNIFORM_TEXEL_BUFFER_OFFSET,
++                                          nir_intrinsic_base(instr)));
++                break;
++
+         case nir_intrinsic_image_format:
+                 ntq_store_def(c, &instr->def, 0,
+                               vir_uniform(c, QUNIFORM_IMAGE_FORMAT,
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 4c5111c..85b5a09 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -353,6 +353,12 @@ enum quniform_contents {
+          * (load_desc_addr_v3d): data is set << 24 | binding.
+          */
+         QUNIFORM_DESC_ADDR,
++
++        /* Texels between the 64-byte aligned start of the texture state of
++         * texel buffer "data" (a texture map index) and the start of the view
++         * (load_texel_buffer_offset_v3d).
++         */
++        QUNIFORM_TEXEL_BUFFER_OFFSET,
+ };
+ 
+ /* Bindless texture and image handles (nir_tex_src_texture_handle,
+@@ -369,6 +375,7 @@ enum v3d_bindless_info {
+         V3D_BINDLESS_INFO_LEVELS,
+         V3D_BINDLESS_INFO_SAMPLES,
+         V3D_BINDLESS_INFO_FORMAT, /* enum pipe_format of the view */
++        V3D_BINDLESS_INFO_TEXEL_OFFSET, /* QUNIFORM_TEXEL_BUFFER_OFFSET */
+ };
+ 
+ /* Formats an image store without a format can write
+@@ -427,6 +434,10 @@ struct v3d_key {
+          * their fetches.
+          */
+         uint32_t sampler_buffer_rgb32;
++        /* Texel buffer views may start at any texel: add the view's texel
++         * offset to their coordinates (v3d_nir_lower_texel_buffer_offset.c).
++         */
++        bool texel_buffer_offset;
+         uint32_t command_cube_mask;
+ 
+         bool is_last_geometry_stage;
+@@ -1312,6 +1323,7 @@ bool v3d_nir_lower_logic_ops(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_scratch(nir_shader *s);
+ bool v3d_nir_lower_txf_ms(nir_shader *s);
+ bool v3d_nir_lower_txf_buffer_rgb32(nir_shader *s, uint32_t sampler_mask);
++bool v3d_nir_lower_texel_buffer_offset(nir_shader *s);
+ bool v3d_nir_lower_image_load_store(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_null_descriptors(nir_shader *s);
+ bool v3d_nir_lower_global_2x32(nir_shader *s);
+diff --git a/src/broadcom/compiler/v3d_nir_lower_texel_buffer_offset.c b/src/broadcom/compiler/v3d_nir_lower_texel_buffer_offset.c
+new file mode 100644
+index 0000000..7773228
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_nir_lower_texel_buffer_offset.c
+@@ -0,0 +1,114 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * Texel buffer views at any texel offset (Vulkan
++ * {uniform,storage}TexelBufferOffsetSingleTexelAlignment). The TMU needs a
++ * 64-byte aligned texture base, so the driver points the texture state at
++ * the aligned-down address, widens it by the texels in between, and this
++ * pass adds that many texels to every texel coordinate of a texel buffer:
++ * from a uniform for bound descriptors, from the descriptor's info block for
++ * bindless handles. Negative coordinates are left alone, so they stay out of
++ * bounds; coordinates past the view stay past the widened texture too.
++ */
++
++#include "v3d_compiler.h"
++#include "compiler/nir/nir_builder.h"
++
++static nir_def *
++bindless_offset(nir_builder *b, nir_def *handle)
++{
++        return nir_load_global_constant(b, 1, 32,
++                                        nir_iadd_imm(b, handle,
++                                                     V3D_BINDLESS_INFO_OFFSET +
++                                                     4 * V3D_BINDLESS_INFO_TEXEL_OFFSET),
++                                        .align_mul = 4,
++                                        .access = ACCESS_CAN_REORDER |
++                                                  ACCESS_NON_WRITEABLE);
++}
++
++static nir_def *
++shift(nir_builder *b, nir_def *x, nir_def *off)
++{
++        return nir_bcsel(b, nir_ilt_imm(b, x, 0), x, nir_iadd(b, x, off));
++}
++
++static bool
++lower_tex(nir_builder *b, nir_tex_instr *tex)
++{
++        if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF || tex->op != nir_texop_txf)
++                return false;
++
++        int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++        if (c < 0)
++                return false;
++
++        b->cursor = nir_before_instr(&tex->instr);
++        int h = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
++        if (h < 0 && nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0)
++                return false;
++        nir_def *off = h >= 0 ?
++                bindless_offset(b, tex->src[h].src.ssa) :
++                nir_load_texel_buffer_offset_v3d(b, 32, .base = tex->texture_index);
++        nir_def *coord = tex->src[c].src.ssa;
++        nir_def *x = shift(b, nir_channel(b, coord, 0), off);
++        nir_src_rewrite(&tex->src[c].src,
++                        coord->num_components == 1 ? x :
++                        nir_vector_insert_imm(b, coord, x, 0));
++        return true;
++}
++
++static bool
++lower_image(nir_builder *b, nir_intrinsic_instr *intr)
++{
++        bool bindless;
++        switch (intr->intrinsic) {
++        case nir_intrinsic_image_load:
++        case nir_intrinsic_image_store:
++        case nir_intrinsic_image_atomic:
++        case nir_intrinsic_image_atomic_swap:
++                bindless = false;
++                break;
++        case nir_intrinsic_bindless_image_load:
++        case nir_intrinsic_bindless_image_store:
++        case nir_intrinsic_bindless_image_atomic:
++        case nir_intrinsic_bindless_image_atomic_swap:
++                bindless = true;
++                break;
++        default:
++                return false;
++        }
++        if (nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF ||
++            (!bindless && !nir_src_is_const(intr->src[0])))
++                return false;
++
++        b->cursor = nir_before_instr(&intr->instr);
++        nir_def *off = bindless ?
++                bindless_offset(b, intr->src[0].ssa) :
++                nir_load_texel_buffer_offset_v3d(b, 32, .base = nir_src_as_uint(intr->src[0]));
++        nir_def *coord = intr->src[1].ssa;
++        nir_def *x = shift(b, nir_channel(b, coord, 0), off);
++        nir_src_rewrite(&intr->src[1],
++                        coord->num_components == 1 ? x :
++                        nir_vector_insert_imm(b, coord, x, 0));
++        return true;
++}
++
++static bool
++lower_instr(nir_builder *b, nir_instr *instr, void *data)
++{
++        if (instr->type == nir_instr_type_tex)
++                return lower_tex(b, nir_instr_as_tex(instr));
++        if (instr->type == nir_instr_type_intrinsic)
++                return lower_image(b, nir_instr_as_intrinsic(instr));
++        return false;
++}
++
++bool
++v3d_nir_lower_texel_buffer_offset(nir_shader *s)
++{
++        return nir_shader_instructions_pass(s, lower_instr,
++                                            nir_metadata_control_flow, NULL);
++}
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index fd6fcde..b44d92e 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2132,6 +2132,8 @@ v3d_attempt_compile(struct v3d_compile *c)
+         NIR_PASS(_, c->s, v3d_nir_lower_txf_ms);
+         NIR_PASS(_, c->s, v3d_nir_lower_txf_buffer_rgb32,
+                  c->key->sampler_buffer_rgb32);
++        if (c->key->texel_buffer_offset)
++                NIR_PASS(_, c->s, v3d_nir_lower_texel_buffer_offset);
+ 
+         /* On V3D 4.2, txf instructions with an out-of-bounds LOD do not
+          * return robust values (zero) as required by robustImageAccess2.
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.c b/src/broadcom/vulkan/v3dv_descriptor_set.c
+index 5050a7f..57de6b0 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -1230,6 +1230,7 @@ write_descriptor_info(struct v3dv_device *device, void *desc_map,
+    } else if (bview) {
+       info.width = bview->num_elements;
+       info.format = vk_format_to_pipe_format(bview->vk_format);
++      info.texel_offset = bview->texel_offset;
+    }
+    memcpy(desc_map + v3d_X((&device->devinfo), descriptor_info_offset)(desc_type),
+           &info, sizeof(info));
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.h b/src/broadcom/vulkan/v3dv_descriptor_set.h
+index 366612e..207d605 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.h
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.h
+@@ -132,7 +132,7 @@ struct v3dv_descriptor_set {
+ struct v3dv_descriptor_info {
+    uint32_t width, height, depth, array_size, levels, samples;
+    uint32_t format; /* enum pipe_format of the view (V3D_BINDLESS_INFO_FORMAT) */
+-   uint32_t pad;
++   uint32_t texel_offset; /* texel buffers (V3D_BINDLESS_INFO_TEXEL_OFFSET) */
+ };
+ 
+ /* Uniform and storage buffer descriptor memory */
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index b89eef5..a3eb9ff 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -1600,9 +1600,9 @@ get_device_properties(const struct v3dv_physical_device *device,
+          MAX_INLINE_UNIFORM_BUFFERS,
+       .maxBufferSize = V3D_MAX_BUFFER_RANGE,
+       .storageTexelBufferOffsetAlignmentBytes = V3D_TMU_TEXEL_ALIGN,
+-      .storageTexelBufferOffsetSingleTexelAlignment = false,
++      .storageTexelBufferOffsetSingleTexelAlignment = true,
+       .uniformTexelBufferOffsetAlignmentBytes = V3D_TMU_TEXEL_ALIGN,
+-      .uniformTexelBufferOffsetSingleTexelAlignment = false,
++      .uniformTexelBufferOffsetSingleTexelAlignment = true,
+       /* V3D 7.1+ has native v8dot instructions for 4x8-bit packed dot
+        * products (unsigned, signed, mixed signedness).
+        */
+diff --git a/src/broadcom/vulkan/v3dv_image.h b/src/broadcom/vulkan/v3dv_image.h
+index e113a7e..030b99d 100644
+--- a/src/broadcom/vulkan/v3dv_image.h
++++ b/src/broadcom/vulkan/v3dv_image.h
+@@ -312,6 +312,10 @@ struct v3dv_buffer_view {
+    uint32_t offset;
+    uint32_t size;
+    uint32_t num_elements;
++   /* Texels between the 64-byte aligned texture base and the view start
++    * (QUNIFORM_TEXEL_BUFFER_OFFSET).
++    */
++   uint32_t texel_offset;
+ 
+    /* Prepacked TEXTURE_SHADER_STATE. */
+    uint8_t texture_shader_state[V3DV_TEXTURE_SHADER_STATE_LENGTH];
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 0991b83..458f7d0 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -2294,6 +2294,7 @@ pipeline_populate_v3d_key(struct v3d_key *key,
+       p_stage->robustness.storage_buffers == robust_buffer_enabled;
+    key->robust_image_access =
+       p_stage->robustness.images == robust_image_enabled;
++   key->texel_buffer_offset = true;
+    key->robust_image_access_2 =
+       p_stage->robustness.images == robust_image2_enabled;
+    key->null_descriptor =
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index 4907aa6..667ae20 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -709,6 +709,18 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+          cl_aligned_u32(&uniforms, job->cmd_buffer->state.first_vertex);
+          break;
+ 
++      case QUNIFORM_TEXEL_BUFFER_OFFSET: {
++         struct v3dv_descriptor_state *ds =
++            v3dv_cmd_buffer_get_descriptor_state(cmd_buffer, pipeline);
++         struct v3dv_descriptor *d =
++            v3dv_descriptor_map_get_descriptor(ds,
++               &pipeline->shared_data->maps[variant->stage]->texture_map,
++               pipeline->layout, data, NULL);
++         cl_aligned_u32(&uniforms, d && d->buffer_view ?
++                        d->buffer_view->texel_offset : 0);
++         break;
++      }
++
+       case QUNIFORM_VA_SWAP_RB_MASK: {
+          /* Locations with BGRA-ordered formats (dynamic vertex input) */
+          const struct vk_vertex_input_state *vi =
+diff --git a/src/broadcom/vulkan/v3dvx_image.c b/src/broadcom/vulkan/v3dvx_image.c
+index 8e4b9cb..2baf5eb 100644
+--- a/src/broadcom/vulkan/v3dvx_image.c
++++ b/src/broadcom/vulkan/v3dvx_image.c
+@@ -225,7 +225,18 @@ v3dX(pack_texture_shader_state_from_buffer_view)(struct v3dv_device *device,
+        * we are providing a 28 bit field for size, but split on the usual
+        * 14bit height/width).
+        */
+-      tex.image_width = buffer_view->num_elements;
++      /* The TMU needs a 64-byte aligned base: start the texture at the
++       * aligned-down address and make it texel_offset texels wider; shaders
++       * add texel_offset to their coordinates.
++       */
++      const uint32_t view_address =
++         buffer->mem->bo->offset + buffer->mem_offset + buffer_view->offset;
++      const uint32_t cpp =
++         util_format_get_blocksize(vk_format_to_pipe_format(buffer_view->vk_format));
++      assert((view_address % V3D_TMU_TEXEL_ALIGN) % cpp == 0);
++      buffer_view->texel_offset = (view_address % V3D_TMU_TEXEL_ALIGN) / cpp;
++
++      tex.image_width = buffer_view->num_elements + buffer_view->texel_offset;
+       tex.image_height = tex.image_width >> 14;
+       tex.image_width &= (1 << 14) - 1;
+       tex.image_height &= (1 << 14) - 1;
+@@ -247,9 +258,7 @@ v3dX(pack_texture_shader_state_from_buffer_view)(struct v3dv_device *device,
+        * the image bo to the job using the texture.
+        */
+       const uint32_t base_offset =
+-         buffer->mem->bo->offset +
+-         buffer->mem_offset +
+-         buffer_view->offset;
++         view_address - (view_address % V3D_TMU_TEXEL_ALIGN);
+ 
+       tex.texture_base_pointer = v3dv_cl_address(NULL, base_offset);
+ 
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 8bb6eac..131dbf3 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -2571,6 +2571,12 @@ intrinsic("load_vattr_robust_v3d", dest_comp=1, indices=[BASE, COMPONENT],
+ # V3D-specific intrinsic to load W coordinate from the fragment shader payload
+ intrinsic("load_fep_w_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+ 
++# V3D texel buffers whose offset is not 64-byte aligned: the texture state
++# starts at the aligned-down address, and texel coordinates of the texture or
++# image unit BASE add this many texels (v3d_nir_lower_texel_buffer_offset.c).
++intrinsic("load_texel_buffer_offset_v3d", dest_comp=1, indices=[BASE],
++          flags=[CAN_ELIMINATE, CAN_REORDER])
++
+ # Active invocation index within the subgroup.
+ # Equivalent to popcount(ballot(true) & ((1 << subgroup_invocation) - 1))
+ intrinsic("load_active_subgroup_invocation_agx", dest_comp=1, flags=[CAN_ELIMINATE])

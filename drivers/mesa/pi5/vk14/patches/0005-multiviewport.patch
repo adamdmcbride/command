@@ -1,0 +1,782 @@
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index e793b7d..c51c6ec 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -4069,6 +4069,11 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                               vir_uniform(c, QUNIFORM_DRAW_PARAM_ADDR, 0));
+                 break;
+ 
++        case nir_intrinsic_load_view_table_addr_v3d:
++                ntq_store_def(c, &instr->def, 0,
++                              vir_uniform(c, QUNIFORM_VIEW_TABLE_ADDR, 0));
++                break;
++
+         case nir_intrinsic_load_vattr_robust_v3d:
+                 ntq_store_def(c, &instr->def, 0,
+                               vir_uniform(c, nir_intrinsic_component(instr) ?
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 4f8dc48..4775e9d 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -333,6 +333,9 @@ enum quniform_contents {
+          */
+         QUNIFORM_VATTR_VALID,
+         QUNIFORM_VATTR_MODE,
++
++        /* Address of the Vulkan multiViewport table (v3d_viewport.h). */
++        QUNIFORM_VIEW_TABLE_ADDR,
+ };
+ 
+ static inline uint32_t v3d_unit_data_create(uint32_t unit, uint32_t value)
+diff --git a/src/broadcom/compiler/v3d_nir_lower_io.c b/src/broadcom/compiler/v3d_nir_lower_io.c
+index eaee132..c9b4a3e 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_io.c
++++ b/src/broadcom/compiler/v3d_nir_lower_io.c
+@@ -545,18 +545,30 @@ v3d_nir_emit_ff_vpm_outputs(struct v3d_compile *c, nir_builder *b,
+ 
+         nir_def *rcp_wc = nir_frcp(b, state->pos[3]);
+ 
++        nir_def *window[3] = { state->pos[0], state->pos[1], state->pos[2] };
++        if (state->viewport)
++                v3d_view_window(b, c->gs_key->command_view_unit,
++                                nir_load_var(b, state->viewport), state->pos[3], window);
++
++        /* Vulkan multiViewport also moves the clip-space X/Y into the common
++         * hardware viewport, so vertices the clipper makes on the near and
++         * far planes land in the selected viewport too. Z is left alone so
++         * the clip volume is unchanged.
++         */
++        nir_def *clip[4] = { state->pos[0], state->pos[1], state->pos[2], state->pos[3] };
++        if (state->viewport &&
++            c->gs_key->command_view_unit == V3D_VIEW_UNIT_GLOBAL) {
++                clip[0] = window[0];
++                clip[1] = window[1];
++        }
++
+         if (state->pos_vpm_offset != -1) {
+                 for (int i = 0; i < 4; i++) {
+                         v3d_nir_store_output(b, state->pos_vpm_offset + i,
+-                                             offset_reg, state->pos[i]);
++                                             offset_reg, clip[i]);
+                 }
+         }
+ 
+-        nir_def *window[3] = { state->pos[0], state->pos[1], state->pos[2] };
+-        if (state->viewport)
+-                v3d_view_window(b, c->gs_key->command_view_unit,
+-                                nir_load_var(b, state->viewport), state->pos[3], window);
+-
+         if (state->vp_vpm_offset != -1) {
+                 for (int i = 0; i < 2; i++) {
+                         nir_def *pos;
+diff --git a/src/broadcom/compiler/v3d_viewport.cpp b/src/broadcom/compiler/v3d_viewport.cpp
+index d32e6b7..6ab6c66 100644
+--- a/src/broadcom/compiler/v3d_viewport.cpp
++++ b/src/broadcom/compiler/v3d_viewport.cpp
+@@ -3,15 +3,24 @@
+ 
+ // Only the fixed-function window coordinates are transformed. Canonical
+ // clip coordinates and user varyings, including feedback, remain unchanged.
++extern "C" nir_def *v3d_view_row(nir_builder *b, unsigned unit, nir_def *index,
++                                  unsigned part)
++{
++    auto *offset = nir_iadd_imm(b, nir_imul_imm(b, nir_iand_imm(b, index, 15), 48),
++                                part * 16);
++    if (unit == V3D_VIEW_UNIT_GLOBAL) {
++        auto *addr = nir_iadd(b, nir_load_view_table_addr_v3d(b, 32), offset);
++        return nir_load_global_constant(b, 4, 32, nir_vec2(b, addr, nir_imm_int(b, 0)),
++                                        .align_mul = 16);
++    }
++    return nir_load_ubo(b, 4, 32, nir_imm_int(b, unit - 1), offset,
++                        (gl_access_qualifier)0, 16, 0, 0, 768);
++}
++
+ extern "C" void v3d_view_window(nir_builder *b, unsigned unit, nir_def *index,
+                                  nir_def *w, nir_def **window)
+ {
+-    auto *offset = nir_imul_imm(b, nir_iand_imm(b, index, 15), 48);
+-    auto load = [&](unsigned part) {
+-        return nir_load_ubo(b, 4, 32, nir_imm_int(b, unit - 1),
+-                            nir_iadd_imm(b, offset, part * 16),
+-                            (gl_access_qualifier)0, 16, 0, 0, 768);
+-    };
++    auto load = [&](unsigned part) { return v3d_view_row(b, unit, index, part); };
+     auto *scale = load(0);
+     auto *bias = load(1);
+     for (unsigned j = 0; j < 3; ++j) {
+diff --git a/src/broadcom/compiler/v3d_viewport.h b/src/broadcom/compiler/v3d_viewport.h
+index bf1c82a..87e59dd 100644
+--- a/src/broadcom/compiler/v3d_viewport.h
++++ b/src/broadcom/compiler/v3d_viewport.h
+@@ -4,7 +4,12 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
++/* command_view_unit value meaning the Vulkan view table: 16 records of
++ * 48 bytes (scale, bias, bounds) at the QUNIFORM_VIEW_TABLE_ADDR address.
++ */
++#define V3D_VIEW_UNIT_GLOBAL 0xff
+ void v3d_view_window(nir_builder *, unsigned, nir_def *, nir_def *, nir_def **);
++nir_def *v3d_view_row(nir_builder *, unsigned, nir_def *, unsigned);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index b8f4f92..90058c9 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -2087,6 +2087,8 @@ cmd_buffer_bind_pipeline_static_state(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+ }
+ 
++static uint8_t pipeline_draw_params(struct v3dv_pipeline *pipeline);
++
+ static void
+ bind_graphics_pipeline(struct v3dv_cmd_buffer *cmd_buffer,
+                        struct v3dv_pipeline *pipeline)
+@@ -2102,6 +2104,17 @@ bind_graphics_pipeline(struct v3dv_cmd_buffer *cmd_buffer,
+    if (cmd_buffer->state.gfx.pipeline == pipeline)
+       return;
+ 
++   struct v3dv_pipeline *old = cmd_buffer->state.gfx.pipeline;
++   const bool old_views = old &&
++      (pipeline_draw_params(old) & V3DV_DRAW_PARAMS_VIEWS);
++   const bool new_views = pipeline_draw_params(pipeline) & V3DV_DRAW_PARAMS_VIEWS;
++   if (old_views != new_views) {
++      BITSET_SET(cmd_buffer->vk.dynamic_graphics_state.dirty,
++                 MESA_VK_DYNAMIC_VP_VIEWPORTS);
++      BITSET_SET(cmd_buffer->vk.dynamic_graphics_state.dirty,
++                 MESA_VK_DYNAMIC_VP_SCISSORS);
++   }
++
+    cmd_buffer->state.gfx.pipeline = pipeline;
+    cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_PIPELINE;
+ }
+@@ -2216,9 +2229,13 @@ v3dv_CmdSetViewport(VkCommandBuffer commandBuffer,
+    assert(firstViewport < MAX_VIEWPORTS);
+    assert(total_count >= 1 && total_count <= MAX_VIEWPORTS);
+ 
+-   vk_common_CmdSetViewportWithCount(commandBuffer,
+-                                     total_count,
+-                                     pViewports);
++   /* Keep the earlier viewports: the WithCount entry point writes from
++    * slot 0.
++    */
++   VkViewport all[MAX_VIEWPORTS];
++   memcpy(all, dyn->vp.viewports, firstViewport * sizeof(*all));
++   memcpy(all + firstViewport, pViewports, viewportCount * sizeof(*all));
++   vk_common_CmdSetViewportWithCount(commandBuffer, total_count, all);
+ 
+    for (uint32_t i = firstViewport; i < total_count; i++) {
+       v3d_X((&cmd_buffer->device->devinfo), viewport_compute_xform)
+@@ -2249,9 +2266,13 @@ v3dv_CmdSetScissor(VkCommandBuffer commandBuffer,
+    assert(firstScissor + scissorCount >= 1 &&
+           firstScissor + scissorCount <= MAX_SCISSORS);
+ 
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   VkRect2D all[MAX_SCISSORS];
++   memcpy(all, cmd_buffer->vk.dynamic_graphics_state.vp.scissors,
++          firstScissor * sizeof(*all));
++   memcpy(all + firstScissor, pScissors, scissorCount * sizeof(*all));
+    vk_common_CmdSetScissorWithCount(commandBuffer,
+-                                    firstScissor + scissorCount,
+-                                    pScissors);
++                                    firstScissor + scissorCount, all);
+ }
+ 
+ static void
+@@ -2296,6 +2317,14 @@ emit_scissor(struct v3dv_cmd_buffer *cmd_buffer)
+     * So it is the application's responsibility to ensure this. Still, we can
+     * help by automatically restricting the scissor rect to the render area.
+     */
++   /* With the multiViewport emulation the fragment shader clips to each
++    * viewport and scissor, so the hardware only clips to the render area.
++    */
++   if (v3dv_cmd_buffer_uses_view_table(cmd_buffer)) {
++      vp_minx = vp_miny = 0.0f;
++      vp_maxx = vp_maxy = 2.0f * V3DV_VIEW_COMMON_HALF;
++   }
++
+    minx = MAX2(vp_minx, cmd_buffer->state.render_area.offset.x);
+    miny = MAX2(vp_miny, cmd_buffer->state.render_area.offset.y);
+    maxx = MIN2(vp_maxx, cmd_buffer->state.render_area.offset.x +
+@@ -2310,7 +2339,8 @@ emit_scissor(struct v3dv_cmd_buffer *cmd_buffer)
+     */
+    struct vk_dynamic_graphics_state *vk_dyn =
+       &cmd_buffer->vk.dynamic_graphics_state;
+-   if (vk_dyn->vp.scissor_count > 0) {
++   if (vk_dyn->vp.scissor_count > 0 &&
++       !v3dv_cmd_buffer_uses_view_table(cmd_buffer)) {
+       VkRect2D *scissor = &vk_dyn->vp.scissors[0];
+       minx = MAX2(minx, scissor->offset.x);
+       miny = MAX2(miny, scissor->offset.y);
+@@ -2337,11 +2367,17 @@ emit_scissor(struct v3dv_cmd_buffer *cmd_buffer)
+    BITSET_CLEAR(vk_dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+ }
+ 
+-static uint8_t pipeline_draw_params(struct v3dv_pipeline *pipeline);
+ 
+ static bool
+ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+ {
++   const bool has_new_views =
++      v3dv_cmd_buffer_uses_view_table(cmd_buffer) &&
++      (BITSET_TEST(cmd_buffer->vk.dynamic_graphics_state.dirty,
++                   MESA_VK_DYNAMIC_VP_VIEWPORTS) ||
++       BITSET_TEST(cmd_buffer->vk.dynamic_graphics_state.dirty,
++                   MESA_VK_DYNAMIC_VP_SCISSORS));
++
+    /* We need to update uniform streams if any piece of state that is passed
+     * to the shader as a uniform may have changed.
+     *
+@@ -2359,7 +2395,7 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+       (pipeline_draw_params(pipeline) & V3DV_DRAW_PARAMS_VATTR);
+ 
+    const bool dirty_uniform_state =
+-      has_new_vertex_bounds ||
++      has_new_vertex_bounds || has_new_views ||
+       (dirty & (V3DV_CMD_DIRTY_PIPELINE |
+                 V3DV_CMD_DIRTY_PUSH_CONSTANTS |
+                 V3DV_CMD_DIRTY_DESCRIPTOR_SETS |
+@@ -2390,7 +2426,7 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+       has_new_push_constants &&
+       (cmd_buffer->state.dirty_push_constants_stages & VK_SHADER_STAGE_FRAGMENT_BIT);
+ 
+-   const bool needs_fs_update = has_new_pipeline ||
++   const bool needs_fs_update = has_new_pipeline || has_new_views ||
+                                 has_new_view_index ||
+                                 has_new_push_constants_fs ||
+                                 has_new_descriptors_fs ||
+@@ -2416,7 +2452,7 @@ update_gfx_uniform_state(struct v3dv_cmd_buffer *cmd_buffer)
+          (cmd_buffer->state.dirty_push_constants_stages &
+           VK_SHADER_STAGE_GEOMETRY_BIT);
+ 
+-      const bool needs_gs_update = has_new_viewport ||
++      const bool needs_gs_update = has_new_viewport || has_new_views ||
+                                    has_new_view_index ||
+                                    has_new_pipeline ||
+                                    has_new_push_constants_gs ||
+@@ -3084,6 +3120,7 @@ pipeline_draw_params(struct v3dv_pipeline *pipeline)
+    p = V3DV_DRAW_PARAMS_SCANNED;
+    const enum broadcom_shader_stage stages[] = {
+       BROADCOM_SHADER_VERTEX, BROADCOM_SHADER_VERTEX_BIN,
++      BROADCOM_SHADER_GEOMETRY, BROADCOM_SHADER_GEOMETRY_BIN,
+    };
+    for (uint32_t s = 0; s < ARRAY_SIZE(stages); s++) {
+       struct v3dv_shader_variant *variant =
+@@ -3099,12 +3136,106 @@ pipeline_draw_params(struct v3dv_pipeline *pipeline)
+             p |= V3DV_DRAW_PARAMS_FIRST_VERTEX;
+          else if (u->contents[i] == QUNIFORM_VATTR_VALID)
+             p |= V3DV_DRAW_PARAMS_VATTR;
++         else if (u->contents[i] == QUNIFORM_VIEW_TABLE_ADDR)
++            p |= V3DV_DRAW_PARAMS_VIEWS;
+       }
+    }
+    pipeline->draw_params = p;
+    return p;
+ }
+ 
++bool
++v3dv_cmd_buffer_uses_view_table(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
++   return pipeline && (pipeline_draw_params(pipeline) & V3DV_DRAW_PARAMS_VIEWS);
++}
++
++/* The transform the hardware applies. With the multiViewport emulation X
++ * and Y use a fixed transform covering every framebuffer pixel and Z uses
++ * viewport 0's; the view table maps each viewport onto it
++ * (v3d_viewport.h). Vertices made by the clipper on the near and far planes
++ * of other viewports with a different depth range take viewport 0's.
++ */
++void
++v3dv_cmd_buffer_get_hw_viewport(struct v3dv_cmd_buffer *cmd_buffer,
++                                float scale[3], float translate[3])
++{
++   const struct v3dv_viewport_state *vp = &cmd_buffer->state.dynamic.viewport;
++   v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, 0,
++                                              &translate[2], &scale[2]);
++   if (!v3dv_cmd_buffer_uses_view_table(cmd_buffer)) {
++      scale[0] = vp->scale[0][0];
++      scale[1] = vp->scale[0][1];
++      translate[0] = vp->translate[0][0];
++      translate[1] = vp->translate[0][1];
++      return;
++   }
++   scale[0] = scale[1] = V3DV_VIEW_COMMON_HALF;
++   translate[0] = translate[1] = V3DV_VIEW_COMMON_HALF;
++   if (fabsf(scale[2]) < 1e-6f)
++      scale[2] = 1.0f;
++}
++
++/* Writes the multiViewport table (v3d_viewport.h) into the indirect CL and
++ * returns its GPU address: per viewport the clip-space remap onto the
++ * hardware transform (scale, bias) and the pixel rectangle the fragment
++ * shader keeps (viewport, scissor and render area).
++ */
++uint32_t
++v3dv_cmd_buffer_write_view_table(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_job *job = cmd_buffer->state.job;
++   const struct v3dv_viewport_state *vp = &cmd_buffer->state.dynamic.viewport;
++   const struct vk_viewport_state *vk_vp = &cmd_buffer->vk.dynamic_graphics_state.vp;
++   const VkRect2D *ra = &cmd_buffer->state.render_area;
++
++   float hw_scale[3], hw_translate[3];
++   v3dv_cmd_buffer_get_hw_viewport(cmd_buffer, hw_scale, hw_translate);
++
++   v3dv_cl_ensure_space(&job->indirect, MAX_VIEWPORTS * 48, 16);
++   struct v3dv_cl_reloc table = v3dv_cl_get_address(&job->indirect);
++   struct v3dv_cl_out *out = cl_start(&job->indirect);
++   for (uint32_t i = 0; i < MAX_VIEWPORTS; i++) {
++      float row[12] = { 0 };
++      if (i < vk_vp->viewport_count) {
++         float tz, sz;
++         v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, i, &tz, &sz);
++         for (int j = 0; j < 2; j++) {
++            row[j] = vp->scale[i][j] / hw_scale[j];
++            row[4 + j] = (vp->translate[i][j] - hw_translate[j]) / hw_scale[j];
++         }
++         row[2] = sz / hw_scale[2];
++         row[6] = (tz - hw_translate[2]) / hw_scale[2];
++         row[3] = 1.0f;
++
++         float minx = vp->translate[i][0] - fabsf(vp->scale[i][0]);
++         float maxx = vp->translate[i][0] + fabsf(vp->scale[i][0]);
++         float miny = vp->translate[i][1] - fabsf(vp->scale[i][1]);
++         float maxy = vp->translate[i][1] + fabsf(vp->scale[i][1]);
++         minx = MAX2(minx, ra->offset.x);
++         miny = MAX2(miny, ra->offset.y);
++         maxx = MIN2(maxx, ra->offset.x + ra->extent.width);
++         maxy = MIN2(maxy, ra->offset.y + ra->extent.height);
++         if (i < vk_vp->scissor_count) {
++            const VkRect2D *s = &vk_vp->scissors[i];
++            minx = MAX2(minx, s->offset.x);
++            miny = MAX2(miny, s->offset.y);
++            maxx = MIN2(maxx, (float)s->offset.x + s->extent.width);
++            maxy = MIN2(maxy, (float)s->offset.y + s->extent.height);
++         }
++         row[8] = minx;
++         row[9] = miny;
++         row[10] = maxx;
++         row[11] = maxy;
++      }
++      for (int k = 0; k < 12; k++)
++         cl_aligned_f(&out, row[k]);
++   }
++   cl_end(&job->indirect, out);
++   return table.bo->offset + table.offset;
++}
++
+ /* Sets DrawIndex and BaseVertex for the next draw. The vertex uniform
+  * streams are only rewritten if the bound pipeline reads a value that
+  * changes.
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 1778ba6..50d18b2 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -583,6 +583,16 @@ struct v3dv_cmd_buffer_state {
+    enum v3dv_ez_state ez_state;
+ };
+ 
++/* Half size of the fixed hardware viewport used by the multiViewport
++ * emulation; it covers the largest framebuffer.
++ */
++#define V3DV_VIEW_COMMON_HALF 4096.0f
++
++bool v3dv_cmd_buffer_uses_view_table(struct v3dv_cmd_buffer *cmd_buffer);
++void v3dv_cmd_buffer_get_hw_viewport(struct v3dv_cmd_buffer *cmd_buffer,
++                                     float scale[3], float translate[3]);
++uint32_t v3dv_cmd_buffer_write_view_table(struct v3dv_cmd_buffer *cmd_buffer);
++
+ void
+ v3dv_cmd_buffer_state_get_viewport_z_xform(struct v3dv_cmd_buffer *cmd_buffer,
+                                            uint32_t vp_idx,
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 8930362..05d1c7c 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -367,7 +367,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .wideLines = true,
+       .largePoints = true,
+       .alphaToOne = true,
+-      .multiViewport = false,
++      .multiViewport = true,
+       .samplerAnisotropy = true,
+       .textureCompressionETC2 = true,
+       .textureCompressionASTC_LDR = true,
+diff --git a/src/broadcom/vulkan/v3dv_limits.h b/src/broadcom/vulkan/v3dv_limits.h
+index 5dfd211..8a39dcd 100644
+--- a/src/broadcom/vulkan/v3dv_limits.h
++++ b/src/broadcom/vulkan/v3dv_limits.h
+@@ -37,8 +37,8 @@
+  * scissorCount must be 1", ditto for viewportCount. For now we don't support
+  * that feature.
+  */
+-#define MAX_VIEWPORTS 1
+-#define MAX_SCISSORS  1
++#define MAX_VIEWPORTS 16
++#define MAX_SCISSORS  16
+ 
+ #define MAX_VBS 16
+ #define MAX_VERTEX_ATTRIBS 16
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 0e7a487..2578a7b 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -25,6 +25,7 @@
+ 
+ #include "v3dv_device.h"
+ #include "v3dv_fp64.h"
++#include "compiler/v3d_viewport.h"
+ #include "v3dv_cmd_buffer.h"
+ #include "v3dv_image.h"
+ #include "v3dv_entrypoints.h"
+@@ -1429,6 +1430,58 @@ lower_fs_color_output_locations(nir_shader *nir, const uint8_t *output_to_rt)
+    }
+ }
+ 
++static bool
++pipeline_wants_multi_viewport(struct v3dv_pipeline *pipeline,
++                              const struct vk_graphics_pipeline_state *state)
++{
++   return (pipeline->active_stages & VK_SHADER_STAGE_GEOMETRY_BIT) && state->vp &&
++          (state->vp->viewport_count > 1 ||
++           BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT));
++}
++
++/* Discards fragments outside the viewport the geometry shader selected,
++ * intersected with its scissor and the render area (row 2 of the view
++ * table). Learned from the Gallium driver's v3d_view_fragment.
++ */
++static bool
++lower_fs_viewport_bounds(nir_shader *nir)
++{
++   nir_variable *vp = nir_find_variable_with_location(nir, nir_var_shader_in,
++                                                      VARYING_SLOT_VIEWPORT);
++   if (!vp) {
++      vp = nir_variable_create(nir, nir_var_shader_in, glsl_int_type(),
++                               "view_index");
++      vp->data.location = VARYING_SLOT_VIEWPORT;
++      vp->data.interpolation = INTERP_MODE_FLAT;
++      nir->info.inputs_read |= VARYING_BIT_VIEWPORT;
++   }
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_at(nir_before_impl(impl));
++   nir_def *index = nir_load_var(&b, vp);
++   nir_def *bounds = v3d_view_row(&b, V3D_VIEW_UNIT_GLOBAL, index, 2);
++   /* gl_FragCoord is an input variable here (nir_lower_sysvals_to_varyings). */
++   nir_variable *pos = nir_find_variable_with_location(nir, nir_var_shader_in,
++                                                       VARYING_SLOT_POS);
++   if (!pos) {
++      pos = nir_variable_create(nir, nir_var_shader_in, glsl_vec4_type(),
++                                "view_frag_coord");
++      pos->data.location = VARYING_SLOT_POS;
++      nir->info.inputs_read |= VARYING_BIT_POS;
++   }
++   nir_def *coord = nir_load_var(&b, pos);
++   nir_def *outside = nir_imm_false(&b);
++   for (unsigned j = 0; j < 2; j++) {
++      nir_def *c = nir_channel(&b, coord, j);
++      outside = nir_ior(&b, outside,
++                        nir_ior(&b, nir_flt(&b, c, nir_channel(&b, bounds, j)),
++                                nir_fge(&b, c, nir_channel(&b, bounds, j + 2))));
++   }
++   nir_terminate_if(&b, outside);
++   nir->info.fs.uses_discard = true;
++   return nir_progress(true, impl, nir_metadata_none);
++}
++
+ static void
+ lower_fs_io(nir_shader *nir, const uint8_t *color_output_to_rt)
+ {
+@@ -1795,6 +1848,9 @@ pipeline_populate_v3d_gs_key(struct v3d_gs_key *key,
+ 
+    key->is_coord = broadcom_shader_stage_is_binning(p_stage->stage);
+ 
++   if (pipeline->multi_viewport)
++      key->command_view_unit = V3D_VIEW_UNIT_GLOBAL;
++
+    assert(key->base.is_last_geometry_stage);
+    if (key->is_coord) {
+       /* Output varyings in the last binning shader are only used for transform
+@@ -2621,6 +2677,7 @@ pipeline_populate_graphics_key(struct v3dv_pipeline *pipeline,
+    memset(key, 0, sizeof(*key));
+ 
+    key->line_smooth = pipeline->line_smooth;
++   key->multi_viewport = pipeline_wants_multi_viewport(pipeline, state);
+ 
+    const struct vk_input_assembly_state *ia = state->ia;
+    assert(ia);
+@@ -3255,6 +3312,16 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+          return vk_result;
+    }
+ 
++   /* multiViewport: the geometry shader moves each vertex into the viewport
++    * it selects and the fragment shader drops what falls outside that
++    * viewport and its scissor (v3d_viewport.h).
++    */
++   if (p_stage_gs && pipeline_wants_multi_viewport(pipeline, state) &&
++       (p_stage_gs->nir->info.outputs_written & VARYING_BIT_VIEWPORT)) {
++      pipeline->multi_viewport = true;
++      NIR_PASS(_, p_stage_fs->nir, lower_fs_viewport_bounds);
++   }
++
+    /* Linking + pipeline lowerings */
+    if (p_stage_gs) {
+       link_shaders(p_stage_gs->nir, p_stage_fs->nir);
+@@ -3585,9 +3652,11 @@ pipeline_init_dynamic_state(struct v3dv_device *device,
+       /* FIXME: right now we don't support multiViewport so viewports[0] would
+        * work now, but would need to change if we allow multiple viewports.
+        */
+-      v3d_X((&device->devinfo), viewport_compute_xform)(&dyn->vp.viewports[0],
+-                                             v3dv_dyn->viewport.scale[0],
+-                                             v3dv_dyn->viewport.translate[0]);
++      for (uint32_t i = 0; i < MAX2(dyn->vp.viewport_count, 1); i++) {
++         v3d_X((&device->devinfo), viewport_compute_xform)(&dyn->vp.viewports[i],
++                                                v3dv_dyn->viewport.scale[i],
++                                                v3dv_dyn->viewport.translate[i]);
++      }
+ 
+    }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.h b/src/broadcom/vulkan/v3dv_pipeline.h
+index 9c72405..fbf7b98 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.h
++++ b/src/broadcom/vulkan/v3dv_pipeline.h
+@@ -74,6 +74,10 @@ struct v3dv_pipeline_key {
+    uint32_t va_swap_rb_mask;
+    bool has_multiview;
+    bool line_smooth;
++   /* A geometry shader with more than one viewport: the geometry shader may
++    * select a viewport, emulated with v3d_viewport.h's table.
++    */
++   bool multi_viewport;
+ };
+ 
+ struct v3dv_pipeline_cache_stats {
+@@ -346,6 +350,8 @@ struct v3dv_pipeline_executable_data {
+  * uniforms change with the vertex buffers.
+  */
+ #define V3DV_DRAW_PARAMS_VATTR        (1 << 3)
++/* The geometry shader selects viewports through the view table. */
++#define V3DV_DRAW_PARAMS_VIEWS        (1 << 4)
+ 
+ struct v3dv_pipeline {
+    struct vk_object_base base;
+@@ -378,6 +384,9 @@ struct v3dv_pipeline {
+     */
+    uint8_t draw_params;
+ 
++   /* Set at compile time when the multiViewport emulation is in use. */
++   bool multi_viewport;
++
+    /* Spilling memory requirements */
+    struct {
+       struct v3dv_bo *bo;
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index faece60..7c9a284 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -517,6 +517,14 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+     * the last uniform it will read beyond the end of the page and trigger
+     * the MMU exception.
+     */
++   uint32_t view_table = 0;
++   for (int i = 0; i < uinfo->count; i++) {
++      if (uinfo->contents[i] == QUNIFORM_VIEW_TABLE_ADDR) {
++         view_table = v3dv_cmd_buffer_write_view_table(cmd_buffer);
++         break;
++      }
++   }
++
+    v3dv_cl_ensure_space(&job->indirect, (uinfo->count + 1) * 4, 4);
+ 
+    struct v3dv_cl_reloc uniform_stream = v3dv_cl_get_address(&job->indirect);
+@@ -543,31 +551,24 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+                               cmd_buffer, pipeline, variant->stage);
+          break;
+ 
+-      case QUNIFORM_VIEWPORT_X_SCALE: {
+-         cl_aligned_f(&uniforms, dynamic->viewport.scale[0][0] *
+-                                 devinfo->clipper_xy_granularity);
+-         break;
+-      }
+-
+-      case QUNIFORM_VIEWPORT_Y_SCALE: {
+-         cl_aligned_f(&uniforms, dynamic->viewport.scale[0][1] *
+-                                 devinfo->clipper_xy_granularity);
+-         break;
+-      }
+-
+-      case QUNIFORM_VIEWPORT_Z_OFFSET: {
+-         float translate_z;
+-         v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, 0,
+-                                                    &translate_z, NULL);
+-         cl_aligned_f(&uniforms, translate_z);
+-         break;
+-      }
+-
++      case QUNIFORM_VIEWPORT_X_SCALE:
++      case QUNIFORM_VIEWPORT_Y_SCALE:
++      case QUNIFORM_VIEWPORT_Z_OFFSET:
+       case QUNIFORM_VIEWPORT_Z_SCALE: {
+-         float scale_z;
+-         v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, 0,
+-                                                    NULL, &scale_z);
+-         cl_aligned_f(&uniforms, scale_z);
++         float hw_scale[3], hw_translate[3];
++         v3dv_cmd_buffer_get_hw_viewport(cmd_buffer, hw_scale, hw_translate);
++         float v;
++         switch (uinfo->contents[i]) {
++         case QUNIFORM_VIEWPORT_X_SCALE:
++            v = hw_scale[0] * devinfo->clipper_xy_granularity; break;
++         case QUNIFORM_VIEWPORT_Y_SCALE:
++            v = hw_scale[1] * devinfo->clipper_xy_granularity; break;
++         case QUNIFORM_VIEWPORT_Z_OFFSET:
++            v = hw_translate[2]; break;
++         default:
++            v = hw_scale[2]; break;
++         }
++         cl_aligned_f(&uniforms, v);
+          break;
+       }
+ 
+@@ -737,6 +738,10 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+          break;
+       }
+ 
++      case QUNIFORM_VIEW_TABLE_ADDR:
++         cl_aligned_u32(&uniforms, view_table);
++         break;
++
+       case QUNIFORM_DRAW_PARAM_ADDR: {
+          struct v3dv_bo *bo = job->cmd_buffer->state.draw_param_bo;
+          if (bo) {
+diff --git a/src/broadcom/vulkan/v3dvx_cmd_buffer.c b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+index 3303a76..ccd4e98 100644
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -1350,15 +1350,14 @@ v3dX(viewport_compute_xform)(const VkViewport *viewport,
+ void
+ v3dX(cmd_buffer_emit_viewport)(struct v3dv_cmd_buffer *cmd_buffer)
+ {
+-   struct v3dv_dynamic_state *dynamic = &cmd_buffer->state.dynamic;
+    struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
+    assert(pipeline);
+ 
+-   /* FIXME: right now we don't support multiViewport so viewports[0] would
+-    * work now, but would need to change if we allow multiple viewports.
++   /* With the multiViewport emulation this is the common transform the view
++    * table maps every viewport onto.
+     */
+-   float *vptranslate = dynamic->viewport.translate[0];
+-   float *vpscale = dynamic->viewport.scale[0];
++   float vpscale[3], vptranslate[3];
++   v3dv_cmd_buffer_get_hw_viewport(cmd_buffer, vpscale, vptranslate);
+ 
+    struct v3dv_job *job = cmd_buffer->state.job;
+    assert(job);
+@@ -1384,9 +1383,7 @@ v3dX(cmd_buffer_emit_viewport)(struct v3dv_cmd_buffer *cmd_buffer)
+    }
+ #endif
+ 
+-   float translate_z, scale_z;
+-   v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, 0,
+-                                              &translate_z, &scale_z);
++   float translate_z = vptranslate[2], scale_z = vpscale[2];
+ 
+ #if V3D_VERSION == 42
+    cl_emit(&job->bcl, CLIPPER_Z_SCALE_AND_OFFSET, clip) {
+@@ -1417,8 +1414,20 @@ v3dX(cmd_buffer_emit_viewport)(struct v3dv_cmd_buffer *cmd_buffer)
+       float z1 = pipeline->negative_one_to_one ? translate_z - scale_z :
+                                                  translate_z;
+       float z2 = translate_z + scale_z;
+-      clip.minimum_zw = MIN2(z1, z2);
+-      clip.maximum_zw = MAX2(z1, z2);
++      float zmin = MIN2(z1, z2), zmax = MAX2(z1, z2);
++      if (v3dv_cmd_buffer_uses_view_table(cmd_buffer)) {
++         const struct vk_viewport_state *vk_vp =
++            &cmd_buffer->vk.dynamic_graphics_state.vp;
++         for (uint32_t i = 0; i < vk_vp->viewport_count; i++) {
++            float t, s;
++            v3dv_cmd_buffer_state_get_viewport_z_xform(cmd_buffer, i, &t, &s);
++            float a = pipeline->negative_one_to_one ? t - s : t;
++            zmin = MIN3(zmin, a, t + s);
++            zmax = MAX3(zmax, a, t + s);
++         }
++      }
++      clip.minimum_zw = zmin;
++      clip.maximum_zw = zmax;
+    }
+ 
+    cl_emit(&job->bcl, VIEWPORT_OFFSET, vp) {
+diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
+index dafc1bd..874180a 100644
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -287,6 +287,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_load_fb_layers_v3d:
+    case nir_intrinsic_load_draw_param_addr_v3d:
+    case nir_intrinsic_load_vattr_robust_v3d:
++   case nir_intrinsic_load_view_table_addr_v3d:
+    case nir_intrinsic_load_fep_w_v3d:
+    case nir_intrinsic_load_tcs_num_patches_amd:
+    case nir_intrinsic_load_tcs_tess_levels_to_tes_amd:
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 1f04356..e45271b 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -2548,6 +2548,9 @@ intrinsic("load_fb_layers_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+ # for a direct draw, whose BaseVertex is the load_first_vertex uniform.
+ intrinsic("load_draw_param_addr_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+ 
++# 32-bit GPU address of the Vulkan multiViewport table (v3d_viewport.h).
++intrinsic("load_view_table_addr_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
++
+ # robustBufferAccess2 vertex input bounds of the attribute at driver location
+ # BASE: COMPONENT 0 is the number of elements in bounds, COMPONENT 1 is
+ # (per-vertex rate << 31) | (format components << 16) | instance divisor.
+diff --git a/src/drm-shim/drm_shim.c b/src/drm-shim/drm_shim.c
+index a4b2c2a..efca8dc 100644
+--- a/src/drm-shim/drm_shim.c
++++ b/src/drm-shim/drm_shim.c
+@@ -850,6 +850,19 @@ dup(int fd)
+    return ret;
+ }
+ 
++/* Honour MAP_FIXED (VK_EXT_map_memory_placed) by moving the BO mapping to
++ * the requested address.
++ */
++static void *
++drm_shim_mmap_at(struct shim_fd *shim_fd, void *addr, size_t length, int prot,
++                 int flags, int fd, off64_t offset)
++{
++   void *p = drm_shim_mmap(shim_fd, length, prot, flags & ~MAP_FIXED, fd, offset);
++   if (p == MAP_FAILED || !(flags & MAP_FIXED) || p == addr)
++      return p;
++   return mremap(p, length, length, MREMAP_MAYMOVE | MREMAP_FIXED, addr);
++}
++
+ PUBLIC void *
+ mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
+ {
+@@ -857,7 +870,7 @@ mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
+ 
+    struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
+    if (shim_fd)
+-      return drm_shim_mmap(shim_fd, length, prot, flags, fd, offset);
++      return drm_shim_mmap_at(shim_fd, addr, length, prot, flags, fd, offset);
+ 
+    return real_mmap(addr, length, prot, flags, fd, offset);
+ }
+@@ -869,7 +882,7 @@ mmap64(void* addr, size_t length, int prot, int flags, int fd, off64_t offset)
+ 
+    struct shim_fd *shim_fd = drm_shim_fd_lookup(fd);
+    if (shim_fd)
+-      return drm_shim_mmap(shim_fd, length, prot, flags, fd, offset);
++      return drm_shim_mmap_at(shim_fd, addr, length, prot, flags, fd, offset);
+ 
+    return real_mmap64(addr, length, prot, flags, fd, offset);
+ }

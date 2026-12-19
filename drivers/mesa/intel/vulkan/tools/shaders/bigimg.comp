@@ -1,0 +1,49 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+/* Storage images past the binding table (Command HasVK far path): 4 x 300 descriptors over
+ * 6 views (2 mips x 3 layers) of optimal-tiled 2D-array images, picked nonuniformly.
+ *   mode 0: L (rgba8) imageLoad -> o[]          (data uploaded by a buffer copy)
+ *   mode 1: S8 (r8) and S16 (rgba16f) imageStore (checked by an image-to-buffer copy)
+ *   mode 2: U (r32ui) imageAtomicAdd             (checked by a copy; o[] gets the old values)
+ *   mode 3: imageSize of L/S8/S16/U -> o[]
+ * Descriptor k shows view k % 6. */
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D L[300];
+layout(set = 0, binding = 1, r8) uniform writeonly image2D S8[300];
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D S16[300];
+layout(set = 0, binding = 3, r32ui) uniform uimage2D U[300];
+layout(set = 0, binding = 4) buffer O { uvec4 o[]; };
+layout(push_constant) uniform P { uint mode; uint n; };
+uint hash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+const uint W[2] = uint[2](37u, 18u), H[2] = uint[2](19u, 9u);
+void main() {
+   uint j = gl_GlobalInvocationID.x;
+   if (j >= n) return;
+   if (mode == 0u) {
+      uint h = hash(j);
+      uint k = h % 300u, v = k % 6u, lv = v / 3u;
+      ivec2 c = ivec2((h >> 9) % W[lv], (h >> 17) % H[lv]);
+      o[j] = uvec4(packUnorm4x8(imageLoad(L[nonuniformEXT(k)], c)), k, c.x, c.y);
+   } else if (mode == 1u) {
+      /* j enumerates (view, y, x) of every texel once */
+      uint v = 0u, t = j;
+      while (v < 6u && t >= W[v / 3u] * H[v / 3u]) { t -= W[v / 3u] * H[v / 3u]; v++; }
+      uint lv = v / 3u;
+      ivec2 c = ivec2(t % W[lv], t / W[lv]);
+      uint k = v + 6u * (hash(j) % 50u);
+      float a = float((c.x * 7 + c.y * 3 + int(v)) & 255) / 255.0;
+      imageStore(S8[nonuniformEXT(k)], c, vec4(a, 0.5, 0.5, 0.5));
+      imageStore(S16[nonuniformEXT(k)], c, vec4(float(c.x) + 0.5, float(c.y) - 0.25, float(v), -1.5));
+   } else if (mode == 2u) {
+      uint h = hash(j * 3u + 1u);
+      uint k = h % 300u, v = k % 6u, lv = v / 3u;
+      ivec2 c = ivec2((h >> 9) % W[lv], (h >> 17) % H[lv]);
+      uint old = imageAtomicAdd(U[nonuniformEXT(k)], c, 1u + (j & 3u));
+      o[j] = uvec4(old, k, c.x, c.y);
+   } else {
+      uint k = j % 300u;
+      uvec2 a = uvec2(imageSize(L[nonuniformEXT(k)])), b = uvec2(imageSize(S8[nonuniformEXT(k)]));
+      uvec2 d = uvec2(imageSize(S16[nonuniformEXT(k)])), e = uvec2(imageSize(U[nonuniformEXT(k)]));
+      o[j] = uvec4(a.x | (a.y << 16), b.x | (b.y << 16), d.x | (d.y << 16), e.x | (e.y << 16));
+   }
+}

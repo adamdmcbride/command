@@ -1,0 +1,104 @@
+diff --git a/src/gallium/drivers/v3d/patch_caps.cpp b/src/gallium/drivers/v3d/patch_caps.cpp
+index 8e9b17e..ec74baa 100644
+--- a/src/gallium/drivers/v3d/patch_caps.cpp
++++ b/src/gallium/drivers/v3d/patch_caps.cpp
+@@ -64,8 +64,11 @@ v3d_init_patch_caps(const pipe_screen *dev, pipe_shader_caps *out, pipe_caps *ba
+         stage.max_tex_instructions = source.max_tex_instructions;
+         stage.max_control_flow_depth = source.max_control_flow_depth;
+         stage.max_temps = source.max_temps;
+-        stage.max_inputs = i ? 32 : 16;
+-        stage.max_outputs = i ? 16 : 32;
++        // 64 components in and out of both stages. KHR max_in_out_attributes
++        // needs TCS output == TES input, and its reference values are only right
++        // when the TCS input limit equals the TCS output limit; the VS feeds 64.
++        stage.max_inputs = 16;
++        stage.max_outputs = 16;
+         stage.max_const_buffer0_size = source.max_const_buffer0_size;
+         stage.max_const_buffers = MIN2(PATCH_CONSTANT_SLOTS, source.max_const_buffers);
+         stage.indirect_const_addr = true;
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index c24ca4b..4e0d103 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -510,10 +510,19 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+         return PATCH_BAD_BINDING;
+     feedback::Scatter scatter;
+     ids::Numbering ids;
++    // With a GS bound the evaluation stage is not the last one. A separable
++    // TES program may still declare capture; drop it for this draw.
++    Program evaluation;
++    if(b.geometry&&state.evaluation&&state.evaluation->xfb_info){
++        evaluation.reset(nir_shader_clone(nullptr,state.evaluation));
++        if(!evaluation)return PATCH_ALLOC;
++        feedback::strip(*evaluation);
++    }
++    nir_shader *tes=evaluation?evaluation.get():state.evaluation;
+     if(b.geometry){
+-        if(!state.evaluation)return PATCH_BAD_STAGE;
++        if(!tes)return PATCH_BAD_STAGE;
+         if(!scatter.select(b,*b.geometry))return PATCH_BAD_BINDING;
+-        auto result=ids.prepare(ctx,b,*state.evaluation,scatter.bound_count!=0);
++        auto result=ids.prepare(ctx,b,*tes,scatter.bound_count!=0);
+         if(result!=PATCH_OK)return result;
+         // GL_PRIMITIVES_GENERATED counts the last active stage. Gallium
+         // counts GS output, so do not add the tessellator's input there.
+@@ -600,9 +609,12 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+     }
+     Program source(normalize(nir_shader_clone(nullptr,b.source)));
+     if(!source) return PATCH_BAD_STAGE;
++    // The vertex stage is never the last one here.
++    feedback::strip(*source);
+     // Specialize the implicit stage once per draw. Never install it on the
+     // context, so a change to widths, levels or explicit stages takes effect.
+     patch_state draw=state;
++    draw.evaluation=tes;
+     Program implicit;
+     if(!draw.control) {
+         implicit=passthrough(state,*source);
+diff --git a/src/gallium/drivers/v3d/patches/feedback.hpp b/src/gallium/drivers/v3d/patches/feedback.hpp
+index 2c6d800..1eb9aed 100644
+--- a/src/gallium/drivers/v3d/patches/feedback.hpp
++++ b/src/gallium/drivers/v3d/patches/feedback.hpp
+@@ -6,6 +6,26 @@
+ #include <algorithm>
+ 
+ namespace mesh::feedback {
++// GL captures only from the last vertex-processing stage. A separable
++// program bound to an earlier stage of a pipeline keeps its own varyings;
++// give the route a copy without them, as a linked program would have.
++static inline void strip(nir_shader &s){
++    s.xfb_info=nullptr;
++    s.info.has_transform_feedback_varyings=false;
++    for(auto &w:s.info.xfb_stride)w=0;
++    nir_foreach_shader_out_variable(var,&s){
++        var->data.explicit_xfb_buffer=false;
++        var->data.explicit_xfb_stride=false;
++    }
++    nir_foreach_function_impl(impl,&s)nir_foreach_block(block,impl)
++        nir_foreach_instr(ins,block){
++            if(ins->type!=nir_instr_type_intrinsic)continue;
++            auto *op=nir_instr_as_intrinsic(ins);
++            if(nir_intrinsic_has_io_xfb(op)){
++                nir_intrinsic_set_io_xfb(op,nir_io_xfb{});
++            }
++        }
++}
+ // Follow Mesa st_program.c's NIR -> stream output translation. A generated
+ // VS can have different driver locations from the linked evaluation stage.
+ // Accept disjoint dword ranges on stream zero. Packing happens after link.
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index 77783c7..d8564af 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -629,7 +629,10 @@ v3d_patch_access(struct pipe_context *ctx, struct patch_bindings *b)
+                                  (v->n_primitives_generated_queries_in_flight &&
+                                   !v->patches.generated) ||
+                                  v->cond_query || !v->prog.bind_fs ||
+-                                 (v->prog.bind_vs && v->prog.bind_vs->num_tf_specs);
++                                 /* A separable VS program's capture only counts
++                                  * when no later vertex stage is bound. */
++                                 (v->prog.bind_vs && v->prog.bind_vs->num_tf_specs &&
++                                  !v->patches.evaluation);
+                 b->target_count = v->streamout.num_targets;
+                 if (b->target_count) {
+                         if (!v->active_queries || b->target_count > PIPE_MAX_SO_BUFFERS) {

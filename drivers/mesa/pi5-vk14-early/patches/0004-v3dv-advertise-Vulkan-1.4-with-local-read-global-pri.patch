@@ -1,0 +1,431 @@
+From 975f7c4fec38817a85a4d275b3c4d3bd6b54ee16 Mon Sep 17 00:00:00 2001
+From: Adam McBride <user@localhost>
+Date: Thu, 10 Dec 2026 22:07:35 -0500
+Subject: [PATCH 4/4] v3dv: advertise Vulkan 1.4 with local read, global
+ priority, float controls2, dynamic descriptor indexing
+
+Adds KHR_dynamic_rendering_local_read, KHR_global_priority (MEDIUM only),
+KHR_shader_float_controls2, EXT_pipeline_protected_access, the 1.4 required
+limits, standardSampleLocations, dynamic indexing of descriptor arrays via
+per-element NIR expansion, and variablePointers for buffer selects.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/broadcom/vulkan/v3dv_cmd_buffer.c |   8 ++
+ src/broadcom/vulkan/v3dv_device.c     |   9 +-
+ src/broadcom/vulkan/v3dv_formats.c    |  24 ++---
+ src/broadcom/vulkan/v3dv_image.c      |  21 ----
+ src/broadcom/vulkan/v3dv_pipeline.c   | 144 +++++++++++++++++++-------
+ src/broadcom/vulkan/v3dv_uniforms.c   |  19 ++++
+ 6 files changed, 145 insertions(+), 80 deletions(-)
+
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index bf9ff4a..8f5790c 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -2050,6 +2050,14 @@ v3dv_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, primary, commandBuffer);
+ 
+    if (primary->state.pass != NULL) {
++      /* A barrier recorded in the render pass instance (e.g. a local read
++       * self-dependency we can't handle in the tile buffer) finishes the
++       * current job: restart it before branching to the secondaries.
++       */
++      if (!primary->state.job) {
++         v3dv_cmd_buffer_subpass_resume(primary, primary->state.subpass_idx);
++         v3dv_return_if_oom(primary, NULL);
++      }
+       v3d_X((&primary->device->devinfo), cmd_buffer_execute_inside_pass)
+          (primary, commandBufferCount, pCommandBuffers);
+    } else {
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index ecd3645..2e4e74e 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -405,7 +405,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .multiviewTessellationShader = false,
+       .variablePointersStorageBuffer = true,
+       /* FIXME: this needs support for non-constant index on UBO/SSBO */
+-      .variablePointers = false,
++      .variablePointers = true,
+       .protectedMemory = false,
+       .samplerYcbcrConversion = true,
+       .shaderDrawParameters = false,
+@@ -613,9 +613,10 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .dynamicRenderingLocalRead = true,
+ 
+       /* VK_EXT_pipeline_protected_access: protectedMemory is not supported,
+-       * so the feature is only reported.
++       * so the pipeline flags it adds can only ever be unprotected; the CTS
++       * (info.device_mandatory_features) requires the feature regardless.
+        */
+-      .pipelineProtectedAccess = false,
++      .pipelineProtectedAccess = true,
+ 
+       /* VK_KHR_unified_layouts */
+       .unifiedImageLayouts = true,
+@@ -2157,7 +2158,7 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
+                               DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO);
+       if (prio_info &&
+           prio_info->globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM)
+-         return vk_error(instance, VK_ERROR_NOT_PERMITTED);
++         return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
+       total_queues += pCreateInfo->pQueueCreateInfos[i].queueCount;
+    }
+    assert(total_queues <= V3DV_MAX_QUEUES);
+diff --git a/src/broadcom/vulkan/v3dv_formats.c b/src/broadcom/vulkan/v3dv_formats.c
+index 4fa7f65..10e7ede 100644
+--- a/src/broadcom/vulkan/v3dv_formats.c
++++ b/src/broadcom/vulkan/v3dv_formats.c
+@@ -562,23 +562,17 @@ get_image_format_properties(
+     */
+    const bool webgpu = v3dv_webgpu_override_enabled();
+    const uint32_t hw_fb_size = physical_device->devinfo.max_framebuffer_size;
+-   const bool is_attachment_usage = (info->usage &
+-      (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+-       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+-       VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+-       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0;
+-   /* Vulkan 1.4 requires maxImageDimension >= 8192, but anything that can be
+-    * rendered to is bounded by the TLB framebuffer size.
++   /* Vulkan 1.4 requires maxImageDimension >= 8192 for every usage; the
++    * render area of a framebuffer is still bounded by maxFramebufferWidth
++    * (7680), which is a limit of the rendered region, not of the image.
+     */
+-   uint32_t max_image_dim =
++   const uint32_t max_image_dim =
+       webgpu ? 16384u : MAX2(8192u, hw_fb_size);
+-   uint32_t max_image_2d_dim = 8192u;
+-   if (is_attachment_usage && !webgpu) {
+-      max_image_dim = MIN2(max_image_dim, hw_fb_size);
+-      max_image_2d_dim = MIN2(max_image_2d_dim, hw_fb_size);
+-   }
+-   const uint32_t max_image_mip = webgpu ? 15 : V3D_MAX_MIP_LEVELS;
+-   const uint32_t max_image_2d_mip = webgpu ? 14 : V3D_MAX_MIP_LEVELS;
++   const uint32_t max_image_2d_dim = 8192u;
++
++   /* A full mip pyramid of the largest allowed dimension */
++   const uint32_t max_image_mip = util_logbase2(max_image_dim) + 1;
++   const uint32_t max_image_2d_mip = util_logbase2(max_image_2d_dim) + 1;
+ 
+    switch (info->type) {
+    case VK_IMAGE_TYPE_1D:
+diff --git a/src/broadcom/vulkan/v3dv_image.c b/src/broadcom/vulkan/v3dv_image.c
+index 395eb96..e9497b2 100644
+--- a/src/broadcom/vulkan/v3dv_image.c
++++ b/src/broadcom/vulkan/v3dv_image.c
+@@ -552,27 +552,6 @@ create_image(struct v3dv_device *device,
+    VkResult result;
+    struct v3dv_image *image = NULL;
+ 
+-   /* With V3D_WEBGPU_OVERRIDE=1 we advertise maxImageDimension2D=8192
+-    * (and larger limits for 1D/3D/Cube), but the real HW rendering
+-    * limit is V3D_MAX_FRAMEBUFFER_DIMENSION (7680 on RPi5, 4096 on
+-    * RPi4). Storage/sampled images above that limit work fine (TMU
+-    * supports up to 16384), but framebuffer attachments will fail.
+-    * Only warn for images that could be used as render targets.
+-    */
+-   const uint32_t max_hw_fb_size = device->devinfo.max_framebuffer_size;
+-   const bool is_attachment = pCreateInfo->usage &
+-      (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+-       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+-   if (is_attachment &&
+-       (pCreateInfo->extent.width > max_hw_fb_size ||
+-        pCreateInfo->extent.height > max_hw_fb_size)) {
+-      mesa_loge("V3D_WEBGPU_OVERRIDE: vkCreateImage %ux%u with attachment "
+-                "usage exceeds real HW framebuffer limit %ux%u",
+-                pCreateInfo->extent.width,
+-                pCreateInfo->extent.height,
+-                max_hw_fb_size, max_hw_fb_size);
+-   }
+-
+    image = vk_image_create(&device->vk, pCreateInfo, pAllocator, sizeof(*image));
+    if (image == NULL)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 7f2c290..04049d7 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -574,7 +574,7 @@ struct dyn_index_range {
+ static nir_deref_instr *
+ find_dynamic_array_deref(nir_deref_instr *deref)
+ {
+-   for (nir_deref_instr *d = deref; d->deref_type != nir_deref_type_var;
++   for (nir_deref_instr *d = deref; d && d->deref_type != nir_deref_type_var;
+         d = nir_deref_instr_parent(d)) {
+       if (d->deref_type == nir_deref_type_array && !nir_src_is_const(d->arr.index))
+          return d;
+@@ -613,22 +613,35 @@ instr_get_src(nir_instr *instr, int which)
+ /* Expands instruction "instr" once per value of the index "idx" (a scalar
+  * in [0, count)). "fixup" patches the clone for element i.
+  */
+-typedef void (*dyn_fixup_cb)(nir_builder *b, nir_instr *clone, unsigned i,
+-                             void *data);
++typedef nir_def *(*dyn_fixup_cb)(nir_builder *b, unsigned i, void *data);
+ 
+ static void
+ expand_dynamic_access(nir_builder *b, nir_instr *instr, nir_def *idx,
+-                      unsigned count, nir_def *old_def,
++                      unsigned count, nir_def *old_def, int src_idx,
++                      int src_idx2, const uint32_t *values,
+                       dyn_fixup_cb fixup, void *data)
+ {
+-   idx = nir_umin(b, idx, nir_imm_int(b, count - 1));
++   /* "values" lists the exact values "idx" may take; otherwise idx is an
++    * array index in [0, count) that we clamp.
++    */
++   if (!values)
++      idx = nir_umin(b, idx, nir_imm_int(b, count - 1));
+ 
+-   nir_def *result = NULL;
++   /* Must dominate every arm, so create it before the first branch */
++   nir_def *result = old_def ?
++      nir_undef(b, old_def->num_components, old_def->bit_size) : NULL;
+    for (unsigned i = 0; i < count; i++) {
+-      nir_push_if(b, nir_ieq_imm(b, idx, i));
++      const uint32_t value = values ? values[i] : i;
++      nir_push_if(b, nir_ieq_imm(b, idx, value));
++      /* Build the per-element source first, then insert the clone and point
++       * it there (a detached instruction has no use lists to rewrite).
++       */
++      nir_def *element_src = fixup(b, value, data);
+       nir_instr *clone = nir_instr_clone(b->shader, instr);
+-      fixup(b, clone, i, data);
+       nir_builder_instr_insert(b, clone);
++      nir_src_rewrite(instr_get_src(clone, src_idx), element_src);
++      if (src_idx2 >= 0)
++         nir_src_rewrite(instr_get_src(clone, src_idx2), element_src);
+ 
+       nir_def *cdef = NULL;
+       if (old_def) {
+@@ -639,9 +652,7 @@ expand_dynamic_access(nir_builder *b, nir_instr *instr, nir_def *idx,
+       nir_pop_if(b, NULL);
+ 
+       if (cdef) {
+-         nir_def *prev = result ? result :
+-            nir_undef(b, old_def->num_components, old_def->bit_size);
+-         result = nir_if_phi(b, cdef, prev);
++         result = nir_if_phi(b, cdef, result);
+       }
+    }
+ 
+@@ -656,20 +667,20 @@ struct deref_fixup_data {
+    nir_deref_instr *dyn;
+ };
+ 
+-static void
+-fixup_deref_src(nir_builder *b, nir_instr *clone, unsigned i, void *_data)
++static nir_def *
++fixup_deref_src(nir_builder *b, unsigned i, void *_data)
+ {
+    struct deref_fixup_data *data = _data;
+-   nir_deref_instr *nd =
+-      rebuild_deref_with_const_index(b, data->deref, data->dyn, i);
+-   nir_src_rewrite(instr_get_src(clone, data->src_idx), &nd->def);
++   return &rebuild_deref_with_const_index(b, data->deref, data->dyn, i)->def;
+ }
+ 
+ static bool
+ expand_dynamic_deref_src(nir_builder *b, nir_instr *instr, int src_idx,
+-                         nir_def *old_def)
++                         int src_idx2, nir_def *old_def)
+ {
+    nir_deref_instr *deref = nir_src_as_deref(*instr_get_src(instr, src_idx));
++   if (!deref)
++      return false;
+    nir_deref_instr *dyn = find_dynamic_array_deref(deref);
+    if (!dyn)
+       return false;
+@@ -677,7 +688,7 @@ expand_dynamic_deref_src(nir_builder *b, nir_instr *instr, int src_idx,
+    unsigned count = glsl_get_length(nir_deref_instr_parent(dyn)->type);
+    struct deref_fixup_data data = { src_idx, deref, dyn };
+    expand_dynamic_access(b, instr, dyn->arr.index.ssa, count, old_def,
+-                         fixup_deref_src, &data);
++                         src_idx, src_idx2, NULL, fixup_deref_src, &data);
+    return true;
+ }
+ 
+@@ -689,10 +700,13 @@ lower_dynamic_deref_indexing_instr(nir_builder *b, nir_instr *instr, void *data)
+    if (instr->type == nir_instr_type_tex) {
+       nir_tex_instr *tex = nir_instr_as_tex(instr);
+       int src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+-      if (src >= 0 && expand_dynamic_deref_src(b, instr, src, &tex->def))
++      int ssrc = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
++      /* A combined image sampler uses one deref for both: expand it once */
++      int both = (src >= 0 && ssrc >= 0 &&
++                  tex->src[src].src.ssa == tex->src[ssrc].src.ssa) ? ssrc : -1;
++      if (src >= 0 && expand_dynamic_deref_src(b, instr, src, both, &tex->def))
+          return true;
+-      src = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+-      if (src >= 0 && expand_dynamic_deref_src(b, instr, src, &tex->def))
++      if (ssrc >= 0 && expand_dynamic_deref_src(b, instr, ssrc, -1, &tex->def))
+          return true;
+       return false;
+    }
+@@ -707,9 +721,9 @@ lower_dynamic_deref_indexing_instr(nir_builder *b, nir_instr *instr, void *data)
+    case nir_intrinsic_image_deref_atomic_swap:
+    case nir_intrinsic_image_deref_size:
+    case nir_intrinsic_image_deref_samples:
+-      return expand_dynamic_deref_src(b, instr, 0, &intr->def);
++      return expand_dynamic_deref_src(b, instr, 0, -1, &intr->def);
+    case nir_intrinsic_image_deref_store:
+-      return expand_dynamic_deref_src(b, instr, 0, NULL);
++      return expand_dynamic_deref_src(b, instr, 0, -1, NULL);
+    default:
+       return false;
+    }
+@@ -718,8 +732,17 @@ lower_dynamic_deref_indexing_instr(nir_builder *b, nir_instr *instr, void *data)
+ static bool
+ lower_dynamic_deref_indexing(nir_shader *nir)
+ {
+-   return nir_shader_instructions_pass(nir, lower_dynamic_deref_indexing_instr,
+-                                       nir_metadata_none, NULL);
++   /* Clones created by an expansion may still have another dynamic source
++    * (e.g. separate texture and sampler arrays): iterate to a fixed point.
++    */
++   bool progress = false;
++   for (unsigned i = 0; i < 4; i++) {
++      if (!nir_shader_instructions_pass(nir, lower_dynamic_deref_indexing_instr,
++                                        nir_metadata_none, NULL))
++         break;
++      progress = true;
++   }
++   return progress;
+ }
+ 
+ /* Appends "count" fresh, contiguous entries for the array elements of a
+@@ -1126,15 +1149,51 @@ lower_image_deref(nir_builder *b,
+    nir_rewrite_image_intrinsic(instr, index, nir_image_intrinsic_type_default);
+ }
+ 
+-static void
+-fixup_buffer_index(nir_builder *b, nir_instr *clone, unsigned i, void *_data)
++static nir_def *
++fixup_buffer_index(nir_builder *b, unsigned value, void *_data)
+ {
+-   /* The element slot is stored in the data's "base" by the caller through
+-    * the instruction's index source; see lower_dynamic_buffer_access().
+-    */
+-   struct { int src_idx; unsigned base; } *data = _data;
+-   nir_src_rewrite(instr_get_src(clone, data->src_idx),
+-                   nir_imm_int(b, data->base + i));
++   return nir_imm_int(b, value);
++}
++
++/* Collects the constants a buffer index can take through selects and phis
++ * (variablePointers: OpSelect/OpPhi between pointers to different buffers).
++ */
++static bool
++collect_const_leaves(nir_scalar s, uint32_t *vals, unsigned *n, unsigned depth)
++{
++   if (depth > 6)
++      return false;
++   s = nir_scalar_resolved(s.def, s.comp);
++   if (nir_scalar_is_const(s)) {
++      uint32_t v = nir_scalar_as_uint(s);
++      /* The null pointer has index 0xffffffff: it is never dereferenced
++       * validly, so it does not need an element of its own.
++       */
++      if (v == UINT32_MAX)
++         return true;
++      for (unsigned i = 0; i < *n; i++) {
++         if (vals[i] == v)
++            return true;
++      }
++      if (*n >= 16)
++         return false;
++      vals[(*n)++] = v;
++      return true;
++   }
++   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel) {
++      return collect_const_leaves(nir_scalar_chase_alu_src(s, 1), vals, n, depth + 1) &&
++             collect_const_leaves(nir_scalar_chase_alu_src(s, 2), vals, n, depth + 1);
++   }
++   if (nir_def_instr(s.def)->type == nir_instr_type_phi) {
++      nir_phi_instr *phi = nir_instr_as_phi(nir_def_instr(s.def));
++      nir_foreach_phi_src(src, phi) {
++         if (!collect_const_leaves(nir_get_scalar(src->src.ssa, s.comp), vals, n,
++                                   depth + 1))
++            return false;
++      }
++      return true;
++   }
++   return false;
+ }
+ 
+ /* Expands a UBO/SSBO access whose buffer index is a dynamic array index into
+@@ -1156,15 +1215,20 @@ lower_dynamic_buffer_access(nir_builder *b, nir_intrinsic_instr *instr,
+          break;
+       }
+    }
+-   if (!range)
+-      return false;
+-
+-   struct { int src_idx; unsigned base; } data = { src_idx, range->base };
+    nir_def *old_def = nir_intrinsic_infos[instr->intrinsic].has_dest ?
+       &instr->def : NULL;
+-   nir_def *element = nir_iadd_imm(b, s.def, -(int)range->base);
+-   expand_dynamic_access(b, &instr->instr, element, range->count, old_def,
+-                         fixup_buffer_index, &data);
++   uint32_t values[16];
++   unsigned count = 0;
++   if (range) {
++      for (unsigned i = 0; i < range->count && i < ARRAY_SIZE(values); i++)
++         values[count++] = range->base + i;
++   } else if (!collect_const_leaves(s, values, &count, 0) || count == 0) {
++      return false;
++   }
++
++   expand_dynamic_access(b, &instr->instr, instr->src[src_idx].ssa, count,
++                         old_def, src_idx, -1, values, fixup_buffer_index,
++                         NULL);
+    return true;
+ }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index 710db5d..926e85c 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -168,6 +168,14 @@ write_tmu_p0(struct v3dv_cmd_buffer *cmd_buffer,
+                                                    pipeline->layout,
+                                                    texture_idx);
+ 
++   /* Elements of a descriptor array we expanded for dynamic indexing may be
++    * unwritten if the shader never selects them.
++    */
++   if (!state_reloc.bo) {
++      cl_aligned_u32(uniforms, 0);
++      return;
++   }
++
+    cl_aligned_u32(uniforms, state_reloc.bo->offset +
+                             state_reloc.offset +
+                             v3d_unit_data_get_offset(data));
+@@ -217,6 +225,11 @@ write_tmu_p1(struct v3dv_cmd_buffer *cmd_buffer,
+                                         sampler->unnormalized_coordinates);
+    }
+ 
++   if (!sampler_state_reloc.bo) {
++      cl_aligned_u32(uniforms, 0);
++      return;
++   }
++
+    cl_aligned_u32(uniforms, sampler_state_reloc.bo->offset +
+                             sampler_state_reloc.offset +
+                             p1_packed);
+@@ -286,6 +299,12 @@ write_ubo_ssbo_uniforms(struct v3dv_cmd_buffer *cmd_buffer,
+          index = data;
+       }
+ 
++      /* Null/unresolved pointer (variablePointers): nothing to bind. */
++      if (index >= map->num_desc) {
++         cl_aligned_u32(uniforms, 0);
++         return;
++      }
++
+       struct v3dv_descriptor *descriptor =
+          v3dv_descriptor_map_get_descriptor(descriptor_state, map,
+                                             pipeline->layout,
+-- 
+2.47.3
+

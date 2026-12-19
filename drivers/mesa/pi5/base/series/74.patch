@@ -1,0 +1,40 @@
+diff --git a/src/gallium/drivers/v3d/v3d_clear_plan.cpp b/src/gallium/drivers/v3d/v3d_clear_plan.cpp
+index bf4e64e..697b2b2 100644
+--- a/src/gallium/drivers/v3d/v3d_clear_plan.cpp
++++ b/src/gallium/drivers/v3d/v3d_clear_plan.cpp
+@@ -5,6 +5,7 @@ extern "C" {
+ #include "broadcom/common/v3d_tiling.h"
+ }
+ #include "v3d_resource.h"
++#include "v3d_point.h"
+ #include "v3d_stride.h"
+ #include "broadcom/common/v3d_limits.h"
+ #include <algorithm>
+@@ -117,8 +118,26 @@ v3d_plan_color_clear(const pipe_framebuffer_state *fb, uint32_t bo_base,
+         return 0;
+ 
+     Layout layout{v3d_utile_width(r->cpp), v3d_utile_height(r->cpp)};
+-    if (!layout.validate(s, fb->width, fb->height, r->cpp))
++    const bool thin = fb->width <= 4 * layout.utile_w || fb->height <= layout.utile_h;
++    if (thin && (s.tiling == V3D_TILING_UIF_XOR || s.tiling == V3D_TILING_UIF_NO_XOR)) {
++        // v3d_setup_slices forces UIF for POINT_RECT even when the natural
++        // layout is LT or UBLINEAR. Validate the same physical pitch, padding,
++        // XOR and complete layer span as the sampler before rebasing any store.
++        pipe_sampler_view view{};
++        view.texture = image;
++        view.target = image->target;
++        view.format = surf.format;
++        view.u.tex.first_layer = surf.first_layer;
++        view.u.tex.last_layer = surf.last_layer;
++        view.u.tex.first_level = view.u.tex.last_level = surf.level;
++        v3d_point_shape shape{};
++        if (v3d_point_layout(r, &view, bo_base, bo_size, &shape) != POINT_RECT)
++            return 0;
++        // Clears address original UIF columns, not the sampler's 4096-row views.
++        layout.rows = s.padded_height / (2 * layout.utile_h);
++    } else if (!layout.validate(s, fb->width, fb->height, r->cpp)) {
+         return 0;
++    }
+ 
+     v3d_clear_window pending[V3D_CLEAR_MAX_WINDOWS]{};
+     unsigned count = 0;

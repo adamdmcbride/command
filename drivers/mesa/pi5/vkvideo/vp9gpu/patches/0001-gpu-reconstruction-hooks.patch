@@ -1,0 +1,226 @@
+diff --git a/vp9/decoder/vp9_decodeframe.c b/vp9/decoder/vp9_decodeframe.c
+index 9008e54e0..a8f53e682 100644
+--- a/vp9/decoder/vp9_decodeframe.c
++++ b/vp9/decoder/vp9_decodeframe.c
+@@ -938,7 +938,10 @@ static void decode_block(TileWorkerData *twd, VP9Decoder *const pbi, int mi_row,
+     dec_reset_skip_context(xd);
+   }
+ 
+-  if (!is_inter_block(mi)) {
++  if (pbi->gpu_hooks) {
++    pbi->gpu_hooks->block(pbi->gpu_hooks, pbi, twd, mi_row, mi_col, bsize, bwl,
++                          bhl);
++  } else if (!is_inter_block(mi)) {
+     int plane;
+     for (plane = 0; plane < MAX_MB_PLANE; ++plane) {
+       const struct macroblockd_plane *const pd = &xd->plane[plane];
+@@ -2024,8 +2027,9 @@ static const uint8_t *decode_tiles(VP9Decoder *pbi, const uint8_t *data,
+   int mi_row, mi_col;
+   TileWorkerData *tile_data = NULL;
+ 
+-  if (cm->lf.filter_level && !cm->skip_loop_filter &&
+-      pbi->lf_worker.data1 == NULL) {
++  const int cpu_lf =
++      cm->lf.filter_level && !cm->skip_loop_filter && !pbi->gpu_hooks;
++  if (cpu_lf && pbi->lf_worker.data1 == NULL) {
+     CHECK_MEM_ERROR(&cm->error, pbi->lf_worker.data1,
+                     vpx_memalign(32, sizeof(LFWorkerData)));
+     pbi->lf_worker.hook = vp9_loop_filter_worker;
+@@ -2035,7 +2039,7 @@ static const uint8_t *decode_tiles(VP9Decoder *pbi, const uint8_t *data,
+     }
+   }
+ 
+-  if (cm->lf.filter_level && !cm->skip_loop_filter) {
++  if (cpu_lf) {
+     LFWorkerData *const lf_data = (LFWorkerData *)pbi->lf_worker.data1;
+     // Be sure to sync as we might be resuming after a failed frame decode.
+     winterface->sync(&pbi->lf_worker);
+@@ -2057,6 +2061,7 @@ static const uint8_t *decode_tiles(VP9Decoder *pbi, const uint8_t *data,
+   vp9_reset_lfm(cm);
+ 
+   get_tile_buffers(pbi, data, data_end, tile_cols, tile_rows, tile_buffers);
++  if (pbi->gpu_hooks) pbi->gpu_hooks->tiles_begin(pbi->gpu_hooks, pbi);
+ 
+   // Load all tile information into tile_data.
+   for (tile_row = 0; tile_row < tile_rows; ++tile_row) {
+@@ -2120,7 +2125,7 @@ static const uint8_t *decode_tiles(VP9Decoder *pbi, const uint8_t *data,
+                              "Failed to decode tile data");
+       }
+       // Loopfilter one row.
+-      if (cm->lf.filter_level && !cm->skip_loop_filter) {
++      if (cpu_lf) {
+         const int lf_start = mi_row - MI_BLOCK_SIZE;
+         LFWorkerData *const lf_data = (LFWorkerData *)pbi->lf_worker.data1;
+ 
+@@ -2143,13 +2148,14 @@ static const uint8_t *decode_tiles(VP9Decoder *pbi, const uint8_t *data,
+   }
+ 
+   // Loopfilter remaining rows in the frame.
+-  if (cm->lf.filter_level && !cm->skip_loop_filter) {
++  if (cpu_lf) {
+     LFWorkerData *const lf_data = (LFWorkerData *)pbi->lf_worker.data1;
+     winterface->sync(&pbi->lf_worker);
+     lf_data->start = lf_data->stop;
+     lf_data->stop = cm->mi_rows;
+     winterface->execute(&pbi->lf_worker);
+   }
++  if (pbi->gpu_hooks) pbi->gpu_hooks->tiles_end(pbi->gpu_hooks, pbi);
+ 
+   // Get last tile data.
+   tile_data = pbi->tile_worker_data + tile_cols * tile_rows - 1;
+@@ -3022,7 +3028,7 @@ void vp9_decode_frame(VP9Decoder *pbi, const uint8_t *data,
+     pbi->total_tiles = tile_rows * tile_cols;
+   }
+ 
+-  if (pbi->max_threads > 1 && tile_rows == 1 &&
++  if (pbi->max_threads > 1 && tile_rows == 1 && !pbi->gpu_hooks &&
+       (tile_cols > 1 || pbi->row_mt == 1)) {
+     if (pbi->row_mt == 1) {
+       *p_data_end =
+diff --git a/vp9/decoder/vp9_decoder.c b/vp9/decoder/vp9_decoder.c
+index 1554361ca..6bf0195ca 100644
+--- a/vp9/decoder/vp9_decoder.c
++++ b/vp9/decoder/vp9_decoder.c
+@@ -495,6 +495,8 @@ int vp9_receive_compressed_data(VP9Decoder *pbi, size_t size,
+     cm->current_video_frame++;
+   }
+ 
++  if (pbi->gpu_hooks) pbi->gpu_hooks->frame_done(pbi->gpu_hooks, pbi);
++
+   cm->error.setjmp = 0;
+   return retcode;
+ }
+diff --git a/vp9/decoder/vp9_decoder.h b/vp9/decoder/vp9_decoder.h
+index b3ee4eab5..d9c33fb39 100644
+--- a/vp9/decoder/vp9_decoder.h
++++ b/vp9/decoder/vp9_decoder.h
+@@ -21,6 +21,7 @@
+ 
+ #include "vp9/common/vp9_thread_common.h"
+ #include "vp9/common/vp9_onyxc_int.h"
++#include "vp9/decoder/vp9_gpu_hooks.h"
+ #include "vp9/common/vp9_ppflags.h"
+ #include "./vp9_job_queue.h"
+ 
+@@ -125,6 +126,7 @@ typedef struct VP9Decoder {
+   int row_mt;
+   int lpf_mt_opt;
+   RowMTWorkerData *row_mt_worker_data;
++  vp9_gpu_hooks *gpu_hooks;  // vp9gpu: NULL = upstream reconstruction
+ } VP9Decoder;
+ 
+ int vp9_receive_compressed_data(struct VP9Decoder *pbi, size_t size,
+diff --git a/vp9/decoder/vp9_gpu_hooks.h b/vp9/decoder/vp9_gpu_hooks.h
+new file mode 100644
+index 000000000..958b0b9cf
+--- /dev/null
++++ b/vp9/decoder/vp9_gpu_hooks.h
+@@ -0,0 +1,37 @@
++/*
++ * vp9gpu (Command OS, Pi 5 lane): hooks that let a caller take over
++ * reconstruction. When VP9Decoder.gpu_hooks is set, decode_block() parses
++ * modes and coefficients but leaves prediction, inverse transforms and the
++ * loop filter to the hook owner. NULL hooks keep upstream behaviour.
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++#ifndef VPX_VP9_DECODER_VP9_GPU_HOOKS_H_
++#define VPX_VP9_DECODER_VP9_GPU_HOOKS_H_
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct VP9Decoder;
++struct TileWorkerData;
++
++typedef struct vp9_gpu_hooks {
++  void *user;
++  /* After the frame headers, before the first tile. */
++  void (*tiles_begin)(struct vp9_gpu_hooks *h, struct VP9Decoder *pbi);
++  /* Replaces prediction and reconstruction of one block (called after the
++   * mode info is read). Must decode the block's tokens in upstream order. */
++  void (*block)(struct vp9_gpu_hooks *h, struct VP9Decoder *pbi,
++                struct TileWorkerData *twd, int mi_row, int mi_col,
++                int bsize, int bwl, int bhl);
++  /* After the last tile (loop-filter masks are complete). */
++  void (*tiles_end)(struct vp9_gpu_hooks *h, struct VP9Decoder *pbi);
++  /* End of vp9_receive_compressed_data (also for show_existing_frame). */
++  void (*frame_done)(struct vp9_gpu_hooks *h, struct VP9Decoder *pbi);
++} vp9_gpu_hooks;
++
++#ifdef __cplusplus
++}  // extern "C"
++#endif
++
++#endif  // VPX_VP9_DECODER_VP9_GPU_HOOKS_H_
+diff --git a/vp9/vp9_dx_iface.c b/vp9/vp9_dx_iface.c
+index bd892d2a9..12e3d7833 100644
+--- a/vp9/vp9_dx_iface.c
++++ b/vp9/vp9_dx_iface.c
+@@ -278,6 +278,7 @@ static vpx_codec_err_t init_decoder(vpx_codec_alg_priv_t *ctx) {
+ 
+   RANGE_CHECK(ctx, lpf_opt, 0, 1);
+   ctx->pbi->lpf_mt_opt = ctx->lpf_opt;
++  ctx->pbi->gpu_hooks = (vp9_gpu_hooks *)ctx->gpu_hooks;
+ 
+   // If postprocessing was enabled by the application and a
+   // configuration has not been provided, default it.
+@@ -682,6 +683,13 @@ static vpx_codec_err_t ctrl_enable_lpf_opt(vpx_codec_alg_priv_t *ctx,
+   return VPX_CODEC_OK;
+ }
+ 
++static vpx_codec_err_t ctrl_set_gpu_hooks(vpx_codec_alg_priv_t *ctx,
++                                          va_list args) {
++  ctx->gpu_hooks = va_arg(args, void *);
++  if (ctx->pbi != NULL) ctx->pbi->gpu_hooks = (vp9_gpu_hooks *)ctx->gpu_hooks;
++  return VPX_CODEC_OK;
++}
++
+ static vpx_codec_ctrl_fn_map_t decoder_ctrl_maps[] = {
+   { VP8_COPY_REFERENCE, ctrl_copy_reference },
+ 
+@@ -695,6 +703,7 @@ static vpx_codec_ctrl_fn_map_t decoder_ctrl_maps[] = {
+   { VP9_DECODE_SVC_SPATIAL_LAYER, ctrl_set_spatial_layer_svc },
+   { VP9D_SET_ROW_MT, ctrl_set_row_mt },
+   { VP9D_SET_LOOP_FILTER_OPT, ctrl_enable_lpf_opt },
++  { VP9D_SET_GPU_HOOKS, ctrl_set_gpu_hooks },
+ 
+   // Getters
+   { VPXD_GET_LAST_QUANTIZER, ctrl_get_quantizer },
+diff --git a/vp9/vp9_dx_iface.h b/vp9/vp9_dx_iface.h
+index f60688c4d..1f664a736 100644
+--- a/vp9/vp9_dx_iface.h
++++ b/vp9/vp9_dx_iface.h
+@@ -47,6 +47,7 @@ struct vpx_codec_alg_priv {
+   int svc_spatial_layer;
+   int row_mt;
+   int lpf_opt;
++  void *gpu_hooks;  // vp9gpu reconstruction hooks (vp9_gpu_hooks *)
+ };
+ 
+ #endif  // VPX_VP9_VP9_DX_IFACE_H_
+diff --git a/vpx/vp8dx.h b/vpx/vp8dx.h
+index 8c13649f4..82dfc1e1d 100644
+--- a/vpx/vp8dx.h
++++ b/vpx/vp8dx.h
+@@ -158,6 +158,11 @@ enum vp8_dec_control_id {
+    */
+   VP9D_SET_LOOP_FILTER_OPT,
+ 
++  /*!\brief vp9gpu: sets the reconstruction hooks (vp9_gpu_hooks *), see
++   * vp9/decoder/vp9_gpu_hooks.h. Must be set before the first frame.
++   */
++  VP9D_SET_GPU_HOOKS,
++
+   VP8_DECODER_CTRL_ID_MAX
+ };
+ 
+@@ -217,6 +222,8 @@ VPX_CTRL_USE_TYPE(VP9D_SET_ROW_MT, int)
+ #define VPX_CTRL_VP9_DECODE_SET_ROW_MT
+ VPX_CTRL_USE_TYPE(VP9D_SET_LOOP_FILTER_OPT, int)
+ #define VPX_CTRL_VP9_SET_LOOP_FILTER_OPT
++VPX_CTRL_USE_TYPE(VP9D_SET_GPU_HOOKS, void *)
++#define VPX_CTRL_VP9D_SET_GPU_HOOKS
+ 
+ /*!\endcond */
+ /*! @} - end defgroup vp8_decoder */

@@ -1,0 +1,1241 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index b86dbcc4610..ad251a357e2 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -32,6 +32,7 @@ libbroadcom_compiler_files = files(
+   'v3d_packed.cpp',
+   'v3d_half.cpp',
+   'v3d_tcs_pack.cpp',
++  'v3d_fp64_outline.cpp',
+   'v3d_nir_lower_image_load_store.c',
+   'v3d_nir_lower_bindless_size.c',
+   'v3d_nir_lower_line_smooth.c',
+diff --git a/src/broadcom/compiler/v3d_fp64_outline.cpp b/src/broadcom/compiler/v3d_fp64_outline.cpp
+new file mode 100644
+index 00000000000..288adf4275c
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_fp64_outline.cpp
+@@ -0,0 +1,1147 @@
++// SPDX-License-Identifier: MIT
++/*
++ * Outline repeated software fp64 operations into one dispatcher loop.
++ *
++ * V3D has no fp64 ALU. nir_lower_doubles replaces every 64-bit float
++ * operation with an inlined copy of the soft-fp64 library function, so a
++ * shader with a few hundred double operations becomes a straight-line
++ * program of 100k+ instructions, and register allocation of that program
++ * dominates the link time.
++ *
++ * This pass runs just before the soft-fp64 lowering. For each top-level
++ * block with enough expensive double operations it rewrites
++ *
++ *    ...glue_0... h_0 ...glue_1... h_1 ... h_{n-1} ...
++ *
++ * into a loop that runs once per operation:
++ *
++ *    state = 0
++ *    loop {
++ *       s = state
++ *       if-tree(s) {                 binary search on a uniform value
++ *          case k: r = res; glue_k; arg* = sources of h_k; kind = K(h_k)
++ *       }
++ *       state = s + 1
++ *       if-tree(kind) {              one instance per operation kind
++ *          case K: res = op_K(arg0, arg1, arg2)
++ *       }
++ *       if (s + 1 == n) break
++ *    }
++ *    r = res; ...rest of the block...
++ *
++ * The state, the kind and every branch condition depend only on constants,
++ * so the loop and its ifs are uniform: every lane takes the same path and
++ * runs each segment of the original code exactly once, in program order.
++ * Each operation kind then lowers to one copy of its library body instead
++ * of one copy per use. The lowered instance computes the same function of
++ * the same operands with the same fp_math_ctrl, so results are
++ * bit-identical. Values that live across segments go through local
++ * variables allocated by linear scan, so their number stays close to the
++ * peak number of such values that are live at once.
++ *
++ * Two kinds are canonicalized to share a body; both match what the
++ * lowering itself does: fsub(a, b) becomes fadd(a, fneg(b)) exactly as
++ * nir_lower_doubles does with nir_lower_dsub, and frcp(x) becomes
++ * fdiv(1.0, x), which the V3D quotient lowering computes with the same
++ * integer code and the same numerator pair (0, 0x3ff00000).
++ *
++ * Operations in nested control flow stay inlined.
++ *
++ * V3D_FP64_OUTLINE=0 turns the pass off; V3D_FP64_OUTLINE=<n> sets the
++ * minimum estimated saving in instructions (default 4000).
++ * V3D_FP64_OUTLINE_DEBUG=1 prints one line per region.
++ * V3D_FP64_OUTLINE_VERIFY=<runs> lowers the shader with and without the
++ * pass and runs both through a NIR interpreter with <runs> random input
++ * sets, comparing every output bit for bit (debug only).
++ * V3D_FP64_OUTLINE_MUTATE=1 corrupts each outlined result by one ulp, to
++ * show that the verifier catches it (never set it otherwise).
++ */
++#include "v3d_fp64_outline.h"
++#include "compiler/nir/nir.h"
++#include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_constant_expressions.h"
++#include "mesa/state_tracker/quotient_nir.hpp"
++
++#include <algorithm>
++#include <cinttypes>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++namespace {
++
++/* Approximate V3D instructions of one inlined copy (shader-db, fp64ops). */
++unsigned heavy_cost(nir_op op)
++{
++    switch (op) {
++    case nir_op_fadd:
++    case nir_op_fsub: return 700;
++    case nir_op_fmul: return 370;
++    case nir_op_ffma:
++    case nir_op_fmad: return 1000;
++    case nir_op_fdiv: return 930;
++    case nir_op_frcp: return 880;
++    case nir_op_fsqrt: return 5100;
++    case nir_op_frsq: return 4300;
++    case nir_op_ffloor:
++    case nir_op_fceil: return 700;
++    case nir_op_ffract: return 1370;
++    default: return 0;
++    }
++}
++
++/* Dispatch overhead per outlined operation (branches, copies). */
++constexpr unsigned per_op_overhead = 60;
++
++nir_op canonical_op(nir_op op)
++{
++    if (op == nir_op_fsub) return nir_op_fadd;
++    if (op == nir_op_frcp) return nir_op_fdiv;
++    return op;
++}
++
++nir_alu_instr *as_heavy(nir_instr *instr)
++{
++    if (instr->type != nir_instr_type_alu)
++        return nullptr;
++    nir_alu_instr *alu = nir_instr_as_alu(instr);
++    if (!heavy_cost(alu->op) || alu->def.bit_size != 64 ||
++        alu->def.num_components != 1)
++        return nullptr;
++    bool all_const = true;
++    for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++        if (nir_src_bit_size(alu->src[i].src) != 64)
++            return nullptr;
++        all_const &= nir_src_is_const(alu->src[i].src);
++    }
++    return all_const ? nullptr : alu;
++}
++
++/* Instructions that may run inside the uniform dispatcher. Each runs once,
++ * in order, so anything without cross-invocation or control effects is
++ * fine; everything else ends a region. */
++bool movable(nir_instr *instr)
++{
++    switch (instr->type) {
++    case nir_instr_type_alu:
++    case nir_instr_type_load_const:
++    case nir_instr_type_undef:
++    case nir_instr_type_deref:
++    case nir_instr_type_tex:
++        return true;
++    case nir_instr_type_intrinsic: {
++        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++        if (intr->intrinsic == nir_intrinsic_load_deref ||
++            intr->intrinsic == nir_intrinsic_store_deref)
++            return true;
++        return nir_intrinsic_can_reorder(intr);
++    }
++    default:
++        return false;
++    }
++}
++
++struct Key {
++    nir_op op;
++    uint32_t fp;
++    bool operator<(const Key &o) const
++    {
++        return op != o.op ? op < o.op : fp < o.fp;
++    }
++};
++
++const glsl_type *slot_type(const nir_def *d)
++{
++    switch (d->bit_size) {
++    case 1: return glsl_vector_type(GLSL_TYPE_BOOL, d->num_components);
++    case 8: return glsl_vector_type(GLSL_TYPE_UINT8, d->num_components);
++    case 16: return glsl_vector_type(GLSL_TYPE_UINT16, d->num_components);
++    case 32: return glsl_vector_type(GLSL_TYPE_UINT, d->num_components);
++    case 64: return glsl_vector_type(GLSL_TYPE_UINT64, d->num_components);
++    default: return nullptr;
++    }
++}
++
++bool slot_type_ok(const nir_def *d)
++{
++    switch (d->num_components) {
++    case 1: case 2: case 3: case 4: case 8: case 16:
++        return slot_type(d) != nullptr;
++    default:
++        return false;
++    }
++}
++
++bool debug_enabled()
++{
++    static const bool on = [] {
++        const char *e = getenv("V3D_FP64_OUTLINE_DEBUG");
++        return e && *e && strcmp(e, "0");
++    }();
++    return on;
++}
++
++struct Region {
++    std::vector<nir_instr *> span;     /* first heavy .. last heavy */
++    std::vector<nir_alu_instr *> heavy;
++};
++
++class Outliner {
++public:
++    explicit Outliner(nir_function_impl *impl) : impl(impl) {}
++
++    /* Returns false (and changes nothing) if the region is unsupported. */
++    bool run(Region &r);
++
++private:
++    nir_function_impl *impl;
++    nir_builder b{};
++    std::unordered_map<nir_instr *, unsigned> seg_of;
++    std::vector<nir_block *> leaf;
++    std::vector<std::vector<nir_instr *>> glue;
++    std::vector<nir_alu_instr *> heavy;
++    std::vector<nir_def *> repl;
++    std::vector<Key> kinds;
++    std::map<Key, unsigned> kind_index;
++    nir_variable *state = nullptr, *kind = nullptr, *res = nullptr;
++    nir_variable *arg[3] = {};
++    nir_def *s_val = nullptr;
++    unsigned n = 0;
++
++    nir_def *load(nir_variable *v) { return nir_load_var(&b, v); }
++    void store(nir_variable *v, nir_def *x)
++    {
++        nir_store_var(&b, v, x, nir_component_mask(x->num_components));
++    }
++    void emit_cases(unsigned lo, unsigned hi);
++    void fill_leaf(unsigned k);
++    void emit_kinds(nir_def *kv, unsigned lo, unsigned hi);
++};
++
++bool Outliner::run(Region &r)
++{
++    heavy = r.heavy;
++    n = heavy.size();
++
++    /* Hoist constants, undefs and address computations above the region:
++     * they cost no registers and must not need slots. */
++    std::unordered_set<nir_instr *> in_span(r.span.begin(), r.span.end());
++    std::unordered_set<nir_instr *> hoisted;
++    std::vector<nir_instr *> to_hoist;
++    for (nir_instr *instr : r.span) {
++        bool hoist = false;
++        if (instr->type == nir_instr_type_load_const ||
++            instr->type == nir_instr_type_undef) {
++            hoist = true;
++        } else if (instr->type == nir_instr_type_deref) {
++            /* Hoist only when the address does not depend on region values. */
++            nir_deref_instr *d = nir_instr_as_deref(instr);
++            auto outside = [&](nir_def *def) {
++                nir_instr *p = nir_def_instr(def);
++                return !in_span.count(p) || hoisted.count(p);
++            };
++            if (d->deref_type != nir_deref_type_var) {
++                if (!outside(d->parent.ssa))
++                    return false;
++                if ((d->deref_type == nir_deref_type_array ||
++                     d->deref_type == nir_deref_type_ptr_as_array) &&
++                    !outside(d->arr.index.ssa))
++                    return false;
++            }
++            hoist = true;
++        }
++        if (hoist) {
++            hoisted.insert(instr);
++            to_hoist.push_back(instr);
++        }
++    }
++    nir_instr *first = &heavy[0]->instr;
++    for (nir_instr *instr : to_hoist)
++        nir_instr_move(nir_before_instr(first), instr);
++
++    /* Segments: glue[k] is the code between h_{k-1} and h_k. */
++    glue.assign(n, {});
++    unsigned k = 0;
++    for (nir_instr *instr : r.span) {
++        if (hoisted.count(instr))
++            continue;
++        if (k < n && instr == &heavy[k]->instr) {
++            k++;
++            continue;
++        }
++        glue[k].push_back(instr);
++    }
++
++    kinds.clear();
++    kind_index.clear();
++    for (nir_alu_instr *h : heavy) {
++        Key key{canonical_op(h->op), h->fp_math_ctrl};
++        if (!kind_index.count(key)) {
++            kind_index[key] = kinds.size();
++            kinds.push_back(key);
++        }
++    }
++
++    state = nir_local_variable_create(impl, glsl_uint_type(), "fp64_state");
++    kind = nir_local_variable_create(impl, glsl_uint_type(), "fp64_kind");
++    res = nir_local_variable_create(impl, glsl_uint64_t_type(), "fp64_res");
++    for (unsigned i = 0; i < 3; i++)
++        arg[i] = nir_local_variable_create(impl, glsl_uint64_t_type(), "fp64_arg");
++
++    b = nir_builder_at(nir_before_instr(first));
++    store(state, nir_imm_int(&b, 0));
++    nir_loop *loop = nir_push_loop(&b);
++    loop->control = nir_loop_control_dont_unroll;
++    s_val = load(state);
++    leaf.assign(n, nullptr);
++    repl.assign(n, nullptr);
++    emit_cases(0, n);
++    nir_def *next = nir_iadd_imm(&b, s_val, 1);
++    store(state, next);
++    emit_kinds(load(kind), 0, kinds.size());
++    nir_break_if(&b, nir_ieq_imm(&b, next, n));
++    nir_pop_loop(&b, loop);
++    b.cursor = nir_after_cf_node(&loop->cf_node);
++    repl[n - 1] = load(res);
++    nir_instr *post_anchor = nir_def_instr(repl[n - 1]);
++
++    for (unsigned j = 0; j < n; j++) {
++        nir_def_rewrite_uses(&heavy[j]->def, repl[j]);
++        nir_instr_remove(&heavy[j]->instr);
++    }
++
++    /* Cross-segment values: linear-scan slot allocation in segment order. */
++    struct Use { nir_src *src; unsigned seg; };
++    struct Group { std::vector<std::pair<unsigned, nir_variable *>> slots; };
++    std::map<std::pair<unsigned, unsigned>, Group> groups;
++    unsigned nslots = 0, nvalues = 0;
++    for (unsigned seg = 0; seg < n; seg++) {
++        std::vector<nir_instr *> instrs;
++        nir_foreach_instr(instr, leaf[seg])
++            instrs.push_back(instr);
++        for (nir_instr *instr : instrs) {
++            nir_def *d = nir_instr_def(instr);
++            if (!d)
++                continue;
++            std::vector<Use> uses;
++            unsigned last = seg;
++            bool cross = false;
++            nir_foreach_use_including_if(src, d) {
++                unsigned us = n;
++                if (!nir_src_is_if(src)) {
++                    auto it = seg_of.find(nir_src_use_instr(src));
++                    if (it != seg_of.end())
++                        us = it->second;
++                }
++                uses.push_back({src, us});
++                last = std::max(last, us);
++                cross |= us != seg;
++            }
++            if (!cross)
++                continue;
++            /* Checked before transforming; see can_outline(). */
++            assert(slot_type_ok(d));
++            Group &g = groups[{d->bit_size, d->num_components}];
++            nir_variable *var = nullptr;
++            for (auto &sl : g.slots) {
++                if (sl.first <= seg) {
++                    sl.first = last;
++                    var = sl.second;
++                    break;
++                }
++            }
++            if (!var) {
++                var = nir_local_variable_create(impl, slot_type(d), "fp64_slot");
++                g.slots.push_back({last, var});
++                nslots++;
++            }
++            nvalues++;
++            b.cursor = nir_after_instr(instr);
++            store(var, d);
++            std::map<unsigned, nir_def *> loads;
++            for (const Use &u : uses) {
++                if (u.seg == seg)
++                    continue;
++                nir_def *&l = loads[u.seg];
++                if (!l) {
++                    b.cursor = u.seg == n ? nir_before_instr(post_anchor)
++                                          : nir_before_block(leaf[u.seg]);
++                    l = load(var);
++                    if (u.seg < n)
++                        seg_of[nir_def_instr(l)] = u.seg;
++                }
++                nir_src_rewrite(u.src, l);
++            }
++        }
++    }
++
++    if (debug_enabled()) {
++        unsigned cost = 0, kcost = 0;
++        for (nir_alu_instr *h : heavy)
++            cost += heavy_cost(h->op);
++        for (const Key &key : kinds)
++            kcost += heavy_cost(key.op);
++        fprintf(stderr, "V3D_FP64_OUTLINE: %u ops, %zu kinds, %u cross values in %u slots, "
++                "estimated %u -> %u instructions\n", n, kinds.size(), nvalues, nslots,
++                cost, kcost + n * per_op_overhead);
++    }
++    return true;
++}
++
++void Outliner::emit_cases(unsigned lo, unsigned hi)
++{
++    if (hi - lo == 1) {
++        fill_leaf(lo);
++        return;
++    }
++    unsigned mid = lo + (hi - lo) / 2;
++    nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, s_val, mid));
++    emit_cases(lo, mid);
++    nir_push_else(&b, nif);
++    emit_cases(mid, hi);
++    nir_pop_if(&b, nif);
++}
++
++void Outliner::fill_leaf(unsigned k)
++{
++    /* A fresh empty block for this case, even when it shares the parent's
++     * position (n == 1 is not outlined, so there is always an if). */
++    leaf[k] = nir_cursor_current_block(b.cursor);
++    if (k > 0) {
++        repl[k - 1] = load(res);
++        /* Self-test of the verifier only: flip the lowest mantissa bit. */
++        static const bool mutate = getenv("V3D_FP64_OUTLINE_MUTATE") != nullptr;
++        if (mutate)
++            repl[k - 1] = nir_ixor(&b, repl[k - 1], nir_imm_int64(&b, 1));
++    }
++    for (nir_instr *instr : glue[k]) {
++        nir_instr_move(b.cursor, instr);
++        b.cursor = nir_after_instr(instr);
++    }
++    nir_alu_instr *h = heavy[k];
++    const uint32_t saved = b.fp_math_ctrl;
++    b.fp_math_ctrl = h->fp_math_ctrl;
++    nir_def *src[3] = {};
++    for (unsigned i = 0; i < nir_op_infos[h->op].num_inputs; i++)
++        src[i] = nir_mov_alu(&b, h->src[i], 1);
++    if (h->op == nir_op_fsub) {
++        src[1] = nir_fneg(&b, src[1]);
++    } else if (h->op == nir_op_frcp) {
++        src[1] = src[0];
++        src[0] = nir_imm_double(&b, 1.0);
++    }
++    b.fp_math_ctrl = saved;
++    for (unsigned i = 0; i < 3 && src[i]; i++)
++        store(arg[i], src[i]);
++    store(kind, nir_imm_int(&b, kind_index[Key{canonical_op(h->op), h->fp_math_ctrl}]));
++    nir_foreach_instr(instr, leaf[k])
++        seg_of[instr] = k;
++}
++
++void Outliner::emit_kinds(nir_def *kv, unsigned lo, unsigned hi)
++{
++    if (hi - lo == 1) {
++        const Key &key = kinds[lo];
++        nir_def *a[3] = {};
++        for (unsigned i = 0; i < nir_op_infos[key.op].num_inputs; i++)
++            a[i] = load(arg[i]);
++        const uint32_t saved = b.fp_math_ctrl;
++        b.fp_math_ctrl = key.fp;
++        nir_def *r = nir_build_alu_src_arr(&b, key.op, a);
++        b.fp_math_ctrl = saved;
++        store(res, r);
++        return;
++    }
++    unsigned mid = lo + (hi - lo) / 2;
++    nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, kv, mid));
++    emit_kinds(kv, lo, mid);
++    nir_push_else(&b, nif);
++    emit_kinds(kv, mid, hi);
++    nir_pop_if(&b, nif);
++}
++
++unsigned threshold()
++{
++    static const unsigned t = [] {
++        const char *e = getenv("V3D_FP64_OUTLINE");
++        if (!e || !*e)
++            return 4000u;
++        return unsigned(strtoul(e, nullptr, 10));
++    }();
++    return t;
++}
++
++/* Every value defined in the span that may need a slot must have a type a
++ * local variable can hold. */
++bool can_outline(const Region &r)
++{
++    for (nir_instr *instr : r.span) {
++        if (instr->type == nir_instr_type_deref)
++            continue;
++        nir_def *d = nir_instr_def(instr);
++        if (d && !slot_type_ok(d))
++            return false;
++    }
++    return true;
++}
++
++bool worth_it(const Region &r)
++{
++    if (r.heavy.size() < 2)
++        return false;
++    unsigned cost = 0, kcost = 0;
++    std::map<Key, bool> seen;
++    for (nir_alu_instr *h : r.heavy) {
++        cost += heavy_cost(h->op);
++        Key key{canonical_op(h->op), h->fp_math_ctrl};
++        if (!seen[key]) {
++            seen[key] = true;
++            kcost += heavy_cost(key.op);
++        }
++    }
++    unsigned after = kcost + unsigned(r.heavy.size()) * per_op_overhead;
++    return cost > after && cost - after >= threshold();
++}
++
++std::vector<Region> find_regions(nir_function_impl *impl)
++{
++    std::vector<Region> out;
++    foreach_list_typed(nir_cf_node, node, node, &impl->body) {
++        if (node->type != nir_cf_node_block)
++            continue;
++        nir_block *block = nir_cf_node_as_block(node);
++        std::vector<nir_instr *> run;   /* movable run since the last break */
++        auto close = [&]() {
++            Region r;
++            size_t first = run.size(), last = 0;
++            for (size_t i = 0; i < run.size(); i++) {
++                if (as_heavy(run[i])) {
++                    first = std::min(first, i);
++                    last = i;
++                }
++            }
++            if (first < run.size()) {
++                r.span.assign(run.begin() + first, run.begin() + last + 1);
++                for (nir_instr *instr : r.span)
++                    if (nir_alu_instr *h = as_heavy(instr))
++                        r.heavy.push_back(h);
++                if (worth_it(r) && can_outline(r))
++                    out.push_back(std::move(r));
++            }
++            run.clear();
++        };
++        nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_phi)
++                continue;
++            if (!movable(instr)) {
++                close();
++                continue;
++            }
++            run.push_back(instr);
++        }
++        close();
++    }
++    return out;
++}
++
++/* ------------------------------------------------------------------ */
++/* Debug verifier: a small NIR interpreter for lowered, structured NIR. */
++
++struct Val {
++    nir_const_value c[NIR_MAX_VEC_COMPONENTS];
++};
++
++uint64_t splitmix(uint64_t &x)
++{
++    uint64_t z = (x += 0x9e3779b97f4a7c15ull);
++    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
++    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
++    return z ^ (z >> 31);
++}
++
++uint64_t hash_str(const std::string &s)
++{
++    uint64_t h = 1469598103934665603ull;
++    for (unsigned char ch : s)
++        h = (h ^ ch) * 1099511628211ull;
++    return h;
++}
++
++uint64_t random_double_bits(uint64_t &rng)
++{
++    uint64_t r = splitmix(rng);
++    uint64_t sign = (r >> 63) << 63;
++    switch (r % 20) {
++    case 0: return 0;
++    case 1: return 1ull << 63;
++    case 2: return 0x7ff0000000000000ull | sign;
++    case 3: return 0x7ff8000000000000ull | (splitmix(rng) & 0xfffffull);
++    case 4: return sign | (splitmix(rng) & 0x000fffffffffffffull);     /* denormal */
++    case 5: return 0x3ff0000000000000ull | sign;
++    case 6: {
++        double v = double(int64_t(splitmix(rng) % 17) - 8);
++        uint64_t u; memcpy(&u, &v, 8); return u;
++    }
++    case 7: return splitmix(rng);                                      /* any bits */
++    case 8: return sign | (uint64_t(1 + splitmix(rng) % 60) << 52) |
++                   (splitmix(rng) & 0x000fffffffffffffull);            /* tiny */
++    case 9: return sign | (uint64_t(1990 + splitmix(rng) % 56) << 52) |
++                   (splitmix(rng) & 0x000fffffffffffffull);            /* huge */
++    default: {
++        uint64_t e = 1023 - 20 + splitmix(rng) % 41;
++        return sign | (e << 52) | (splitmix(rng) & 0x000fffffffffffffull);
++    }
++    }
++}
++
++uint32_t random_float_bits(uint64_t &rng)
++{
++    uint64_t r = splitmix(rng);
++    uint32_t sign = uint32_t(r >> 63) << 31;
++    switch (r % 12) {
++    case 0: return 0;
++    case 1: return 0x80000000u;
++    case 2: return 0x7f800000u | sign;
++    case 3: return 0x7fc00000u;
++    case 4: return sign | uint32_t(splitmix(rng) & 0x7fffff);
++    case 5: return uint32_t(splitmix(rng));
++    default: return sign | uint32_t((127 - 10 + splitmix(rng) % 21) << 23) |
++                    uint32_t(splitmix(rng) & 0x7fffff);
++    }
++}
++
++class Interp {
++public:
++    Interp(nir_shader *s, uint64_t seed) : s(s), seed(seed)
++    {
++        impl = nir_shader_get_entrypoint(s);
++        nir_index_ssa_defs(impl);
++        vals.resize(impl->ssa_alloc);
++    }
++
++    bool run()
++    {
++        prev = nullptr;
++        steps = 0;
++        Flow f = run_list(&impl->body);
++        return ok && f != Flow::Error;
++    }
++
++    std::string error;
++    std::map<std::string, Val> mem;   /* key: variable/path */
++    std::map<std::string, unsigned> out_comps;
++    uint64_t poison = 0;
++    bool discarded = false;
++
++private:
++    enum class Flow { Normal, Break, Continue, Halt, Error };
++    nir_shader *s;
++    uint64_t seed;
++    nir_function_impl *impl;
++    std::vector<Val> vals;
++    nir_block *prev = nullptr;
++    uint64_t steps = 0;
++    bool ok = true;
++
++    Flow fail(const std::string &why)
++    {
++        if (ok)
++            error = why;
++        ok = false;
++        return Flow::Error;
++    }
++
++    Flow run_list(exec_list *list)
++    {
++        foreach_list_typed(nir_cf_node, node, node, list) {
++            Flow f = Flow::Normal;
++            switch (node->type) {
++            case nir_cf_node_block:
++                f = run_block(nir_cf_node_as_block(node));
++                break;
++            case nir_cf_node_if: {
++                nir_if *nif = nir_cf_node_as_if(node);
++                const nir_def *c = nif->condition.ssa;
++                bool t = c->bit_size == 1 ? vals[c->index].c[0].b
++                                          : vals[c->index].c[0].u32 != 0;
++                f = run_list(t ? &nif->then_list : &nif->else_list);
++                break;
++            }
++            case nir_cf_node_loop: {
++                nir_loop *loop = nir_cf_node_as_loop(node);
++                for (;;) {
++                    f = run_list(&loop->body);
++                    if (f == Flow::Break) { f = Flow::Normal; break; }
++                    if (f == Flow::Halt || f == Flow::Error) break;
++                    if (steps > 200000000ull) return fail("step limit");
++                }
++                break;
++            }
++            default:
++                return fail("unknown cf node");
++            }
++            if (f != Flow::Normal)
++                return f;
++        }
++        return Flow::Normal;
++    }
++
++    std::string var_key(const nir_variable *var)
++    {
++        if (var->data.mode & (nir_var_function_temp | nir_var_shader_temp)) {
++            char buf[32];
++            snprintf(buf, sizeof buf, "tmp%p", (const void *)var);
++            return buf;
++        }
++        return std::string(var->name ? var->name : "?") + "@" +
++               std::to_string(var->data.location) + "m" +
++               std::to_string(unsigned(var->data.mode));
++    }
++
++    bool deref_key(nir_deref_instr *d, std::string &key, nir_variable **var)
++    {
++        if (d->deref_type == nir_deref_type_var) {
++            *var = d->var;
++            key = var_key(d->var);
++            return true;
++        }
++        nir_deref_instr *parent = nir_deref_instr_parent(d);
++        if (!parent || !deref_key(parent, key, var))
++            return false;
++        switch (d->deref_type) {
++        case nir_deref_type_array: {
++            const nir_def *i = d->arr.index.ssa;
++            int64_t idx = i->bit_size == 64 ? vals[i->index].c[0].i64
++                                            : vals[i->index].c[0].i32;
++            key += "[" + std::to_string(idx) + "]";
++            return true;
++        }
++        case nir_deref_type_struct:
++            key += "." + std::to_string(d->strct.index);
++            return true;
++        default:
++            return false;
++        }
++    }
++
++    void gen_input(const std::string &key, const glsl_type *type, Val &v,
++                   unsigned comps, unsigned bits)
++    {
++        uint64_t rng = seed ^ hash_str(key);
++        enum glsl_base_type bt = type ? glsl_get_base_type(glsl_without_array_or_matrix(type))
++                                      : GLSL_TYPE_UINT;
++        for (unsigned c = 0; c < comps; c++) {
++            nir_const_value &x = v.c[c];
++            memset(&x, 0, sizeof x);
++            switch (bits) {
++            case 1: x.b = splitmix(rng) & 1; break;
++            case 8: x.u8 = uint8_t(splitmix(rng)); break;
++            case 16: x.u16 = uint16_t(splitmix(rng)); break;
++            case 32:
++                if (bt == GLSL_TYPE_FLOAT)
++                    x.u32 = random_float_bits(rng);
++                else
++                    x.u32 = splitmix(rng) & 1 ? uint32_t(splitmix(rng) % 64)
++                                              : uint32_t(splitmix(rng));
++                break;
++            case 64:
++                if (bt == GLSL_TYPE_DOUBLE)
++                    x.u64 = random_double_bits(rng);
++                else
++                    x.u64 = splitmix(rng);
++                break;
++            }
++        }
++    }
++
++    Flow run_intrinsic(nir_intrinsic_instr *intr)
++    {
++        switch (intr->intrinsic) {
++        case nir_intrinsic_load_deref:
++        case nir_intrinsic_store_deref: {
++            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
++            std::string key;
++            nir_variable *var = nullptr;
++            if (!deref_key(d, key, &var))
++                return fail("unsupported deref");
++            if (intr->intrinsic == nir_intrinsic_load_deref) {
++                Val &dst = vals[intr->def.index];
++                auto it = mem.find(key);
++                if (it == mem.end()) {
++                    Val v{};
++                    if (var->data.mode & (nir_var_uniform | nir_var_shader_in |
++                                          nir_var_system_value | nir_var_mem_ubo |
++                                          nir_var_mem_push_const))
++                        gen_input(key, d->type, v, intr->def.num_components,
++                                  intr->def.bit_size);
++                    it = mem.emplace(key, v).first;
++                }
++                dst = it->second;
++            } else {
++                const nir_def *v = intr->src[1].ssa;
++                Val &m = mem[key];
++                unsigned mask = nir_intrinsic_write_mask(intr);
++                for (unsigned c = 0; c < v->num_components; c++)
++                    if (mask & (1u << c))
++                        m.c[c] = vals[v->index].c[c];
++                if (var->data.mode & nir_var_shader_out)
++                    out_comps[key] = std::max(out_comps[key], unsigned(v->num_components) |
++                                              (unsigned(v->bit_size) << 8));
++            }
++            return Flow::Normal;
++        }
++        case nir_intrinsic_terminate:
++        case nir_intrinsic_demote:
++            discarded = true;
++            return Flow::Halt;
++        case nir_intrinsic_terminate_if:
++        case nir_intrinsic_demote_if: {
++            const nir_def *c = intr->src[0].ssa;
++            if (c->bit_size == 1 ? vals[c->index].c[0].b : vals[c->index].c[0].u32 != 0) {
++                discarded = true;
++                return Flow::Halt;
++            }
++            return Flow::Normal;
++        }
++        default:
++            break;
++        }
++
++        /* Lowered IO. Pure loads are inputs keyed by the intrinsic, its
++         * indices and its source values (offsets); a repeated load reads the
++         * same value. Output stores are keyed by location and offset. */
++        const nir_intrinsic_info &info = nir_intrinsic_infos[intr->intrinsic];
++        auto src_key = [&](unsigned i) {
++            const nir_def *d = intr->src[i].ssa;
++            uint64_t m = d->bit_size == 64 ? ~0ull : (1ull << d->bit_size) - 1;
++            return std::to_string(vals[d->index].c[0].u64 & m);
++        };
++        if (info.has_dest && nir_intrinsic_can_reorder(intr)) {
++            std::string key = info.name;
++            for (unsigned i = 0; i < info.num_indices; i++)
++                key += ":" + std::to_string(intr->const_index[i]);
++            for (unsigned i = 0; i < info.num_srcs; i++)
++                key += ":" + src_key(i);
++            auto it = mem.find(key);
++            if (it == mem.end()) {
++                Val v{};
++                bool is_float = nir_intrinsic_has_dest_type(intr) &&
++                    nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) == nir_type_float;
++                gen_input(key, is_float || intr->def.bit_size == 64 ?
++                          glsl_floatN_t_type(intr->def.bit_size == 64 ? 64 : 32) : nullptr,
++                          v, intr->def.num_components, intr->def.bit_size);
++                it = mem.emplace(key, v).first;
++            }
++            vals[intr->def.index] = it->second;
++            return Flow::Normal;
++        }
++        if (intr->intrinsic == nir_intrinsic_store_output ||
++            intr->intrinsic == nir_intrinsic_store_per_vertex_output) {
++            const nir_def *v = intr->src[0].ssa;
++            std::string key = "out:" + std::to_string(nir_intrinsic_io_semantics(intr).location) +
++                              ":" + std::to_string(nir_intrinsic_base(intr));
++            for (unsigned i = 1; i < info.num_srcs; i++)
++                key += ":" + src_key(i);
++            Val &m = mem[key];
++            unsigned mask = nir_intrinsic_write_mask(intr);
++            unsigned comp = nir_intrinsic_component(intr);
++            for (unsigned c = 0; c < v->num_components; c++)
++                if (mask & (1u << c))
++                    m.c[comp + c] = vals[v->index].c[c];
++            unsigned &oc = out_comps[key];
++            oc = (std::max(oc & 0xff, comp + v->num_components)) | (unsigned(v->bit_size) << 8);
++            return Flow::Normal;
++        }
++        return fail(std::string("intrinsic ") + info.name);
++    }
++
++    void run_alu(nir_alu_instr *alu)
++    {
++        const nir_op_info &info = nir_op_infos[alu->op];
++        nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
++        nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
++        unsigned bit_size = 0;
++        if (!nir_alu_type_get_type_size(info.output_type))
++            bit_size = alu->def.bit_size;
++        for (unsigned i = 0; i < info.num_inputs; i++) {
++            if (bit_size == 0 && !nir_alu_type_get_type_size(info.input_types[i]))
++                bit_size = alu->src[i].src.ssa->bit_size;
++            const Val &v = vals[alu->src[i].src.ssa->index];
++            for (unsigned j = 0; j < nir_ssa_alu_instr_src_components(alu, i); j++)
++                src[i][j] = v.c[alu->src[i].swizzle[j]];
++            srcs[i] = src[i];
++        }
++        if (bit_size == 0)
++            bit_size = 32;
++        Val &dst = vals[alu->def.index];
++        memset(&dst, 0, sizeof dst);
++        nir_component_mask_t p = 0;
++        nir_eval_const_opcode(alu->op, dst.c, &p, alu->def.num_components, bit_size,
++                              srcs, s->info.float_controls_execution_mode);
++        poison += p != 0;
++    }
++
++    Flow run_block(nir_block *block)
++    {
++        /* Phis read their sources in parallel. */
++        std::vector<std::pair<unsigned, Val>> phis;
++        nir_foreach_phi(phi, block) {
++            bool found = false;
++            nir_foreach_phi_src(ps, phi) {
++                if (ps->pred == prev) {
++                    phis.push_back({phi->def.index, vals[ps->src.ssa->index]});
++                    found = true;
++                }
++            }
++            if (!found)
++                return fail("phi without executed predecessor");
++        }
++        for (auto &p : phis)
++            vals[p.first] = p.second;
++
++        nir_foreach_instr(instr, block) {
++            steps++;
++            switch (instr->type) {
++            case nir_instr_type_phi:
++                break;
++            case nir_instr_type_alu:
++                run_alu(nir_instr_as_alu(instr));
++                break;
++            case nir_instr_type_load_const: {
++                nir_load_const_instr *lc = nir_instr_as_load_const(instr);
++                Val &dst = vals[lc->def.index];
++                memset(&dst, 0, sizeof dst);
++                memcpy(dst.c, lc->value, sizeof(nir_const_value) * lc->def.num_components);
++                break;
++            }
++            case nir_instr_type_undef:
++                memset(&vals[nir_instr_as_undef(instr)->def.index], 0, sizeof(Val));
++                break;
++            case nir_instr_type_deref:
++                break;
++            case nir_instr_type_intrinsic: {
++                Flow f = run_intrinsic(nir_instr_as_intrinsic(instr));
++                if (f != Flow::Normal) {
++                    prev = block;
++                    return f;
++                }
++                break;
++            }
++            case nir_instr_type_tex: {
++                /* Texture reads are inputs keyed by the texture and the
++                 * source values (coordinates, lod, ...). */
++                nir_tex_instr *tex = nir_instr_as_tex(instr);
++                std::string key = "tex:" + std::to_string(tex->op) + ":" +
++                                  std::to_string(tex->texture_index) + ":" +
++                                  std::to_string(tex->sampler_index);
++                for (unsigned i = 0; i < tex->num_srcs; i++) {
++                    const nir_def *d = tex->src[i].src.ssa;
++                    key += ":" + std::to_string(tex->src[i].src_type);
++                    for (unsigned c = 0; c < d->num_components; c++)
++                        key += "," + std::to_string(vals[d->index].c[c].u64 &
++                                                    (d->bit_size == 64 ? ~0ull : (1ull << d->bit_size) - 1));
++                }
++                auto it = mem.find(key);
++                if (it == mem.end()) {
++                    Val v{};
++                    bool is_float = nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
++                    gen_input(key, is_float ? glsl_float_type() : nullptr, v,
++                              tex->def.num_components, tex->def.bit_size);
++                    it = mem.emplace(key, v).first;
++                }
++                vals[tex->def.index] = it->second;
++                break;
++            }
++            case nir_instr_type_jump: {
++                prev = block;
++                switch (nir_instr_as_jump(instr)->type) {
++                case nir_jump_break: return Flow::Break;
++                case nir_jump_continue: return Flow::Continue;
++                case nir_jump_halt:
++                case nir_jump_return: return Flow::Halt;
++                default: return fail("jump");
++                }
++            }
++            default:
++                return fail("instruction type");
++            }
++        }
++        prev = block;
++        return Flow::Normal;
++    }
++};
++
++void lower_for_verify(nir_shader *c, const nir_shader *lib)
++{
++    NIR_PASS(_, c, binary64::lower);
++    NIR_PASS(_, c, binary64::prepare_rsqrt_seeds);
++    NIR_PASS(_, c, nir_lower_doubles, lib, c->options->lower_doubles_options);
++    NIR_PASS(_, c, nir_lower_vars_to_ssa);
++    NIR_PASS(_, c, nir_opt_copy_prop);
++    NIR_PASS(_, c, nir_opt_dce);
++}
++
++void verify(nir_shader *before, nir_shader *after, const nir_shader *lib, unsigned runs)
++{
++    lower_for_verify(before, lib);
++    lower_for_verify(after, lib);
++    unsigned bad = 0, compared = 0, ran = 0, discards = 0;
++    uint64_t poison = 0;
++    std::string why;
++    for (unsigned r = 0; r < runs; r++) {
++        uint64_t seed = 0x5eed0000ull + r * 0x10001ull;
++        Interp a(before, seed), bb(after, seed);
++        if (!a.run() || !bb.run()) {
++            why = !a.error.empty() ? a.error : bb.error;
++            break;
++        }
++        ran++;
++        poison += a.poison + bb.poison;
++        if (a.discarded != bb.discarded) {
++            bad++;
++            continue;
++        }
++        if (a.discarded) {
++            discards++;
++            continue;
++        }
++        for (auto &o : a.out_comps) {
++            unsigned comps = o.second & 0xff, bits = o.second >> 8;
++            const Val &x = a.mem[o.first];
++            auto it = bb.mem.find(o.first);
++            compared++;
++            bool same = it != bb.mem.end();
++            for (unsigned c = 0; same && c < comps; c++) {
++                uint64_t m = bits == 64 ? ~0ull : bits == 1 ? 1ull : (1ull << bits) - 1;
++                same = (x.c[c].u64 & m) == (it->second.c[c].u64 & m);
++            }
++            if (!same) {
++                if (bad < 4) {
++                    fprintf(stderr, "V3D_FP64_OUTLINE_VERIFY mismatch run=%u out=%s", r,
++                            o.first.c_str());
++                    for (unsigned c = 0; c < comps; c++)
++                        fprintf(stderr, " %016" PRIx64 "/%016" PRIx64, x.c[c].u64,
++                                it == bb.mem.end() ? 0 : it->second.c[c].u64);
++                    fprintf(stderr, "\n");
++                }
++                bad++;
++            }
++        }
++        if (bb.out_comps.size() != a.out_comps.size())
++            bad++;
++    }
++    fprintf(stderr, "V3D_FP64_OUTLINE_VERIFY %s runs=%u/%u outputs_compared=%u mismatches=%u "
++            "poison_evals=%" PRIu64 " discarded_runs=%u%s%s\n",
++            ran == runs && !bad ? "PASS" : bad ? "FAIL" : "SKIP", ran, runs, compared, bad,
++            poison, discards, why.empty() ? "" : " reason=", why.c_str());
++}
++
++unsigned verify_runs()
++{
++    static const unsigned n = [] {
++        const char *e = getenv("V3D_FP64_OUTLINE_VERIFY");
++        return e ? unsigned(strtoul(e, nullptr, 10)) : 0u;
++    }();
++    return n;
++}
++
++/* Expose the soft operations inside the expensive composite ones, so the
++ * dispatcher can share them too. Every step builds exactly what the
++ * lowering itself would build, from the same code:
++ *  - fsqrt: nir_lower_doubles restricted to nir_lower_dsqrt runs the same
++ *    lower_sqrt_rsq() as the full lowering does for fsqrt (the soft path has
++ *    no __fsqrt64 and falls through to it), with the same fp_math_ctrl.
++ *  - frsq: the V3D seed expansion the state tracker runs before
++ *    nir_lower_doubles; its second call then finds nothing to do.
++ *  - fmad: the library's __fmad64 is literally __fadd64(__fmul64(a, b), c),
++ *    so fadd(fmul(a, b), c) inlines the same integer code.
++ */
++bool split_fmad(nir_builder *b, nir_alu_instr *alu, void *)
++{
++    if (alu->op != nir_op_fmad || alu->def.bit_size != 64 ||
++        alu->def.num_components != 1)
++        return false;
++    b->cursor = nir_before_instr(&alu->instr);
++    b->fp_math_ctrl = alu->fp_math_ctrl;
++    nir_def *m = nir_fmul(b, nir_mov_alu(b, alu->src[0], 1), nir_mov_alu(b, alu->src[1], 1));
++    nir_def *r = nir_fadd(b, m, nir_mov_alu(b, alu->src[2], 1));
++    nir_def_replace(&alu->def, r);
++    return true;
++}
++
++bool pre_expand(nir_shader *s)
++{
++    const unsigned opts = s->options->lower_doubles_options;
++    bool progress = false;
++    if (opts & nir_lower_dsqrt)
++        progress |= nir_lower_doubles(s, nullptr, nir_lower_dsqrt);
++    progress |= binary64::prepare_rsqrt_seeds(s);
++    progress |= nir_shader_alu_pass(s, split_fmad, nir_metadata_control_flow, nullptr);
++    return progress;
++}
++
++void report_left(nir_function_impl *impl)
++{
++    if (!debug_enabled())
++        return;
++    {
++        /* Expensive operations left inlined (nested control flow or small
++         * regions), by opcode. */
++        std::map<std::string, unsigned> left;
++        nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++                if (nir_alu_instr *h = as_heavy(instr))
++                    left[std::string(nir_op_infos[h->op].name) +
++                         (block->cf_node.parent->type == nir_cf_node_function ? "" : "(nested)")]++;
++            }
++        }
++        fprintf(stderr, "V3D_FP64_OUTLINE: left inline:");
++        for (auto &l : left)
++            fprintf(stderr, " %s=%u", l.first.c_str(), l.second);
++        fprintf(stderr, "\n");
++    }
++}
++
++} // namespace
++
++extern "C" bool
++v3d_nir_outline_fp64(nir_shader *s, const nir_shader *softfp64)
++{
++    if (!(s->options->lower_doubles_options & nir_lower_fp64_full_software) ||
++        threshold() == 0)
++        return false;
++
++    /* The verifier compares against the shader as it arrived, so it also
++     * covers the pre-expansion. */
++    const unsigned runs = verify_runs();
++    nir_shader *before = runs && softfp64 ? nir_shader_clone(nullptr, s) : nullptr;
++
++    bool progress = pre_expand(s);
++    nir_function_impl *impl = nir_shader_get_entrypoint(s);
++    std::vector<Region> regions = find_regions(impl);
++    bool outlined = false;
++    for (Region &r : regions) {
++        Outliner o(impl);
++        outlined |= o.run(r);
++    }
++    nir_progress(outlined, impl, nir_metadata_none);
++    progress |= outlined;
++    report_left(impl);
++
++    if (before) {
++        if (outlined) {
++            nir_shader *after = nir_shader_clone(nullptr, s);
++            verify(before, after, softfp64, runs);
++            ralloc_free(after);
++        }
++        ralloc_free(before);
++    }
++    return progress;
++}
+diff --git a/src/broadcom/compiler/v3d_fp64_outline.h b/src/broadcom/compiler/v3d_fp64_outline.h
+new file mode 100644
+index 00000000000..5f4a07bf944
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_fp64_outline.h
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: MIT
++#ifndef V3D_FP64_OUTLINE_H
++#define V3D_FP64_OUTLINE_H
++
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct nir_shader;
++
++/* Before soft-fp64 lowering: outline repeated expensive double operations in
++ * top-level straight-line code into one uniform dispatcher loop, so each
++ * library body is inlined once per region instead of once per use. The
++ * library is used only by the V3D_FP64_OUTLINE_VERIFY debug check. */
++bool v3d_nir_outline_fp64(struct nir_shader *s, const struct nir_shader *softfp64);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/gallium/drivers/v3d/soft64.cpp b/src/gallium/drivers/v3d/soft64.cpp
+index 5a9a1bc594e..8cf7e488940 100644
+--- a/src/gallium/drivers/v3d/soft64.cpp
++++ b/src/gallium/drivers/v3d/soft64.cpp
+@@ -7,6 +7,7 @@
+ #include "util/blob.h"
+ #include <cstdint>
+ #include "v3d_math.h"
++#include "compiler/v3d_fp64_outline.h"
+ 
+ static nir_shader *load_math(const nir_shader_compiler_options *options)
+ {
+@@ -27,4 +28,5 @@ static nir_shader *load_math(const nir_shader_compiler_options *options)
+ extern "C" void v3d_install_soft64(pipe_screen *dev)
+ {
+     dev->load_fp64_library = load_math;
++    dev->outline_fp64 = v3d_nir_outline_fp64;
+ }
+diff --git a/src/gallium/include/pipe/p_screen.h b/src/gallium/include/pipe/p_screen.h
+index ed381e473db..e500b15aecf 100644
+--- a/src/gallium/include/pipe/p_screen.h
++++ b/src/gallium/include/pipe/p_screen.h
+@@ -901,6 +901,10 @@ struct pipe_screen {
+    /* Optional same-build shader math compiled independently of user GLSL.
+     * Returns a newly owned library or NULL on failure. */
+    struct nir_shader *(*load_fp64_library)(const struct nir_shader_compiler_options *);
++
++   /* Optional, with load_fp64_library: run just before soft-fp64 lowering.
++    * Returns true if the shader changed. */
++   bool (*outline_fp64)(struct nir_shader *, const struct nir_shader *softfp64);
+ };
+ 
+ 
+diff --git a/src/mesa/state_tracker/st_glsl_to_nir.cpp b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+index 7dd71b8770d..3a5da0bf792 100644
+--- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
++++ b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+@@ -334,6 +334,9 @@ st_nir_lower_linked_program(struct st_context *st, struct gl_program *prog,
+          /* The private V3D screen supplies the FP64 library. Handle real
+           * division before generic lowering creates a reciprocal. */
+          if (screen->load_fp64_library && st->ctx->SoftFP64) {
++            if (screen->outline_fp64 &&
++                screen->outline_fp64(nir, st->ctx->SoftFP64))
++               lowered_64bit_ops = true;
+             NIR_PASS(lowered_64bit_ops, nir, binary64::lower);
+             NIR_PASS(lowered_64bit_ops, nir, binary64::prepare_rsqrt_seeds);
+          }

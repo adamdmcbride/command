@@ -73,6 +73,7 @@ Everything needed to build the studio, with no private inputs:
 | `godot-engine/` | Our Godot engine source at commit `13c17c4d7` (4.7-stable lineage with our ray tracing, path tracing, ReSTIR, Metal 4, MetalFX, Mesa-layer hand-off and other changes; the history of changes is in `tools/command-godot/GodotSource`). The studio builds it without the editor. | MIT (Godot's own) |
 | `sim/` | Command's native battle simulation, built into `ces` as `CommandBattle`. Its movement rules are ported from Recoil's GPL source. | GPL-2.0-or-later |
 | `dispatcher/` | The native work dispatcher the graphics use. | GPL-3.0-or-later, as the studio |
+| `drivers/` | The graphics drivers and libraries we built (Mesa for the Pi 5 and Intel Haswell, ray queries, OpenGL 4.6 and Vulkan 1.4 on V3D, OpenCL, kernel V3D memory, Gamescope, haswell-graphics), shared with Command OS. Details: [`drivers/README.md`](drivers/README.md). | MIT / GPL-2.0 / BSD-2 per upstream |
 | `tools/command-godot/` | The engine pin (`GodotRevision`) and its lineage (`GodotSource`). | |
 | `scripts/`, `docs/`, `godot/foundation/` | The few scripts, docs and one shader-limits table the studio build reads from beside it. | |
 

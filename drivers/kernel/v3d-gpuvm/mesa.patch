@@ -1,0 +1,206 @@
+--- a/include/drm-uapi/v3d_drm.h
++++ b/include/drm-uapi/v3d_drm.h
+@@ -44,6 +44,10 @@
+ #define DRM_V3D_SUBMIT_CPU                        0x0b
+ #define DRM_V3D_PERFMON_GET_COUNTER               0x0c
+ #define DRM_V3D_PERFMON_SET_GLOBAL                0x0d
++
++/* Command OS experimental ABI. Probe the private capability before use. */
++#define DRM_V3D_VM_BIND                           0x0e
++#define DRM_IOCTL_V3D_VM_BIND DRM_IOWR(DRM_COMMAND_BASE + DRM_V3D_VM_BIND, struct drm_v3d_vm_bind)
+ 
+ #define DRM_IOCTL_V3D_SUBMIT_CL           DRM_IOWR(DRM_COMMAND_BASE + DRM_V3D_SUBMIT_CL, struct drm_v3d_submit_cl)
+ #define DRM_IOCTL_V3D_WAIT_BO             DRM_IOWR(DRM_COMMAND_BASE + DRM_V3D_WAIT_BO, struct drm_v3d_wait_bo)
+@@ -240,10 +244,11 @@
+ /**
+  * struct drm_v3d_create_bo - ioctl argument for creating V3D BOs.
+  *
+- * There are currently no values for the flags argument, but it may be
+- * used in a future extension.
++ * Zero flags retain immediate binding. The optional DEFER_BIND flag requires
++ * DRM_V3D_PARAM_SUPPORTS_VM_BIND == 1 and returns an unbound GEM handle.
+  */
+ struct drm_v3d_create_bo {
++#define DRM_V3D_CREATE_BO_DEFER_BIND (1u << 0)
+ 	__u32 size;
+ 	__u32 flags;
+ 	/** Returned GEM handle for the BO. */
+@@ -253,10 +258,27 @@
+ 	 * is private to the DRM fd and is valid for the lifetime of the GEM
+ 	 * handle.
+ 	 *
+-	 * This offset value will always be nonzero, since various HW
++	 * DEFER_BIND returns zero instead. Such objects support CPU mapping
++	 * but not PRIME export. Bind before submitting or querying a GPU VA.
++	 * For normal allocations the offset is nonzero, since various HW
+ 	 * units treat 0 specially.
+ 	 */
+ 	__u32 offset;
++};
++
++/**
++ * struct drm_v3d_vm_bind - synchronous first binding of a deferred object
++ *
++ * Maps the entire object at a kernel-chosen address in the device MMU.
++ * No address selection, alias, replacement or explicit unbind. The mapping
++ * lives to final object release, including references held by jobs. A
++ * concurrent second bind returns -EALREADY. GET_BO_OFFSET recovers the
++ * result if copyout failed. This does not create a private address space.
++ */
++struct drm_v3d_vm_bind {
++	__u32 handle;
++	__u32 flags;  /* must be zero */
++	__u64 offset; /* zero on input, byte address on output */
+ };
+ 
+ /**
+@@ -297,6 +319,7 @@
+ 	DRM_V3D_PARAM_GLOBAL_RESET_COUNTER,
+ 	DRM_V3D_PARAM_CONTEXT_RESET_COUNTER,
+ 	DRM_V3D_PARAM_SUPPORTS_TFU_CCOL,
++	DRM_V3D_PARAM_SUPPORTS_VM_BIND = 0x434d0001, /* Command OS version 1 */
+ };
+ 
+ struct drm_v3d_get_param {
+--- a/src/broadcom/vulkan/v3dv_device.h
++++ b/src/broadcom/vulkan/v3dv_device.h
+@@ -212,6 +212,7 @@
+ 
+    /* Render node fd owned by this device */
+    int fd;
++   bool command_defer_bind;
+ 
+ #if USE_V3D_SIMULATOR
+    struct v3d_simulator_file *sim_file;
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -2164,6 +2164,21 @@
+    device->sim_file = v3d_simulator_init(device->fd);
+ #endif
+ 
++   /* Command r27 lab only. Never infer ABI from the kernel version. */
++   device->command_defer_bind = false;
++#if !USE_V3D_SIMULATOR
++   const char *request = os_get_option("V3DV_COMMAND_VM_BIND");
++   if (request && strcmp(request, "1") == 0 && !device->pdevice->is_shim &&
++       device->pdevice->devinfo.ver == 71) {
++      struct drm_v3d_get_param cap = { .param = DRM_V3D_PARAM_SUPPORTS_VM_BIND };
++      device->command_defer_bind =
++         v3d_ioctl(device->fd, DRM_IOCTL_V3D_GET_PARAM, &cap) == 0 &&
++         cap.value == 1;
++      mesa_logi("Command lab VM_BIND: %s\n",
++                device->command_defer_bind ? "private BOs" : "legacy");
++   }
++#endif
++
+    /* Initialize sparse array for refcounting imported BOs */
+    util_sparse_array_init(&device->bo_map, sizeof(struct v3dv_bo), 512);
+ 
+--- a/src/broadcom/vulkan/v3dv_bo.c
++++ b/src/broadcom/vulkan/v3dv_bo.c
+@@ -226,6 +226,69 @@
+    bo->is_import = true;
+ }
+ 
++/* A newly created, still unpublished object. Never retry a one-shot bind. */
++static bool
++command_bind_private(int fd, struct drm_v3d_create_bo *create, uint32_t size,
++                     bool *pressure)
++{
++   struct drm_v3d_vm_bind bind = { .handle = create->handle };
++   int error = 0;
++   *pressure = false;
++   if (create->handle && !create->offset && create->size == size && size) {
++      if (v3d_ioctl(fd, DRM_IOCTL_V3D_VM_BIND, &bind) != 0) {
++         error = errno;
++      } else if (bind.handle == create->handle && !bind.flags && bind.offset &&
++                 !(bind.offset & 4095u) && bind.offset <= UINT32_MAX &&
++                 size - 1 <= UINT32_MAX - bind.offset) {
++         create->offset = (uint32_t)bind.offset;
++         return true;
++      }
++   }
++
++   mesa_loge("Command lab: VM_BIND failed or invalid response for BO %u\n",
++             create->handle);
++   if (create->handle) {
++      struct drm_gem_close close_bo = { .handle = create->handle };
++      if (v3d_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close_bo) != 0) {
++         mesa_loge("Command lab: failed to close unpublished BO %u\n",
++                   create->handle);
++      } else {
++         *pressure = error == ENOSPC || error == ENOMEM;
++      }
++   }
++   return false;
++}
++
++/* Use the same lock and idle test as bo_from_cache. Keep busy or
++ * unqueryable entries on both lists. A cache entry was already reported
++ * free when its last user dropped it, so use bo_free directly.
++ */
++static bool
++command_reclaim_idle(struct v3dv_device *device)
++{
++   const char *opt = os_get_option("V3DV_COMMAND_VM_BIND_RETRY");
++   if (!opt || strcmp(opt, "1") != 0)
++      return false;
++
++   struct v3dv_bo_cache *cache = &device->bo_cache;
++   bool released = false;
++   mtx_lock(&cache->lock);
++   list_for_each_entry_safe(struct v3dv_bo, bo, &cache->time_list, time_list) {
++      if (!bo->is_private || bo->is_import || bo->is_self_import ||
++          p_atomic_read(&bo->refcnt) != 0 || !v3dv_bo_wait(device, bo, 0))
++         continue;
++
++      bo_remove_from_cache(cache, bo);
++      if (!bo_free(device, bo)) {
++         released = false;
++         break;
++      }
++      released = true;
++   }
++   mtx_unlock(&cache->lock);
++   return released;
++}
++
+ struct v3dv_bo *
+ v3dv_bo_alloc(struct v3dv_device *device,
+               uint32_t size,
+@@ -260,15 +323,30 @@
+       }
+    }
+ 
+-   struct drm_v3d_create_bo create = {
+-      .size = size
+-   };
++   const bool deferred = is_private && device->command_defer_bind;
++   bool retried_bind = false;
++   bool pressure = false;
++   struct drm_v3d_create_bo create;
+ 
+    int ret;
+ retry:
++   create = (struct drm_v3d_create_bo) {
++      .size = size,
++      .flags = deferred ? DRM_V3D_CREATE_BO_DEFER_BIND : 0,
++   };
+    ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_CREATE_BO, &create);
+-   if (ret != 0) {
+-      if (!list_is_empty(&device->bo_cache.time_list)) {
++   const bool bind_failed = ret == 0 && deferred &&
++      !command_bind_private(device->fd, &create, size, &pressure);
++   if (bind_failed && pressure && !retried_bind && command_reclaim_idle(device)) {
++      /* Always create a fresh GEM object. Do not flush busy BOs if that
++       * second CREATE fails, even if other threads repopulated the cache.
++       */
++      retried_bind = true;
++      goto retry;
++   }
++   if (ret != 0 || bind_failed) {
++      if (!bind_failed && !retried_bind &&
++          !list_is_empty(&device->bo_cache.time_list)) {
+          bo_cache_free_all(device, true);
+          goto retry;
+       }

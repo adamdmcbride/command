@@ -1,0 +1,366 @@
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -15,7 +15,12 @@
+ #include <cstdint>
+ #include <limits>
+ 
+-extern "C" bool v3d_patch_uses_id(const nir_shader *s){return mesh::ids::uses(s);}
++extern "C" bool v3d_patch_keep_gs(const nir_shader *s){
++    if(!s||s->info.stage!=MESA_SHADER_GEOMETRY)return false;
++    if(mesh::ids::uses(s))return true;
++    pipe_stream_output_info out;
++    return s->xfb_info&&mesh::feedback::describe(*s,out,false)&&mesh::feedback::compact(out);
++}
+ 
+ extern "C" void v3d_patch_end_count(patch_state *s,patch_counter *q) {
+     if(s->generated==q)s->generated=nullptr;
+@@ -283,7 +288,13 @@
+             stride[i]=saved.geometry&&saved.target_count?saved.geometry_output->stride[i]:
+                       desc.stream_output.stride[i];
+         auto layout=desc.stream_output;
+-        if(feedback::compact(desc.stream_output)&&saved.target_count){
++        if(ids.output.scatter){
++            const unsigned max_rows=ids.output.rows(saved,grid.patches*grid.instances);
++            if(!max_rows)return PATCH_CAPACITY;
++            auto result=scatter.prepare(c,saved,ids.output.linked,ids.output.dense,max_rows);
++            if(result!=PATCH_OK)return result;
++            sparse=&scatter;
++        }else if(feedback::compact(desc.stream_output)&&saved.target_count){
+             auto result=scatter.prepare(c,saved,layout,desc.stream_output,
+                                         grid.patches*grid.instances*index_stride);
+             if(result!=PATCH_OK)return result;
+@@ -356,14 +367,16 @@
+         const auto mode=static_cast<enum mesa_prim>(info.mode);
+         const unsigned vertices=points?1:domain==Domain::Isoline?2:3;
+         unsigned before=0;
+-        if(sparse)before=sparse->start(saved,mode);
++        const unsigned output=saved.geometry?geometry::width(*saved.geometry):vertices;
++        const auto capture=output==1?MESA_PRIM_POINTS:output==2?MESA_PRIM_LINES:MESA_PRIM_TRIANGLES;
++        if(sparse)before=sparse->start(saved,capture);
+         else cursor.start(ctx,saved);
+         st.forward(ctx,&info,0,&indirect,&range,1);
+         if(sparse){
+             const unsigned initial=*saved.targets[0].offset;
+-            if(!sparse->finish(saved,mode,before,vertices))return false;
++            if(!sparse->finish(saved,capture,before,output))return false;
+             if(initial!=*saved.targets[0].offset)st.dispatched+=saved.target_count;
+-        }else cursor.finish(ctx,saved,stride,saved.geometry?geometry::width(*saved.geometry):vertices);
++        }else cursor.finish(ctx,saved,stride,output);
+         st.batches++;st.indirect+=indirect.draw_count;st.patches+=indirect.draw_count;
+         return true;
+     }
+@@ -381,7 +394,6 @@
+         if(!state.evaluation)return PATCH_BAD_STAGE;
+         auto result=ids.prepare(ctx,b,*state.evaluation);
+         if(result!=PATCH_OK)return result;
+-        if(!geometry::capture(b))return PATCH_BAD_BINDING;
+         // GL_PRIMITIVES_GENERATED counts the last active stage. Gallium
+         // counts GS output, so do not add the tessellator's input there.
+         b.generated=nullptr;
+@@ -434,6 +446,7 @@
+     if(std::max(f.slots,mesh_slots)>dev->shader_caps[MESA_SHADER_COMPUTE].max_shader_buffers)
+         return PATCH_CAPACITY;
+     auto per_batch=std::min(16u,dev->caps.max_texel_buffer_elements/(coord_stride/2));
++    per_batch=ids.output.batch_limit(b,per_batch);
+     if(!per_batch)return PATCH_CAPACITY;
+     if(cmd){
+         const unsigned align=dev->caps.shader_buffer_offset_alignment;
+@@ -490,6 +503,7 @@
+         for(unsigned patch=0;patch<patches;patch+=per_batch) {
+             control::Grid grid{state.width,unsigned(width),std::min(per_batch,patches-patch),instances,slots,patch,instance};
+             grid.id_slot=ids.slot;
++            grid.geometry=b.geometry!=nullptr;
+             grid.restart=split||cmd||paged;
+             grid.window=paged;
+             grid.commands=cmd!=nullptr;
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -54,7 +54,7 @@
+     enum patch_result last;
+     uint64_t calls, batches, patches, dispatched, indirect;
+ };
+-bool v3d_patch_uses_id(const struct nir_shader *);
++bool v3d_patch_keep_gs(const struct nir_shader *);
+ void v3d_patch_begin_count(struct patch_state *,struct patch_counter *);
+ void v3d_patch_end_count(struct patch_state *,struct patch_counter *);
+ void v3d_patch_drop_count(struct patch_state *,struct patch_counter *);
+--- a/src/gallium/drivers/v3d/patches/geometry_stage.hpp
++++ b/src/gallium/drivers/v3d/patches/geometry_stage.hpp
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+-#include "feedback.hpp"
++#include "scatter.hpp"
+ 
+ namespace mesh::geometry {
+ // The evaluation shader becomes a real VS. The linked GS remains bound
+@@ -44,24 +44,70 @@
+     auto mode=gs.info.gs.output_primitive;
+     return mode==MESA_PRIM_POINTS?1:mode==MESA_PRIM_LINE_STRIP?2:3;
+ }
+-inline bool capture(const patch_bindings &b) {
+-    if(!b.target_count)return true;
+-    if(!b.geometry||!b.geometry_output||!b.geometry_output->num_outputs||
+-       !b.capture_count||!feedback::linked(*b.geometry,*b.geometry_output)||
+-       !feedback::targets(b,*b.geometry_output))return false;
+-    // Existing GS hardware capture is contiguous. Strided TES scratch
+-    // is for the evaluation stage only.
+-    for(unsigned i=0;i<PIPE_MAX_SO_BUFFERS;++i){
+-        unsigned words=0;
+-        for(unsigned k=0;k<b.geometry_output->num_outputs;++k){
+-            const auto &field=b.geometry_output->output[k];
+-            if(field.output_buffer==i){
+-                if(field.dst_offset!=words)return false;
+-                words+=field.num_components;
+-            }
++// The original linked output is immutable. Hardware sees the dense layout
++// only in a private GS variant, and only while a strided target is active.
++struct Capture {
++    pipe_stream_output_info linked{},dense{};
++    bool scatter=false;
++    bool plan(const patch_bindings &b){
++        *this={};
++        if(!b.target_count)return true;
++        if(!b.geometry||!b.geometry_output||!b.geometry_output->num_outputs||
++           !b.capture_count||!feedback::linked(*b.geometry,*b.geometry_output)||
++           !feedback::targets(b,*b.geometry_output)||
++           !feedback::describe(*b.geometry,linked,false))return false;
++        dense=linked;
++        scatter=feedback::compact(dense);
++        return true;
++    }
++    bool repack(nir_shader &s)const{
++        if(!scatter||!s.xfb_info||!feedback::linked(s,linked))return false;
++        auto &xfb=*s.xfb_info;
++        for(unsigned i=0;i<xfb.output_count;++i){
++            auto &v=xfb.outputs[i];
++            unsigned j=0;
++            for(;j<linked.num_outputs;++j)
++                if(linked.output[j].output_buffer==v.buffer&&
++                   4*linked.output[j].dst_offset==v.offset)break;
++            if(j==linked.num_outputs)return false;
++            v.offset=4*dense.output[j].dst_offset;
+         }
+-        if(words!=b.geometry_output->stride[i])return false;
++        for(unsigned i=0;i<PIPE_MAX_SO_BUFFERS;++i){
++            s.info.xfb_stride[i]=dense.stride[i];
++            xfb.buffers[i].stride=4*dense.stride[i];
++        }
++        return feedback::linked(s,dense);
+     }
+-    return true;
++    // Keep a large application buffer from forcing an oversized private
++    // allocation. Reduce the number of whole patches together. Never split
++    // a patch or silently truncate a geometry shader's output.
++    unsigned batch_limit(const patch_bindings &b,unsigned per_batch)const{
++        if(!scatter)return per_batch;
++        while(per_batch&&!rows(b,per_batch))per_batch/=2;
++        return per_batch;
++    }
++    // Bounds apply after strip decomposition. A length-n strip can write
++    // (n - width + 1) complete primitives for each GS invocation. Cutting
++    // a strip cannot increase this bound. Never size by the input topology.
++    unsigned rows(const patch_bindings &b,unsigned patches)const{
++        if(!scatter||!b.geometry||!patches||patches>16||!b.target_count||
++           b.target_count>PIPE_MAX_SO_BUFFERS)return 0;
++        const auto &gs=b.geometry->info.gs;
++        const unsigned w=width(*b.geometry);
++        if(!gs.vertices_out||!gs.invocations||gs.invocations>32)return 0;
++        uint64_t n=uint64_t(patches)*coord_stride*gs.invocations*w*
++                   (std::max(w,unsigned(gs.vertices_out))-w+1);
++        for(unsigned i=0;i<b.target_count;++i){
++            const auto &t=b.targets[i];
++            if(!linked.stride[i]||!t.offset||!t.recorded)return 0;
++            const auto capacity=t.bytes/(4u*linked.stride[i]);
++            if(*t.offset>capacity)return 0;
++            n=std::min(n,uint64_t(capacity-*t.offset));
++        }
++        // A full destination still needs a zero-length active range so the
++        // overflow query sees attempted primitives. Scatter allocates a word.
++        return n>16u*index_stride?0:unsigned(std::max(n,uint64_t(1)));
++    }
++};
++static_assert(index_stride/3<=coord_stride&&max_level*max_level<=coord_stride);
+ }
+-}
+--- a/src/gallium/drivers/v3d/patches/primitive_ids.hpp
++++ b/src/gallium/drivers/v3d/patches/primitive_ids.hpp
+@@ -127,6 +127,9 @@
+     pipe_resource *carry{};
+     void *gs{},*restore{};
+     unsigned slot{};
++    // One copy for all batches of a draw. The geometry program is cloned
++    // at most once, even when numbering and compact capture are both used.
++    geometry::Capture output;
+     Numbering()=default;
+     Numbering(const Numbering&)=delete;
+     Numbering& operator=(const Numbering&)=delete;
+@@ -137,28 +140,37 @@
+     }
+     patch_result prepare(pipe_context *c,const patch_bindings &b,const nir_shader &tes){
+         if(!b.geometry||!c||!c->screen)return PATCH_BAD_BINDING;
+-        if(!uses(b.geometry)&&!uses(b.original_gs))return geometry::compatible(tes,*b.geometry)?PATCH_OK:PATCH_BAD_STAGE;
++        if(!output.plan(b))return PATCH_BAD_BINDING;
++        const bool numbered=uses(b.geometry)||uses(b.original_gs);
++        if(!numbered&&!output.scatter)return geometry::compatible(tes,*b.geometry)?PATCH_OK:PATCH_BAD_STAGE;
+         if(!b.bound_gs||!b.original_gs||!b.geometry_output||
+            !c->bind_gs_state||!c->create_gs_state||!c->delete_gs_state||
+            !c->buffer_map||!c->buffer_unmap)return PATCH_BAD_BINDING;
+         ctx=c;
+         auto dev=c->screen;
+-        slot=free_slot(tes,*b.original_gs);
+-        if(!slot)return PATCH_CAPACITY;
+-        Program program=variant(*b.original_gs,slot);
++        if(numbered){
++            slot=free_slot(tes,*b.original_gs);
++            if(!slot)return PATCH_CAPACITY;
++        }
++        Program program=numbered?variant(*b.original_gs,slot):
++            Program(nir_shader_clone(nullptr,b.original_gs));
+         if(!program||!geometry::compatible(tes,*program,slot))return PATCH_BAD_STAGE;
+-        if(util_bitcount64(tes.info.outputs_written)+1u>dev->shader_caps[MESA_SHADER_VERTEX].max_outputs||
+-           program->num_inputs>dev->shader_caps[MESA_SHADER_GEOMETRY].max_inputs||
+-           dev->caps.max_shader_buffer_size<4)return PATCH_CAPACITY;
+-        carry=pipe_buffer_create(dev,PIPE_BIND_SHADER_BUFFER,PIPE_USAGE_DEFAULT,4);
+-        if(!carry)return PATCH_ALLOC;
+-        pipe_transfer *transfer=nullptr;
+-        auto clear=static_cast<uint32_t*>(pipe_buffer_map_range(c,carry,0,4,PIPE_MAP_WRITE,&transfer));
+-        if(!clear)return PATCH_ALLOC;
+-        *clear=0;
+-        pipe_buffer_unmap(c,transfer);
++        if(output.scatter&&(!program->xfb_info||
++           program->xfb_info==b.original_gs->xfb_info||!output.repack(*program)))return PATCH_BAD_STAGE;
++        if(numbered){
++            if(util_bitcount64(tes.info.outputs_written)+1u>dev->shader_caps[MESA_SHADER_VERTEX].max_outputs||
++               program->num_inputs>dev->shader_caps[MESA_SHADER_GEOMETRY].max_inputs||
++               dev->caps.max_shader_buffer_size<4)return PATCH_CAPACITY;
++            carry=pipe_buffer_create(dev,PIPE_BIND_SHADER_BUFFER,PIPE_USAGE_DEFAULT,4);
++            if(!carry)return PATCH_ALLOC;
++            pipe_transfer *transfer=nullptr;
++            auto clear=static_cast<uint32_t*>(pipe_buffer_map_range(c,carry,0,4,PIPE_MAP_WRITE,&transfer));
++            if(!clear)return PATCH_ALLOC;
++            *clear=0;
++            pipe_buffer_unmap(c,transfer);
++        }
+         pipe_shader_state desc{};
+-        desc.stream_output=*b.geometry_output;
++        desc.stream_output=output.scatter?output.dense:*b.geometry_output;
+         desc.type=PIPE_SHADER_IR_NIR;
+         desc.ir.nir=program.release();
+         gs=c->create_gs_state(c,&desc);
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -11,7 +11,7 @@
+ // A TES output becomes a vertex-stage output for the existing fragment
+ // shader. Keep the linked semantic and component, even across location holes.
+ // Mesa's unlowering pass expects static stores to use a single zero-based slot.
+-static bool valid_output(nir_intrinsic_instr *o){
++static bool valid_output(nir_intrinsic_instr *o,bool intermediate=false){
+     auto sem=nir_intrinsic_io_semantics(o);
+     const unsigned slot=sem.location;
+     auto value=o->src[0].ssa;
+@@ -20,10 +20,40 @@
+     if(!n||n>4||component+n>4||!mask||(mask>>n)||value->bit_size!=32||
+        sem.high_16bits||sem.num_slots!=1||!nir_src_is_const(o->src[1])||
+        nir_src_as_uint(o->src[1])!=0)return false;
+-    if(slot==VARYING_SLOT_POS)return n==4&&mask==15;
++    // Mesa can pack a partial varying into the unused position between
++    // TES and GS. Only the final position is required to define xyzw.
++    if(slot==VARYING_SLOT_POS)return n==4&&(mask==15||intermediate);
+     return slot>=VARYING_SLOT_VAR0 && slot<VARYING_SLOT_MAX;
+ }
+ 
++// An uninitialized lane is harmless only if every use puts it in a
++// component masked out of an intermediate store. Check the entire use
++// list, including branch conditions and repeated lanes of a vector.
++static inline bool masked_lane(nir_undef_instr *u){
++    if(u->def.num_components!=1||u->def.bit_size!=32)return false;
++    bool found=false;
++    nir_foreach_use_including_if(src,&u->def){
++        if(nir_src_is_if(src))return false;
++        auto *consumer=nir_src_use_instr(src);
++        if(consumer->type!=nir_instr_type_alu)return false;
++        auto *v=nir_instr_as_alu(consumer);
++        if(v->op!=nir_op_vec4)return false;
++        unsigned lane=0;
++        while(lane<4 && &v->src[lane].src!=src)++lane;
++        if(lane==4)return false;
++        nir_foreach_use_including_if(write,&v->def){
++            if(nir_src_is_if(write))return false;
++            auto *target=nir_src_use_instr(write);
++            if(target->type!=nir_instr_type_intrinsic)return false;
++            auto *o=nir_instr_as_intrinsic(target);
++            if(o->intrinsic!=nir_intrinsic_store_output||write!=&o->src[0]||
++               !valid_output(o,true)||(nir_intrinsic_write_mask(o)&(1u<<lane)))return false;
++            found=true;
++        }
++    }
++    return found;
++}
++
+ static bool supported(nir_intrinsic_instr *o,const Grid &g){
+     switch(o->intrinsic){
+     case nir_intrinsic_load_uniform:
+@@ -38,7 +68,7 @@
+     case nir_intrinsic_load_input:
+     case nir_intrinsic_load_per_vertex_input:
+         break;
+-    case nir_intrinsic_store_output:return valid_output(o);
++    case nir_intrinsic_store_output:return valid_output(o,g.geometry);
+     default:return false;
+     }
+     const auto sem=nir_intrinsic_io_semantics(o);
+@@ -102,6 +132,8 @@
+         nir_foreach_block(block,fn) nir_foreach_instr(ins,block){
+             if(ins->type==nir_instr_type_intrinsic){
+                 if(!evaluation::supported(nir_instr_as_intrinsic(ins),g))return reject();
++            }else if(ins->type==nir_instr_type_undef){
++                if(!g.geometry||!masked_lane(nir_instr_as_undef(ins)))return reject();
+             }else if(ins->type==nir_instr_type_tex){
+                 if(!mesh::map_texture(nir_instr_as_tex(ins),mesh::internal_views,PATCH_SAMPLERS))
+                     return reject();
+@@ -110,7 +142,8 @@
+         }
+     }
+     s->info.tess={};s->info.vs={};
+-    s->info.stage=MESA_SHADER_VERTEX;s->info.next_stage=MESA_SHADER_FRAGMENT;
++    s->info.stage=MESA_SHADER_VERTEX;
++    s->info.next_stage=g.geometry?MESA_SHADER_GEOMETRY:MESA_SHADER_FRAGMENT;
+     s->info.num_ssbos=0;s->info.io_lowered=true;s->num_inputs=0;
+     auto b=nir_builder_create(impl);
+     b.cursor=nir_before_impl(impl);
+@@ -119,7 +152,7 @@
+         if(patches>16||g.id_slot<VARYING_SLOT_VAR0||g.id_slot>=64||
+            (tes->info.outputs_written&BITFIELD64_BIT(g.id_slot)))return reject();
+         raw=nir_iand_imm(&b,raw,0x1ffff);
+-        s->info.next_stage=MESA_SHADER_GEOMETRY;
++        if(!g.geometry)return reject();
+     }
+     auto valid=nir_ult(&b,raw,nir_imm_int(&b,patches*pitch));
+     auto index=nir_bcsel(&b,valid,raw,nir_imm_int(&b,0));
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -25,6 +25,7 @@
+     unsigned draw_base=0;
+     // Nonzero only for a GS that observes the input primitive number.
+     unsigned id_slot=0;
++    bool geometry=false;
+     uint32_t input_stride() const { return 16*util_bitcount64(inputs); }
+     uint32_t input_offset(unsigned slot) const {
+         return 16*util_bitcount64(inputs&((UINT64_C(1)<<slot)-1));
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -455,10 +455,10 @@
+ v3d_shader_state_create(struct pipe_context *pctx,
+                         const struct pipe_shader_state *cso)
+ {
+-        /* Keep a pre-lowering copy only for geometry programs needing a
+-         * private primitive number. The original program stays unchanged. */
++        /* Keep a pre-lowering copy only for geometry programs needing
++         * private numbering or compact transform feedback. */
+         struct nir_shader *saved = NULL;
+-        if (cso->type == PIPE_SHADER_IR_NIR && v3d_patch_uses_id(cso->ir.nir)) {
++        if (cso->type == PIPE_SHADER_IR_NIR && v3d_patch_keep_gs(cso->ir.nir)) {
+                 saved = nir_shader_clone(NULL, cso->ir.nir);
+                 if (!saved)
+                         return NULL;

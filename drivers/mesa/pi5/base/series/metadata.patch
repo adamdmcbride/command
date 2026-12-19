@@ -1,0 +1,88 @@
+--- a/src/gallium/drivers/v3d/images.cpp
++++ b/src/gallium/drivers/v3d/images.cpp
+@@ -22,11 +22,15 @@
+ constexpr uint64_t bit(unsigned i) {
+     return uint64_t{1} << i;
+ }
++bool metadata(const nir_intrinsic_instr *op) {
++    return op->intrinsic == nir_intrinsic_image_samples ||
++           op->intrinsic == nir_intrinsic_image_size;
++}
+ unsigned slots(const nir_shader *shader, const nir_intrinsic_instr *op) {
+     auto n = std::min<unsigned>(shader->info.num_images, PIPE_MAX_SHADER_IMAGES);
+-    if (op->intrinsic != nir_intrinsic_image_samples)
++    if (!metadata(op))
+         return n;
+-    // A declaration count is not a binding limit. A lowered shader can retain
++    // Size and sample queries must see the same slots. Lowering may retain
+     // only the indexed intrinsic and images_used after gathering information.
+     if (nir_src_is_const(op->src[0]))
+         return PIPE_MAX_SHADER_IMAGES;
+@@ -80,7 +84,8 @@
+     if (slot >= PIPE_MAX_SHADER_IMAGES || !views.format[slot])
+         return false;
+     if (op->intrinsic == nir_intrinsic_image_size)
+-        return true;
++        return (nir_intrinsic_image_dim(op) == GLSL_SAMPLER_DIM_BUF) ==
++               bool(views.buffers & bit(slot));
+     if (op->intrinsic == nir_intrinsic_image_load)
+         return views.readable & bit(slot);
+     if (!(views.writable & bit(slot)))
+@@ -121,10 +126,10 @@
+     auto result = nir_imm_intN_t(b, 0, op->def.bit_size);
+     if (nir_src_is_const(op->src[0])) {
+         const unsigned i = nir_src_as_uint(op->src[0]);
+-        return i < n && views.format[i] ? count(i) : result;
++        return i < n && views.format[i] && !(views.buffers & bit(i)) ? count(i) : result;
+     }
+     for (unsigned i = 0; i < n; ++i) {
+-        if (views.format[i])
++        if (views.format[i] && !(views.buffers & bit(i)))
+             result = nir_bcsel(b, nir_ieq_imm(b, op->src[0].ssa, i), count(i), result);
+     }
+     return result;
+@@ -218,7 +223,7 @@
+         auto i = nir_src_as_uint(op->src[0]);
+         if (i < n)
+             mask |= bit(i);
+-        else if (op->intrinsic == nir_intrinsic_image_samples)
++        else if (metadata(op))
+             mask = UINT64_MAX >> (64 - PIPE_MAX_SHADER_IMAGES);
+     }
+     return mask;
+@@ -227,12 +232,13 @@
+ extern "C" void command_image_digest(const command_images *views, unsigned char *id) {
+     // Same byte stream for the in-memory and disk caches. Zeroed unused
+     // slots cannot accidentally import a format from a different stage.
+-    static constexpr char version[] = "v3d71-gl-image-store-v4-sample-slots";
++    static constexpr char version[] = "v3d71-gl-image-store-v5-query-slots";
+     blake3_hasher h;
+     _mesa_blake3_init(&h);
+     _mesa_blake3_update(&h, version, sizeof version);
+     _mesa_blake3_update(&h, id, BLAKE3_KEY_LEN);
+     _mesa_blake3_update(&h, &views->four_samples, sizeof views->four_samples);
++    _mesa_blake3_update(&h, &views->buffers, sizeof views->buffers);
+     _mesa_blake3_update(&h, &views->readable, sizeof views->readable);
+     _mesa_blake3_update(&h, &views->writable, sizeof views->writable);
+     _mesa_blake3_update(&h, views->format, sizeof views->format);
+--- a/src/gallium/drivers/v3d/images.h
++++ b/src/gallium/drivers/v3d/images.h
+@@ -7,6 +7,7 @@
+ #endif
+ struct command_images {
+     uint64_t readable, writable, four_samples;
++    uint64_t buffers;
+     uint16_t format[PIPE_MAX_SHADER_IMAGES];
+ };
+ uint32_t command_texture_samples(const struct pipe_sampler_view *);
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -559,6 +559,8 @@
+                         if (!v->resource || !BITSET_TEST(state->enabled_mask, i))
+                                 continue;
+                         views.format[i] = v->format;
++                        if (v->resource->target == PIPE_BUFFER)
++                                views.buffers |= BITFIELD64_BIT(i);
+                         if (v->resource->nr_samples == 4)
+                                 views.four_samples |= BITFIELD64_BIT(i);
+                         if (v->access & PIPE_IMAGE_ACCESS_READ)

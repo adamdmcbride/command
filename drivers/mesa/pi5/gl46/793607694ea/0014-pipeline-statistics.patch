@@ -1,0 +1,643 @@
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index b663deced76..642b3ebe176 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -476,8 +476,15 @@ struct v3d_key {
+         bool robust_vertex_access_2;
+ };
+ 
++/* SSBO index of the driver's fragment invocation counter
++ * (v3d_nir_count_fs_invocations).
++ */
++#define V3D_STATS_SSBO 0xffff
++
+ struct v3d_fs_key {
+         struct v3d_key base;
++        /* ARB_pipeline_statistics_query: count invocations. */
++        bool count_invocations;
+         bool command_views;
+         /* GL_EXT_YUV_target: RT1 is the chroma shadow, written with RT0's .yz */
+         bool command_yuv;
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index bac76dcf6b2..a12edea4d01 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -1579,6 +1579,23 @@ v3d_nir_lower_fs_late(struct v3d_compile *c)
+         if (c->fs_key->ucp_enables)
+                 NIR_PASS(_, c->s, nir_lower_clip_fs, c->fs_key->ucp_enables, true, false);
+ 
++        /* FRAGMENT_SHADER_INVOCATIONS: each non-helper invocation adds
++         * one to the driver counter; one atomic per thread's lanes.
++         */
++        if (c->fs_key->count_invocations) {
++                nir_function_impl *impl = nir_shader_get_entrypoint(c->s);
++                nir_builder b = nir_builder_at(nir_before_impl(impl));
++                nir_push_if(&b, nir_inot(&b, nir_load_helper_invocation(&b, 1)));
++                nir_def *lanes = nir_bit_count(&b, nir_ballot(&b, 1, 32, nir_imm_true(&b)));
++                nir_push_if(&b, nir_elect(&b, 1));
++                nir_ssbo_atomic(&b, 32, nir_imm_int(&b, V3D_STATS_SSBO),
++                                nir_imm_int(&b, 0), lanes,
++                                .atomic_op = nir_atomic_op_iadd);
++                nir_pop_if(&b, NULL);
++                nir_pop_if(&b, NULL);
++                nir_progress(true, impl, nir_metadata_none);
++        }
++
+         /* Cull distances: see v3d_nir_lower_cull.c. */
+         if (c->fs_key->cull_count)
+                 NIR_PASS(_, c->s, v3d_nir_lower_cull_fs, c->fs_key->cull_count);
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index 0c7850482e7..41064625182 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -40,6 +40,7 @@
+ 
+ #include "v3d_screen.h"
+ #include "v3d_context.h"
++#include "v3d_query.h"
+ #include "v3d_resource.h"
+ #include "broadcom/common/v3d_device_info.h"
+ #include "broadcom/common/v3d_util.h"
+@@ -372,6 +373,7 @@ v3d_context_destroy(struct pipe_context *pctx)
+ 
+         if (v3d->prim_counts)
+                 pipe_resource_reference(&v3d->prim_counts, NULL);
++        v3d_bo_unreference(&v3d->stats_bo);
+ 
+         slab_destroy_child(&v3d->transfer_pool);
+ 
+@@ -569,6 +571,8 @@ v3d_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
+                 v3d->patches.replay_count = v3d_patch_replay_count;
+                 v3d->patches.capture_enabled = &v3d->active_queries;
+         }
++        /* Outermost, so it sees API draws only. */
++        v3d_stats_install(pctx);
+         return &v3d->base;
+ 
+ fail:
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index db963ab4095..f63f9814e6e 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -607,6 +607,8 @@ struct v3d_job {
+         bool tf_enabled;
+ 
+         bool needs_primitives_generated;
++        /* Draws in this job run a GS while statistics are counted. */
++        bool stats_gs;
+         /* Vertex stream of every draw in this job (v3d_draw_streams). */
+         uint8_t tf_stream;
+         struct v3d_feedback_batch capture;
+@@ -830,6 +832,24 @@ struct v3d_context {
+ 
+         uint32_t n_primitives_generated_queries_in_flight;
+ 
++        /* ARB_pipeline_statistics_query (v3d_query_pipe.c). Fragment
++         * invocations are counted by the fragment shader into stats_bo;
++         * the others are counted per API draw or dispatch, and geometry
++         * primitives come from the prim count readback of GS jobs.
++         */
++        struct v3d_bo *stats_bo;
++        unsigned stats_queries;
++        unsigned stats_depth;
++        uint64_t stats[PIPE_STAT_QUERY_COUNT];
++        uint64_t stats_gs_primitives;
++        /* Tessellated draws without a GS, and the vertices per TES
++         * primitive of those (0 when mixed), for DS_INVOCATIONS.
++         */
++        uint64_t stats_tess_draws, stats_other_draws;
++        unsigned stats_tess_scale;
++        pipe_draw_func stats_draw;
++        void (*stats_grid)(struct pipe_context *, const struct pipe_grid_info *);
++
+         struct pipe_poly_stipple stipple;
+         struct pipe_viewport_state viewport;
+         struct v3d_views views;
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index 291233e6bcf..0e4451c8a42 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -534,6 +534,10 @@ v3d_read_and_accumulate_primitive_counters(struct v3d_context *v3d,
+                         return false;
+                 uint32_t *map = (uint32_t *)(base + v3d->prim_counts_offset);
+                 if (job->needs_primitives_generated) {
++                        /* GEOMETRY_SHADER_PRIMITIVES_EMITTED: every stream. */
++                        if (job->stats_gs)
++                                v3d->stats_gs_primitives +=
++                                        map[V3D_PRIM_COUNTS_WRITTEN];
+                         if (job->tf_stream)
+                                 v3d->stream_prims_generated[job->tf_stream] +=
+                                         map[V3D_PRIM_COUNTS_WRITTEN];
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 6a1b4cc578f..8a70a7db416 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -994,6 +994,7 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         memset(key, 0, sizeof(*key));
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_FRAGMENT]);
+         key->ucp_enables = v3d->rasterizer->base.clip_plane_enable;
++        key->count_invocations = v3d->stats_queries && v3d->active_queries;
+         {
+                 /* Cull distances of the last pre-raster stage. */
+                 struct v3d_uncompiled_shader *last =
+diff --git a/src/gallium/drivers/v3d/v3d_query.c b/src/gallium/drivers/v3d/v3d_query.c
+index 5ee4cb4a2f6..5fd6db02e13 100644
+--- a/src/gallium/drivers/v3d/v3d_query.c
++++ b/src/gallium/drivers/v3d/v3d_query.c
+@@ -140,6 +140,8 @@ v3d_set_active_query_state(struct pipe_context *pctx, bool enable)
+         v3d->active_queries = enable;
+         v3d->dirty |= V3D_DIRTY_OQ;
+         v3d->dirty |= V3D_DIRTY_STREAMOUT;
++        if (v3d->stats_queries)
++                v3d->dirty |= V3D_DIRTY_UNCOMPILED_FS;
+ }
+ 
+ static void
+diff --git a/src/gallium/drivers/v3d/v3d_query.h b/src/gallium/drivers/v3d/v3d_query.h
+index 7cb013af3ab..e6910e13c30 100644
+--- a/src/gallium/drivers/v3d/v3d_query.h
++++ b/src/gallium/drivers/v3d/v3d_query.h
+@@ -49,6 +49,7 @@ struct v3d_submit_sync_info
+         uint32_t *signals;
+ };
+ 
++void v3d_stats_install(struct pipe_context *pctx);
+ struct pipe_query *v3d_create_query_pipe(struct v3d_context *v3d, unsigned query_type, unsigned index);
+ struct pipe_query *v3d_create_batch_query_pipe(struct v3d_context *v3d, unsigned num_queries,
+                                                unsigned *query_types);
+diff --git a/src/gallium/drivers/v3d/v3d_query_buffer.cpp b/src/gallium/drivers/v3d/v3d_query_buffer.cpp
+index 59aa2521251..14f530504d5 100644
+--- a/src/gallium/drivers/v3d/v3d_query_buffer.cpp
++++ b/src/gallium/drivers/v3d/v3d_query_buffer.cpp
+@@ -31,6 +31,7 @@ v3d_query_buffer_result(pipe_context *pipe, pipe_query *query,
+   case PIPE_QUERY_PRIMITIVES_EMITTED:
+   case PIPE_QUERY_TIMESTAMP:
+   case PIPE_QUERY_TIME_ELAPSED:
++  case PIPE_QUERY_PIPELINE_STATISTICS_SINGLE:
+     break;
+   default:
+     return;
+diff --git a/src/gallium/drivers/v3d/v3d_query_pipe.c b/src/gallium/drivers/v3d/v3d_query_pipe.c
+index 6649720a39d..7717fb3debe 100644
+--- a/src/gallium/drivers/v3d/v3d_query_pipe.c
++++ b/src/gallium/drivers/v3d/v3d_query_pipe.c
+@@ -36,6 +36,9 @@
+ 
+ #include "v3d_query.h"
+ #include "v3d_query_buffer.h"
++#include "util/u_prim.h"
++#include "util/u_inlines.h"
++#include "util/u_draw.h"
+ 
+ /* Occlusion counters come in groups of 16 at consecutive 4-byte addresses,
+  * each group aligned to 1024 bytes.
+@@ -67,6 +70,16 @@ struct v3d_query_pipe
+         /* Streams 1..3 of SO_OVERFLOW_ANY_PREDICATE. */
+         struct v3d_feedback_query any[V3D_MAX_VERTEX_STREAMS - 1];
+ 
++        /* Pipeline statistics: CPU counters, fragment counter and GS
++         * primitives at begin and end, plus a primitives-generated query
++         * for the clipper counts. */
++        uint64_t stat_start[PIPE_STAT_QUERY_COUNT];
++        uint64_t stat_end[PIPE_STAT_QUERY_COUNT];
++        uint64_t gs_start, gs_end, tess_start, tess_end, other_start, other_end;
++        uint32_t ps_start, ps_end;
++        unsigned tess_scale;
++        struct v3d_query *gen;
++
+         /* these fields are used for timestamp queries */
+         uint64_t time_result;
+         uint32_t sync[2];
+@@ -80,11 +93,57 @@ v3d_oq_slot_offset(uint32_t slot)
+                (slot % V3D_OQ_PER_GROUP) * 4;
+ }
+ 
++static bool
++v3d_is_stats(enum pipe_query_type type)
++{
++        return type == PIPE_QUERY_PIPELINE_STATISTICS ||
++               type == PIPE_QUERY_PIPELINE_STATISTICS_SINGLE;
++}
++
++/* Submits all work and reads the fragment invocation counter. */
++static uint32_t
++v3d_stats_fragments(struct v3d_context *v3d)
++{
++        v3d_flush(&v3d->base);
++        if (!v3d->stats_bo) {
++                v3d->stats_bo = v3d_bo_alloc(v3d->screen, 4096, "stats");
++                if (!v3d->stats_bo)
++                        return 0;
++                *(uint32_t *)v3d_bo_map(v3d->stats_bo) = 0;
++        }
++        v3d_bo_wait(v3d->stats_bo, OS_TIMEOUT_INFINITE, "stats");
++        return *(volatile uint32_t *)v3d_bo_map(v3d->stats_bo);
++}
++
++static void
++v3d_stats_snapshot(struct v3d_context *v3d, struct v3d_query_pipe *q, bool end)
++{
++        const uint32_t ps = v3d_stats_fragments(v3d);
++        memcpy(end ? q->stat_end : q->stat_start, v3d->stats, sizeof(v3d->stats));
++        if (end) {
++                q->ps_end = ps;
++                q->gs_end = v3d->stats_gs_primitives;
++                q->tess_end = v3d->stats_tess_draws;
++                q->other_end = v3d->stats_other_draws;
++                q->tess_scale = v3d->stats_tess_scale;
++        } else {
++                q->ps_start = ps;
++                q->gs_start = v3d->stats_gs_primitives;
++                q->tess_start = v3d->stats_tess_draws;
++                q->other_start = v3d->stats_other_draws;
++                if (v3d->stats_tess_draws == 0 || v3d->stats_queries == 1)
++                        v3d->stats_tess_scale = ~0u;
++        }
++}
++
+ static void
+ v3d_destroy_query_pipe(struct v3d_context *v3d, struct v3d_query *query)
+ {
+         struct v3d_query_pipe *pquery = (struct v3d_query_pipe *)query;
+ 
++        if (pquery->gen)
++                pquery->gen->funcs->destroy_query(v3d, pquery->gen);
++
+         if (pquery->sync[0])
+                drmSyncobjDestroy(v3d->fd, pquery->sync[0]);
+         if (pquery->sync[1])
+@@ -101,6 +160,14 @@ v3d_begin_query_pipe(struct v3d_context *v3d, struct v3d_query *query)
+ 
+         const unsigned k = pquery->index;
+         switch (pquery->type) {
++        case PIPE_QUERY_PIPELINE_STATISTICS:
++        case PIPE_QUERY_PIPELINE_STATISTICS_SINGLE:
++                if (!pquery->gen->funcs->begin_query(v3d, pquery->gen))
++                        return false;
++                v3d->stats_queries++;
++                v3d_stats_snapshot(v3d, pquery, false);
++                v3d->dirty |= V3D_DIRTY_UNCOMPILED_FS;
++                return true;
+         case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+                 /* Retire queued TF writes across framebuffer switches. */
+                 v3d_flush(&v3d->base);
+@@ -195,6 +262,12 @@ v3d_end_query_pipe(struct v3d_context *v3d, struct v3d_query *query)
+ 
+         const unsigned k = pquery->index;
+         switch (pquery->type) {
++        case PIPE_QUERY_PIPELINE_STATISTICS:
++        case PIPE_QUERY_PIPELINE_STATISTICS_SINGLE:
++                v3d_stats_snapshot(v3d, pquery, true);
++                v3d->stats_queries--;
++                v3d->dirty |= V3D_DIRTY_UNCOMPILED_FS;
++                return pquery->gen->funcs->end_query(v3d, pquery->gen);
+         case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
+                 /* Retire queued TF writes across framebuffer switches. */
+                 v3d_flush(&v3d->base);
+@@ -311,6 +384,33 @@ v3d_get_query_result_pipe(struct v3d_context *v3d, struct v3d_query *query,
+         }
+ 
+         switch (pquery->type) {
++        case PIPE_QUERY_PIPELINE_STATISTICS:
++        case PIPE_QUERY_PIPELINE_STATISTICS_SINGLE: {
++                union pipe_query_result gen;
++                if (!pquery->gen->funcs->get_query_result(v3d, pquery->gen, wait, &gen))
++                        return false;
++                struct pipe_query_data_pipeline_statistics s = {0};
++                for (unsigned i = 0; i < PIPE_STAT_QUERY_COUNT; i++)
++                        s.counters[i] = pquery->stat_end[i] - pquery->stat_start[i];
++                s.gs_primitives = pquery->gs_end - pquery->gs_start;
++                s.c_invocations = gen.u64;
++                s.c_primitives = gen.u64;
++                s.ps_invocations = (uint32_t)(pquery->ps_end - pquery->ps_start);
++                /* TES invocations: when every draw tessellated without a
++                 * GS, one per vertex of each generated primitive (no reuse
++                 * is counted, which the spec allows). Otherwise the patch
++                 * count, a lower bound. */
++                if (pquery->tess_end != pquery->tess_start &&
++                    pquery->other_end == pquery->other_start &&
++                    pquery->tess_scale && pquery->tess_scale != ~0u)
++                        s.ds_invocations = MAX2(s.ds_invocations,
++                                                gen.u64 * pquery->tess_scale);
++                if (pquery->type == PIPE_QUERY_PIPELINE_STATISTICS)
++                        vresult->pipeline_statistics = s;
++                else
++                        vresult->u64 = s.counters[pquery->index];
++                break;
++        }
+         case PIPE_QUERY_OCCLUSION_COUNTER:
+                 vresult->u64 = pquery->result;
+                 break;
+@@ -397,7 +497,7 @@ v3d_create_query_pipe(struct v3d_context *v3d, unsigned query_type, unsigned ind
+                 if (dev->ver != 71 || dev->rev != 10 || dev->compat_rev != 2)
+                         return NULL;
+         }
+-        if (index >= V3D_MAX_VERTEX_STREAMS)
++        if (index >= V3D_MAX_VERTEX_STREAMS && !v3d_is_stats(query_type))
+                 return NULL;
+         struct v3d_query_pipe *pquery = calloc(1, sizeof(*pquery));
+         if (!pquery)
+@@ -409,6 +509,20 @@ v3d_create_query_pipe(struct v3d_context *v3d, unsigned query_type, unsigned ind
+                         query_type == PIPE_QUERY_PRIMITIVES_EMITTED ||
+                         query_type == PIPE_QUERY_SO_OVERFLOW_PREDICATE ? index : 0;
+         query->funcs = &pipe_query_funcs;
++        if (v3d_is_stats(query_type)) {
++                if (query_type == PIPE_QUERY_PIPELINE_STATISTICS_SINGLE &&
++                    index >= PIPE_STAT_QUERY_TS_INVOCATIONS) {
++                        free(pquery);
++                        return NULL;
++                }
++                pquery->index = index;
++                pquery->gen = (struct v3d_query *)
++                        v3d_create_query_pipe(v3d, PIPE_QUERY_PRIMITIVES_GENERATED, 0);
++                if (!pquery->gen) {
++                        free(pquery);
++                        return NULL;
++                }
++        }
+ 
+         switch (pquery->type) {
+         case PIPE_QUERY_TIMESTAMP:
+@@ -433,3 +547,218 @@ v3d_create_query_pipe(struct v3d_context *v3d, unsigned query_type, unsigned ind
+         /* Note that struct pipe_query isn't actually defined anywhere. */
+         return (struct pipe_query *)query;
+ }
++
++/* ---- ARB_pipeline_statistics_query: counts per API draw and dispatch.
++ *
++ * These wrappers are installed outermost (after the tessellation router),
++ * so internal draws and dispatches (u_blitter pauses queries; the router and
++ * v3d_count.cpp run inside an API draw, stats_depth) are not counted. */
++
++static uint64_t
++v3d_stats_prims(enum mesa_prim mode, unsigned n, unsigned patch)
++{
++        switch (mode) {
++        case MESA_PRIM_LINE_LOOP:
++                return n > 2 ? n : n == 2 ? 1 : 0;
++        case MESA_PRIM_PATCHES:
++                return patch ? n / patch : 0;
++        default:
++                return u_decomposed_prims_for_vertices(mode, n);
++        }
++}
++
++/* Vertices and primitives of one direct draw, with restart applied. */
++static void
++v3d_stats_one(struct pipe_context *pctx, const struct pipe_draw_info *info,
++              unsigned start, unsigned count, unsigned patch,
++              uint64_t *verts, uint64_t *prims)
++{
++        *verts = *prims = 0;
++        if (!count)
++                return;
++        if (!info->index_size || !info->primitive_restart) {
++                *verts = count;
++                *prims = v3d_stats_prims(info->mode, count, patch);
++                return;
++        }
++        const unsigned size = info->index_size;
++        struct pipe_transfer *transfer = NULL;
++        const uint8_t *p;
++        if (info->has_user_indices) {
++                p = (const uint8_t *)info->index.user + (size_t)start * size;
++        } else {
++                if ((uint64_t)(start + count) * size > info->index.resource->width0)
++                        return;
++                p = pipe_buffer_map_range(pctx, info->index.resource, start * size,
++                                          count * size, PIPE_MAP_READ, &transfer);
++                if (!p)
++                        return;
++        }
++        unsigned run = 0;
++        for (unsigned i = 0; i <= count; i++) {
++                uint32_t v = 0;
++                if (i < count)
++                        v = size == 1 ? p[i] : size == 2 ? ((const uint16_t *)p)[i] :
++                                                           ((const uint32_t *)p)[i];
++                if (i == count || v == info->restart_index) {
++                        *verts += run;
++                        *prims += v3d_stats_prims(info->mode, run, patch);
++                        run = 0;
++                } else {
++                        run++;
++                }
++        }
++        if (transfer)
++                pipe_buffer_unmap(pctx, transfer);
++}
++
++static void
++v3d_stats_count_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
++                     const struct pipe_draw_indirect_info *indirect,
++                     const struct pipe_draw_start_count_bias *draw)
++{
++        struct pipe_context *pctx = &v3d->base;
++        const struct nir_shader *tes = v3d->patches.evaluation;
++        const bool tess = info->mode == MESA_PRIM_PATCHES && tes;
++        const unsigned patch = v3d->patches.width;
++        struct {
++                unsigned start, count, instances;
++        } rows[64];
++        unsigned n = 0;
++
++        if (indirect && indirect->buffer) {
++                unsigned draws = indirect->draw_count;
++                if (indirect->indirect_draw_count) {
++                        uint32_t c = 0;
++                        pipe_buffer_read(pctx, indirect->indirect_draw_count,
++                                         indirect->indirect_draw_count_offset, 4, &c);
++                        draws = MIN2(draws, c);
++                }
++                const unsigned words = info->index_size ? 5 : 4;
++                const unsigned stride = indirect->stride ? indirect->stride : words * 4;
++                for (unsigned d = 0; d < draws; d++) {
++                        uint32_t cmd[5] = {0};
++                        if (indirect->offset + (uint64_t)d * stride + words * 4 >
++                            indirect->buffer->width0)
++                                break;
++                        pipe_buffer_read(pctx, indirect->buffer,
++                                         indirect->offset + d * stride, words * 4, cmd);
++                        if (n == ARRAY_SIZE(rows)) {
++                                /* Count in batches of 64. */
++                                for (unsigned i = 0; i < n; i++) {
++                                        uint64_t vv, pp;
++                                        v3d_stats_one(pctx, info, rows[i].start, rows[i].count,
++                                                      patch, &vv, &pp);
++                                        v3d->stats[PIPE_STAT_QUERY_IA_VERTICES] += vv * rows[i].instances;
++                                        v3d->stats[PIPE_STAT_QUERY_IA_PRIMITIVES] += pp * rows[i].instances;
++                                }
++                                n = 0;
++                        }
++                        rows[n].count = cmd[0];
++                        rows[n].instances = cmd[1];
++                        rows[n].start = cmd[2];
++                        n++;
++                }
++        } else {
++                unsigned count = draw->count;
++                if (indirect && indirect->count_from_stream_output)
++                        count = v3d_stream_output_target_get_vertex_count(
++                                indirect->count_from_stream_output);
++                rows[0].start = draw->start;
++                rows[0].count = count;
++                rows[0].instances = info->instance_count;
++                n = 1;
++        }
++
++        uint64_t verts = 0, prims = 0;
++        for (unsigned i = 0; i < n; i++) {
++                uint64_t vv, pp;
++                v3d_stats_one(pctx, info, rows[i].start, rows[i].count, patch, &vv, &pp);
++                verts += vv * rows[i].instances;
++                prims += pp * rows[i].instances;
++        }
++        uint64_t *s = v3d->stats;
++        s[PIPE_STAT_QUERY_IA_VERTICES] += verts;
++        s[PIPE_STAT_QUERY_IA_PRIMITIVES] += prims;
++        /* One vertex shader invocation per submitted vertex. */
++        s[PIPE_STAT_QUERY_VS_INVOCATIONS] += verts;
++        if (tess) {
++                /* TESS_CONTROL_SHADER_PATCHES and, as a lower bound when
++                 * the TES count is not exact, TES invocations. */
++                s[PIPE_STAT_QUERY_HS_INVOCATIONS] += prims;
++                s[PIPE_STAT_QUERY_DS_INVOCATIONS] += prims;
++        }
++        struct v3d_uncompiled_shader *gs = v3d->prog.bind_gs;
++        if (gs) {
++                /* Each input primitive runs the GS once per instance. With
++                 * tessellation the input count is not known here; the patch
++                 * count is a lower bound. */
++                const unsigned inv = MAX2(gs->base.ir.nir->info.gs.invocations, 1);
++                s[PIPE_STAT_QUERY_GS_INVOCATIONS] += prims * inv;
++        }
++        if (tess && !gs) {
++                const unsigned scale = tes->info.tess.point_mode ? 1 :
++                        tes->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES ? 2 : 3;
++                v3d->stats_tess_draws++;
++                if (v3d->stats_tess_scale == ~0u)
++                        v3d->stats_tess_scale = scale;
++                else if (v3d->stats_tess_scale != scale)
++                        v3d->stats_tess_scale = 0;
++        } else {
++                v3d->stats_other_draws++;
++        }
++}
++
++static void
++v3d_stats_draw(struct pipe_context *pctx, const struct pipe_draw_info *info,
++               unsigned drawid_offset,
++               const struct pipe_draw_indirect_info *indirect,
++               const struct pipe_draw_start_count_bias *draws,
++               unsigned num_draws)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        if (!v3d->stats_queries || !v3d->active_queries || v3d->stats_depth ||
++            v3d_blackhole(v3d)) {
++                v3d->stats_draw(pctx, info, drawid_offset, indirect, draws, num_draws);
++                return;
++        }
++        if (num_draws > 1) {
++                util_draw_multi(pctx, info, drawid_offset, indirect, draws, num_draws);
++                return;
++        }
++        v3d_stats_count_draw(v3d, info, indirect, draws);
++        v3d->stats_depth++;
++        v3d->stats_draw(pctx, info, drawid_offset, indirect, draws, num_draws);
++        v3d->stats_depth--;
++}
++
++static void
++v3d_stats_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        if (v3d->stats_queries && v3d->active_queries && !v3d->stats_depth &&
++            !v3d_blackhole(v3d)) {
++                uint32_t grid[3] = { info->grid[0], info->grid[1], info->grid[2] };
++                if (info->indirect)
++                        pipe_buffer_read(pctx, info->indirect, info->indirect_offset,
++                                         sizeof(grid), grid);
++                v3d->stats[PIPE_STAT_QUERY_CS_INVOCATIONS] +=
++                        (uint64_t)grid[0] * grid[1] * grid[2] *
++                        info->block[0] * info->block[1] * info->block[2];
++        }
++        v3d->stats_depth++;
++        v3d->stats_grid(pctx, info);
++        v3d->stats_depth--;
++}
++
++void
++v3d_stats_install(struct pipe_context *pctx)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        v3d->stats_draw = pctx->draw_vbo;
++        pctx->draw_vbo = v3d_stats_draw;
++        if (pctx->launch_grid) {
++                v3d->stats_grid = pctx->launch_grid;
++                pctx->launch_grid = v3d_stats_grid;
++        }
++}
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 1c155c8d97d..3ad0f918b91 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -326,6 +326,9 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->frontend_noop = true;
+         caps->string_marker = true;
+         caps->query_memory_info = true;
++        /* ARB_pipeline_statistics_query (v3d_query_pipe.c). */
++        caps->query_pipeline_statistics = true;
++        caps->query_pipeline_statistics_single = true;
+         /* NV_timeline_semaphore: DRM syncobj timelines, as v3dv. */
+         uint64_t timeline = 0;
+         if (drmGetCap(screen->fd, DRM_CAP_SYNCOBJ_TIMELINE, &timeline) == 0 && timeline)
+diff --git a/src/gallium/drivers/v3d/v3d_uniforms.c b/src/gallium/drivers/v3d/v3d_uniforms.c
+index 26049e5ac23..dde2994454f 100644
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -405,6 +405,12 @@ v3d_write_uniforms(struct v3d_context *v3d, struct v3d_job *job,
+                 }
+ 
+                 case QUNIFORM_SSBO_OFFSET: {
++                        if (data == V3D_STATS_SSBO) {
++                                /* Fragment invocation counter. */
++                                cl_aligned_reloc(&job->indirect, &uniforms,
++                                                 v3d->stats_bo, 0);
++                                break;
++                        }
+                         if (stage == MESA_SHADER_GEOMETRY && data == 0 && job->command_geometry) {
+                                 cl_aligned_reloc(&job->indirect, &uniforms, job->command_geometry, 0);
+                                 break;
+@@ -419,6 +425,10 @@ v3d_write_uniforms(struct v3d_context *v3d, struct v3d_job *job,
+                 }
+ 
+                 case QUNIFORM_GET_SSBO_SIZE:
++                        if (data == V3D_STATS_SSBO) {
++                                cl_aligned_u32(&uniforms, 4);
++                                break;
++                        }
+                         if (stage == MESA_SHADER_GEOMETRY && data < 2 && job->command_geometry) {
+                                 cl_aligned_u32(&uniforms, data == 0 ? job->command_geometry_bytes :
+                                                job->command_geometry_row);
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 4fae1d3db3b..1529010ec20 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1908,13 +1908,17 @@ v3d_draw_prepared(struct pipe_context *pctx, const struct pipe_draw_info *info,
+              v3d->pending_tf->capture.gpu_cursor))
+                 v3d_flush_pending_feedback(v3d);
+         struct v3d_job *job = v3d_get_job_for_fbo(v3d);
++        const bool stats_gs = gpu_generated && v3d->stats_queries &&
++                              v3d->prog.bind_gs;
+         if (job->draw_calls_queued &&
+             (job->needs_primitives_generated != gpu_generated ||
++             job->stats_gs != stats_gs ||
+              job->tf_stream != v3d->tf_stream)) {
+                 v3d_job_submit(v3d, job);
+                 job = v3d_get_job_for_fbo(v3d);
+         }
+         job->tf_stream = v3d->tf_stream;
++        job->stats_gs = stats_gs;
+ 
+         if (v3d->clear_region && v3d->cl_failures != before_predraw)
+                 return;

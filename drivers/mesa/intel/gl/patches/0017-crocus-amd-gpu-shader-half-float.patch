@@ -1,0 +1,36 @@
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index 25c694b..4551796 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -2723,6 +2723,14 @@ crocus_create_uncompiled_shader(struct pipe_context *ctx,
+    if (devinfo->verx10 >= 75)
+       NIR_PASS(_, nir, crocus_nir_lower_float_atomics);
+ 
++   /* GL_AMD_gpu_shader_half_float on Haswell: fp16 arithmetic in fp32 with
++    * fp16 rounding; vec4 stages keep 16-bit temporaries in 32-bit lanes. */
++   if (devinfo->verx10 == 75) {
++      if (!screen->compiler->scalar_stage[nir->info.stage])
++         NIR_PASS(_, nir, elk_nir_widen_16bit_temps_gfx7);
++      NIR_PASS(_, nir, elk_nir_lower_fp16_gfx7);
++   }
++
+    struct elk_nir_compiler_opts opts = {};
+    elk_preprocess_nir(screen->compiler, nir, &opts);
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_screen.c b/src/gallium/drivers/crocus/crocus_screen.c
+index 65a40b3..5ceaa43 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.c
++++ b/src/gallium/drivers/crocus/crocus_screen.c
+@@ -324,6 +324,12 @@ crocus_init_screen_caps(struct crocus_screen *screen)
+     * to 32-bit pairs (nir_lower_int64 with all options on !has_64bit_int).
+     */
+    caps->int64 = devinfo->verx10 >= 75;
++   /* GL_AMD_gpu_shader_half_float: Haswell has no HF execution type, so
++    * elk_nir_lower_fp16_gfx7 computes every fp16 operation in fp32 and rounds
++    * it to fp16 (as HasVK does for shaderFloat16).  mediump stays fp32
++    * (shader caps fp16 off): lowering it to fp16 here would only add
++    * conversions. */
++   caps->fp16 = devinfo->verx10 >= 75;
+    /* ARB_shader_ballot applies to every stage; the Gfx7 vec4 back-end
+     * (VS/TCS/TES/GS run SIMD4x2 in hardware) has no subgroup operations.
+     */

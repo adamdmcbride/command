@@ -1,0 +1,411 @@
+From 13c3f032bb5e4a3f87c34aa209bac1c33fe3d889 Mon Sep 17 00:00:00 2001
+From: claude <claude@local>
+Date: Sat, 19 Dec 2026 11:20:03 -0500
+Subject: [PATCH] EXT_separate_depth_stencil (Gallium sbuf, v3d separate
+ stencil load/store)
+
+---
+ src/gallium/auxiliary/util/u_framebuffer.c   |  7 ++++
+ src/gallium/drivers/v3d/v3d_blit.c           |  2 +-
+ src/gallium/drivers/v3d/v3d_context.h        | 13 ++++++-
+ src/gallium/drivers/v3d/v3d_job.c            | 39 ++++++++++++++++++--
+ src/gallium/drivers/v3d/v3d_screen.c         |  2 +
+ src/gallium/drivers/v3d/v3dx_draw.c          |  6 ++-
+ src/gallium/drivers/v3d/v3dx_rcl.c           | 23 +++++++++++-
+ src/gallium/include/pipe/p_defines.h         |  1 +
+ src/gallium/include/pipe/p_state.h           |  3 ++
+ src/mesa/main/consts_exts.h                  |  1 +
+ src/mesa/main/extensions_table.h             |  1 +
+ src/mesa/main/fbobject.c                     | 21 +++++++++--
+ src/mesa/state_tracker/st_atom_framebuffer.c | 12 ++++++
+ src/mesa/state_tracker/st_extensions.c       |  1 +
+ 14 files changed, 121 insertions(+), 11 deletions(-)
+
+diff --git a/src/gallium/auxiliary/util/u_framebuffer.c b/src/gallium/auxiliary/util/u_framebuffer.c
+index 42646ec..0cbff32 100644
+--- a/src/gallium/auxiliary/util/u_framebuffer.c
++++ b/src/gallium/auxiliary/util/u_framebuffer.c
+@@ -72,6 +72,10 @@ util_framebuffer_state_equal(const struct pipe_framebuffer_state *dst,
+       return false;
+    }
+ 
++   if (!pipe_surface_equal(&dst->sbuf, &src->sbuf)) {
++      return false;
++   }
++
+    if (dst->resolve != src->resolve) {
+       return false;
+    }
+@@ -123,6 +127,8 @@ util_copy_framebuffer_state(struct pipe_framebuffer_state *dst,
+       dst->viewmask = src->viewmask;
+       pipe_resource_reference(&dst->zsbuf.texture, src->zsbuf.texture);
+       dst->zsbuf = src->zsbuf;
++      pipe_resource_reference(&dst->sbuf.texture, src->sbuf.texture);
++      dst->sbuf = src->sbuf;
+       pipe_resource_reference(&dst->resolve, src->resolve);
+    } else {
+       util_unreference_framebuffer_state(dst);
+@@ -138,6 +144,7 @@ util_unreference_framebuffer_state(struct pipe_framebuffer_state *fb)
+    for (i = 0 ; i < ARRAY_SIZE(fb->cbufs); i++)
+       pipe_resource_reference(&fb->cbufs[i].texture, NULL);
+    pipe_resource_reference(&fb->zsbuf.texture, NULL);
++   pipe_resource_reference(&fb->sbuf.texture, NULL);
+    pipe_resource_reference(&fb->resolve, NULL);
+    memset(fb, 0, sizeof(*fb));
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_blit.c b/src/gallium/drivers/v3d/v3d_blit.c
+index abfec9f..8e2cbe2 100644
+--- a/src/gallium/drivers/v3d/v3d_blit.c
++++ b/src/gallium/drivers/v3d/v3d_blit.c
+@@ -610,7 +610,7 @@ v3d_tlb_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
+                                           is_color_blit ? 1u : 0u,
+                                           &surfaces[0],
+                                           is_color_blit ? NULL : &dst_surf,
+-                                          &src_surf);
++                                          &src_surf, NULL);
+         job->msaa = msaa;
+         job->double_buffer = double_buffer;
+         job->can_use_double_buffer = !job->msaa && V3D_DBG(DOUBLE_BUFFER);
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 7e0c04a..c485738 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -377,6 +377,7 @@ struct v3d_job_key {
+         struct pipe_surface cbufs[V3D_MAX_DRAW_BUFFERS];
+         struct pipe_surface zsbuf;
+         struct pipe_surface bbuf;
++        struct pipe_surface sbuf;
+ };
+ 
+ enum v3d_ez_state {
+@@ -463,6 +464,8 @@ struct v3d_job {
+         struct pipe_surface zsbuf;
+         struct pipe_surface bbuf;
+         struct pipe_surface dbuf;
++        /* EXT_separate_depth_stencil: stencil image when it is not zsbuf's. */
++        struct pipe_surface sbuf;
+         /** @} */
+         /** @{
+          * Bounding box of the scissor across all queued drawing.
+@@ -937,8 +940,16 @@ struct v3d_job *v3d_get_job(struct v3d_context *v3d,
+                             uint32_t nr_cbufs,
+                             struct pipe_surface *cbufs,
+                             struct pipe_surface *zsbuf,
+-                            struct pipe_surface *bbuf);
++                            struct pipe_surface *bbuf,
++                            struct pipe_surface *sbuf);
+ struct v3d_job *v3d_get_job_for_fbo(struct v3d_context *v3d);
++
++/* The surface stencil is loaded from and stored to: the separate stencil image if there is one. */
++static inline struct pipe_surface *
++v3d_job_stencil_surface(struct v3d_job *job)
++{
++        return job->sbuf.texture ? &job->sbuf : &job->zsbuf;
++}
+ void v3d_job_add_bo(struct v3d_job *job, struct v3d_bo *bo);
+ void v3d_job_add_write_resource(struct v3d_job *job, struct pipe_resource *prsc);
+ void v3d_job_add_tf_write_resource(struct v3d_job *job, struct pipe_resource *prsc);
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index bd571fa..508675f 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -76,6 +76,14 @@ v3d_job_free(struct v3d_context *v3d, struct v3d_job *job)
+         }
+         if (job->bbuf.texture)
+                 pipe_resource_reference(&job->bbuf.texture, NULL);
++        if (job->sbuf.texture) {
++                struct v3d_resource *srsc = v3d_resource(job->sbuf.texture);
++                if (srsc->separate_stencil)
++                        _mesa_hash_table_remove_key(v3d->write_jobs,
++                                                    &srsc->separate_stencil->base);
++                _mesa_hash_table_remove_key(v3d->write_jobs, job->sbuf.texture);
++                pipe_resource_reference(&job->sbuf.texture, NULL);
++        }
+ 
+         if (job->dbuf.texture)
+                 pipe_resource_reference(&job->dbuf.texture, NULL);
+@@ -320,7 +328,8 @@ v3d_get_job(struct v3d_context *v3d,
+             uint32_t nr_cbufs,
+             struct pipe_surface *cbufs,
+             struct pipe_surface *zsbuf,
+-            struct pipe_surface *bbuf)
++            struct pipe_surface *bbuf,
++            struct pipe_surface *sbuf)
+ {
+         /* Return the existing job for this FBO if we have one */
+         struct v3d_job_key local_key;
+@@ -331,6 +340,8 @@ v3d_get_job(struct v3d_context *v3d,
+                 local_key.zsbuf = *zsbuf;
+         if (bbuf)
+                 local_key.bbuf = *bbuf;
++        if (sbuf && sbuf->texture)
++                local_key.sbuf = *sbuf;
+ 
+         struct hash_entry *entry = _mesa_hash_table_search(v3d->jobs,
+                                                            &local_key);
+@@ -366,6 +377,19 @@ v3d_get_job(struct v3d_context *v3d,
+                 if (zsbuf->texture->nr_samples > 1 || zsbuf->nr_samples > 1)
+                         job->msaa = true;
+         }
++        if (sbuf && sbuf->texture) {
++                struct v3d_resource *srsc = v3d_resource(sbuf->texture);
++                struct pipe_resource *stencil = srsc->separate_stencil ?
++                        &srsc->separate_stencil->base : sbuf->texture;
++                v3d_flush_jobs_reading_resource(v3d, stencil,
++                                                V3D_FLUSH_DEFAULT, false);
++                v3d_job_attach_surface(&job->sbuf, sbuf);
++                _mesa_hash_table_insert(v3d->write_jobs, stencil, job);
++                if (stencil != sbuf->texture)
++                        _mesa_hash_table_insert(v3d->write_jobs, sbuf->texture, job);
++                if (sbuf->texture->nr_samples > 1 || sbuf->nr_samples > 1)
++                        job->msaa = true;
++        }
+         if (bbuf && bbuf->texture) {
+                 v3d_job_attach_surface(&job->bbuf, bbuf);
+                 if (bbuf->texture->nr_samples > 1)
+@@ -414,7 +438,8 @@ v3d_get_job_for_fbo(struct v3d_context *v3d)
+         uint32_t nr_cbufs = v3d->framebuffer.nr_cbufs;
+         struct pipe_surface *cbufs = &v3d->framebuffer.cbufs[0];
+         struct pipe_surface *zsbuf = &v3d->framebuffer.zsbuf;
+-        struct v3d_job *job = v3d_get_job(v3d, nr_cbufs, cbufs, zsbuf, NULL);
++        struct v3d_job *job = v3d_get_job(v3d, nr_cbufs, cbufs, zsbuf, NULL,
++                                          &v3d->framebuffer.sbuf);
+ 
+         if (v3d->framebuffer.samples >= 1) {
+                 job->msaa = true;
+@@ -453,11 +478,19 @@ v3d_get_job_for_fbo(struct v3d_context *v3d)
+                 }
+         }
+ 
++        if (job->sbuf.texture) {
++                struct v3d_resource *srsc = v3d_resource(job->sbuf.texture);
++                if (srsc->separate_stencil)
++                        srsc = srsc->separate_stencil;
++                if (!srsc->writes)
++                        job->clear_tlb |= PIPE_CLEAR_STENCIL;
++        }
++
+         if (zsbuf->texture) {
+                 struct v3d_resource *rsc = v3d_resource(zsbuf->texture);
+                 if (!rsc->writes) {
+                         job->clear_tlb |= PIPE_CLEAR_DEPTH;
+-                        if (!rsc->separate_stencil)
++                        if (!rsc->separate_stencil && !job->sbuf.texture)
+                                 job->clear_tlb |= PIPE_CLEAR_STENCIL;
+                 }
+                 if (rsc->separate_stencil && !rsc->separate_stencil->writes)
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index f84d1b1..0fee864 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -406,6 +406,8 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->max_render_targets = screen->devinfo.max_render_targets;
+         caps->fbfetch = caps->max_render_targets;
+         caps->fbfetch_coherent = true;
++        /* EXT_separate_depth_stencil: the TLB loads and stores depth and stencil separately (v3dx_rcl.c). */
++        caps->separate_depth_stencil = screen->devinfo.ver >= 71;
+         /* EXT_shader_pixel_local_storage: a hidden 128-bit render target read through the coherent TLB
+          * (v3d_pls.cpp). */
+         if (screen->devinfo.ver >= 71) {
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index a99dc89..3464602 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1433,7 +1433,8 @@ v3d_update_job_tlb_load_store(struct v3d_job *job) {
+ 
+         if (v3d->zsa && job->zsbuf.texture &&
+             v3d->zsa->base.stencil[0].enabled) {
+-                struct v3d_resource *rsc = v3d_resource(job->zsbuf.texture);
++                struct v3d_resource *rsc =
++                        v3d_resource(v3d_job_stencil_surface(job)->texture);
+                 if (rsc->separate_stencil)
+                         rsc = rsc->separate_stencil;
+ 
+@@ -2699,6 +2700,9 @@ v3d_tlb_clear(struct v3d_job *job, unsigned buffers,
+                         job->clear_s = stencil;
+ 
+                 rsc->initialized_buffers |= zsclear;
++                if ((zsclear & PIPE_CLEAR_STENCIL) && job->sbuf.texture)
++                        v3d_resource(job->sbuf.texture)->initialized_buffers |=
++                                PIPE_CLEAR_STENCIL;
+         }
+ 
+         job->draw_min_x = 0;
+diff --git a/src/gallium/drivers/v3d/v3dx_rcl.c b/src/gallium/drivers/v3d/v3dx_rcl.c
+index 858a451..941efe1 100644
+--- a/src/gallium/drivers/v3d/v3dx_rcl.c
++++ b/src/gallium/drivers/v3d/v3dx_rcl.c
+@@ -234,6 +234,13 @@ v3d_rcl_emit_loads(struct v3d_job *job, struct v3d_cl *cl, int layer)
+                         job->bbuf.texture ? &job->bbuf : &job->zsbuf;
+                 struct v3d_resource *rsc = v3d_resource(src->texture);
+ 
++                /* EXT_separate_depth_stencil: stencil from its own image. */
++                if (!job->bbuf.texture && job->sbuf.texture &&
++                    (loads_pending & PIPE_CLEAR_STENCIL)) {
++                        load_general(cl, &job->sbuf, STENCIL, layer,
++                                     PIPE_CLEAR_STENCIL, &loads_pending);
++                }
++
+                 if (rsc->separate_stencil &&
+                     (loads_pending & PIPE_CLEAR_STENCIL)) {
+                         load_general(cl, src,
+@@ -302,7 +309,21 @@ v3d_rcl_emit_stores(struct v3d_job *job, struct v3d_cl *cl, int layer)
+         if (job->store & PIPE_CLEAR_DEPTHSTENCIL && job->zsbuf.texture) {
+                 assert(!job->early_zs_clear);
+                 struct v3d_resource *rsc = v3d_resource(job->zsbuf.texture);
+-                if (rsc->separate_stencil) {
++                if (job->sbuf.texture) {
++                        /* EXT_separate_depth_stencil */
++                        if (job->store & PIPE_CLEAR_DEPTH) {
++                                store_general(job, cl, &job->zsbuf, layer,
++                                              Z, PIPE_CLEAR_DEPTH,
++                                              &stores_pending,
++                                              general_color_clear, false);
++                        }
++                        if (job->store & PIPE_CLEAR_STENCIL) {
++                                store_general(job, cl, &job->sbuf, layer,
++                                              STENCIL, PIPE_CLEAR_STENCIL,
++                                              &stores_pending,
++                                              general_color_clear, false);
++                        }
++                } else if (rsc->separate_stencil) {
+                         if (job->store & PIPE_CLEAR_DEPTH) {
+                                 store_general(job, cl, &job->zsbuf, layer,
+                                               Z, PIPE_CLEAR_DEPTH,
+diff --git a/src/gallium/include/pipe/p_defines.h b/src/gallium/include/pipe/p_defines.h
+index 2e5f149..2578e9a 100644
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -1206,6 +1206,7 @@ struct pipe_caps {
+    unsigned shader_subgroup_supported_features;
+    unsigned shader_pixel_local_storage_size;
+    unsigned shader_pixel_local_storage_fast_size;
++   bool separate_depth_stencil;
+    unsigned multiview;
+    unsigned max_label_length;
+    uint64_t max_timeline_semaphore_difference;
+diff --git a/src/gallium/include/pipe/p_state.h b/src/gallium/include/pipe/p_state.h
+index 3dc8318..53ba06e 100644
+--- a/src/gallium/include/pipe/p_state.h
++++ b/src/gallium/include/pipe/p_state.h
+@@ -466,6 +466,9 @@ struct pipe_framebuffer_state
+    struct pipe_surface cbufs[PIPE_MAX_COLOR_BUFS];
+ 
+    struct pipe_surface zsbuf;      /**< Z/stencil buffer */
++   /** Separate stencil buffer (pipe_caps.separate_depth_stencil): when its texture is set, depth comes from zsbuf
++    *  and stencil from sbuf. */
++   struct pipe_surface sbuf;
+ 
+    struct pipe_resource *resolve;
+ };
+diff --git a/src/mesa/main/consts_exts.h b/src/mesa/main/consts_exts.h
+index 84d26b4..69e26cb 100644
+--- a/src/mesa/main/consts_exts.h
++++ b/src/mesa/main/consts_exts.h
+@@ -186,6 +186,7 @@ struct gl_extensions
+    GLboolean EXT_semaphore;
+    GLboolean EXT_semaphore_fd;
+    GLboolean EXT_semaphore_win32;
++   GLboolean EXT_separate_depth_stencil;
+    GLboolean EXT_shader_image_load_formatted;
+    GLboolean EXT_shader_image_load_store;
+    GLboolean EXT_shader_integer_mix;
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index ac854f5..2dfeb42 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -306,6 +306,7 @@ EXT(EXT_secondary_color                     , dummy_true
+ EXT(EXT_semaphore                           , EXT_semaphore                          , GLL, GLC,  x , ES2, 2017)
+ EXT(EXT_semaphore_fd                        , EXT_semaphore_fd                       , GLL, GLC,  x , ES2, 2017)
+ EXT(EXT_semaphore_win32                     , EXT_semaphore_win32                    , GLL, GLC,  x , ES2, 2017)
++EXT(EXT_separate_depth_stencil              , EXT_separate_depth_stencil             ,  x ,  x ,  x ,  30, 2022)
+ EXT(EXT_separate_shader_objects             , dummy_true                             ,  x ,  x ,  x , ES2, 2013)
+ EXT(EXT_separate_specular_color             , dummy_true                             , GLL,  x ,  x ,  x , 1997)
+ EXT(EXT_shader_clock                        , ARB_shader_clock                       , GLL, GLC,  x ,  31, 2025)
+diff --git a/src/mesa/main/fbobject.c b/src/mesa/main/fbobject.c
+index 66c8a7a..ee8f309 100644
+--- a/src/mesa/main/fbobject.c
++++ b/src/mesa/main/fbobject.c
+@@ -1235,19 +1235,20 @@ do_validate_framebuffer(struct gl_context *ctx, struct gl_framebuffer *fb)
+    bool mixed_formats =
+          screen->caps.mixed_colorbuffer_formats != 0;
+ 
+-   if (depth->Type && stencil->Type && depth->Type != stencil->Type) {
++   const bool separate_ok = ctx->Extensions.EXT_separate_depth_stencil;
++   if (!separate_ok && depth->Type && stencil->Type && depth->Type != stencil->Type) {
+       fbo_invalid("Different Depth/Stencil buffer formats");
+       fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED_EXT;
+       return;
+    }
+-   if (depth->Type == GL_RENDERBUFFER_EXT &&
++   if (!separate_ok && depth->Type == GL_RENDERBUFFER_EXT &&
+        stencil->Type == GL_RENDERBUFFER_EXT &&
+        depth->Renderbuffer != stencil->Renderbuffer) {
+       fbo_invalid("Separate Depth/Stencil buffers");
+       fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED_EXT;
+       return;
+    }
+-   if (depth->Type == GL_TEXTURE &&
++   if (!separate_ok && depth->Type == GL_TEXTURE &&
+        stencil->Type == GL_TEXTURE &&
+        depth->Texture != stencil->Texture) {
+       fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED_EXT;
+@@ -1759,7 +1760,19 @@ _mesa_test_framebuffer_completeness(struct gl_context *ctx,
+     *
+     * This restriction is not present in the OpenGL ES2 spec.
+     */
+-   if (_mesa_is_gles3(ctx) &&
++   if (ctx->Extensions.EXT_separate_depth_stencil &&
++       has_stencil_attachment && has_depth_attachment &&
++       !_mesa_has_depthstencil_combined(fb)) {
++      /* EXT_separate_depth_stencil: "The depth attachment is not stencil-renderable, or the implementation
++       * supports this combination" (and the same for stencil). Only depth-only plus stencil-only images. */
++      const struct gl_renderbuffer *d = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
++      const struct gl_renderbuffer *s = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
++      if (!d || !s || d->_BaseFormat == GL_DEPTH_STENCIL || s->_BaseFormat == GL_DEPTH_STENCIL) {
++         fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED;
++         fbo_incomplete(ctx, "Separate depth/stencil attachments must be depth-only and stencil-only", -1);
++         return;
++      }
++   } else if (_mesa_is_gles3(ctx) &&
+        has_stencil_attachment && has_depth_attachment &&
+        !_mesa_has_depthstencil_combined(fb)) {
+       fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED;
+diff --git a/src/mesa/state_tracker/st_atom_framebuffer.c b/src/mesa/state_tracker/st_atom_framebuffer.c
+index ad1ebde..44edb66 100644
+--- a/src/mesa/state_tracker/st_atom_framebuffer.c
++++ b/src/mesa/state_tracker/st_atom_framebuffer.c
+@@ -203,6 +203,18 @@ st_update_framebuffer_state( struct st_context *st )
+       memset(&framebuffer.zsbuf, 0, sizeof(framebuffer.zsbuf));
+    }
+ 
++   /* EXT_separate_depth_stencil: a different stencil image goes in sbuf. */
++   memset(&framebuffer.sbuf, 0, sizeof(framebuffer.sbuf));
++   struct gl_renderbuffer *srb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
++   if (ctx->Extensions.EXT_separate_depth_stencil && rb && srb && srb != rb &&
++       fb->Attachment[BUFFER_DEPTH].Renderbuffer == rb && srb->texture &&
++       !(rb->is_rtt && srb->is_rtt && rb->TexImage == srb->TexImage)) {
++      if (srb->is_rtt)
++         _mesa_update_renderbuffer_surface(ctx, srb);
++      framebuffer.sbuf = srb->surface;
++      framebuffer.sbuf.format = srb->texture->format;
++   }
++
+    framebuffer.viewmask = (uint8_t)BITFIELD_MASK(num_multiview_layer);
+ 
+ #ifndef NDEBUG
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index 93683f2..5f557dc 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1139,6 +1139,7 @@ void st_init_extensions(struct pipe_screen *screen,
+ #else
+    EXT_CAP(EXT_semaphore_win32,              fence_signal);
+ #endif
++   EXT_CAP(EXT_separate_depth_stencil,       separate_depth_stencil);
+    EXT_CAP(EXT_shader_pixel_local_storage,   shader_pixel_local_storage_size);
+    EXT_CAP(EXT_shader_realtime_clock,        shader_realtime_clock);
+    EXT_CAP(EXT_shader_samples_identical,     shader_samples_identical);
+-- 
+2.54.0 (Apple Git-157)
+

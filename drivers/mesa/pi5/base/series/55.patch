@@ -1,0 +1,251 @@
+diff --git a/src/gallium/drivers/v3d/patches/binary32.hpp b/src/gallium/drivers/v3d/patches/binary32.hpp
+new file mode 100644
+index 0000000..6eb95b3
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/binary32.hpp
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdint>
++
++// Exact reference lowering. The same code emits scalar 32-bit NIR for V3D
++// and executes with unsigned integers in the standalone oracle comparison.
++namespace binary32 {
++template<class Ops> struct Normal {
++    using W = typename Ops::Word;
++    Ops op;
++    W c(uint32_t n) const { return op.constant(n); }
++    W mantissa(W x) const { return (x & c(0x7fffff)) | c(0x800000); }
++    W exponent(W x) const { return (x >> c(23)) & c(255); }
++    W choose(W t, W yes, W no) const { return op.pick(t, yes, no); }
++    W div(W x, W y) const {
++        const W zero=c(0), one=c(1), inf=c(0x7f800000), nan=c(0x7fc00000);
++        const W sign=(x^y) & c(0x80000000);
++        const W ax=x & c(0x7fffffff), ay=y & c(0x7fffffff);
++        const W ex=exponent(ax), ey=exponent(ay);
++        const W a=mantissa(ax), b=mantissa(ay);
++        const W less=choose(a<b, one, zero);
++        // Seed reciprocal at 16 fractional bits. Two fixed-point Newton
++        // refinements use only 32-bit products. The host proof checks
++        // every denominator and bounds the truncated remainder below.
++        const W d=b>>c(8);
++        W recip=((c(98304)-d)*c(61681))>>c(16);
++        for (unsigned i=0; i<2; ++i)
++            recip=(recip*(c(65536)-((d*recip)>>c(16))))>>c(15);
++        const W n=a<<less;
++        const W initial=((n>>c(9))*recip)>>c(16);
++        const W err=(n<<c(14))-initial*b;
++        auto magnitude=[&](W v){return choose(v<c(0x80000000),v,zero-v);};
++        auto signed_step=[&](W x,W error,W step){
++            return choose(error<c(0x80000000), x+step, x-step);
++        };
++        // Keep the sign outside of the product. Only the low word of
++        // a difference is needed when its magnitude fits signed 32 bits.
++        const W refine=(((magnitude(err)>>c(12))*recip)+c(1<<17))>>c(18);
++        W q=signed_step(initial<<c(9),err,refine);
++        const W residual=(n<<c(23))-q*b;
++        const W twice=magnitude(residual)<<one;
++        // Correct the last bit using the exact remainder. Normal inputs
++        // cannot have an exact halfway quotient, retain ties-to-even.
++        const W step=choose(b<twice,one,choose(twice==b,q&one,zero));
++        q=signed_step(q,residual,step);
++        // At exponent zero the normal boundary falls exactly at 0xffffff
++        // in this scale. Compare against it before rounding to subnormal.
++        const W gap=(n<<c(23))-c(0xffffff)*b;
++        const W rounds_to_normal=choose(q<c(0xffffff),zero,
++                                  choose(q==c(0xffffff),choose(gap<c(0x80000000),one,zero),one));
++        // q includes the leading one and any rounding carry. Compare
++        // exponents before packing so signed underflow cannot wrap to Inf.
++        const W biased=ex+c(127)-less;
++        const W e=biased-ey;
++        W result=((e-one)<<c(23))+q;
++        result=choose(e<c(255), result, inf);
++        result=choose(biased<ey, zero, result);
++        result=choose(e==zero, choose(rounds_to_normal==one, c(0x800000), zero), result);
++        // Flush denormal inputs and outputs to zero. Signed zero division
++        // produces signed infinity. Invalid operands produce a quiet NaN.
++        result=choose(ey==c(255), zero, result);
++        result=choose(ex==c(255), inf, result);
++        result=choose(ey==zero, inf, result);
++        result=choose(ex==zero, zero, result);
++        result=choose(ex==ey, choose(ex==zero, nan, choose(ex==c(255), nan, result)), result);
++        result=choose(inf<ax, nan, choose(inf<ay, nan, result));
++        return result | sign;
++    }
++
++    W root(W x) const {
++        const W zero=c(0), one=c(1), inf=c(0x7f800000), nan=c(0x7fc00000);
++        const W e=exponent(x);
++        // Q13 input on [1,4). A secant seed and three fixed-point
++        // Newton steps estimate reciprocal sqrt at 14 fractional bits.
++        const W a=mantissa(x) << ((e+one)&one);
++        const W y=a>>c(10);
++        W r=c(16384)-(((y-c(8192))*c(21845))>>c(16));
++        for(unsigned j=0;j<3;++j) {
++            W rr=(r*r)>>c(14);
++            W t=(rr*y)>>c(13);
++            r=(r*(c(49152)-t))>>c(15);
++        }
++        const W h=(y*r)>>c(14);
++        const W delta=(a<<c(3))-h*h;
++        auto magnitude=[&](W v){return choose(v<c(0x80000000),v,zero-v);};
++        auto adjust=[&](W q,W err,W amount){
++            return choose(err<c(0x80000000),q+amount,q-amount);
++        };
++        const W correction=(magnitude(delta)*r+c(1<<17))>>c(18);
++        W q=adjust(h<<c(10),delta,correction);
++        // Sign and magnitude of the residual compared to (q +/- .5)^2.
++        const W gap=(a<<c(23))-q*q;
++        const W neg=choose(gap<c(0x80000000),zero,one);
++        q=adjust(q,gap,choose(q<(magnitude(gap)+neg),one,zero));
++        W result=((((e+c(127))>>one)-one)<<c(23))+q;
++        result=choose(x==inf, inf, choose(inf<x, nan, result));
++        return choose(e==zero, x & c(0x80000000), result);
++    }
++};
++} // namespace binary32
+diff --git a/src/gallium/drivers/v3d/patches/binary32_nir.hpp b/src/gallium/drivers/v3d/patches/binary32_nir.hpp
+new file mode 100644
+index 0000000..8f63453
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/binary32_nir.hpp
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "binary32.hpp"
++#include "fused_nir.hpp"
++
++namespace binary32 {
++struct Stats {
++    unsigned div, rcp, root, rsq;
++};
++inline bool rewrite(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++    if (alu->def.bit_size != 32)
++        return false;
++    auto &count = *static_cast<Stats *>(data);
++    const unsigned n = alu->def.num_components;
++    switch (alu->op) {
++    case nir_op_fdiv: count.div += n; break;
++    case nir_op_frcp: count.rcp += n; break;
++    case nir_op_fsqrt: count.root += n; break;
++    case nir_op_frsq: count.rsq += n; break;
++    default: return false;
++    }
++    b->cursor = nir_before_instr(&alu->instr);
++    const Normal<shader5::Emit> math{{b}};
++    const auto one = math.c(0x3f800000);
++    auto *src = nir_ssa_for_alu_src(b, alu, 0);
++    auto *den = alu->op == nir_op_fdiv ? nir_ssa_for_alu_src(b, alu, 1) : nullptr;
++    nir_def *out[NIR_MAX_VEC_COMPONENTS];
++    for (unsigned i=0; i<n; ++i) {
++        const shader5::WordIR x{b, nir_channel(b, src, i)};
++        switch (alu->op) {
++        case nir_op_fdiv: {
++            // A power-of-two constant in the normal reciprocal range
++            // scales the exponent exactly. Preserve this inexpensive case.
++            if (nir_src_is_const(alu->src[1].src)) {
++                const auto *k=nir_src_as_const_value(alu->src[1].src);
++                const uint32_t bits=k[alu->src[1].swizzle[i]].u32;
++                const uint32_t exp=(bits>>23)&255u;
++                if (!(bits & 0x7fffffu) && exp>0 && exp<254) {
++                    const uint32_t scale=(bits&0x80000000u)|((254-exp)<<23);
++                    out[i]=nir_fmul(b,x.v,nir_imm_int(b,int32_t(scale)));
++                    break;
++                }
++            }
++            out[i] = math.div(x, {b, nir_channel(b, den, i)}).v;
++            break;
++        }
++        case nir_op_frcp: out[i] = math.div(one, x).v; break;
++        case nir_op_fsqrt: out[i] = math.root(x).v; break;
++        case nir_op_frsq: out[i] = math.div(one, math.root(x)).v; break;
++        default: return false;
++        }
++    }
++    nir_def_rewrite_uses(&alu->def, nir_vec(b, out, n));
++    nir_instr_remove(&alu->instr);
++    return true;
++}
++inline void lower(nir_shader *s)
++{
++    if (s->options->lower_fdiv || s->options->lower_fsqrt ||
++        !(s->options->float_mul_add32 & nir_float_muladd_support_has_ffma))
++        return;
++    Stats stats{};
++    if (nir_shader_alu_pass(s, rewrite, nir_metadata_control_flow, &stats))
++        nir_validate_shader(s, "V3D binary32 quotient and square root");
++}
++} // namespace binary32
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 7a2a4ed..93c7623 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -2,6 +2,8 @@
+ #include "route.hpp"
+ #include "indexed.hpp"
+ #include "fused_nir.hpp"
++#include "binary32_nir.hpp"
++#include "../screen_opts.h"
+ #include "vertex64.hpp"
+ #include "word_pairs.hpp"
+ #include "scatter.hpp"
+@@ -21,8 +23,21 @@
+ 
+ extern "C" bool v3d_prepare_shader5(nir_shader *s,unsigned limit) {
+     if (!vertex64::split(s)) return false;
++    binary32::lower(s);
+     shader5::lower_fma(s);
+-    return mesh::indexed::lower(s,limit);
++    if (!mesh::indexed::lower(s,limit)) return false;
++    // Front-end division must survive through the arithmetic pass.
++    // Restore backend lowering for operations introduced later by NIR.
++    if (s->options == &v3d_soft64_options) {
++        static const auto late=[]{
++            auto opts=v3d_soft64_options;
++            opts.lower_fdiv=true;
++            opts.lower_fsqrt=true;
++            return opts;
++        }();
++        s->options=&late;
++    }
++    return true;
+ }
+ 
+ extern "C" unsigned v3d_capture_cursor(unsigned cursor,unsigned rows,unsigned instances,
+diff --git a/src/gallium/drivers/v3d/screen_opts.c b/src/gallium/drivers/v3d/screen_opts.c
+index d432ff3..b3af657 100644
+--- a/src/gallium/drivers/v3d/screen_opts.c
++++ b/src/gallium/drivers/v3d/screen_opts.c
+@@ -3,11 +3,15 @@
+ 
+ /* Immutable variants keep different revisions independent of screen order. */
+ const nir_shader_compiler_options v3d_legacy_options = {
++    .lower_fdiv = true,
++    .lower_fsqrt = true,
+ #include "screen_opts.inc"
+     .lower_fsat = true,
+ };
+ 
+ const nir_shader_compiler_options v3d_default_options = {
++    .lower_fdiv = true,
++    .lower_fsqrt = true,
+ #include "screen_opts.inc"
+ };
+ 
+diff --git a/src/gallium/drivers/v3d/screen_opts.inc b/src/gallium/drivers/v3d/screen_opts.inc
+index 0731d4d..e0f48ae 100644
+--- a/src/gallium/drivers/v3d/screen_opts.inc
++++ b/src/gallium/drivers/v3d/screen_opts.inc
+@@ -53,11 +53,9 @@
+     .lower_pack_32_2x16 = true,
+     .lower_pack_32_2x16_split = true,
+     .lower_unpack_32_2x16_split = true,
+-    .lower_fdiv = true,
+     .lower_find_lsb = true,
+     .lower_flrp32 = true,
+     .lower_fpow = true,
+-    .lower_fsqrt = true,
+     .lower_ifind_msb = true,
+     .lower_isign = true,
+     .lower_hadd = true,

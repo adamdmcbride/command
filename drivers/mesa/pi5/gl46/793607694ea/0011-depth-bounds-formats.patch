@@ -1,0 +1,67 @@
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 3839dbb9bcc..cc243fd246a 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -322,6 +322,12 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->frontend_noop = true;
+         caps->string_marker = true;
+         caps->query_memory_info = true;
++        /* MESA_texture_const_bandwidth: V3D never compresses surfaces, so
++         * every layout already has constant bandwidth.
++         */
++        caps->has_const_bw = true;
++        /* EXT_depth_bounds_test: V3D 7.1 tests stored depth (v3dx_emit.c). */
++        caps->depth_bounds_test = screen->devinfo.ver >= 71;
+         /* textureSamplesIdenticalEXT may report false (v3d_nir_lower_ext.c). */
+         caps->shader_samples_identical = true;
+         caps->sampler_view_target = true;
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index b8d60fa8b09..aa8c4cef193 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -413,10 +413,27 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                            z_clip_mode : V3D_Z_CLIP_MODE_NONE;
+ 
+                         config.z_clamp_mode = v3d->rasterizer->base.depth_clamp;
++                        /* EXT_depth_bounds_test, as v3dv: tests the stored
++                         * depth, so only with a depth buffer bound.
++                         */
++                        config.depth_bounds_test_enable =
++                                v3d->zsa->base.depth_bounds_test &&
++                                v3d->framebuffer.zsbuf.texture &&
++                                util_format_has_depth(util_format_description(
++                                        v3d->framebuffer.zsbuf.format));
+ #endif
+                 }
+         }
+ 
++#if V3D_VERSION >= 71
++        if ((v3d->dirty & V3D_DIRTY_ZSA) && v3d->zsa->base.depth_bounds_test) {
++                cl_emit(&job->bcl, DEPTH_BOUNDS_TEST_LIMITS, bounds) {
++                        bounds.lower_test_limit = v3d->zsa->base.depth_bounds_min;
++                        bounds.upper_test_limit = v3d->zsa->base.depth_bounds_max;
++                }
++        }
++#endif
++
+         if (v3d->dirty & V3D_DIRTY_RASTERIZER &&
+             v3d->rasterizer->base.offset_tri) {
+                 if (v3d->screen->devinfo.ver == 42 &&
+diff --git a/src/gallium/drivers/v3d/v3dx_format_table.c b/src/gallium/drivers/v3d/v3dx_format_table.c
+index 92438aa9381..5feead07e98 100644
+--- a/src/gallium/drivers/v3d/v3dx_format_table.c
++++ b/src/gallium/drivers/v3d/v3dx_format_table.c
+@@ -120,6 +120,13 @@ static const struct v3d_format format_table[] = {
+         FORMAT(L8_UNORM,          NO,           R8,          SWIZ_XXX1, 16, 0, true),
+         FORMAT(I8_UNORM,          NO,           R8,          SWIZ_XXXX, 16, 0, true),
+         FORMAT(L8A8_UNORM,        NO,           RG8,         SWIZ_XXXY, 16, 0, true),
++        /* Signed luminance, for EXT_texture_compression_latc's decoded
++         * fallback (LATC1/2 SNORM) and EXT_texture_snorm.
++         */
++        FORMAT(L8_SNORM,          NO,           R8_SNORM,    SWIZ_XXX1, 16, 0, true),
++        FORMAT(A8_SNORM,          NO,           R8_SNORM,    SWIZ_000X, 16, 0, true),
++        FORMAT(I8_SNORM,          NO,           R8_SNORM,    SWIZ_XXXX, 16, 0, true),
++        FORMAT(L8A8_SNORM,        NO,           RG8_SNORM,   SWIZ_XXXY, 16, 0, true),
+ 
+         FORMAT(R8_SINT,           R8I,          R8I,         SWIZ_X001, 16, 0, false),
+         FORMAT(R8_UINT,           R8UI,         R8UI,        SWIZ_X001, 16, 0, false),

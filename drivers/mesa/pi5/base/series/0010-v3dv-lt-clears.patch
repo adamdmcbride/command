@@ -1,0 +1,129 @@
+--- a/src/broadcom/vulkan/v3dv_meta_clear.c
++++ b/src/broadcom/vulkan/v3dv_meta_clear.c
+@@ -132,35 +132,72 @@
+       uint32_t width = u_minify(image->vk.extent.width, level);
+       uint32_t height = u_minify(image->vk.extent.height, level);
+ 
+-      struct v3dv_job *job =
+-         v3dv_cmd_buffer_start_job(cmd_buffer, -1, V3DV_JOB_TYPE_GPU_CL);
++      /* V3D 7.1 accepts 8192-wide images but render jobs must fit 7680.
++       * An RGBA8 linear-tile slice one utile across is a sequence of 4x4
++       * utiles. Start a new tile list at a 4096-texel boundary. Its byte
++       * displacement is identical in both orientations. Keep the original
++       * image binding, layer pitch and mip offset in both stores.
++       */
++      const struct v3d_resource_slice *slice = &image->planes[0].slices[level];
++      const uint32_t length = MAX2(width, height);
++      const bool split =
++         cmd_buffer->device->devinfo.ver == 71 &&
++         cmd_buffer->device->devinfo.max_framebuffer_size == 7680 &&
++         length > 7680 && length <= 8192 && MIN2(width, height) <= 4 &&
++         image->vk.image_type == VK_IMAGE_TYPE_2D &&
++         image->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
++         image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
++         image->vk.array_layers == 1 && range->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
++         slice->tiling == V3D_TILING_LINEARTILE;
++      if (split) {
++         const struct v3dv_bo *bo = image->planes[0].mem->bo;
++         const uint64_t base = image->planes[0].mem_offset;
++         const uint32_t bytes = DIV_ROUND_UP(length, 4) * 64;
++         if (base > bo->size || slice->size != bytes ||
++             base + slice->offset + bytes > bo->size ||
++             base + slice->offset + bytes + bo->offset > (1ull << 32)) {
++            v3dv_flag_oom(cmd_buffer, NULL);
++            return true;
++         }
++      }
+ 
+-      if (!job)
+-         return true;
++      for (unsigned part = 0; part < (split ? 2u : 1u); part++) {
++         const uint32_t span = part ? length - 4096 : 4096;
++         const uint32_t w = split && width == length ? span : width;
++         const uint32_t h = split && height == length ? span : height;
++         struct v3dv_job *job =
++            v3dv_cmd_buffer_start_job(cmd_buffer, -1, V3DV_JOB_TYPE_GPU_CL);
+ 
+-      v3dv_job_start_frame(job, width, height, max_layer, false, 1,
+-                           internal_bpp, 4 * v3d_internal_bpp_words(internal_bpp),
+-                           image->vk.samples > VK_SAMPLE_COUNT_1_BIT, NULL);
++         if (!job)
++            return true;
+ 
+-      struct v3dv_meta_framebuffer framebuffer;
+-      v3d_X((&job->device->devinfo), meta_framebuffer_init)(&framebuffer, fb_format,
+-                                                 internal_type,
+-                                                 &job->frame_tiling);
++         v3dv_job_start_frame(job, w, h, max_layer, false, 1,
++                              internal_bpp, 4 * v3d_internal_bpp_words(internal_bpp),
++                              image->vk.samples > VK_SAMPLE_COUNT_1_BIT, NULL);
+ 
+-      v3d_X((&job->device->devinfo), job_emit_binning_flush)(job);
+-      if (!v3dv_job_allocate_tile_state(job))
+-         return true;
++         struct v3dv_meta_framebuffer framebuffer;
++         v3d_X((&job->device->devinfo), meta_framebuffer_init)(&framebuffer, fb_format,
++                                                    internal_type,
++                                                    &job->frame_tiling);
++         framebuffer.clear_store_offset = part * 65536;
+ 
+-      /* If this triggers it is an application bug: the spec requires
+-       * that any aspects to clear are present in the image.
+-       */
+-      assert(range->aspectMask & image->vk.aspects);
++         v3d_X((&job->device->devinfo), job_emit_binning_flush)(job);
++         if (!v3dv_job_allocate_tile_state(job))
++            return true;
+ 
+-      v3d_X((&job->device->devinfo), meta_emit_clear_image_rcl)
+-         (job, image, &framebuffer, &hw_clear_value,
+-          range->aspectMask, min_layer, max_layer, level);
++         /* If this triggers it is an application bug: the spec requires
++          * that any aspects to clear are present in the image.
++          */
++         assert(range->aspectMask & image->vk.aspects);
+ 
+-      v3dv_cmd_buffer_finish_job(cmd_buffer);
++         v3d_X((&job->device->devinfo), meta_emit_clear_image_rcl)
++            (job, image, &framebuffer, &hw_clear_value,
++             range->aspectMask, min_layer, max_layer, level);
++
++         v3dv_cmd_buffer_finish_job(cmd_buffer);
++         if (cmd_buffer->state.oom)
++            return true;
++      }
+    }
+ 
+    return true;
+--- a/src/broadcom/vulkan/v3dv_meta_common.h
++++ b/src/broadcom/vulkan/v3dv_meta_common.h
+@@ -41,6 +41,9 @@
+    uint32_t max_x_supertile;
+    uint32_t max_y_supertile;
+ 
++   /* Byte displacement within a slice for a split LT clear. */
++   uint32_t clear_store_offset;
++
+    /* Format info */
+    VkFormat vk_format;
+    const struct v3dv_format *format;
+--- a/src/broadcom/vulkan/v3dvx_meta_common.c
++++ b/src/broadcom/vulkan/v3dvx_meta_common.c
+@@ -520,7 +520,8 @@
+       store.buffer_to_store = store_from_color_tlb ?
+          RENDER_TARGET_0 : v3dX(zs_buffer_from_aspect_bits)(aspect);
+ 
+-      store.address = v3dv_cl_address(image->planes[plane].mem->bo, layer_offset);
++      store.address = v3dv_cl_address(image->planes[plane].mem->bo,
++                                      layer_offset + framebuffer->clear_store_offset);
+ 
+       store.clear_buffer_being_stored = false;
+ 
+@@ -1745,6 +1746,7 @@
+                             const struct v3dv_frame_tiling *tiling)
+ {
+    fb->internal_type = internal_type;
++   fb->clear_store_offset = 0;
+ 
+    /* Supertile coverage always starts at 0,0  */
+    uint32_t supertile_w_in_pixels =

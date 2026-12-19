@@ -1,0 +1,45 @@
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -5958,2 +5958,7 @@
+    nir_lower_io_use_interpolated_input_intrinsics = (1 << 2),
++
++   /* Split 64-bit loads of unpacked default uniforms into 32-bit pairs.
++    * Only for nir_var_uniform with offsets and strides in vec4 slots.
++    */
++   nir_lower_io_split_unpacked_64bit_uniforms = (1 << 3),
+ } nir_lower_io_options;
+--- a/src/compiler/nir/nir_lower_io.c
++++ b/src/compiler/nir/nir_lower_io.c
+@@ -496,6 +496,11 @@
+ {
++   const bool split_uniform =
++      var->data.mode == nir_var_uniform &&
++      (state->options & nir_lower_io_split_unpacked_64bit_uniforms);
++   if (split_uniform)
++      assert(state->type_size(glsl_dvec_type(2), false) == 1);
+    if (intrin->def.bit_size == 64 &&
+-       state->options & (nir_lower_io_lower_64bit_to_32_new |
+-                         nir_lower_io_lower_64bit_to_32)) {
++       (split_uniform || (state->options & (nir_lower_io_lower_64bit_to_32_new |
++                                             nir_lower_io_lower_64bit_to_32)))) {
+       nir_builder *b = &state->builder;
+       bool use_high_dvec2_semantic = uses_high_dvec2_semantic(state, var);
+--- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
++++ b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+@@ -797,9 +797,15 @@
+                  st_packed_uniforms_type_size,
+                  (nir_lower_io_options)0);
+    } else {
++      /* The V3D FP64 helpers operate on pairs of 32-bit words. Split
++       * unpacked uniform loads here, while offsets are still vec4 slots.
++       * Keep the ordinary uniform layout and array element stride. */
++      const bool pairs = st->ctx->screen->load_fp64_library &&
++         (nir->options->lower_doubles_options & nir_lower_fp64_full_software);
+       NIR_PASS(_, nir, nir_lower_io, nir_var_uniform,
+                  st_unpacked_uniforms_type_size,
+-                 (nir_lower_io_options)0);
++                 pairs ? nir_lower_io_split_unpacked_64bit_uniforms :
++                         (nir_lower_io_options)0);
+    }
+ 
+    if (nir->options->lower_uniforms_to_ubo)

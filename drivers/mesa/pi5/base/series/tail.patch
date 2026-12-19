@@ -1,0 +1,58 @@
+--- a/src/gallium/drivers/v3d/patches/commands.hpp
++++ b/src/gallium/drivers/v3d/patches/commands.hpp
+@@ -16,12 +16,14 @@
+ 
+     static bool fits(uint32_t size,uint32_t offset,uint32_t stride,uint32_t draws,
+                      bool indexed,uint32_t first_id){
+-        if(!draws||((size|offset|stride)&3)||
++        // Only the words we read must be aligned and fully present. The
++        // allocation may have unrelated trailing bytes.
++        if(!draws||((offset|stride)&3)||
+            first_id>UINT32_MAX-(draws-1))return false;
+         return uint64_t(offset)+uint64_t(draws-1)*stride+(indexed?20:16)<=size;
+     }
+     static bool count_fits(uint32_t size,uint32_t offset){
+-        return !((offset|size)&3)&&size>=4&&offset<=size-4;
++        return !(offset&3)&&size>=4&&offset<=size-4;
+     }
+     static Program decode(const nir_shader_compiler_options *opts,
+                           const pipe_draw_indirect_info &cmd,unsigned width,
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -494,19 +494,19 @@
+     for(const auto &t:b.tex)
+         if(t.nviews>PIPE_MAX_SHADER_SAMPLER_VIEWS||t.nsamplers>PIPE_MAX_SAMPLERS)
+             return PATCH_BAD_BINDING;
++    constexpr unsigned command_binds=PIPE_BIND_COMMAND_ARGS_BUFFER|PIPE_BIND_SHADER_BUFFER;
+     const auto valid=[dev](pipe_resource *p,unsigned flags) {
+         return p && p->screen==dev && p->target==PIPE_BUFFER && (p->bind&flags) &&
+                !(p->bind&PIPE_BIND_SHARED) && p->width0 &&
+-               (flags==PIPE_BIND_INDEX_BUFFER||!(p->width0&3)) &&
++               (flags==PIPE_BIND_INDEX_BUFFER||flags==command_binds||!(p->width0&3)) &&
+                p->width0<=dev->caps.max_shader_buffer_size;
+     };
+     if(cmd){
+-        unsigned binds=PIPE_BIND_COMMAND_ARGS_BUFFER|PIPE_BIND_SHADER_BUFFER;
+-        if(cmd->count_from_stream_output||!valid(cmd->buffer,binds)||
++        if(cmd->count_from_stream_output||!valid(cmd->buffer,command_binds)||
+            !Commands::fits(cmd->buffer->width0,cmd->offset,cmd->stride,
+                            cmd->draw_count,info.index_size!=0,first_id))return PATCH_BAD_DRAW;
+         if(cmd->indirect_draw_count&&
+-           (!valid(cmd->indirect_draw_count,binds)||
++           (!valid(cmd->indirect_draw_count,command_binds)||
+             !Commands::count_fits(cmd->indirect_draw_count->width0,
+                                   cmd->indirect_draw_count_offset)))return PATCH_BAD_DRAW;
+     }
+--- a/src/gallium/drivers/v3d/patches/restart.hpp
++++ b/src/gallium/drivers/v3d/patches/restart.hpp
+@@ -130,6 +130,10 @@
+         unsigned count=2;
+         if(cmd&&split){io[2]=read(idx);count=3;}
+         if(cmd&&cmd->indirect_draw_count){io[3]=read(cmd->indirect_draw_count);count=4;}
++        // The validated command and count streams consist of whole words.
++        // Keep byte and halfword index views at their original lengths.
++        if(cmd)io[0].buffer_size&=~3u;
++        if(count==4)io[3].buffer_size&=~3u;
+         pipe_grid_info g{};
+         g.block[0]=g.block[1]=g.block[2]=1;
+         g.grid[0]=g.grid[1]=g.grid[2]=1;

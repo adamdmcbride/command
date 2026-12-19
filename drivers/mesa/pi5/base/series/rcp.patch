@@ -1,0 +1,43 @@
+--- a/src/mesa/state_tracker/quotient_nir.hpp
++++ b/src/mesa/state_tracker/quotient_nir.hpp
+@@ -29,10 +29,16 @@
+ };
+ 
+ inline bool replace_division(nir_builder *b,nir_alu_instr *alu,void *) {
+-    if(alu->op!=nir_op_fdiv || alu->def.bit_size!=64)return false;
++    if (alu->def.bit_size != 64) return false;
++    // A surviving reciprocal has just one source. Keep the source swizzle and
++    // compute 1/x in the same exact integer path as dynamic division.
++    const bool reciprocal = alu->op == nir_op_frcp;
++    if (!reciprocal && alu->op != nir_op_fdiv) return false;
++    const auto mask = b->shader->options->lower_doubles_options;
++    if (!(mask & (reciprocal ? nir_lower_drcp : nir_lower_ddiv))) return false;
+     b->cursor=nir_before_instr(&alu->instr);
+     auto *left=nir_ssa_for_alu_src(b,alu,0);
+-    auto *right=nir_ssa_for_alu_src(b,alu,1);
++    auto *right=reciprocal ? left : nir_ssa_for_alu_src(b,alu,1);
+     nir_def *words[NIR_MAX_VEC_COMPONENTS];
+     using D=Divide<Emit>;
+     for(unsigned i=0;i<alu->def.num_components;i++){
+@@ -41,7 +47,10 @@
+             return D::Pair{{b,nir_unpack_64_2x32_split_x(b,v)},
+                            {b,nir_unpack_64_2x32_split_y(b,v)}};
+         };
+-        auto z=D{{b}}.divide(unpack(left),unpack(right));
++        Emit emit{b};
++        auto numerator = reciprocal ? D::Pair{emit.constant(0),emit.constant(0x3ff00000)}
++                                    : unpack(left);
++        auto z=D{emit}.divide(numerator,unpack(right));
+         words[i]=nir_pack_64_2x32_split(b,z.lo.v,z.hi.v);
+     }
+     auto *value=alu->def.num_components==1 ? words[0] : nir_vec(b,words,alu->def.num_components);
+@@ -51,7 +60,8 @@
+ }
+ inline bool lower(nir_shader *s){
+     if(!(s->options->lower_doubles_options & nir_lower_fp64_full_software) ||
+-       !(s->options->lower_doubles_options & nir_lower_ddiv))return false;
++       !(s->options->lower_doubles_options & (nir_lower_ddiv | nir_lower_drcp)))return false;
+     return nir_shader_alu_pass(s,replace_division,nir_metadata_control_flow,nullptr);
+ }
+ } // namespace binary64
++

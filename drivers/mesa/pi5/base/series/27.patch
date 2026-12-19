@@ -1,0 +1,279 @@
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 001c575..adc6b66 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -189,6 +189,7 @@ struct Batch {
+     void *cs[3]{}, *vs{}, *ve{}, *sampler{};
+     Domain domain{};
+     unsigned input_count{};
++    unsigned stride[PIPE_MAX_SO_BUFFERS]{};
+     bool points{};
+     ~Batch() {
+         if(!ctx) return;
+@@ -246,6 +247,9 @@ struct Batch {
+         cs[1]=compile(program->controls);
+         cs[2]=compile(program->generate);
+         pipe_shader_state desc{};
++        if(!feedback::describe(*program->vertices,desc.stream_output,true)||
++           !feedback::targets(saved,desc.stream_output))return PATCH_BAD_BINDING;
++        for(unsigned i=0;i<PIPE_MAX_SO_BUFFERS;i++)stride[i]=desc.stream_output.stride[i];
+         desc.type=PIPE_SHADER_IR_NIR;desc.ir.nir=program->vertices.release();
+         if(dev->finalize_nir) dev->finalize_nir(dev,desc.ir.nir,true);
+         vs=c->create_vs_state(c,&desc);
+@@ -299,7 +303,10 @@ struct Batch {
+         pipe_draw_start_count_bias range{};
+         pipe_draw_indirect_info indirect{};
+         indirect.buffer=v[4].buffer;indirect.stride=20;indirect.draw_count=rows*g.instances;
++        feedback::Cursor feedback;
++        feedback.start(ctx,saved);
+         st.forward(ctx,&info,0,&indirect,&range,1);
++        feedback.finish(ctx,saved,stride,points?1:domain==Domain::Isoline?2:3);
+         st.batches++;st.indirect+=indirect.draw_count;st.patches+=indirect.draw_count;
+     }
+ };
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.h b/src/gallium/drivers/v3d/patches/dispatch.h
+index 1affbaa..7591a3a 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -14,6 +14,12 @@ struct patch_textures {
+ };
+ struct patch_bindings {
+     void (*submit_readers)(struct pipe_context *,struct pipe_resource *);
++    unsigned target_count;
++    uint32_t (*capture_count)(struct pipe_context *);
++    struct {
++        uint32_t *offset,*recorded;
++        unsigned bytes;
++    } targets[PIPE_MAX_SO_BUFFERS];
+     void *vs, *cs, *ve;
+     struct nir_shader *source;
+     struct pipe_vertex_element input[PATCH_ATTRIBUTES];
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index 7f6dd0f..e048f7c 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -77,7 +77,7 @@ static nir_def *fetch(nir_builder *b,unsigned unit,nir_def *index){
+ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint64_t xy_bytes){
+     const uint64_t patches=uint64_t(g.patches)*g.instances;
+     if(!g.fits(UINT32_MAX,patch_bytes)||xy_bytes>UINT32_MAX||patches*pitch*8>xy_bytes||
+-       tes->info.stage!=MESA_SHADER_TESS_EVAL||tes->xfb_info||
++       tes->info.stage!=MESA_SHADER_TESS_EVAL||
+        tes->info.num_ssbos||!exec_list_is_empty(&tes->variables)||
+        !(tes->info.outputs_written&VARYING_BIT_POS)||
+        (tes->info.outputs_written&~(VARYING_BIT_POS|Grid::generic)))return nullptr;
+diff --git a/src/gallium/drivers/v3d/patches/feedback.hpp b/src/gallium/drivers/v3d/patches/feedback.hpp
+new file mode 100644
+index 0000000..90f97cd
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/feedback.hpp
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "dispatch.h"
++#include "compiler/nir/nir.h"
++#include "compiler/nir/nir_xfb_info.h"
++#include <algorithm>
++
++namespace mesh::feedback {
++// Follow Mesa st_program.c's NIR -> stream output translation. A generated
++// VS can have different driver locations from the linked evaluation stage.
++// Only accept packed dwords on stream zero, with whole active buffers.
++static inline bool describe(const nir_shader &s,pipe_stream_output_info &out,bool generated){
++    const auto *xfb=s.xfb_info;
++    out={};
++    if(!xfb)return true;
++    if(!xfb->output_count||xfb->output_count>PIPE_MAX_SO_OUTPUTS||
++       xfb->streams_written!=1)return false;
++    uint32_t mask=0,total=0;
++    for(unsigned i=0;i<xfb->output_count;++i){
++        const auto &v=xfb->outputs[i];
++        unsigned n=util_bitcount(v.component_mask);
++        unsigned b=v.buffer,loc=v.location;
++        if(!n||v.component_offset>=4||v.component_offset+n>4||
++           v.component_mask!=(((1u<<n)-1)<<v.component_offset)||
++           b>=PIPE_MAX_SO_BUFFERS||xfb->buffer_to_stream[b]||v.offset%4||
++           v.data_is_16bit||v.high_16bits||loc>=64||
++           !(s.info.outputs_written&BITFIELD64_BIT(loc)))return false;
++        mask|=1u<<b;
++        unsigned index=util_bitcount64(s.info.outputs_written&BITFIELD64_MASK(loc));
++        if(generated){
++            bool found=false;
++            nir_foreach_shader_out_variable(var,(&s)){
++                if(unsigned(var->data.location)!=loc)continue;
++                if(var->data.driver_location>=64||
++                   (found&&index!=var->data.driver_location))return false;
++                found=true;
++                index=var->data.driver_location;
++            }
++            if(!found)return false;
++        }
++        auto &d=out.output[i];
++        d.register_index=index;d.start_component=v.component_offset;
++        d.num_components=n;d.output_buffer=b;d.dst_offset=v.offset/4;
++        out.stride[b]=s.info.xfb_stride[b];
++        if(xfb->buffers[b].stride!=4u*out.stride[b])return false;
++        total+=n;
++    }
++    if(total>64||mask!=xfb->buffers_written||(mask&(mask+1)))return false;
++    out.num_outputs=xfb->output_count;
++    std::sort(out.output,out.output+out.num_outputs,[](const auto &a,const auto &b){
++        return a.output_buffer==b.output_buffer?a.dst_offset<b.dst_offset:a.output_buffer<b.output_buffer;
++    });
++    unsigned cursor[PIPE_MAX_SO_BUFFERS]={};
++    for(unsigned i=0;i<out.num_outputs;++i){
++        const auto &d=out.output[i];
++        auto &pos=cursor[d.output_buffer];
++        if(pos!=d.dst_offset)return false;
++        pos+=d.num_components;
++    }
++    for(unsigned b=0;b<PIPE_MAX_SO_BUFFERS;b++)
++        if(out.stride[b]!=cursor[b])return false;
++    return true;
++}
++static inline bool linked(const nir_shader &s,const pipe_stream_output_info &state){
++    pipe_stream_output_info expected;
++    if(!describe(s,expected,false)||expected.num_outputs!=state.num_outputs)return false;
++    for(unsigned i=0;i<expected.num_outputs;++i){
++        const auto &a=expected.output[i];
++        if(state.stride[a.output_buffer]!=expected.stride[a.output_buffer])return false;
++        bool found=false;
++        for(unsigned j=0;j<state.num_outputs;++j){
++            const auto &b=state.output[j];
++            if(!b.stream&&a.register_index==b.register_index&&a.output_buffer==b.output_buffer&&
++               a.start_component==b.start_component&&a.num_components==b.num_components&&
++               a.dst_offset==b.dst_offset){found=true;break;}
++        }
++        if(!found)return false;
++    }
++    return true;
++}
++static inline bool targets(const patch_bindings &b,const pipe_stream_output_info &out){
++    if(!b.target_count)return true; // paused or inactive
++    if(b.target_count>PIPE_MAX_SO_BUFFERS)return false;
++    for(unsigned i=0;i<PIPE_MAX_SO_BUFFERS;i++){
++        if((i<b.target_count)!=(out.stride[i]!=0))return false;
++        if(i>=b.target_count||!b.submit_readers)continue;
++        const auto &v=b.targets[i];
++        if(!v.offset||!v.recorded||!b.capture_count||
++           *v.offset>v.bytes/(4u*out.stride[i]))return false;
++    }
++    return true;
++}
++// The generated draw is indirect. Its host-side count is zero even if
++// the GPU writes many primitives. Account for wrap and clamp to the bound
++// range before the next V3D job re-emits TRANSFORM_FEEDBACK_BUFFER.
++static inline unsigned advance(unsigned base,unsigned capacity,unsigned start,
++                               unsigned end,unsigned vertices){
++    uint64_t next=uint64_t(base)+uint64_t(end-start)*vertices;
++    return next<capacity?unsigned(next):capacity;
++}
++struct Cursor{
++    unsigned before=0,base[PIPE_MAX_SO_BUFFERS]={};
++    void start(pipe_context *ctx,const patch_bindings &b){
++        if(!b.capture_count)return;
++        before=b.capture_count(ctx);
++        for(unsigned i=0;i<b.target_count;i++)base[i]=*b.targets[i].offset;
++    }
++    void finish(pipe_context *ctx,const patch_bindings &b,const unsigned *stride,unsigned vertices){
++        if(!b.capture_count)return;
++        auto after=b.capture_count(ctx);
++        for(unsigned i=0;i<b.target_count;i++){
++            const auto &v=b.targets[i];
++            *v.offset=advance(base[i],v.bytes/(4u*stride[i]),before,after,vertices);
++            *v.recorded=*v.offset;
++        }
++    }
++};
++}
+diff --git a/src/gallium/drivers/v3d/patches/patch_program.cpp b/src/gallium/drivers/v3d/patches/patch_program.cpp
+index d6d93c8..197e7a5 100644
+--- a/src/gallium/drivers/v3d/patches/patch_program.cpp
++++ b/src/gallium/drivers/v3d/patches/patch_program.cpp
+@@ -7,7 +7,7 @@ std::unique_ptr<Stages> Stages::prepare(pipe_screen *dev,control::Grid g,const V
+                                           nir_shader *tcs,nir_shader *tes){
+         if(!dev||!tcs||!tes||tcs->info.stage!=MESA_SHADER_TESS_CTRL||
+            tes->info.stage!=MESA_SHADER_TESS_EVAL||tcs->info.tess.tcs_vertices_out!=g.out||
+-           tcs->xfb_info||tes->xfb_info||
++           tcs->xfb_info||
+            !g.fits(v[0].buffer_size,v[1].buffer_size))return {};
+         if((tcs->info.inputs_read&~g.inputs)||
+            (tes->info.inputs_read&~tcs->info.outputs_written)||
+diff --git a/src/gallium/drivers/v3d/patches/route.hpp b/src/gallium/drivers/v3d/patches/route.hpp
+index 46249d4..9658360 100644
+--- a/src/gallium/drivers/v3d/patches/route.hpp
++++ b/src/gallium/drivers/v3d/patches/route.hpp
+@@ -2,6 +2,7 @@
+ #pragma once
+ #include "dispatch.h"
+ #include "stages.hpp"
++#include "feedback.hpp"
+ #include <new>
+ 
+ namespace mesh {
+@@ -17,8 +18,11 @@ struct Route {
+     static void *create(pipe_context *,const pipe_shader_state *state) {
+         if (!state || state->type!=PIPE_SHADER_IR_NIR) return nullptr;
+         Program nir(state->ir.nir);
+-        if (!nir || nir->info.stage!=stage || nir->xfb_info || state->stream_output.num_outputs)
+-            return nullptr;
++        if (!nir || nir->info.stage!=stage)return nullptr;
++        if(nir->xfb_info||state->stream_output.num_outputs){
++            if(stage!=MESA_SHADER_TESS_EVAL||!feedback::linked(*nir,state->stream_output))
++                return nullptr;
++        }
+         return normalize(nir.release());
+     }
+     static void drop(pipe_context *,void *program) { if(program) ralloc_free(program); }
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index a5a9c5f..21e2396 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -515,6 +515,17 @@ v3d_patch_submit_readers(struct pipe_context *ctx, struct pipe_resource *resourc
+         v3d_flush_jobs_using_bo(v3d_context(ctx), v3d_resource(resource)->bo);
+ }
+ 
++/* Keep generated indirect draws separate from ordinary draws. This
++ * submit includes the driver's normal wait for TF_WRITTEN. */
++static uint32_t
++v3d_patch_capture_count(struct pipe_context *ctx)
++{
++        struct v3d_context *v = v3d_context(ctx);
++        v3d_update_primitive_counters(v);
++        v->dirty |= V3D_DIRTY_STREAMOUT;
++        return v->tf_prims_generated;
++}
++
+ struct patch_state *
+ v3d_patch_access(struct pipe_context *ctx, struct patch_bindings *b)
+ {
+@@ -526,9 +537,29 @@ v3d_patch_access(struct pipe_context *ctx, struct patch_bindings *b)
+                 b->cs = v->prog.bind_compute;
+                 b->ve = v->vtx;
+                 b->unsupported = v->in_fence_fd >= 0 || v->prog.bind_gs ||
+-                                 v->streamout.num_targets ||
++                                 v->n_primitives_generated_queries_in_flight ||
+                                  v->cond_query || !v->prog.bind_fs ||
+                                  (v->prog.bind_vs && v->prog.bind_vs->num_tf_specs);
++                b->target_count = v->streamout.num_targets;
++                if (b->target_count) {
++                        if (!v->active_queries || b->target_count > PIPE_MAX_SO_BUFFERS) {
++                                b->unsupported = true;
++                                return &v->patches;
++                        }
++                        b->capture_count = v3d_patch_capture_count;
++                        for (unsigned i = 0; i < b->target_count; ++i) {
++                                struct pipe_stream_output_target *pt = v->streamout.targets[i];
++                                if (!pt || !pt->buffer || pt->buffer_offset > pt->buffer->width0 ||
++                                    pt->buffer_size > pt->buffer->width0 - pt->buffer_offset) {
++                                        b->unsupported = true;
++                                        return &v->patches;
++                                }
++                                struct v3d_stream_output_target *so = v3d_stream_output_target(pt);
++                                b->targets[i].offset = &so->offset;
++                                b->targets[i].recorded = &so->recorded_vertex_count;
++                                b->targets[i].bytes = pt->buffer_size;
++                        }
++                }
+                 b->vertex_uniform_bytes = true;
+                 for (unsigned i = 0; i < PATCH_CONSTANT_SLOTS; ++i) {
+                         b->cb[MESA_SHADER_VERTEX][i] = v->constbuf[MESA_SHADER_VERTEX].cb[i];

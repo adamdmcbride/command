@@ -1,0 +1,123 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Loop filter (libvpx vpx_dsp/loopfilter.c, vp9/common/vp9_loopfilter.c) for
+// one 64x64 superblock, all planes: invocation p * 64 + i filters line i of
+// plane p. The CPU replays libvpx's filter_selectively_* loops over the
+// adjusted masks and stores, per 8x8 cell, which filter libvpx applies at the
+// cell's edge and at its internal 4x4 edge, with the level it uses (including
+// libvpx's dual-filter level sharing). Vertical edges first (each pixel row
+// left to right), then horizontal (each column top to bottom), as libvpx does
+// per superblock. Superblocks run as a wavefront with step = col + 2 * row.
+// Cell: vtype | vint << 2 | htype << 3 | hint << 5 | vlev << 6 | vilev << 12 |
+// hlev << 18 | hilev << 24; type 1 = 4-tap, 2 = 8, 3 = 16.
+// SPDX-License-Identifier: BSD-3-Clause
+#include "common.glsl"
+layout(local_size_x = 192) in;
+
+int g_sh;
+
+int clampS(int t) { return clamp(t, -(128 << g_sh), (128 << g_sh) - 1); }
+
+// v[0..7] = p7..p0, v[8..15] = q0..q7
+void filter4(int lvl, inout int v[16]) {
+  const uint t = lf_thr[lvl];
+  const int hev_t = int((t >> 16) & 0xffu) << g_sh;
+  const int off = 0x80 << g_sh;
+  const int ps1 = v[6] - off, ps0 = v[7] - off, qs0 = v[8] - off, qs1 = v[9] - off;
+  const bool hev = abs(v[6] - v[7]) > hev_t || abs(v[9] - v[8]) > hev_t;
+  int f = hev ? clampS(ps1 - qs1) : 0;
+  f = clampS(f + 3 * (qs0 - ps0));
+  const int f1 = clampS(f + 4) >> 3;
+  const int f2 = clampS(f + 3) >> 3;
+  v[8] = clampS(qs0 - f1) + off;
+  v[7] = clampS(ps0 + f2) + off;
+  f = hev ? 0 : (f1 + 1) >> 1;
+  v[9] = clampS(qs1 - f) + off;
+  v[6] = clampS(ps1 + f) + off;
+}
+
+bool mask_ok(int lvl, in int v[16]) {
+  const uint t = lf_thr[lvl];
+  const int blim = int(t & 0xffu) << g_sh, lim = int((t >> 8) & 0xffu) << g_sh;
+  return abs(v[4] - v[5]) <= lim && abs(v[5] - v[6]) <= lim && abs(v[6] - v[7]) <= lim &&
+         abs(v[9] - v[8]) <= lim && abs(v[10] - v[9]) <= lim && abs(v[11] - v[10]) <= lim &&
+         abs(v[7] - v[8]) * 2 + abs(v[6] - v[9]) / 2 <= blim;
+}
+
+bool flat4(in int v[16]) {
+  const int t = 1 << g_sh;
+  return abs(v[6] - v[7]) <= t && abs(v[9] - v[8]) <= t && abs(v[5] - v[7]) <= t &&
+         abs(v[10] - v[8]) <= t && abs(v[4] - v[7]) <= t && abs(v[11] - v[8]) <= t;
+}
+
+bool flat5(in int v[16]) {  // p7..p4 and q4..q7 against p0/q0
+  const int t = 1 << g_sh;
+  return flat4(v) && abs(v[0] - v[7]) <= t && abs(v[15] - v[8]) <= t &&
+         abs(v[1] - v[7]) <= t && abs(v[14] - v[8]) <= t &&
+         abs(v[2] - v[7]) <= t && abs(v[13] - v[8]) <= t &&
+         abs(v[3] - v[7]) <= t && abs(v[12] - v[8]) <= t;
+}
+
+// Applies filter 'type' across the edge before sample q0 = (x, y) moving by (dx, dy).
+void apply(int plane, int x, int y, int dx, int dy, int type, int lvl) {
+  const int n = type == 3 ? 8 : 4;
+  int v[16];
+  for (int k = 8 - n; k < 8 + n; ++k) v[k] = cur_get(plane, x + (k - 8) * dx, y + (k - 8) * dy);
+  if (!mask_ok(lvl, v)) return;
+  int lo = 6, hi = 9;  // samples written
+  if (type == 3 && flat4(v) && flat5(v)) {
+    int o[16] = v;
+    for (int k = 1; k < 15; ++k) {
+      // 15-tap [1 x7, 2, 1 x7] with edge replication of p7 / q7
+      int s = 0;
+      for (int j = k - 7; j <= k + 7; ++j) s += v[clamp(j, 0, 15)];
+      o[k] = (s + v[k] + 8) >> 4;
+    }
+    v = o;
+    lo = 1; hi = 14;
+  } else if (type >= 2 && flat4(v)) {
+    int o[16] = v;
+    for (int k = 5; k < 11; ++k) {
+      int s = 0;
+      for (int j = k - 3; j <= k + 3; ++j) s += v[clamp(j, 4, 11)];
+      o[k] = (s + v[k] + 4) >> 3;
+    }
+    v = o;
+    lo = 5; hi = 10;
+  } else {
+    filter4(lvl, v);
+  }
+  for (int k = lo; k <= hi; ++k) cur_set(plane, x + (k - 8) * dx, y + (k - 8) * dy, v[k]);
+}
+
+void main() {
+  g_sh = bd - 8;
+  const uint sb = step_list[pc.base + gl_WorkGroupID.x];
+  const int sb_cols = int(pc.arg0);
+  const int sbx = int(sb) % sb_cols, sby = int(sb) / sb_cols;
+  const int tid = int(gl_LocalInvocationID.x);
+  const int plane = tid >> 6, line = tid & 63;
+  const int sx = plane == 0 ? 0 : ss_x, sy = plane == 0 ? 0 : ss_y;
+  const bool live = plane < 3;
+  const uint cbase = sb * 192u + uint(plane) * 64u;
+  if (live && line < (64 >> sy)) {  // vertical edges, one pixel row
+    const int y = (sby * 64 >> sy) + line;
+    const int x0 = sbx * 64 >> sx;
+    for (int cc = 0; cc < (8 >> sx); ++cc) {
+      const uint c = lf_cell[cbase + uint((line >> 3) * 8 + cc)];
+      if ((c & 3u) != 0u) apply(plane, x0 + cc * 8, y, 1, 0, int(c & 3u), int((c >> 6) & 63u));
+      if ((c & 4u) != 0u) apply(plane, x0 + cc * 8 + 4, y, 1, 0, 1, int((c >> 12) & 63u));
+    }
+  }
+  memoryBarrierBuffer();
+  barrier();
+  if (live && line < (64 >> sx)) {  // horizontal edges, one pixel column
+    const int x = (sbx * 64 >> sx) + line;
+    const int y0 = sby * 64 >> sy;
+    for (int cr = 0; cr < (8 >> sy); ++cr) {
+      const uint c = lf_cell[cbase + uint(cr * 8 + (line >> 3))];
+      if (((c >> 3) & 3u) != 0u) apply(plane, x, y0 + cr * 8, 0, 1, int((c >> 3) & 3u), int((c >> 18) & 63u));
+      if ((c & 32u) != 0u) apply(plane, x, y0 + cr * 8 + 4, 0, 1, 1, int((c >> 24) & 63u));
+    }
+  }
+}

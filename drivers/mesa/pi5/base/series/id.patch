@@ -1,0 +1,124 @@
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index f427183..c366ddd 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -99,6 +99,7 @@ void v3d_job_add_bo(struct v3d_job *job, struct v3d_bo *bo);
+ #define V3D_DIRTY_CENTROID_FLAGS      (1ull << 42)
+ #define V3D_DIRTY_NOPERSPECTIVE_FLAGS (1ull << 43)
+ #define V3D_DIRTY_SSBO                (1ull << 44)
++#define V3D_DIRTY_DRAW_ID             (1ull << 45)
+ 
+ #define V3D_MAX_FS_INPUTS 64
+ 
+@@ -638,6 +639,7 @@ struct v3d_context {
+ 
+         /** bitfield of V3D_DIRTY_* */
+         uint64_t dirty;
++        unsigned command_draw_id;
+ 
+         uint32_t next_uncompiled_program_id;
+         uint64_t next_compiled_program_id;
+diff --git a/src/gallium/drivers/v3d/v3d_count.cpp b/src/gallium/drivers/v3d/v3d_count.cpp
+index 494af29..a806031 100644
+--- a/src/gallium/drivers/v3d/v3d_count.cpp
++++ b/src/gallium/drivers/v3d/v3d_count.cpp
+@@ -5,6 +5,21 @@
+ #include <cstdint>
+ #include <cstring>
+ 
++// A packet with several records shares one uniform stream. Preserve the
++// original compact batch when the vertex shader never reads that stream's ID.
++bool v3d_split_draw_id(bool reads_id, unsigned records, unsigned stride)
++{
++   return stride > 1020 || (reads_id && records > 1);
++}
++
++bool v3d_update_draw_id(unsigned *current, unsigned next)
++{
++   if (*current == next)
++      return false;
++   *current = next;
++   return true;
++}
++
+ // Like launch_grid, read only the scalar that controls submission. Keep
+ // the actual indirect command stream in its original GPU buffer.
+ bool v3d_resolve_count(pipe_context *ctx, const pipe_draw_info *info,
+diff --git a/src/gallium/drivers/v3d/v3d_count.h b/src/gallium/drivers/v3d/v3d_count.h
+index e09f8b4..e1f2f4c 100644
+--- a/src/gallium/drivers/v3d/v3d_count.h
++++ b/src/gallium/drivers/v3d/v3d_count.h
+@@ -7,6 +7,8 @@ extern "C" {
+ struct pipe_context;
+ struct pipe_draw_info;
+ struct pipe_draw_indirect_info;
++bool v3d_split_draw_id(bool reads_id, unsigned records, unsigned stride);
++bool v3d_update_draw_id(unsigned *current, unsigned next);
+ bool v3d_resolve_count(struct pipe_context *, const struct pipe_draw_info *,
+                        const struct pipe_draw_indirect_info *,
+                        struct pipe_draw_indirect_info *);
+diff --git a/src/gallium/drivers/v3d/v3d_uniforms.c b/src/gallium/drivers/v3d/v3d_uniforms.c
+index 91a2cdf..20c519b 100644
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -273,6 +273,9 @@ v3d_write_uniforms(struct v3d_context *v3d, struct v3d_job *job,
+                 uint32_t data = uinfo->data[i];
+ 
+                 switch (uinfo->contents[i]) {
++                case QUNIFORM_DRAW_ID:
++                        cl_aligned_u32(&uniforms, v3d->command_draw_id);
++                        break;
+                 case QUNIFORM_CONSTANT:
+                         cl_aligned_u32(&uniforms, data);
+                         break;
+@@ -493,6 +496,9 @@ v3d_set_shader_uniform_dirty_flags(struct v3d_compiled_shader *shader)
+ 
+         for (int i = 0; i < shader->prog_data.base->uniforms.count; i++) {
+                 switch (shader->prog_data.base->uniforms.contents[i]) {
++                case QUNIFORM_DRAW_ID:
++                        dirty |= V3D_DIRTY_DRAW_ID;
++                        break;
+                 case QUNIFORM_CONSTANT:
+                         break;
+                 case QUNIFORM_UNIFORM:
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 70a65fe..3618992 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1176,17 +1176,22 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ #endif
+ 
+ #if V3D_VERSION == 71
++        const bool reads_id = indirect && indirect->buffer &&
++                v3d->prog.bind_vs &&
++                BITSET_TEST(v3d->prog.bind_vs->base.ir.nir->info.system_values_read,
++                            SYSTEM_VALUE_DRAW_ID);
+         struct pipe_draw_indirect_info resolved;
+         if (indirect && indirect->buffer &&
+-            (indirect->indirect_draw_count || indirect->stride > 1020)) {
++            (indirect->indirect_draw_count ||
++             v3d_split_draw_id(reads_id, indirect->draw_count, indirect->stride))) {
+                 if (!v3d_resolve_count(pctx, info, indirect, &resolved)) {
+                         mesa_loge("Failed to resolve V3D indirect count");
+                         return;
+                 }
+                 if (!resolved.draw_count)
+                         return;
+-                if (resolved.stride > 1020) {
+-                        /* The indirect packet has only eight stride bits. */
++                if (v3d_split_draw_id(reads_id, resolved.draw_count, resolved.stride)) {
++                        /* Each record gets a distinct ID even across empty entries. */
+                         unsigned count = resolved.draw_count;
+                         unsigned step = resolved.stride;
+                         resolved.draw_count = 1;
+@@ -1449,6 +1454,10 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                 job->invalidated_load &= ~PIPE_CLEAR_COLOR0;
+                 v3d->dirty |= V3D_DIRTY_SCISSOR;
+         }
++#if V3D_VERSION == 71
++        if (v3d_update_draw_id(&v3d->command_draw_id, drawid_offset))
++                v3d->dirty |= V3D_DIRTY_DRAW_ID;
++#endif
+         v3dX(emit_state)(pctx);
+ 
+         if (record_bytes || (v3d->dirty & (V3D_DIRTY_VTXBUF |

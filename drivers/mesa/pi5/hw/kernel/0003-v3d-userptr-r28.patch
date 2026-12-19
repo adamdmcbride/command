@@ -1,0 +1,368 @@
+From 6563fb57d22f6549e4d4d185509014b4fbb4ebc1 Mon Sep 17 00:00:00 2001
+From: Adam McBride <user@gmail.com>
+Date: Sat, 19 Dec 2026 10:03:48 -0500
+Subject: [PATCH 2/2] drm/v3d: userptr BOs (Command-private
+ DRM_IOCTL_V3D_USERPTR)
+
+Pin user memory with pin_user_pages_fast(FOLL_LONGTERM[|FOLL_WRITE]), map
+it once with dma_map_sgtable() and put it in the V3D MMU like a shmem BO,
+for VK_EXT_external_memory_host and OpenCL host-pointer buffers.
+GET_PARAM DRM_V3D_PARAM_SUPPORTS_USERPTR (0x100) returns 1; the ioctl is
+0x20, clear of upstream's next numbers. DRM_V3D_USERPTR_READ_ONLY maps
+the BO without V3D_PTE_WRITEABLE. V3D is not CPU-cache coherent:
+userspace cleans/invalidates the range around GPU use (see v3d_drm.h).
+
+Build-tested only (r28 tree, LLVM 19, W=1 on drivers/gpu/drm/v3d: 0
+warnings; full Image.gz/dtbs/modules: same 8 warnings as plain r28).
+Not booted.
+---
+ drivers/gpu/drm/v3d/v3d_bo.c  | 183 ++++++++++++++++++++++++++++++++--
+ drivers/gpu/drm/v3d/v3d_drv.c |   4 +
+ drivers/gpu/drm/v3d/v3d_drv.h |   9 ++
+ drivers/gpu/drm/v3d/v3d_mmu.c |   3 +-
+ include/uapi/drm/v3d_drm.h    |  37 +++++++
+ 5 files changed, 226 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/v3d/v3d_bo.c b/drivers/gpu/drm/v3d/v3d_bo.c
+index d0b672d..37ce6aa 100644
+--- a/drivers/gpu/drm/v3d/v3d_bo.c
++++ b/drivers/gpu/drm/v3d/v3d_bo.c
+@@ -16,6 +16,10 @@
+  */
+ 
+ #include <linux/dma-buf.h>
++#include <linux/dma-mapping.h>
++#include <linux/mm.h>
++#include <linux/scatterlist.h>
++#include <linux/uaccess.h>
+ #include <linux/vmalloc.h>
+ 
+ #include <drm/drm_print.h>
+@@ -99,22 +103,15 @@ struct drm_gem_object *v3d_create_object(struct drm_device *dev, size_t size)
+ 	return &bo->base.base;
+ }
+ 
++/* Give a BO whose base.sgt is set its lifetime place in the V3D MMU. */
+ static int
+-v3d_bo_create_finish(struct drm_gem_object *obj)
++v3d_bo_map(struct drm_gem_object *obj)
+ {
+ 	struct v3d_dev *v3d = to_v3d_dev(obj->dev);
+ 	struct v3d_bo *bo = to_v3d_bo(obj);
+-	struct sg_table *sgt;
+ 	u64 align;
+ 	int ret;
+ 
+-	/* So far we pin the BO in the MMU for its lifetime, so use
+-	 * shmem's helper for getting a lifetime sgt.
+-	 */
+-	sgt = drm_gem_shmem_get_pages_sgt(&bo->base);
+-	if (IS_ERR(sgt))
+-		return PTR_ERR(sgt);
+-
+ 	if (!drm_gem_get_huge_mnt(obj->dev))
+ 		align = SZ_4K;
+ 	else if (obj->size >= SZ_1M)
+@@ -147,6 +144,161 @@ v3d_bo_create_finish(struct drm_gem_object *obj)
+ 	return 0;
+ }
+ 
++static int
++v3d_bo_create_finish(struct drm_gem_object *obj)
++{
++	struct sg_table *sgt;
++
++	/* So far we pin the BO in the MMU for its lifetime, so use
++	 * shmem's helper for getting a lifetime sgt.
++	 */
++	sgt = drm_gem_shmem_get_pages_sgt(&to_v3d_bo(obj)->base);
++	if (IS_ERR(sgt))
++		return PTR_ERR(sgt);
++
++	return v3d_bo_map(obj);
++}
++
++static void v3d_userptr_free(struct drm_gem_object *obj)
++{
++	struct v3d_dev *v3d = to_v3d_dev(obj->dev);
++	struct v3d_bo *bo = to_v3d_bo(obj);
++	struct sg_table *sgt = bo->base.sgt;
++
++	if (bo->vaddr)
++		v3d_put_bo_vaddr(bo);
++
++	if (drm_mm_node_allocated(&bo->node)) {
++		v3d_mmu_remove_ptes(bo);
++
++		mutex_lock(&v3d->bo_lock);
++		v3d->bo_stats.num_allocated--;
++		v3d->bo_stats.pages_allocated -= obj->size >> V3D_MMU_PAGE_SHIFT;
++		mutex_unlock(&v3d->bo_lock);
++
++		spin_lock(&v3d->mm_lock);
++		drm_mm_remove_node(&bo->node);
++		spin_unlock(&v3d->mm_lock);
++	}
++
++	if (sgt) {
++		dma_unmap_sgtable(obj->dev->dev, sgt, DMA_BIDIRECTIONAL, 0);
++		sg_free_table(sgt);
++		kfree(sgt);
++	}
++
++	if (bo->base.pages) {
++		/* The GPU may have written any page. */
++		unpin_user_pages_dirty_lock(bo->base.pages, obj->size >> PAGE_SHIFT,
++					    !bo->read_only);
++		kvfree(bo->base.pages);
++	}
++
++	drm_gem_object_release(obj);
++	kfree(bo);
++}
++
++static struct dma_buf *v3d_userptr_export(struct drm_gem_object *obj, int flags)
++{
++	return ERR_PTR(-EINVAL);
++}
++
++/* No mmap or vm_ops: the memory already is the caller's, and the DRM mmap
++ * path refuses objects without them.
++ */
++static const struct drm_gem_object_funcs v3d_userptr_gem_funcs = {
++	.free = v3d_userptr_free,
++	.export = v3d_userptr_export,
++	.status = v3d_gem_status,
++};
++
++int v3d_userptr_ioctl(struct drm_device *dev, void *data,
++		      struct drm_file *file_priv)
++{
++	struct drm_v3d_userptr *args = data;
++	u64 ptr = args->user_ptr, size = args->user_size;
++	unsigned int gup_flags = FOLL_LONGTERM;
++	unsigned long npages, pinned = 0;
++	struct drm_gem_object *obj;
++	struct sg_table *sgt;
++	struct page **pages;
++	struct v3d_bo *bo;
++	int ret;
++
++	if ((args->flags & ~DRM_V3D_USERPTR_READ_ONLY) || args->pad)
++		return -EINVAL;
++	if (!size || size >= SZ_4G || !PAGE_ALIGNED(ptr) || !PAGE_ALIGNED(size) ||
++	    ptr + size < ptr)
++		return -EINVAL;
++	if (!access_ok(u64_to_user_ptr(ptr), size))
++		return -EFAULT;
++
++	npages = size >> PAGE_SHIFT;
++	if (!(args->flags & DRM_V3D_USERPTR_READ_ONLY))
++		gup_flags |= FOLL_WRITE;
++
++	bo = kzalloc_obj(*bo);
++	if (!bo)
++		return -ENOMEM;
++	obj = &bo->base.base;
++	obj->funcs = &v3d_userptr_gem_funcs;
++	INIT_LIST_HEAD(&bo->unref_head);
++	bo->userptr = true;
++	bo->read_only = args->flags & DRM_V3D_USERPTR_READ_ONLY;
++	drm_gem_private_object_init(dev, obj, size);
++
++	/* From here on, dropping the reference frees whatever is set up. */
++	pages = kvmalloc_array(npages, sizeof(*pages), GFP_KERNEL);
++	if (!pages) {
++		ret = -ENOMEM;
++		goto out_put;
++	}
++
++	while (pinned < npages) {
++		ret = pin_user_pages_fast(ptr + (pinned << PAGE_SHIFT), npages - pinned,
++					  gup_flags, pages + pinned);
++		if (ret <= 0) {
++			if (!ret)
++				ret = -EFAULT;
++			unpin_user_pages(pages, pinned);
++			kvfree(pages);
++			goto out_put;
++		}
++		pinned += ret;
++	}
++	bo->base.pages = pages;
++
++	sgt = kmalloc_obj(*sgt);
++	if (!sgt) {
++		ret = -ENOMEM;
++		goto out_put;
++	}
++	ret = sg_alloc_table_from_pages(sgt, pages, npages, 0, size, GFP_KERNEL);
++	if (ret) {
++		kfree(sgt);
++		goto out_put;
++	}
++	/* Cleans the CPU caches for the range (V3D is not coherent). */
++	ret = dma_map_sgtable(dev->dev, sgt, DMA_BIDIRECTIONAL, 0);
++	if (ret) {
++		sg_free_table(sgt);
++		kfree(sgt);
++		goto out_put;
++	}
++	bo->base.sgt = sgt;
++
++	ret = v3d_bo_map(obj);
++	if (ret)
++		goto out_put;
++
++	args->offset = bo->node.start << V3D_MMU_PAGE_SHIFT;
++	ret = drm_gem_handle_create(file_priv, obj, &args->handle);
++
++out_put:
++	drm_gem_object_put(obj);
++	return ret;
++}
++
+ struct v3d_bo *v3d_bo_create(struct drm_device *dev, struct drm_file *file_priv,
+ 			     size_t unaligned_size)
+ {
+@@ -203,6 +355,16 @@ void v3d_get_bo_vaddr(struct v3d_bo *bo)
+ {
+ 	struct drm_gem_shmem_object *obj = &bo->base;
+ 
++	/* User pages are cacheable in the process: map them cacheable too
++	 * (no mismatched alias) and drop stale lines the GPU wrote behind.
++	 */
++	if (bo->userptr) {
++		dma_sync_sgtable_for_cpu(obj->base.dev->dev, obj->sgt, DMA_BIDIRECTIONAL);
++		bo->vaddr = vmap(obj->pages, obj->base.size >> PAGE_SHIFT, VM_MAP,
++				 PAGE_KERNEL);
++		return;
++	}
++
+ 	bo->vaddr = vmap(obj->pages, obj->base.size >> PAGE_SHIFT, VM_MAP,
+ 			 pgprot_writecombine(PAGE_KERNEL));
+ }
+@@ -211,6 +373,9 @@ void v3d_put_bo_vaddr(struct v3d_bo *bo)
+ {
+ 	vunmap(bo->vaddr);
+ 	bo->vaddr = NULL;
++	if (bo->userptr)
++		dma_sync_sgtable_for_device(bo->base.base.dev->dev, bo->base.sgt,
++					    DMA_BIDIRECTIONAL);
+ }
+ 
+ int v3d_create_bo_ioctl(struct drm_device *dev, void *data,
+diff --git a/drivers/gpu/drm/v3d/v3d_drv.c b/drivers/gpu/drm/v3d/v3d_drv.c
+index 3102b1f..7d6facf 100644
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -151,6 +151,9 @@ static int v3d_get_param_ioctl(struct drm_device *dev, void *data,
+ 		if (v3d_file_may_submit_high(file_priv))
+ 			args->value |= BIT(DRM_V3D_PRIORITY_HIGH);
+ 		return 0;
++	case DRM_V3D_PARAM_SUPPORTS_USERPTR:
++		args->value = 1;
++		return 0;
+ 	case DRM_V3D_PARAM_SUPPORTS_TFU_CCOL:
+ 		args->value = (v3d->ver >= V3D_GEN_71);
+ 		return 0;
+@@ -300,6 +303,7 @@ static const struct drm_ioctl_desc v3d_drm_ioctls[] = {
+ 	DRM_IOCTL_DEF_DRV(V3D_SUBMIT_CPU, v3d_submit_cpu_ioctl, DRM_RENDER_ALLOW | DRM_AUTH),
+ 	DRM_IOCTL_DEF_DRV(V3D_PERFMON_GET_COUNTER, v3d_perfmon_get_counter_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(V3D_PERFMON_SET_GLOBAL, v3d_perfmon_set_global_ioctl, DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(V3D_USERPTR, v3d_userptr_ioctl, DRM_RENDER_ALLOW),
+ };
+ 
+ static const struct drm_driver v3d_drm_driver = {
+diff --git a/drivers/gpu/drm/v3d/v3d_drv.h b/drivers/gpu/drm/v3d/v3d_drv.h
+index c244851..f444015 100644
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -304,6 +304,13 @@ struct v3d_bo {
+ 	struct list_head unref_head;
+ 
+ 	void *vaddr;
++
++	/* DRM_IOCTL_V3D_USERPTR: base.pages are pinned user pages and
++	 * base.sgt their DMA mapping, both owned by v3d_userptr_free().
++	 */
++	bool userptr;
++	/* Mapped without V3D_PTE_WRITEABLE: GPU writes abort. */
++	bool read_only;
+ };
+ 
+ static inline struct v3d_bo *
+@@ -647,6 +654,8 @@ struct v3d_bo *v3d_bo_create(struct drm_device *dev, struct drm_file *file_priv,
+ 			     size_t size);
+ void v3d_get_bo_vaddr(struct v3d_bo *bo);
+ void v3d_put_bo_vaddr(struct v3d_bo *bo);
++int v3d_userptr_ioctl(struct drm_device *dev, void *data,
++		      struct drm_file *file_priv);
+ int v3d_create_bo_ioctl(struct drm_device *dev, void *data,
+ 			struct drm_file *file_priv);
+ int v3d_mmap_bo_ioctl(struct drm_device *dev, void *data,
+diff --git a/drivers/gpu/drm/v3d/v3d_mmu.c b/drivers/gpu/drm/v3d/v3d_mmu.c
+index 94f6676..ce1e7e4 100644
+--- a/drivers/gpu/drm/v3d/v3d_mmu.c
++++ b/drivers/gpu/drm/v3d/v3d_mmu.c
+@@ -115,7 +115,8 @@ void v3d_mmu_insert_ptes(struct v3d_bo *bo)
+ 		unsigned int len = sg_dma_len(sgl);
+ 
+ 		while (len > 0) {
+-			u32 page_prot = V3D_PTE_WRITEABLE | V3D_PTE_VALID;
++			u32 page_prot = (bo->read_only ? 0 : V3D_PTE_WRITEABLE) |
++					V3D_PTE_VALID;
+ 			u32 page_address = page_prot | pfn;
+ 			unsigned int i, page_size;
+ 
+diff --git a/include/uapi/drm/v3d_drm.h b/include/uapi/drm/v3d_drm.h
+index bd33396..d4c6bb9 100644
+--- a/include/uapi/drm/v3d_drm.h
++++ b/include/uapi/drm/v3d_drm.h
+@@ -815,6 +815,43 @@ struct drm_v3d_perfmon_set_global {
+ #define DRM_V3D_SUBMIT_PRIORITY_LOW   (1u << DRM_V3D_SUBMIT_PRIORITY_SHIFT)
+ #define DRM_V3D_SUBMIT_PRIORITY_HIGH  (2u << DRM_V3D_SUBMIT_PRIORITY_SHIFT)
+ 
++/* Command-private: DRM_IOCTL_V3D_USERPTR is available (GET_PARAM returns 1). Numbered,
++ * like the ioctl below, well clear of the ones upstream adds next.
++ */
++#define DRM_V3D_PARAM_SUPPORTS_USERPTR 0x100
++
++/* Command-private: wrap pinned user memory in a GEM BO mapped into the V3D MMU
++ * (VK_EXT_external_memory_host, OpenCL host-pointer buffers).
++ *
++ * user_ptr and user_size must be page aligned, user_size nonzero and under 4 GiB, and the
++ * range ordinary anonymous or file memory that pin_user_pages() can pin long term (device
++ * mmaps fail with -EFAULT). The pages stay pinned until the GEM object is freed, which, as for
++ * other BOs, waits for the jobs that list it. The kernel cleans the CPU caches for the range
++ * once at import; V3D is not cache coherent with the CPU, so after that userspace keeps the
++ * CPU caches in step (clean before the GPU reads data the CPU wrote, clean+invalidate after the
++ * GPU wrote, before the CPU reads), and GPU writes reach memory under the same L2T clean rules
++ * as for any other BO. The BO cannot be mmapped through DRM or exported as a dma-buf.
++ *
++ * offset returns the BO's V3D address (never 0), as from DRM_IOCTL_V3D_CREATE_BO.
++ */
++#define DRM_V3D_USERPTR 0x20
++
++/* The GPU may only read the BO: its MMU entries are not writeable and the pages are
++ * pinned without FOLL_WRITE, so read-only mappings can be imported.
++ */
++#define DRM_V3D_USERPTR_READ_ONLY (1u << 0)
++
++struct drm_v3d_userptr {
++	__u64 user_ptr;
++	__u64 user_size;
++	__u32 flags;
++	__u32 handle;
++	__u32 offset;
++	__u32 pad;
++};
++
++#define DRM_IOCTL_V3D_USERPTR DRM_IOWR(DRM_COMMAND_BASE + DRM_V3D_USERPTR, struct drm_v3d_userptr)
++
+ #if defined(__cplusplus)
+ }
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

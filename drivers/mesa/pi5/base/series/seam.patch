@@ -1,0 +1,209 @@
+diff -uNr base/src/gallium/drivers/v3d/v3d_point.cpp edit/src/gallium/drivers/v3d/v3d_point.cpp
+--- base/src/gallium/drivers/v3d/v3d_point.cpp	2026-12-16 16:57:15
++++ edit/src/gallium/drivers/v3d/v3d_point.cpp	2026-12-16 17:01:54
+@@ -167,29 +167,31 @@
+             return POINT_DENY;
+         if (t->op == nir_texop_query_levels && !t->num_srcs)
+             continue;
+-        if ((chain || rect) && t->op == nir_texop_tex && s->info.stage == MESA_SHADER_FRAGMENT) {
++        // A cube here has just level zero and identical min/mag filters.
++        // Gradients cannot affect the selection, even across a face edge.
++        const unsigned width = cube ? 3 : 2;
++        if ((chain || rect || cube) && t->op == nir_texop_tex && s->info.stage == MESA_SHADER_FRAGMENT) {
+             const int uv = nir_tex_instr_src_index(t, nir_tex_src_coord);
+-            if (t->sampler_index || t->num_srcs != 1 || t->coord_components != 2 ||
++            if (t->sampler_index || t->num_srcs != 1 || t->coord_components != width ||
+                 t->dest_type != nir_type_float32 || t->def.bit_size != 32 ||
+                 t->def.num_components != 4 || uv < 0 ||
+-                t->src[uv].src.ssa->bit_size != 32 || t->src[uv].src.ssa->num_components != 2)
++                t->src[uv].src.ssa->bit_size != 32 || t->src[uv].src.ssa->num_components != width)
+                 return POINT_DENY;
+             found = linear = true;
+             continue;
+         }
+-        if ((chain || rect) && t->op == nir_texop_txd) {
+-            // Only the normalized, non-array two-dimensional path above.
+-            if (t->sampler_index || t->coord_components != 2 || t->num_srcs != 3 ||
++        if ((chain || rect || cube) && t->op == nir_texop_txd) {
++            if (t->sampler_index || t->coord_components != width || t->num_srcs != 3 ||
+                 t->dest_type != nir_type_float32 || t->def.bit_size != 32 ||
+                 t->def.num_components != 4)
+                 return POINT_DENY;
+-            auto vec2 = [t](nir_tex_src_type type) {
++            auto vector = [t,width](nir_tex_src_type type) {
+                 int i = nir_tex_instr_src_index(t, type);
+                 return i >= 0 && t->src[i].src.ssa->bit_size == 32 &&
+-                       t->src[i].src.ssa->num_components == 2;
++                       t->src[i].src.ssa->num_components == width;
+             };
+-            if (!vec2(nir_tex_src_coord) || !vec2(nir_tex_src_ddx) ||
+-                !vec2(nir_tex_src_ddy))
++            if (!vector(nir_tex_src_coord) || !vector(nir_tex_src_ddx) ||
++                !vector(nir_tex_src_ddy))
+                 return POINT_DENY;
+             found = linear = true;
+             continue;
+@@ -233,8 +235,11 @@
+         return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE || wrap == PIPE_TEX_WRAP_REPEAT ||
+                (mirror && wrap == PIPE_TEX_WRAP_MIRROR_REPEAT);
+     };
+-    if (!sampler || !supported(sampler->wrap_s) || !supported(sampler->wrap_t))
++    if (!sampler)
+         return POINT_DENY;
++    const bool seamless = cube && sampler->seamless_cube_map;
++    if (!seamless && (!supported(sampler->wrap_s) || !supported(sampler->wrap_t)))
++        return POINT_DENY;
+     unsigned extra = 0;
+     if (chain && s->info.stage == MESA_SHADER_FRAGMENT) {
+         auto image_filter = [](unsigned f) {
+@@ -250,7 +255,7 @@
+             extra |= POINT_MAG_NEAREST;
+         if (sampler->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST)
+             extra |= POINT_MIP_NEAREST;
+-    } else if (rect && sampler->min_img_filter == PIPE_TEX_FILTER_NEAREST &&
++    } else if ((rect || cube) && sampler->min_img_filter == PIPE_TEX_FILTER_NEAREST &&
+                sampler->mag_img_filter == PIPE_TEX_FILTER_NEAREST &&
+                sampler->min_mip_filter == PIPE_TEX_MIPFILTER_NONE) {
+         extra |= POINT_MIN_NEAREST | POINT_MAG_NEAREST;
+@@ -264,9 +269,13 @@
+         sampler->reduction_mode != PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE ||
+         sampler->compare_mode || sampler->unnormalized_coords ||
+         sampler->lod_bias != 0 || sampler->min_lod != 0 || sampler->max_lod != (chain?14:tail?13:0) ||
+-        (cube && (sampler->seamless_cube_map || sampler->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
++        (cube && !seamless && (sampler->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
+                   sampler->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE)))
+         return POINT_DENY;
++    // Seamless filtering ignores wrap state. Nearest always clamps to this face.
++    if (cube)
++        return static_cast<v3d_point_mode>(shape | POINT_LINEAR | extra |
++                                           (seamless && !extra ? POINT_SEAMLESS : 0));
+     return static_cast<v3d_point_mode>(shape | POINT_LINEAR | extra |
+         (sampler->wrap_s == PIPE_TEX_WRAP_MIRROR_REPEAT ? POINT_MIRROR_S : 0) |
+         (sampler->wrap_t == PIPE_TEX_WRAP_MIRROR_REPEAT ? POINT_MIRROR_T : 0) |
+@@ -394,6 +403,79 @@
+     return &q->def;
+ }
+ 
++// Anchor at the nearest in-face texel. Only the second tap on each
++// axis can cross an edge. Keep even speculative addresses in bounds.
++struct CubeAxis {
++    nir_def *primary, *other, *outside, *weight;
++};
++
++static CubeAxis cube_axis(nir_builder *b, nir_def *u)
++{
++    auto *pos = nir_fmul_imm(b, nir_fsat(b,u), 16384.f);
++    auto *i = nir_umin(b, nir_f2u32(b,pos), nir_imm_int(b,16383));
++    auto *delta = nir_fsub(b,pos,nir_fadd_imm(b,nir_u2f32(b,i),0.5f));
++    auto *step = nir_bcsel(b,nir_flt(b,delta,nir_imm_float(b,0)),
++                            nir_imm_int(b,-1),nir_imm_int(b,1));
++    auto *j = nir_iadd(b,i,step);
++    auto *cross = nir_uge(b,j,nir_imm_int(b,16384));
++    return {i,nir_bcsel(b,cross,i,j),cross,nir_fabs(b,delta)};
++}
++
++static nir_def *
++seamless_cube(nir_builder *b, nir_def *uv, nir_def *face, unsigned mode)
++{
++    const auto s = cube_axis(b,nir_channel(b,uv,0));
++    const auto t = cube_axis(b,nir_channel(b,uv,1));
++    auto *last = nir_imm_int(b,16383);
++    auto *zero = nir_imm_int(b,0);
++    auto *neg = nir_ine_imm(b,nir_iand_imm(b,face,1),0);
++    auto *axis = nir_ushr_imm(b,face,1);
++    auto *mx = nir_ieq_imm(b,axis,0);
++    auto *my = nir_ieq_imm(b,axis,1);
++    auto *major = nir_bcsel(b,neg,zero,last);
++    auto flip = [&](nir_def *p) { return nir_isub(b,last,p); };
++    auto choose = [&](nir_def *x,nir_def *y,nir_def *z) {
++        return nir_bcsel(b,mx,x,nir_bcsel(b,my,y,z));
++    };
++    auto tap = [&](bool second_s, bool second_t) {
++        auto *u = second_s ? s.other : s.primary;
++        auto *v = second_t ? t.other : t.primary;
++        if (!second_s && !second_t)
++            return base_fetch(b,u,v,false,face,mode);
++
++        // Rotate the clamped edge position into cube space, with signed
++        // axes represented as [0,last]. The crossed axis becomes the new
++        // major axis. This preserves the edge index exactly, even at 16K.
++        auto *x = choose(major,u,nir_bcsel(b,neg,flip(u),u));
++        auto *y = nir_bcsel(b,my,major,flip(v));
++        auto *z = choose(nir_bcsel(b,neg,u,flip(u)),nir_bcsel(b,neg,flip(v),v),major);
++        auto *along_s = second_s ? s.outside : nir_imm_false(b);
++        auto *along_t = second_t ? t.outside : nir_imm_false(b);
++        auto *cross = nir_ior(b,along_s,along_t);
++        auto *nx = nir_iand(b,along_s,nir_inot(b,mx));
++        auto *ny = nir_iand(b,along_t,nir_inot(b,my));
++        auto *negative = nir_ieq_imm(b,nir_bcsel(b,nx,x,nir_bcsel(b,ny,y,z)),0);
++        auto *base = nir_bcsel(b,nx,zero,nir_bcsel(b,ny,nir_imm_int(b,2),nir_imm_int(b,4)));
++        auto *f = nir_iadd(b,base,nir_b2i32(b,negative));
++        auto *a = nir_bcsel(b,nx,nir_bcsel(b,negative,z,flip(z)),
++                            nir_bcsel(b,ny,x,nir_bcsel(b,negative,flip(x),x)));
++        auto *d = nir_bcsel(b,ny,nir_bcsel(b,negative,flip(z),z),flip(y));
++        return base_fetch(b,nir_bcsel(b,cross,a,u),nir_bcsel(b,cross,d,v),
++                          false,nir_bcsel(b,cross,f,face),mode);
++    };
++    auto *p = tap(false,false);
++    auto *q = tap(true,false);
++    auto *r = tap(false,true);
++    auto *d = tap(true,true);
++    // At a corner there is no fourth face. Average the other three texels.
++    auto *avg = nir_fmul_imm(b,nir_fadd(b,nir_fadd(b,p,q),r),1.f/3.f);
++    d = nir_bcsel(b,nir_iand(b,s.outside,t.outside),avg,d);
++    auto mix = [&](nir_def *a,nir_def *c,nir_def *f) {
++        return nir_fadd(b,a,nir_fmul(b,nir_fsub(b,c,a),f));
++    };
++    return mix(mix(p,q,s.weight),mix(r,d,s.weight),t.weight);
++}
++
+ static void
+ filtered_2d_or_cube(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode, bool tall, unsigned extent)
+ {
+@@ -418,6 +500,15 @@
+             return nir_fadd_imm(b,nir_fmul_imm(b,nir_fmul(b,p,inv),0.5f),0.5f);
+         };
+         uv=nir_vec2(b,norm(u),norm(v));
++        if (mode & (POINT_SEAMLESS | POINT_MIN_NEAREST)) {
++            auto *full = nir_imm_int(b,16384);
++            auto *value = (mode & POINT_SEAMLESS) ? seamless_cube(b,uv,face,mode)
++                : base_fetch(b,nearest_axis(b,nir_channel(b,uv,0),full,false),
++                             nearest_axis(b,nir_channel(b,uv,1),full,false),false,face,mode);
++            nir_def_rewrite_uses(&t->def,value);
++            nir_instr_remove(&t->instr);
++            return;
++        }
+     }
+     const bool chain = (mode & POINT_CHAIN) == POINT_CHAIN;
+     const unsigned layout = chain ? 0 : mode & 3u;
+@@ -515,7 +606,7 @@
+     const auto mode = opt.mode;
+     const auto extent = opt.extent;
+     if (t->op != nir_texop_txf && t->op != nir_texop_txl &&
+-        !(extent && (t->op == nir_texop_tex || t->op == nir_texop_txd)))
++        !((extent || (mode & POINT_CUBE)) && (t->op == nir_texop_tex || t->op == nir_texop_txd)))
+         return false;
+     if ((mode & POINT_CHAIN) == POINT_TAIL) return false;
+     const bool tall = (mode & 3u) == POINT_TALL || (mode & POINT_SQUARE);
+@@ -607,7 +698,7 @@
+ {
+     blake3_hasher h;
+     _mesa_blake3_init(&h);
+-    constexpr char version[] = "v3d-71-point-fragment-fetch-v10";
++    constexpr char version[] = "v3d-71-point-fragment-fetch-v11";
+     _mesa_blake3_update(&h,version,sizeof version);
+     _mesa_blake3_update(&h,key,BLAKE3_KEY_LEN);
+     _mesa_blake3_update(&h,&mode,sizeof mode);
+diff -uNr base/src/gallium/drivers/v3d/v3d_point.h edit/src/gallium/drivers/v3d/v3d_point.h
+--- base/src/gallium/drivers/v3d/v3d_point.h	2026-12-16 16:57:15
++++ edit/src/gallium/drivers/v3d/v3d_point.h	2026-12-16 16:58:02
+@@ -14,7 +14,8 @@
+                       POINT_CHAIN = POINT_SQUARE | POINT_TAIL,
+                       POINT_MIN_NEAREST = 256, POINT_MAG_NEAREST = 512,
+                       POINT_MIP_NEAREST = 1024, POINT_RECT = 2048,
+-                      POINT_MIRROR_S = 4096, POINT_MIRROR_T = 8192 };
++                      POINT_MIRROR_S = 4096, POINT_MIRROR_T = 8192,
++                      POINT_SEAMLESS = 16384 };
+ 
+ // Native level 0 is logical level 1. It always uses the minification
+ // filter, even when the rebased TMU request has a zero LOD.

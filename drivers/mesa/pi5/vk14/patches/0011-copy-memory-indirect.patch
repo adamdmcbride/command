@@ -1,0 +1,265 @@
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 44d2fc6..8e1e149 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -3790,7 +3790,17 @@ handle_barrier(VkPipelineStageFlags2 srcStageMask, VkAccessFlags2 srcAccessMask,
+ 
+    const VkPipelineStageFlags2 compute_mask =
+       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+-   if (srcStageMask & (compute_mask | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
++   /* Stages with work done by driver compute jobs (v3dv_xfb.c): indirect
++    * draw counts and byte counts, transform feedback counters, conditional
++    * rendering predicates, indirect memory copies.
++    */
++   const VkPipelineStageFlags2 driver_compute_mask =
++      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
++      VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
++      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
++      VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR;
++   if (srcStageMask & (compute_mask | driver_compute_mask |
++                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+       src_mask |= V3DV_BARRIER_COMPUTE_BIT;
+ 
+    const VkPipelineStageFlags2 transfer_mask =
+@@ -3806,7 +3816,8 @@ handle_barrier(VkPipelineStageFlags2 srcStageMask, VkAccessFlags2 srcAccessMask,
+       src_mask |= V3DV_BARRIER_GRAPHICS_BIT;
+ 
+    /* Track consumer of the barrier */
+-   if (dstStageMask & (compute_mask | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)) {
++   if (dstStageMask & (compute_mask | driver_compute_mask |
++                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)) {
+       state->dst_mask |= V3DV_BARRIER_COMPUTE_BIT;
+       state->src_mask_compute |= src_mask;
+    }
+@@ -5323,6 +5334,16 @@ struct v3dv_job *
+ v3dv_cmd_buffer_create_internal_csd(struct v3dv_cmd_buffer *cmd_buffer,
+                                     struct v3dv_pipeline *pipeline,
+                                     const void *push, uint32_t push_size)
++{
++   return v3dv_cmd_buffer_create_internal_csd_groups(cmd_buffer, pipeline,
++                                                     push, push_size, 1, 1, 1);
++}
++
++struct v3dv_job *
++v3dv_cmd_buffer_create_internal_csd_groups(struct v3dv_cmd_buffer *cmd_buffer,
++                                           struct v3dv_pipeline *pipeline,
++                                           const void *push, uint32_t push_size,
++                                           uint32_t x, uint32_t y, uint32_t z)
+ {
+    struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
+    struct v3dv_job *saved_job = state->job;
+@@ -5335,7 +5356,7 @@ v3dv_cmd_buffer_create_internal_csd(struct v3dv_cmd_buffer *cmd_buffer,
+    state->compute.pipeline = pipeline;
+ 
+    struct v3dv_job *job =
+-      cmd_buffer_create_csd_job(cmd_buffer, 0, 0, 0, 1, 1, 1, NULL, NULL);
++      cmd_buffer_create_csd_job(cmd_buffer, 0, 0, 0, x, y, z, NULL, NULL);
+    if (job) {
+       job->serialize = V3DV_BARRIER_ALL;
+       list_addtail(&job->list_link, &cmd_buffer->jobs);
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 116bf9f..0178a3e 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -661,6 +661,11 @@ struct v3dv_job *
+ v3dv_cmd_buffer_create_internal_csd(struct v3dv_cmd_buffer *cmd_buffer,
+                                     struct v3dv_pipeline *pipeline,
+                                     const void *push, uint32_t push_size);
++struct v3dv_job *
++v3dv_cmd_buffer_create_internal_csd_groups(struct v3dv_cmd_buffer *cmd_buffer,
++                                           struct v3dv_pipeline *pipeline,
++                                           const void *push, uint32_t push_size,
++                                           uint32_t x, uint32_t y, uint32_t z);
+ void v3dv_xfb_pre_draw(struct v3dv_cmd_buffer *cmd_buffer);
+ void v3dv_xfb_job_finish(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job);
+ bool v3dv_xfb_has_pending(struct v3dv_cmd_buffer *cmd_buffer);
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index a9fdcda..9ea5881 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -222,6 +222,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_maintenance7                     = true,
+       .KHR_maintenance8                     = true,
+       .KHR_maintenance9                     = true,
++      .KHR_copy_memory_indirect             = true,
+       .KHR_map_memory2                      = true,
+       .KHR_multiview                        = true,
+       .KHR_pipeline_executable_properties   = true,
+@@ -735,6 +736,10 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .maintenance8 = true,
+       /* VK_KHR_maintenance9 */
+       .maintenance9 = true,
++
++      /* VK_KHR_copy_memory_indirect: memory copies by a driver compute job */
++      .indirectMemoryCopy = true,
++      .indirectMemoryToImageCopy = false,
+    };
+ }
+ 
+@@ -1566,6 +1571,9 @@ get_device_properties(const struct v3dv_physical_device *device,
+       .maxDescriptorSetUpdateAfterBindTotalBuffersDynamic =
+          MAX_DYNAMIC_BUFFERS,
+ 
++      /* VK_KHR_copy_memory_indirect */
++      .supportedQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
++
+       /* VK_KHR_maintenance9: no sparse; missing attributes read (0,0,0,1) */
+       .image2DViewOf3DSparse = false,
+       .defaultVertexAttributeValue =
+diff --git a/src/broadcom/vulkan/v3dv_device.h b/src/broadcom/vulkan/v3dv_device.h
+index 178d1d6..ea010c0 100644
+--- a/src/broadcom/vulkan/v3dv_device.h
++++ b/src/broadcom/vulkan/v3dv_device.h
+@@ -380,6 +380,7 @@ struct v3dv_device {
+    struct {
+       VkPipelineLayout layout;
+       VkPipeline pipeline;
++      VkPipeline copy_pipeline;
+    } xfb;
+ 
+    struct v3dv_pipeline_cache default_pipeline_cache;
+diff --git a/src/broadcom/vulkan/v3dv_query.c b/src/broadcom/vulkan/v3dv_query.c
+index cfcae2f..ea3feb6 100644
+--- a/src/broadcom/vulkan/v3dv_query.c
++++ b/src/broadcom/vulkan/v3dv_query.c
+@@ -1858,6 +1858,9 @@ v3dv_query_free_resources(struct v3dv_device *device)
+    VkDevice _device = v3dv_device_to_handle(device);
+    if (device->xfb.pipeline)
+       v3dv_DestroyPipeline(_device, device->xfb.pipeline, &device->vk.alloc);
++   if (device->xfb.copy_pipeline)
++      v3dv_DestroyPipeline(_device, device->xfb.copy_pipeline, &device->vk.alloc);
++   device->xfb.copy_pipeline = VK_NULL_HANDLE;
+    if (device->xfb.layout)
+       v3dv_DestroyPipelineLayout(_device, device->xfb.layout, &device->vk.alloc);
+    device->xfb.pipeline = VK_NULL_HANDLE;
+diff --git a/src/broadcom/vulkan/v3dv_xfb.c b/src/broadcom/vulkan/v3dv_xfb.c
+index a8f6b84..67725f7 100644
+--- a/src/broadcom/vulkan/v3dv_xfb.c
++++ b/src/broadcom/vulkan/v3dv_xfb.c
+@@ -232,7 +232,8 @@ get_xfb_cs(const nir_shader_compiler_options *options)
+ }
+ 
+ static struct v3dv_pipeline *
+-get_xfb_pipeline(struct v3dv_device *device)
++get_driver_pipeline(struct v3dv_device *device, VkPipeline *slot,
++                    nir_shader *(*build)(const nir_shader_compiler_options *))
+ {
+    mtx_lock(&device->meta.mtx);
+    if (!device->xfb.layout) {
+@@ -248,19 +249,110 @@ get_xfb_pipeline(struct v3dv_device *device)
+          device->xfb.layout = VK_NULL_HANDLE;
+       }
+    }
+-   if (device->xfb.layout && !device->xfb.pipeline) {
+-      nir_shader *nir =
+-         get_xfb_cs(v3dv_pipeline_get_nir_options(&device->devinfo));
++   if (device->xfb.layout && !*slot) {
++      nir_shader *nir = build(v3dv_pipeline_get_nir_options(&device->devinfo));
+       VkPipeline pipeline;
+       if (v3dv_create_compute_pipeline_from_nir(device, nir, device->xfb.layout,
+                                                 &pipeline) == VK_SUCCESS) {
+-         device->xfb.pipeline = pipeline;
++         *slot = pipeline;
+       }
+       ralloc_free(nir);
+    }
+    mtx_unlock(&device->meta.mtx);
+-   return device->xfb.pipeline ?
+-      v3dv_pipeline_from_handle(device->xfb.pipeline) : NULL;
++   return *slot ? v3dv_pipeline_from_handle(*slot) : NULL;
++}
++
++static struct v3dv_pipeline *
++get_xfb_pipeline(struct v3dv_device *device)
++{
++   return get_driver_pipeline(device, &device->xfb.pipeline, get_xfb_cs);
++}
++
++/* VK_KHR_copy_memory_indirect: workgroup (i, j) of 64 invocations copies
++ * every COPY_GROUPS * 64th word of command first + i. Addresses and sizes
++ * are 4-byte aligned (valid usage); the V3D address space is 32-bit.
++ * Push: cnt[0] command address, cnt[1] stride, cnt[2] first command.
++ */
++#define COPY_LOCAL 64
++#define COPY_GROUPS 16
++
++static nir_shader *
++get_copy_cs(const nir_shader_compiler_options *options)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
++                                                  "v3dv copy memory indirect cs");
++   b.shader->info.workgroup_size[0] = COPY_LOCAL;
++   b.shader->info.workgroup_size[1] = 1;
++   b.shader->info.workgroup_size[2] = 1;
++
++   nir_def *base = push_word(&b, offsetof(struct v3dv_xfb_op, cnt[0]));
++   nir_def *stride = push_word(&b, offsetof(struct v3dv_xfb_op, cnt[1]));
++   nir_def *first = push_word(&b, offsetof(struct v3dv_xfb_op, cnt[2]));
++   nir_def *wg = nir_load_workgroup_id(&b);
++   nir_def *local = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
++   nir_def *cmd = nir_iadd(&b, base,
++                           nir_imul(&b, nir_iadd(&b, first, nir_channel(&b, wg, 0)),
++                                    stride));
++   nir_def *src = load_word(&b, cmd);
++   nir_def *dst = load_word(&b, nir_iadd_imm(&b, cmd, 8));
++   nir_def *words = nir_ushr_imm(&b, load_word(&b, nir_iadd_imm(&b, cmd, 16)), 2);
++   nir_def *t = nir_iadd(&b, nir_imul_imm(&b, nir_channel(&b, wg, 1), COPY_LOCAL),
++                         local);
++
++   nir_variable *w = nir_local_variable_create(b.impl, glsl_uint_type(), "w");
++   nir_store_var(&b, w, t, 1);
++   nir_push_loop(&b);
++   {
++      nir_def *wv = nir_load_var(&b, w);
++      nir_break_if(&b, nir_uge(&b, wv, words));
++      nir_def *o = nir_ishl_imm(&b, wv, 2);
++      store_word(&b, nir_iadd(&b, dst, o), load_word(&b, nir_iadd(&b, src, o)));
++      nir_store_var(&b, w, nir_iadd_imm(&b, wv, COPY_GROUPS * COPY_LOCAL), 1);
++   }
++   nir_pop_loop(&b, NULL);
++   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
++   return b.shader;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdCopyMemoryIndirectKHR(VkCommandBuffer commandBuffer,
++                              const VkCopyMemoryIndirectInfoKHR *info)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   struct v3dv_device *device = cmd_buffer->device;
++   if (info->copyCount == 0)
++      return;
++   struct v3dv_pipeline *pipeline =
++      get_driver_pipeline(device, &device->xfb.copy_pipeline, get_copy_cs);
++   if (!pipeline) {
++      v3dv_flag_oom(cmd_buffer, NULL);
++      return;
++   }
++
++   /* Close the current job: the copy is ordered against later work by the
++    * barriers (VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR).
++    */
++   if (cmd_buffer->state.job)
++      v3dv_cmd_buffer_finish_job(cmd_buffer);
++
++   /* Device addresses belong to BOs the application keeps resident; the
++    * kernel job only needs the BOs it references, which bufferDeviceAddress
++    * jobs already track through the device's list of BDA BOs.
++    */
++   for (uint32_t first = 0; first < info->copyCount; first += 65535) {
++      struct v3dv_xfb_op op = { 0 };
++      op.cnt[0] = (uint32_t) info->copyAddressRange.address;
++      op.cnt[1] = (uint32_t) info->copyAddressRange.stride;
++      op.cnt[2] = first;
++      struct v3dv_job *job =
++         v3dv_cmd_buffer_create_internal_csd_groups(cmd_buffer, pipeline, &op,
++                                                    sizeof(op),
++                                                    MIN2(info->copyCount - first, 65535),
++                                                    COPY_GROUPS, 1);
++      if (!job)
++         return;
++      job->uses_buffer_device_address = true;
++   }
+ }
+ 
+ /* Allocates driver memory that lives as long as the command buffer. */

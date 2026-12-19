@@ -1,0 +1,432 @@
+diff --git a/src/gallium/auxiliary/util/u_simple_shaders.c b/src/gallium/auxiliary/util/u_simple_shaders.c
+index 6aea364..2dee233 100644
+--- a/src/gallium/auxiliary/util/u_simple_shaders.c
++++ b/src/gallium/auxiliary/util/u_simple_shaders.c
+@@ -36,6 +36,7 @@
+ 
+ 
+ #include "pipe/p_context.h"
++#include "pipe/p_screen.h"
+ #include "pipe/p_shader_tokens.h"
+ #include "pipe/p_state.h"
+ #include "util/u_simple_shaders.h"
+@@ -46,6 +47,8 @@
+ #include "tgsi/tgsi_strings.h"
+ #include "tgsi/tgsi_ureg.h"
+ #include "tgsi/tgsi_text.h"
++#include "compiler/nir/nir_builder.h"
++#include "nir/pipe_nir.h"
+ #include <stdio.h> /* include last */
+ 
+ 
+@@ -158,45 +161,58 @@ void *util_make_layered_clear_helper_vertex_shader(struct pipe_context *pipe)
+ /**
+  * Takes position, color, and target layer, and emits vertices on that target
+  * layer, with the specified color.
++ *
++ * Built in NIR: tgsi_to_nir has no geometry shader support, so a TGSI
++ * version never reaches a NIR driver. The inputs match the TGSI helper VS
++ * above: POSITION, GENERIC[0] (color) and GENERIC[1].x (the instance ID).
+  */
+ void *util_make_layered_clear_geometry_shader(struct pipe_context *pipe)
+ {
+-   static const char text[] =
+-      "GEOM\n"
+-      "PROPERTY GS_INPUT_PRIMITIVE TRIANGLES\n"
+-      "PROPERTY GS_OUTPUT_PRIMITIVE TRIANGLE_STRIP\n"
+-      "PROPERTY GS_MAX_OUTPUT_VERTICES 3\n"
+-      "PROPERTY GS_INVOCATIONS 1\n"
+-      "DCL IN[][0], POSITION\n" /* position */
+-      "DCL IN[][1], GENERIC[0]\n" /* color */
+-      "DCL IN[][2], GENERIC[1]\n" /* vs invocation */
+-      "DCL OUT[0], POSITION\n"
+-      "DCL OUT[1], GENERIC[0]\n"
+-      "DCL OUT[2], LAYER\n"
+-      "IMM[0] INT32 {0, 0, 0, 0}\n"
+-
+-      "MOV OUT[0], IN[0][0]\n"
+-      "MOV OUT[1], IN[0][1]\n"
+-      "MOV OUT[2].x, IN[0][2].xxxx\n"
+-      "EMIT IMM[0].xxxx\n"
+-      "MOV OUT[0], IN[1][0]\n"
+-      "MOV OUT[1], IN[1][1]\n"
+-      "MOV OUT[2].x, IN[1][2].xxxx\n"
+-      "EMIT IMM[0].xxxx\n"
+-      "MOV OUT[0], IN[2][0]\n"
+-      "MOV OUT[1], IN[2][1]\n"
+-      "MOV OUT[2].x, IN[2][2].xxxx\n"
+-      "EMIT IMM[0].xxxx\n"
+-      "END\n";
+-   struct tgsi_token tokens[1000];
+-   struct pipe_shader_state state = {0};
+-
+-   if (!tgsi_text_translate(text, tokens, ARRAY_SIZE(tokens))) {
+-      assert(0);
+-      return NULL;
++   nir_builder b =
++      nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY,
++                                     pipe->screen->nir_options[MESA_SHADER_GEOMETRY],
++                                     "layered clear GS");
++   nir_shader *s = b.shader;
++   s->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
++   s->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
++   s->info.gs.vertices_in = 3;
++   s->info.gs.vertices_out = 3;
++   s->info.gs.invocations = 1;
++   s->info.gs.active_stream_mask = 0x1;
++
++   const struct glsl_type *in_type = glsl_array_type(glsl_vec4_type(), 3, 0);
++   static const gl_varying_slot slots[] = {
++      VARYING_SLOT_POS, VARYING_SLOT_VAR0, VARYING_SLOT_VAR1,
++   };
++   nir_variable *in[3], *out[2];
++   for (unsigned i = 0; i < 3; i++) {
++      in[i] = nir_variable_create(s, nir_var_shader_in, in_type, NULL);
++      in[i]->data.location = slots[i];
+    }
+-   pipe_shader_state_from_tgsi(&state, tokens);
+-   return pipe->create_gs_state(pipe, &state);
++   for (unsigned i = 0; i < 2; i++) {
++      out[i] = nir_variable_create(s, nir_var_shader_out, glsl_vec4_type(),
++                                   NULL);
++      out[i]->data.location = slots[i];
++   }
++   nir_variable *layer = nir_variable_create(s, nir_var_shader_out,
++                                             glsl_int_type(), "gl_Layer");
++   layer->data.location = VARYING_SLOT_LAYER;
++
++   for (unsigned v = 0; v < 3; v++) {
++      for (unsigned i = 0; i < 2; i++) {
++         nir_store_var(&b, out[i],
++                       nir_load_array_var_imm(&b, in[i], v), 0xf);
++      }
++      nir_def *instance = nir_load_array_var_imm(&b, in[2], v);
++      nir_store_var(&b, layer, nir_channel(&b, instance, 0), 0x1);
++      nir_emit_vertex(&b, 0);
++   }
++   nir_end_primitive(&b, 0);
++
++   nir_assign_io_var_locations(s, nir_var_shader_in);
++   nir_assign_io_var_locations(s, nir_var_shader_out);
++   nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
++   return pipe_shader_from_nir(pipe, s);
+ }
+ 
+ static void
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 48df57c..00d8013 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -101,6 +101,7 @@ void v3d_job_add_bo(struct v3d_job *job, struct v3d_bo *bo);
+ #define V3D_DIRTY_SSBO                (1ull << 44)
+ #define V3D_DIRTY_DRAW_ID             (1ull << 45)
+ #define V3D_DIRTY_GL_BASE_VERTEX      (1ull << 46)
++#define V3D_DIRTY_VIEW_INDEX          (1ull << 47)
+ 
+ #define V3D_MAX_FS_INPUTS 64
+ 
+@@ -265,11 +266,18 @@ struct v3d_uncompiled_shader {
+         unsigned char bounded_digest[BLAKE3_KEY_LEN];
+         struct nir_shader *patch_gs;
+         const struct pipe_stream_output_info *linked_capture;
++        /* Vertex shaders: driver-made OVR_multiview broadcast geometry
++         * shaders, one per input primitive class (v3d_multiview_gs()).
++         */
++        struct v3d_uncompiled_shader *multiview_gs[5];
+         /* For caching */
+         unsigned char blake3[BLAKE3_KEY_LEN];
+ };
+ 
+ bool v3d_pair_cl_samplers(struct nir_shader *s, struct v3d_uncompiled_shader *so);
++struct v3d_context;
++struct v3d_uncompiled_shader *v3d_multiview_gs(struct v3d_context *v3d,
++                                               enum mesa_prim mode);
+ 
+ struct v3d_compiled_shader {
+         uint32_t point_extent;
+@@ -782,6 +790,11 @@ struct v3d_context {
+ 
+         struct util_dynarray global_buffers;
+         unsigned command_base_vertex;
++        /* OVR_multiview: the view being replayed (QUNIFORM_VIEW_INDEX) and
++         * whether v3d_draw_vbo() is inside the per-view replay loop.
++         */
++        uint32_t view_index;
++        bool multiview_draw;
+         /** @} */
+         /* Nearest/clamp sampler for OpenCL image reads without a sampler. */
+         void *cl_default_sampler;
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index d0a3a9f..32a6f8f 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -1410,6 +1410,150 @@ cs_cache_compare(const void *key1, const void *key2)
+         return cache_compare(key1, key2, sizeof(struct v3d_key));
+ }
+ 
++/* OVR_multiview, after v3dv's pipeline_add_multiview_gs(): a geometry
++ * shader that copies every vertex shader output and writes gl_Layer from
++ * the view index. v3d_draw_vbo() replays the draw once per view, so the
++ * layered job receives each view in its own layer.
++ */
++static int
++v3d_multiview_class(enum mesa_prim mode)
++{
++        switch (mode) {
++        case MESA_PRIM_POINTS:
++                return 0;
++        case MESA_PRIM_LINES:
++        case MESA_PRIM_LINE_LOOP:
++        case MESA_PRIM_LINE_STRIP:
++                return 1;
++        case MESA_PRIM_TRIANGLES:
++        case MESA_PRIM_TRIANGLE_STRIP:
++        case MESA_PRIM_TRIANGLE_FAN:
++                return 2;
++        case MESA_PRIM_LINES_ADJACENCY:
++        case MESA_PRIM_LINE_STRIP_ADJACENCY:
++                return 3;
++        case MESA_PRIM_TRIANGLES_ADJACENCY:
++        case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY:
++                return 4;
++        default:
++                return -1;
++        }
++}
++
++static struct v3d_uncompiled_shader *
++v3d_build_multiview_gs(struct v3d_context *v3d, const nir_shader *vs,
++                       unsigned class)
++{
++        static const enum mesa_prim in_prim[] = {
++                MESA_PRIM_POINTS, MESA_PRIM_LINES, MESA_PRIM_TRIANGLES,
++                MESA_PRIM_LINES_ADJACENCY, MESA_PRIM_TRIANGLES_ADJACENCY,
++        };
++        static const enum mesa_prim out_prim[] = {
++                MESA_PRIM_POINTS, MESA_PRIM_LINE_STRIP,
++                MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_LINE_STRIP,
++                MESA_PRIM_TRIANGLE_STRIP,
++        };
++        /* Without a geometry shader, adjacency vertices are ignored. */
++        static const uint8_t picks[][3] = {
++                { 0 }, { 0, 1 }, { 0, 1, 2 }, { 1, 2 }, { 0, 2, 4 },
++        };
++        static const uint8_t emitted[] = { 1, 2, 3, 2, 3 };
++
++        nir_builder b = nir_builder_init_simple_shader(
++                MESA_SHADER_GEOMETRY,
++                v3d->base.screen->nir_options[MESA_SHADER_GEOMETRY],
++                "multiview broadcast gs");
++        nir_shader *s = b.shader;
++        const unsigned vertices_in = mesa_vertices_per_prim(in_prim[class]);
++        s->info.gs.input_primitive = in_prim[class];
++        s->info.gs.output_primitive = out_prim[class];
++        s->info.gs.vertices_in = vertices_in;
++        s->info.gs.vertices_out = emitted[class];
++        s->info.gs.invocations = 1;
++        s->info.gs.active_stream_mask = 0x1;
++        s->info.clip_distance_array_size = vs->info.clip_distance_array_size;
++        s->info.cull_distance_array_size = vs->info.cull_distance_array_size;
++
++        nir_variable *ins[VARYING_SLOT_MAX], *outs[VARYING_SLOT_MAX];
++        unsigned count = 0;
++        nir_foreach_shader_out_variable(var, (nir_shader *)vs) {
++                /* gl_Layer is replaced by the view; edge flags stay in VS. */
++                if (var->data.location == VARYING_SLOT_LAYER ||
++                    var->data.location == VARYING_SLOT_EDGE)
++                        continue;
++                if (count == ARRAY_SIZE(ins)) {
++                        ralloc_free(s);
++                        return NULL;
++                }
++                nir_variable *in =
++                        nir_variable_create(s, nir_var_shader_in,
++                                            glsl_array_type(var->type,
++                                                            vertices_in, 0),
++                                            var->name);
++                nir_variable *out =
++                        nir_variable_create(s, nir_var_shader_out, var->type,
++                                            var->name);
++                nir_variable *pair[2] = { in, out };
++                for (unsigned i = 0; i < 2; i++) {
++                        pair[i]->data.location = var->data.location;
++                        pair[i]->data.location_frac = var->data.location_frac;
++                        pair[i]->data.interpolation = var->data.interpolation;
++                        pair[i]->data.centroid = var->data.centroid;
++                        pair[i]->data.sample = var->data.sample;
++                        pair[i]->data.compact = var->data.compact;
++                        pair[i]->data.precision = var->data.precision;
++                }
++                ins[count] = in;
++                outs[count] = out;
++                count++;
++        }
++
++        nir_variable *layer = nir_variable_create(s, nir_var_shader_out,
++                                                  glsl_int_type(),
++                                                  "gl_Layer");
++        layer->data.location = VARYING_SLOT_LAYER;
++        nir_def *view = nir_load_view_index(&b);
++
++        for (unsigned v = 0; v < emitted[class]; v++) {
++                for (unsigned i = 0; i < count; i++) {
++                        nir_copy_deref(&b, nir_build_deref_var(&b, outs[i]),
++                                       nir_build_deref_array_imm(
++                                               &b, nir_build_deref_var(&b, ins[i]),
++                                               picks[class][v]));
++                }
++                nir_store_var(&b, layer, view, 0x1);
++                nir_emit_vertex(&b, 0);
++        }
++        nir_end_primitive(&b, 0);
++
++        NIR_PASS(_, s, nir_lower_var_copies);
++        nir_assign_io_var_locations(s, nir_var_shader_in);
++        nir_assign_io_var_locations(s, nir_var_shader_out);
++        nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
++
++        struct pipe_shader_state state = {
++                .type = PIPE_SHADER_IR_NIR,
++                .ir.nir = s,
++        };
++        return v3d_shader_state_create(&v3d->base, &state);
++}
++
++/* Returns the broadcast geometry shader for the bound vertex shader and the
++ * draw's primitive class, or NULL when the draw cannot use multiview.
++ */
++struct v3d_uncompiled_shader *
++v3d_multiview_gs(struct v3d_context *v3d, enum mesa_prim mode)
++{
++        struct v3d_uncompiled_shader *vs = v3d->prog.bind_vs;
++        const int class = v3d_multiview_class(mode);
++        if (!vs || class < 0)
++                return NULL;
++        if (!vs->multiview_gs[class])
++                vs->multiview_gs[class] =
++                        v3d_build_multiview_gs(v3d, vs->base.ir.nir, class);
++        return vs->multiview_gs[class];
++}
++
+ static void
+ v3d_shader_state_delete(struct pipe_context *pctx, void *hwcso)
+ {
+@@ -1452,6 +1596,11 @@ v3d_shader_state_delete(struct pipe_context *pctx, void *hwcso)
+                 v3d_free_compiled_shader(shader);
+         }
+ 
++        for (unsigned i = 0; i < ARRAY_SIZE(so->multiview_gs); i++) {
++                if (so->multiview_gs[i])
++                        v3d_shader_state_delete(pctx, so->multiview_gs[i]);
++        }
++
+         ralloc_free(so->base.ir.nir);
+         free(so);
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index d8219c9..819637b 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -261,6 +261,10 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->vertex_element_instance_divisor = true;
+         caps->start_instance = true;
+         caps->vs_instanceid = true;
++        /* OVR_multiview2: each draw is replayed per view through a
++         * driver-made geometry shader that writes gl_Layer (as v3dv does).
++         */
++        caps->multiview = 2;
+         caps->fragment_shader_texture_lod = true;
+         caps->fragment_shader_derivatives = true;
+         caps->primitive_restart_fixed_index = true;
+diff --git a/src/gallium/drivers/v3d/v3d_uniforms.c b/src/gallium/drivers/v3d/v3d_uniforms.c
+index 311ccca..307c53d 100644
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -279,6 +279,9 @@ v3d_write_uniforms(struct v3d_context *v3d, struct v3d_job *job,
+                 case QUNIFORM_DRAW_ID:
+                         cl_aligned_u32(&uniforms, v3d->command_draw_id);
+                         break;
++                case QUNIFORM_VIEW_INDEX:
++                        cl_aligned_u32(&uniforms, v3d->view_index);
++                        break;
+                 case QUNIFORM_CONSTANT:
+                         cl_aligned_u32(&uniforms, data);
+                         break;
+@@ -505,6 +508,9 @@ v3d_set_shader_uniform_dirty_flags(struct v3d_compiled_shader *shader)
+                 case QUNIFORM_DRAW_ID:
+                         dirty |= V3D_DIRTY_DRAW_ID;
+                         break;
++                case QUNIFORM_VIEW_INDEX:
++                        dirty |= V3D_DIRTY_VIEW_INDEX;
++                        break;
+                 case QUNIFORM_CONSTANT:
+                         break;
+                 case QUNIFORM_UNIFORM:
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index ba521bc..a04a17e 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1173,6 +1173,50 @@ v3d_reject_capture(struct v3d_context *v3d)
+                            v3d->streamout.num_targets, false, 0);
+ }
+ 
++static void
++v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
++             unsigned drawid_offset,
++             const struct pipe_draw_indirect_info *indirect,
++             const struct pipe_draw_start_count_bias *draws,
++             unsigned num_draws);
++
++/* OVR_multiview, as v3dv does it: bind a broadcast geometry shader that
++ * writes gl_Layer = gl_ViewID_OVR and replay the draw once per view with the
++ * view index uniform. The framebuffer surfaces cover one layer per view.
++ * Core GL refuses multiview with application GS, tessellation or active
++ * transform feedback; a driver-internal layered clear GS keeps its own path.
++ */
++static void
++v3d_multiview_draw(struct pipe_context *pctx, const struct pipe_draw_info *info,
++                   unsigned drawid_offset,
++                   const struct pipe_draw_indirect_info *indirect,
++                   const struct pipe_draw_start_count_bias *draws)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        struct v3d_uncompiled_shader *gs = NULL;
++        if (!v3d->patches.control && !v3d->patches.evaluation)
++                gs = v3d_multiview_gs(v3d, info->mode);
++        if (!gs) {
++                v3d_reject_capture(v3d);
++                mesa_loge("Unsupported V3D multiview draw");
++                return;
++        }
++
++        v3d->prog.bind_gs = gs;
++        v3d->dirty |= V3D_DIRTY_UNCOMPILED_GS | V3D_DIRTY_PRIM_MODE;
++        v3d->multiview_draw = true;
++        u_foreach_bit(view, v3d->framebuffer.viewmask) {
++                v3d->view_index = view;
++                v3d->dirty |= V3D_DIRTY_VIEW_INDEX;
++                v3d_draw_vbo(pctx, info, drawid_offset, indirect, draws, 1);
++        }
++        v3d->multiview_draw = false;
++        v3d->view_index = 0;
++        v3d->prog.bind_gs = NULL;
++        v3d->dirty |= V3D_DIRTY_UNCOMPILED_GS | V3D_DIRTY_PRIM_MODE |
++                      V3D_DIRTY_VIEW_INDEX;
++}
++
+ static void
+ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+              unsigned drawid_offset,
+@@ -1196,6 +1240,12 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ 
+         struct v3d_context *v3d = v3d_context(pctx);
+ 
++        if (v3d->framebuffer.viewmask && !v3d->multiview_draw &&
++            !v3d->prog.bind_gs) {
++                v3d_multiview_draw(pctx, info, drawid_offset, indirect, draws);
++                return;
++        }
++
+ #if V3D_VERSION == 71
+         if (v3d->framebuffer.width > V3D_MAX_FRAMEBUFFER_SIZE(71) ||
+             v3d->framebuffer.height > V3D_MAX_FRAMEBUFFER_SIZE(71)) {

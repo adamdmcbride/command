@@ -1,0 +1,195 @@
+diff --git a/src/gallium/drivers/v3d/v3d_bufmgr.c b/src/gallium/drivers/v3d/v3d_bufmgr.c
+index b0178dd..e74d42a 100644
+--- a/src/gallium/drivers/v3d/v3d_bufmgr.c
++++ b/src/gallium/drivers/v3d/v3d_bufmgr.c
+@@ -148,6 +148,7 @@ v3d_bo_alloc(struct v3d_screen *screen, uint32_t size, const char *name)
+ 
+  retry:
+         ret = v3d_ioctl(screen->fd, DRM_IOCTL_V3D_CREATE_BO, &create);
++        const int create_errno = errno;
+         MESA_TRACE_SCOPE("%s size=%u name=\"%s\"", __func__, size, name);
+ 
+         if (ret != 0) {
+@@ -156,7 +157,8 @@ v3d_bo_alloc(struct v3d_screen *screen, uint32_t size, const char *name)
+                         goto retry;
+                 }
+ 
+-                mesa_loge("Failed to allocate device memory for BO");
++                mesa_loge("Failed to allocate device memory for BO %s (%u KiB): %s",
++                          name, size / 1024, strerror(create_errno));
+                 free(bo);
+                 return NULL;
+         }
+diff --git a/src/gallium/drivers/v3d/v3d_cl.c b/src/gallium/drivers/v3d/v3d_cl.c
+index 88d5257..14f95df 100644
+--- a/src/gallium/drivers/v3d/v3d_cl.c
++++ b/src/gallium/drivers/v3d/v3d_cl.c
+@@ -39,6 +39,24 @@ v3d_init_cl(struct v3d_job *job, struct v3d_cl *cl)
+         cl->next = cl->base;
+         cl->size = 0;
+         cl->job = job;
++        cl->sink = NULL;
++}
++
++/* Out of GPU memory: keep recording into CPU memory so no caller writes
++ * through a NULL map, and drop the job at submit.
++ */
++static void
++v3d_cl_lost(struct v3d_cl *cl, uint32_t space)
++{
++        cl->job->lost = true;
++        v3d_bo_unreference(&cl->bo);
++        free(cl->sink);
++        cl->sink = calloc(1, space);
++        if (!cl->sink)
++                abort();
++        cl->base = cl->sink;
++        cl->next = cl->base;
++        cl->size = space;
+ }
+ 
+ uint32_t
+@@ -65,6 +83,10 @@ v3d_cl_ensure_space(struct v3d_cl *cl, uint32_t space, uint32_t alignment)
+ 
+         v3d_bo_unreference(&cl->bo);
+         cl->bo = v3d_bo_alloc(cl->job->v3d->screen, space, "CL");
++        if (!cl->bo) {
++                v3d_cl_lost(cl, space);
++                return 0;
++        }
+         cl->base = v3d_bo_map(cl->bo);
+         cl->size = cl->bo->size;
+         cl->next = cl->base;
+@@ -97,6 +119,10 @@ v3d_cl_ensure_space_with_branch(struct v3d_cl *cl, uint32_t space)
+                              space);
+ 
+         struct v3d_bo *new_bo = v3d_bo_alloc(cl->job->v3d->screen, space, "CL");
++        if (!new_bo) {
++                v3d_cl_lost(cl, space);
++                return;
++        }
+ 
+         /* Chain to the new BO from the old one. */
+         if (cl->bo) {
+@@ -125,4 +151,6 @@ void
+ v3d_destroy_cl(struct v3d_cl *cl)
+ {
+         v3d_bo_unreference(&cl->bo);
++        free(cl->sink);
++        cl->sink = NULL;
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_cl.h b/src/gallium/drivers/v3d/v3d_cl.h
+index 422a7fb..035a177 100644
+--- a/src/gallium/drivers/v3d/v3d_cl.h
++++ b/src/gallium/drivers/v3d/v3d_cl.h
+@@ -69,6 +69,10 @@ struct v3d_cl {
+         struct v3d_cl_out *next;
+         struct v3d_bo *bo;
+         uint32_t size;
++        /* CPU memory recorded into after a CL allocation failed; the job is
++         * then dropped at submit (v3d_job::lost).
++         */
++        void *sink;
+ };
+ 
+ void v3d_init_cl(struct v3d_job *job, struct v3d_cl *cl);
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 3dcd7d5..07c2082 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -566,6 +566,8 @@ struct v3d_job {
+          * DRM_IOCTL_V3D_SUBMIT_CL.
+          */
+         bool needs_flush;
++        /* A GPU memory allocation for this job failed: never submit it. */
++        bool lost;
+ 
+         /* Set if any shader has dirtied cachelines in the TMU that need to be
+          * flushed before job end.
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index 19b6c25..bd571fa 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -632,6 +632,12 @@ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+         if (!job->needs_flush)
+                 goto done;
+ 
++        if (job->lost) {
++                ++v3d->cl_failures;
++                mesa_loge("V3D job dropped: out of GPU memory");
++                goto done;
++        }
++
+         /* The draw selected the counter source, independently of state
+          * at submit time. */
+         if (job->needs_primitives_generated || job->tf_enabled) {
+@@ -646,6 +652,11 @@ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+         enable_double_buffer_mode(job);
+ 
+         alloc_tile_state(job);
++        if (!job->tile_alloc || !job->tile_state) {
++                ++v3d->cl_failures;
++                mesa_loge("V3D job dropped: no GPU memory for tile state");
++                goto done;
++        }
+ 
+         v3d_X(devinfo, emit_rcl)(job);
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_query_pipe.c b/src/gallium/drivers/v3d/v3d_query_pipe.c
+index f793c1a..e1e881f 100644
+--- a/src/gallium/drivers/v3d/v3d_query_pipe.c
++++ b/src/gallium/drivers/v3d/v3d_query_pipe.c
+@@ -365,7 +365,12 @@ v3d_create_query_pipe(struct v3d_context *v3d, unsigned query_type, unsigned ind
+         case PIPE_QUERY_TIMESTAMP:
+         case PIPE_QUERY_TIME_ELAPSED:
+                 pquery->bo = v3d_bo_alloc(v3d->screen, 4096, "query");
+-                uint32_t *map = v3d_bo_map(pquery->bo);
++                uint32_t *map = pquery->bo ? v3d_bo_map(pquery->bo) : NULL;
++                if (!map) {
++                        v3d_bo_unreference(&pquery->bo);
++                        free(pquery);
++                        return NULL;
++                }
+                 *map = 0;
+ 
+                 drmSyncobjCreate(v3d->fd, 0, &pquery->sync[0]);
+diff --git a/src/gallium/drivers/v3d/v3d_uniforms.c b/src/gallium/drivers/v3d/v3d_uniforms.c
+index e1df178..26049e5 100644
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -434,6 +434,9 @@ v3d_write_uniforms(struct v3d_context *v3d, struct v3d_job *job,
+                         break;
+ 
+                 case QUNIFORM_SPILL_OFFSET:
++                        /* No spill memory: never run the shader. */
++                        if (!v3d->prog.spill_bo)
++                                job->lost = true;
+                         cl_aligned_reloc(&job->indirect, &uniforms,
+                                          v3d->prog.spill_bo, 0);
+                         break;
+@@ -454,6 +457,8 @@ v3d_write_uniforms(struct v3d_context *v3d, struct v3d_job *job,
+                         break;
+ 
+                 case QUNIFORM_SHARED_OFFSET:
++                        if (!v3d->compute_shared_memory)
++                                job->lost = true;
+                         cl_aligned_reloc(&job->indirect, &uniforms,
+                                          v3d->compute_shared_memory, 0);
+                         break;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 3606d86..c4a2eea 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -2435,6 +2435,12 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+ 
+         v3d->last_perfmon = v3d->active_perfmon;
+ 
++        if (job->lost) {
++                mesa_loge("V3D compute dispatch dropped: out of GPU memory");
++                v3d_job_free(v3d, job);
++                goto release_uniforms;
++        }
++
+         if (!V3D_DBG(NORAST)) {
+                 if (!v3d_input_sync(v3d->fd, v3d->in_fence_fd, v3d->in_syncobj,
+                                     &submit.in_sync)) {

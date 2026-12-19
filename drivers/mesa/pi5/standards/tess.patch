@@ -1,0 +1,138 @@
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index fee2736..c24ca4b 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -227,8 +227,8 @@ nir_shader *normalize(nir_shader *s) {
+ // outputs to intrinsics. The original NIR writes both levels on every lane.
+ // Use one writer per patch before lowering shared outputs to SSBO stores.
+ static Program passthrough(const patch_state &state,const nir_shader &source) {
+-    auto mask=source.info.outputs_written;
+-    if(!(mask&VARYING_BIT_POS)||(mask&~(VARYING_BIT_POS|control::Grid::generic)))
++    auto mask=source.info.outputs_written|VARYING_BIT_POS;
++    if(!(mask&VARYING_BIT_POS)||(mask&~(VARYING_BIT_POS|VARYING_BIT_PSIZ|control::Grid::generic)))
+         return {};
+     unsigned slots[MAX_VARYING+1],n=0;
+     while(mask)slots[n++]=u_bit_scan64(&mask);
+@@ -635,8 +635,8 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+             grid.window=paged;
+             grid.commands=cmd!=nullptr;
+             grid.draw_base=first_id;
+-            grid.inputs=source->info.outputs_written;
+-            grid.mask=VARYING_BIT_POS|(draw.control->info.outputs_written&(control::Grid::generic|control::Grid::clip));
++            grid.inputs=source->info.outputs_written|VARYING_BIT_POS;
++            grid.mask=VARYING_BIT_POS|(draw.control->info.outputs_written&(control::Grid::generic|control::Grid::clip|VARYING_BIT_PSIZ));
+             if(pos>=count) return PATCH_CAPACITY;
+             auto status=batches[pos++].setup(ctx,draw,grid,b,used,source.get(),f,idx,scratch,scatter,ids);
+             if(status!=PATCH_OK) return status;
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index 269e175..d6d26c8 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -23,6 +23,8 @@ static bool valid_output(nir_intrinsic_instr *o,bool intermediate=false){
+     // Mesa can pack a partial varying into the unused position between
+     // TES and GS. Only the final position is required to define xyzw.
+     if(slot==VARYING_SLOT_POS)return n==4&&(mask==15||intermediate);
++    // EXT_tessellation_point_size: one float in the x lane of its slot.
++    if(slot==VARYING_SLOT_PSIZ)return n==1&&component==0;
+     return slot>=VARYING_SLOT_VAR0 && slot<VARYING_SLOT_MAX;
+ }
+ 
+@@ -88,7 +90,7 @@ static bool supported(nir_intrinsic_instr *o,const Grid &g){
+         return slot>=VARYING_SLOT_PATCH0||slot==VARYING_SLOT_TESS_LEVEL_OUTER||
+                (slot==VARYING_SLOT_TESS_LEVEL_INNER&&nir_intrinsic_component(o)+o->def.num_components<=2);
+     const auto idx=o->src[0];
+-    return (slot==VARYING_SLOT_POS||control::clip_slot(slot)||slot>=VARYING_SLOT_VAR0)&&
++    return (slot==VARYING_SLOT_POS||slot==VARYING_SLOT_PSIZ||control::clip_slot(slot)||slot>=VARYING_SLOT_VAR0)&&
+            idx.ssa->bit_size==32&&idx.ssa->num_components==1&&
+            (!nir_src_is_const(idx)||nir_src_as_uint(idx)<g.out);
+ }
+@@ -113,7 +115,7 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+        tes->info.stage!=MESA_SHADER_TESS_EVAL||
+        tes->info.num_ssbos||!exec_list_is_empty(&tes->variables)||
+        !(tes->info.outputs_written&VARYING_BIT_POS)||
+-       (tes->info.outputs_written&~(VARYING_BIT_POS|Grid::generic)))return nullptr;
++       (tes->info.outputs_written&~(VARYING_BIT_POS|VARYING_BIT_PSIZ|Grid::generic)))return nullptr;
+     const auto mode=tes->info.tess._primitive_mode;
+     if(mode!=TESS_PRIMITIVE_TRIANGLES&&mode!=TESS_PRIMITIVE_QUADS&&mode!=TESS_PRIMITIVE_ISOLINES)return nullptr;
+     auto s=nir_shader_clone(nullptr,tes);
+diff --git a/src/gallium/drivers/v3d/patches/tess/control.hpp b/src/gallium/drivers/v3d/patches/tess/control.hpp
+index 4a8c8d0..ed28a86 100644
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -43,8 +43,8 @@ struct Grid {
+     }
+     uint32_t stride() const { return poly_tcs_out_stride(patch_slots,out,mask)+8; }
+     bool fits(uint64_t src, uint64_t dst) const {
+-        if (!(inputs&VARYING_BIT_POS) || (inputs&~(VARYING_BIT_POS|generic)))return false;
+-        if (!(mask&VARYING_BIT_POS) || (mask&~(VARYING_BIT_POS|generic|clip)))return false;
++        if (!(inputs&VARYING_BIT_POS) || (inputs&~(VARYING_BIT_POS|VARYING_BIT_PSIZ|generic)))return false;
++        if (!(mask&VARYING_BIT_POS) || (mask&~(VARYING_BIT_POS|VARYING_BIT_PSIZ|generic|clip)))return false;
+         if (patch_slots<1 || patch_slots>MAX_VARYING || !in || in>32 || !out || out>32 || !patches || patches>65535 ||
+             !instances || instances>65535) return false;
+         uint64_t count = uint64_t(patches)*instances;
+@@ -214,7 +214,7 @@ static bool supported(nir_intrinsic_instr *op, const Grid &g){
+     }else if(!nir_src_is_const(offset)||nir_src_as_uint(offset)!=0||sem.num_slots!=1)
+         return false;
+     if(vertex){
+-        if(slot!=VARYING_SLOT_POS && !clip_slot(slot) && slot<VARYING_SLOT_VAR0)return false;
++        if(slot!=VARYING_SLOT_POS && slot!=VARYING_SLOT_PSIZ && !clip_slot(slot) && slot<VARYING_SLOT_VAR0)return false;
+         auto id=op->src[write?1:0].ssa;
+         if(id->bit_size!=32||id->num_components!=1)return false;
+         // With one output vertex the linker can fold gl_InvocationID
+diff --git a/src/gallium/drivers/v3d/patches/vertex.hpp b/src/gallium/drivers/v3d/patches/vertex.hpp
+index 8c6a68b..1b6ee0a 100644
+--- a/src/gallium/drivers/v3d/patches/vertex.hpp
++++ b/src/gallium/drivers/v3d/patches/vertex.hpp
+@@ -165,7 +165,7 @@ struct Fetch {
+                !mask || (mask>>value->num_components))return false;
+             if(sem.location>=VARYING_SLOT_VAR0)
+                 return control::slot_range(sem,op->src[1],grid,true,true);
+-            return sem.location==VARYING_SLOT_POS &&
++            return (sem.location==VARYING_SLOT_POS || sem.location==VARYING_SLOT_PSIZ) &&
+                    nir_src_is_const(op->src[1]) && !nir_src_as_uint(op->src[1]);
+         }
+         default: return false;
+@@ -173,7 +173,7 @@ struct Fetch {
+     }
+     Program lower(nir_shader *orig,const control::Grid &grid) const {
+         if(!orig || orig->info.stage!=MESA_SHADER_VERTEX || orig->xfb_info ||
+-           orig->info.num_ssbos || orig->info.outputs_written!=grid.inputs ||
++           orig->info.num_ssbos || (orig->info.outputs_written|VARYING_BIT_POS)!=grid.inputs ||
+            !grid.fits(UINT32_MAX,UINT32_MAX) ||
+            !exec_list_is_empty(&orig->variables)) return {};
+         Program s(nir_shader_clone(nullptr,orig));
+@@ -197,7 +197,9 @@ struct Fetch {
+                           ins->type!=nir_instr_type_phi && ins->type!=nir_instr_type_jump) return {};
+             }
+         }
+-        if(!writes) return {};
++        // The linker may fold gl_Position into later stages and leave a VS
++        // with no position write (constant positions, the CTS primitive
++        // counters). The grid always has a position slot: back it with zeros.
+         s->info.vs={};
+         s->info.cs={};
+         s->info.stage=MESA_SHADER_COMPUTE;
+@@ -251,7 +253,7 @@ struct Fetch {
+         for(unsigned i=0;i<count;i++)inputs[i]=load(b,attrib[i],id,instance,base_instance);
+         // Link-time DCE can retain only xy or xyz of gl_Position. Give
+         // missing lanes defined backing before any split or masked write.
+-        if(partial||writes>1)
++        if(partial||writes!=1)
+             nir_store_ssbo(b,nir_imm_zero(b,4,32),c(1),
+                 nir_iadd_imm(b,dst,grid.input_offset(VARYING_SLOT_POS)),
+                 .write_mask=15,.access=ACCESS_NON_READABLE,.align_mul=4);
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index a04a17e..790a1e7 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -501,6 +501,10 @@ emit_shader_state_record(struct v3d_context *v3d,
+                                 v3d->prog.fs->prog_data.fs->disable_ez;
+                         shader.fragment_shader_uses_real_pixel_centre_w_in_addition_to_centroid_w2 =
+                                 v3d->prog.fs->prog_data.fs->uses_center_w;
++                        /* As in the record below and in the v3dv draw-index
++                         * record: without it 2712D0 shades once per pixel. */
++                        shader.enable_sample_rate_shading =
++                                job->msaa && v3d->prog.fs->prog_data.fs->force_per_sample_msaa;
+                         shader.any_shader_reads_hardware_written_primitive_id =
+                                 (v3d->prog.gs && v3d->prog.gs->prog_data.gs->uses_pid) ||
+                                 v3d->prog.fs->prog_data.fs->uses_pid;

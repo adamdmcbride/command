@@ -1,0 +1,126 @@
+diff --git a/src/broadcom/vulkan/v3dv_nir_ray_query.cpp b/src/broadcom/vulkan/v3dv_nir_ray_query.cpp
+index b6d96b6..2a53eb3 100644
+--- a/src/broadcom/vulkan/v3dv_nir_ray_query.cpp
++++ b/src/broadcom/vulkan/v3dv_nir_ray_query.cpp
+@@ -69,7 +69,7 @@ rq_mul_vec3_mat(nir_builder *b, nir_def *vec, nir_def *matrix[], bool translatio
+ static nir_def *
+ rq_load_node_data(nir_builder *b, nir_def *addr, nir_def **node_data, uint32_t offset)
+ {
+-   if (offset < RQ_NODE_PREFETCH_SIZE && node_data)
++   if (offset < RQ_NODE_PREFETCH_SIZE && node_data && node_data[offset / 4])
+       return node_data[offset / 4];
+ 
+    return gload(b, 1, 32, nir_iadd_imm(b, addr, offset));
+@@ -100,16 +100,11 @@ static nir_def *
+ rq_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
+                             nir_def *origin, nir_def *dir, nir_def *inv_dir)
+ {
+-   const struct glsl_type *vec2_type = glsl_vector_type(GLSL_TYPE_FLOAT, 2);
+-   const struct glsl_type *uvec2_type = glsl_vector_type(GLSL_TYPE_UINT, 2);
+-
+-   nir_variable *distances =
+-      nir_variable_create(b->shader, nir_var_shader_temp, vec2_type, "distances");
+-   nir_store_var(b, distances, nir_imm_vec2(b, INFINITY, INFINITY), 0xf);
+-
+-   nir_variable *child_indices =
+-      nir_variable_create(b->shader, nir_var_shader_temp, uvec2_type, "child_indices");
+-   nir_store_var(b, child_indices, nir_imm_ivec2(b, 0xffffffffu, 0xffffffffu), 0xf);
++   /* Straight-line child selection (after Codex's command_ray.cpp): a missed
++    * child gets an infinite entry distance, so a single hit lands in slot 0;
++    * ties keep child 0 first, as Lavapipe's ordered compare does.
++    */
++   nir_def *child_out[2], *entry[2];
+ 
+    inv_dir = nir_bcsel(b, nir_feq_imm(b, dir, 0), nir_imm_float(b, FLT_MAX), inv_dir);
+ 
+@@ -159,31 +154,17 @@ rq_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tma
+                            nir_fmax(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
+                   nir_fmax(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
+ 
+-      nir_push_if(b,
+-                  nir_iand(b, min_x_is_not_nan,
+-                           nir_iand(b, nir_fge(b, tmax, nir_fmax(b, nir_imm_float(b, 0.0f), tmin)),
+-                                    nir_flt(b, tmin, ray_tmax))));
+-      {
+-         nir_def *new_child_indices[2] = {child_index, child_index};
+-         nir_store_var(b, child_indices, nir_vec(b, new_child_indices, 2), 1u << i);
+-
+-         nir_def *new_distances[2] = {tmin, tmin};
+-         nir_store_var(b, distances, nir_vec(b, new_distances, 2), 1u << i);
+-      }
+-      nir_pop_if(b, NULL);
+-   }
+-
+-   nir_def *ssa_distances = nir_load_var(b, distances);
+-   nir_def *ssa_indices = nir_load_var(b, child_indices);
+-   nir_push_if(b, nir_flt(b, nir_channel(b, ssa_distances, 1), nir_channel(b, ssa_distances, 0)));
+-   {
+-      nir_store_var(b, child_indices,
+-                    nir_vec2(b, nir_channel(b, ssa_indices, 1), nir_channel(b, ssa_indices, 0)),
+-                    0b11);
++      nir_def *hit =
++         nir_iand(b, min_x_is_not_nan,
++                  nir_iand(b, nir_fge(b, tmax, nir_fmax(b, nir_imm_float(b, 0.0f), tmin)),
++                           nir_flt(b, tmin, ray_tmax)));
++      child_out[i] = nir_bcsel(b, hit, child_index, nir_imm_int(b, -1));
++      entry[i] = nir_bcsel(b, hit, tmin, nir_imm_float(b, INFINITY));
+    }
+-   nir_pop_if(b, NULL);
+ 
+-   return nir_load_var(b, child_indices);
++   nir_def *reverse = nir_flt(b, entry[1], entry[0]);
++   return nir_vec2(b, nir_bcsel(b, reverse, child_out[1], child_out[0]),
++                   nir_bcsel(b, reverse, child_out[0], child_out[1]));
+ }
+ 
+ static nir_def *
+@@ -566,9 +547,16 @@ rq_build_ray_traversal(nir_builder *b, const struct rq_ray_traversal_args *args)
+ 
+       nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
+ 
+-      nir_def *node_data[RQ_NODE_PREFETCH_SIZE / 4];
+-      for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i++)
+-         node_data[i] = gload(b, 1, 32, nir_iadd_imm(b, node_addr, i * 4));
++      /* Each node type loads only its own bytes (after Codex's patch 0004):
++       * leaves are 32 and 44 bytes, boxes and instance prefixes 56.
++       */
++      nir_def *node_data[RQ_NODE_PREFETCH_SIZE / 4] = {};
++      static_assert(sizeof(v3dv_bvh_triangle_node) <= RQ_NODE_PREFETCH_SIZE, "triangle");
++      static_assert(sizeof(v3dv_bvh_aabb_node) <= RQ_NODE_PREFETCH_SIZE, "aabb");
++      auto load_node = [&](unsigned bytes) {
++         for (unsigned i = 0; i < ARRAY_SIZE(node_data); i++)
++            node_data[i] = i < bytes / 4 ? gload(b, 1, 32, nir_iadd_imm(b, node_addr, i * 4)) : nullptr;
++      };
+ 
+       nir_def *tmax = nir_load_deref(b, args->vars.tmax);
+ 
+@@ -579,11 +567,13 @@ rq_build_ray_traversal(nir_builder *b, const struct rq_ray_traversal_args *args)
+          {
+             nir_push_if(b, nir_ieq_imm(b, node_type, v3dv_bvh_node_aabb));
+             {
++               load_node(sizeof(v3dv_bvh_aabb_node));
+                rq_build_aabb_case(b, args, &ray_flags, node_addr, node_data);
+             }
+             nir_push_else(b, NULL);
+             {
+                /* instance */
++               load_node(RQ_NODE_PREFETCH_SIZE);
+                nir_store_deref(b, args->vars.instance_addr, node_addr, 1);
+ 
+                nir_def *wto_matrix[3];
+@@ -620,6 +610,7 @@ rq_build_ray_traversal(nir_builder *b, const struct rq_ray_traversal_args *args)
+          }
+          nir_push_else(b, NULL);
+          {
++            load_node(sizeof(v3dv_bvh_box_node));
+             nir_def *result = rq_build_intersect_ray_box(
+                b, node_data, tmax,
+                nir_load_deref(b, args->vars.origin), nir_load_deref(b, args->vars.dir),
+@@ -637,6 +628,7 @@ rq_build_ray_traversal(nir_builder *b, const struct rq_ray_traversal_args *args)
+       }
+       nir_push_else(b, NULL);
+       {
++         load_node(sizeof(v3dv_bvh_triangle_node));
+          nir_def *result = rq_build_intersect_ray_tri(
+             b, node_data, tmax, nir_load_deref(b, args->vars.origin),
+             nir_load_deref(b, args->vars.dir), nir_load_deref(b, args->vars.inv_dir));

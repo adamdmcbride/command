@@ -1,0 +1,99 @@
+From a8b3152470012cdf60b9aa5dd30a0db719331314 Mon Sep 17 00:00:00 2001
+From: Adam McBride <user@Adams-MacBook-Pro.local>
+Date: Sat, 19 Dec 2026 01:41:18 -0500
+Subject: [PATCH 2/3] broadcom: pack whole-batch workgroups into supergroups
+ (CSD per-supergroup cost)
+
+---
+ src/broadcom/common/v3d_csd_sg.cpp | 35 ++++++++++++++++++++++++++++++
+ src/broadcom/common/v3d_util.c     |  2 +-
+ src/broadcom/common/v3d_util.h     |  4 ++++
+ src/broadcom/meson.build           |  2 +-
+ 4 files changed, 41 insertions(+), 2 deletions(-)
+ create mode 100644 src/broadcom/common/v3d_csd_sg.cpp
+
+diff --git a/src/broadcom/common/v3d_csd_sg.cpp b/src/broadcom/common/v3d_csd_sg.cpp
+new file mode 100644
+index 00000000000..2c953cb409e
+--- /dev/null
++++ b/src/broadcom/common/v3d_csd_sg.cpp
+@@ -0,0 +1,35 @@
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Supergroup packing for compute dispatches whose workgroups already fill
++ * whole 16-lane batches.
++ *
++ * Measured on the Pi 5 (V3D 7.1.10.2): a 1920x1080 storage-image write costs
++ * about 280 ns of CSD time per dispatched supergroup on top of about 20 ns per
++ * batch, whatever the memory layout (UIF, raster and SSBO writes all cost the
++ * same). With one workgroup per supergroup an 8x8 workgroup pass takes 10.7 ms
++ * and a 4x4 one 40 ms, against 1.2 ms for the same pixels from a fragment
++ * shader. Packing several workgroups into one supergroup spreads that fixed
++ * cost: the lanes are full either way, so nothing else about the dispatch
++ * changes (shared memory is already allocated per workgroup, and the
++ * compiler derives the local workgroup index inside the supergroup).
++ */
++#include <cstdint>
++
++#include <algorithm>
++
++extern "C" uint32_t /* declared in v3d_util.h */
++v3d_csd_pack_whole_batches(bool has_tsy_barrier, uint32_t num_wgs,
++                           uint32_t wg_size)
++{
++   /* A barrier waits for the whole supergroup; keep those as they were. */
++   if (has_tsy_barrier || wg_size == 0)
++      return 1;
++
++   constexpr uint32_t max_wgs_per_sg = 16;    /* CFG3 WGS_PER_SG is 4 bits */
++   constexpr uint32_t max_batches_per_sg = 256; /* BATCHES_PER_SG_M1 is 8 bits */
++   const uint32_t by_batches = max_batches_per_sg * 16 / wg_size;
++
++   return std::max<uint32_t>(1, std::min({max_wgs_per_sg, by_batches, num_wgs}));
++}
+diff --git a/src/broadcom/common/v3d_util.c b/src/broadcom/common/v3d_util.c
+index c967ede6153..ba656cd5fce 100644
+--- a/src/broadcom/common/v3d_util.c
++++ b/src/broadcom/common/v3d_util.c
+@@ -48,7 +48,7 @@ v3d_csd_choose_workgroups_per_supergroup(struct v3d_device_info *devinfo,
+     * the lane occupancy is already maximized.
+     */
+    if (wg_size % 16 == 0)
+-      return 1;
++      return v3d_csd_pack_whole_batches(has_tsy_barrier, num_wgs, wg_size);
+ 
+    /* Compute maximum number of batches in a supergroup for this workgroup size.
+     * Each batch is 16 elements, and we can have up to 16 work groups in a
+diff --git a/src/broadcom/common/v3d_util.h b/src/broadcom/common/v3d_util.h
+index 7b60d938faf..355ec47783e 100644
+--- a/src/broadcom/common/v3d_util.h
++++ b/src/broadcom/common/v3d_util.h
+@@ -51,6 +51,10 @@
+         v3d_X_thing;                                            \
+ })
+ 
++uint32_t
++v3d_csd_pack_whole_batches(bool has_tsy_barrier, uint32_t num_wgs,
++                           uint32_t wg_size);
++
+ uint32_t
+ v3d_csd_choose_workgroups_per_supergroup(struct v3d_device_info *devinfo,
+                                          bool can_use_supergroups,
+diff --git a/src/broadcom/meson.build b/src/broadcom/meson.build
+index 03c854ba637..63eefdd1e1f 100644
+--- a/src/broadcom/meson.build
++++ b/src/broadcom/meson.build
+@@ -61,7 +61,7 @@ libv3d_neon = static_library(
+ libbroadcom_v3d = static_library(
+   'broadcom_v3d',
+   [
+-    files('common/v3d_debug.c', 'common/v3d_device_info.c', 'common/v3d_submit_util.c', 'clif/clif_dump.c', 'common/v3d_util.c'),
++    files('common/v3d_debug.c', 'common/v3d_device_info.c', 'common/v3d_submit_util.c', 'clif/clif_dump.c', 'common/v3d_util.c', 'common/v3d_csd_sg.cpp'),
+     v3d_xml_pack,
+   ],
+   include_directories : [inc_include, inc_src, inc_broadcom],
+-- 
+2.54.0 (Apple Git-157)
+

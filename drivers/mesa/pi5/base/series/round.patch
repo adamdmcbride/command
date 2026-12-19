@@ -1,0 +1,81 @@
+--- a/src/compiler/glsl/float64.glsl
++++ b/src/compiler/glsl/float64.glsl
+@@ -1669,45 +1669,41 @@
+ __fround64(uint64_t __a)
+ {
+    uvec2 a = unpackUint2x32(__a);
+-   int unbiasedExp = __extractFloat64Exp(__a) - 1023;
+-   uint aHi = a.y;
+-   uint aLo = a.x;
+-
+-   if (unbiasedExp < 20) {
+-      if (unbiasedExp < 0) {
+-         if ((aHi & 0x80000000u) != 0u && aLo == 0u) {
+-            return 0ul;
+-         }
+-         aHi &= 0x80000000u;
+-         if ((a.y & 0x000FFFFFu) == 0u && a.x == 0u) {
+-            aLo = 0u;
+-            return packUint2x32(uvec2(aLo, aHi));
+-         }
+-         aHi = mix(aHi, (aHi | 0x3FF00000u), unbiasedExp == -1);
+-         aLo = 0u;
+-      } else {
+-         uint maskExp = 0x000FFFFFu >> unbiasedExp;
+-         uint lastBit = maskExp + 1;
+-         aHi += 0x00080000u >> unbiasedExp;
+-         if ((aHi & maskExp) == 0u)
+-            aHi &= ~lastBit;
+-         aHi &= ~maskExp;
+-         aLo = 0u;
+-      }
+-   } else if (unbiasedExp > 51 || unbiasedExp == 1024) {
+-      return __a;
+-   } else {
+-      uint maskExp = 0xFFFFFFFFu >> (unbiasedExp - 20);
+-      if ((aLo & maskExp) == 0u)
+-         return __a;
+-      uint tmp = aLo + (1u << (51 - unbiasedExp));
+-      if(tmp < aLo)
+-         aHi += 1u;
+-      aLo = tmp;
+-      aLo &= ~maskExp;
++   int e = __extractFloat64Exp(__a) - 1023;
++   if (e >= 52)
++      return __a;
++
++   if (e < 0) {
++      /* Exactly one half ties to zero. A nonzero fraction at exponent -1
++       * puts the magnitude strictly above one half, for either sign.
++       */
++      uint sign = a.y & 0x80000000u;
++      bool above = e == -1 && ((a.y & 0x000fffffu) | a.x) != 0u;
++      return packUint2x32(uvec2(0u, sign | (above ? 0x3ff00000u : 0u)));
+    }
+ 
+-   return packUint2x32(uvec2(aLo, aHi));
++   if (e < 20) {
++      uint unit = 1u << (20 - e);
++      uint rem = a.y & (unit - 1u);
++      /* The low word distinguishes a tie from a value just above it. */
++      bool up = rem > (unit >> 1) ||
++                (rem == (unit >> 1) && (a.x | (a.y & unit)) != 0u);
++      return packUint2x32(uvec2(0u, (a.y - rem) + (up ? unit : 0u)));
++   }
++
++   /* At e == 20 the retained bit is in the high word. Avoid shifts by 32. */
++   uint halfway = 1u << (51 - e);
++   uint mask = halfway | (halfway - 1u);
++   uint rem = a.x & mask;
++   uint unit = halfway << 1;
++   bool odd = e == 20 ? (a.y & 1u) != 0u : (a.x & unit) != 0u;
++   uint lo = a.x - rem;
++   if (rem > halfway || (rem == halfway && odd)) {
++      lo += unit;
++      if (e == 20 || lo < unit)
++         a.y++;
++   }
++   return packUint2x32(uvec2(lo, a.y));
+ }
+ 
+ uint64_t

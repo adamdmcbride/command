@@ -1,0 +1,110 @@
+From ca9c136c829c65489de9e3c132afedb4d3891221 Mon Sep 17 00:00:00 2001
+From: intel-gl <lane@local>
+Date: Fri, 18 Dec 2026 22:59:06 -0500
+Subject: [PATCH] crocus: Haswell caps: int64, KHR_shader_subgroup (FS/CS), CS
+ subgroup sizes 8/16/32, images in all stages
+
+---
+ src/gallium/drivers/crocus/crocus_program.c | 12 ++++++
+ src/gallium/drivers/crocus/crocus_screen.c  | 41 +++++++++++++++++++--
+ 2 files changed, 49 insertions(+), 4 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index 01bf55a..6c84b2d 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -2522,6 +2522,18 @@ crocus_compile_cs(struct crocus_context *ice,
+ 
+    nir_shader *nir = nir_shader_clone(mem_ctx, ish->nir);
+ 
++   /* GLSL with KHR_shader_subgroup fixes gl_SubgroupSize to the screen's
++    * subgroup size (32) but leaves the dispatch width free; a SIMD16 compile
++    * then reports 32 while each hardware thread only holds 16 invocations,
++    * so gl_SubgroupInvocationID/gl_SubgroupID and every reduction or ballot
++    * disagree (measured on the Iris: half the invocations wrong).  Such
++    * shaders must run at that width.
++    */
++   if (nir->info.api_subgroup_size) {
++      nir->info.min_subgroup_size = nir->info.api_subgroup_size;
++      nir->info.max_subgroup_size = nir->info.api_subgroup_size;
++   }
++
+    NIR_PASS(_, nir, elk_nir_lower_cs_intrinsics, devinfo, cs_prog_data);
+ 
+    crocus_setup_uniforms(devinfo, mem_ctx, nir, prog_data, &system_values,
+diff --git a/src/gallium/drivers/crocus/crocus_screen.c b/src/gallium/drivers/crocus/crocus_screen.c
+index 8173791..206c1a8 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.c
++++ b/src/gallium/drivers/crocus/crocus_screen.c
+@@ -183,8 +183,14 @@ crocus_init_shader_caps(struct crocus_screen *screen)
+       caps->max_sampler_views =
+          (devinfo->verx10 >= 75) ? CROCUS_MAX_TEXTURE_SAMPLERS : 16;
+ 
+-      if (devinfo->ver >= 7 &&
+-          (i == MESA_SHADER_FRAGMENT || i == MESA_SHADER_COMPUTE))
++      /* Haswell's vec4 stages (VS/TCS/TES/GS) have typed surface messages
++       * too (SIMD4x2), and ELK's vec4 backend emits image load/store/atomics
++       * (HasVK uses them for vertexPipelineStoresAndAtomics), so images are
++       * offered in every stage there; Ivy Bridge keeps FS/CS only.
++       */
++      if ((devinfo->ver >= 7 &&
++           (i == MESA_SHADER_FRAGMENT || i == MESA_SHADER_COMPUTE)) ||
++          devinfo->verx10 >= 75)
+          caps->max_shader_images = CROCUS_MAX_TEXTURE_SAMPLERS;
+ 
+       caps->max_shader_buffers =
+@@ -225,7 +231,8 @@ crocus_init_compute_caps(struct crocus_screen *screen)
+    /* MaxComputeSharedMemorySize */
+    caps->max_local_size = 64 * 1024;
+ 
+-   caps->subgroup_sizes = ELK_SUBGROUP_SIZE;
++   /* ELK compiles SIMD8/16/32 compute variants and picks one per dispatch. */
++   caps->subgroup_sizes = 8 | 16 | 32;
+ 
+    caps->max_variable_threads_per_block = max_invocations;
+ 
+@@ -302,7 +309,13 @@ crocus_init_screen_caps(struct crocus_screen *screen)
+    caps->native_fence_fd = true;
+    caps->polygon_stipple = true;
+ 
+-   caps->int64 =
++   /* Gfx7.5 has no 64-bit integer ALU, but ELK lowers every int64 operation
++    * to 32-bit pairs (nir_lower_int64 with all options on !has_64bit_int).
++    */
++   caps->int64 = devinfo->verx10 >= 75;
++   /* ARB_shader_ballot applies to every stage; the Gfx7 vec4 back-end
++    * (VS/TCS/TES/GS run SIMD4x2 in hardware) has no subgroup operations.
++    */
+    caps->shader_ballot =
+    caps->packed_uniforms = devinfo->ver == 8;
+ 
+@@ -456,6 +469,26 @@ crocus_init_screen_caps(struct crocus_screen *screen)
+ 
+    caps->max_texture_anisotropy = 16.0f;
+    caps->max_texture_lod_bias = 15.0f;
++
++   /* KHR_shader_subgroup: the scalar (SIMD8/16/32) stages, with the same
++    * operation set HasVK exposes on Haswell.  The vec4 stages are SIMD4x2.
++    */
++   if (devinfo->verx10 >= 75) {
++      caps->shader_subgroup_size = 32;
++      caps->shader_subgroup_supported_stages =
++         BITFIELD_BIT(MESA_SHADER_FRAGMENT) | BITFIELD_BIT(MESA_SHADER_COMPUTE);
++      caps->shader_subgroup_supported_features =
++         PIPE_SHADER_SUBGROUP_FEATURE_BASIC |
++         PIPE_SHADER_SUBGROUP_FEATURE_VOTE |
++         PIPE_SHADER_SUBGROUP_FEATURE_ARITHMETIC |
++         PIPE_SHADER_SUBGROUP_FEATURE_BALLOT |
++         PIPE_SHADER_SUBGROUP_FEATURE_SHUFFLE |
++         PIPE_SHADER_SUBGROUP_FEATURE_SHUFFLE_RELATIVE |
++         PIPE_SHADER_SUBGROUP_FEATURE_ROTATE |
++         PIPE_SHADER_SUBGROUP_FEATURE_ROTATE_CLUSTERED |
++         PIPE_SHADER_SUBGROUP_FEATURE_QUAD;
++      caps->shader_subgroup_quad_all_stages = false;
++   }
+ }
+ 
+ static uint64_t
+-- 
+2.54.0 (Apple Git-157)
+

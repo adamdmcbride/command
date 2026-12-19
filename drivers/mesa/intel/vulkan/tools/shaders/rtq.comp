@@ -1,0 +1,44 @@
+#version 460
+#extension GL_EXT_ray_query : require
+// rtq probe: one ray per invocation straight down -z; procedural AABB hits are
+// accepted at the box top (z = 1). Writes 8 dwords per ray.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer Out { uint o[]; };
+layout(push_constant) uniform P { uint w, h; float x0, y0, x1, y1; uint flags, pad; } p;
+
+void trace(uint id, vec2 xy)
+{
+   rayQueryEXT rq;
+   rayQueryInitializeEXT(rq, tlas, p.flags, 0xFF, vec3(xy, 5.0), 0.0, vec3(0, 0, -1), 100.0);
+   while (rayQueryProceedEXT(rq)) {
+      if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionAABBEXT)
+         rayQueryGenerateIntersectionEXT(rq, 4.0);
+      else
+         rayQueryConfirmIntersectionEXT(rq);
+   }
+   uint type = rayQueryGetIntersectionTypeEXT(rq, true);
+   uint b = id * 8;
+   o[b + 0] = type;
+   if (type != gl_RayQueryCommittedIntersectionNoneEXT) {
+      o[b + 1] = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+      o[b + 2] = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+      o[b + 3] = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+      o[b + 4] = floatBitsToUint(rayQueryGetIntersectionTEXT(rq, true));
+      vec2 bc = type == gl_RayQueryCommittedIntersectionTriangleEXT ?
+                rayQueryGetIntersectionBarycentricsEXT(rq, true) : vec2(0);
+      o[b + 5] = floatBitsToUint(bc.x);
+      o[b + 6] = floatBitsToUint(bc.y);
+      o[b + 7] = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+   }
+}
+
+void main()
+{
+   uint id = gl_GlobalInvocationID.x;
+   if (id >= p.w * p.h)
+      return;
+   uint rx = id % p.w, ry = id / p.w;
+   vec2 xy = vec2(p.x0 + (rx + 0.37) * (p.x1 - p.x0) / p.w, p.y0 + (ry + 0.61) * (p.y1 - p.y0) / p.h);
+   trace(id, xy);
+}

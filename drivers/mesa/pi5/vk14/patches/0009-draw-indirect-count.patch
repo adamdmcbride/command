@@ -1,0 +1,474 @@
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 5505270..44d2fc6 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -3586,6 +3586,157 @@ cmd_buffer_draw_indirect_common(struct v3dv_cmd_buffer *cmd_buffer,
+    cmd_buffer_set_draw_params(cmd_buffer, 0, 0, NULL, 0);
+ }
+ 
++/* vkCmdDraw*IndirectCount. The draw count is only known on the GPU, so a
++ * driver compute job that runs before the render job writes it into the
++ * command list (v3dv_xfb.c): either the record count of a single indirect
++ * packet, or, when every draw needs its own packet (draw parameters, large
++ * strides), the target of a BRANCH before each packet that skips the draws
++ * past the count. The table of patches is filled in while recording.
++ */
++#define V3DV_MAX_INDIRECT_COUNT_PACKETS 65536
++
++static void
++cmd_buffer_draw_indirect_count(struct v3dv_cmd_buffer *cmd_buffer,
++                               struct v3dv_buffer *buffer, VkDeviceSize offset,
++                               struct v3dv_buffer *count_buffer,
++                               VkDeviceSize count_offset,
++                               uint32_t max_draws, uint32_t stride,
++                               bool indexed)
++{
++   if (max_draws == 0)
++      return;
++
++   const struct v3d_device_info *devinfo = &cmd_buffer->device->devinfo;
++   struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
++   const uint8_t p = pipeline ? pipeline_draw_params(pipeline) : 0;
++   const uint32_t record_size = indexed ? sizeof(VkDrawIndexedIndirectCommand) :
++                                          sizeof(VkDrawIndirectCommand);
++   const uint32_t field_offset = indexed ?
++      offsetof(VkDrawIndexedIndirectCommand, vertexOffset) :
++      offsetof(VkDrawIndirectCommand, firstVertex);
++   if (max_draws == 1)
++      stride = record_size;
++   const bool split = (p & V3DV_DRAW_PARAMS_FIRST_VERTEX) ||
++                      ((p & V3DV_DRAW_PARAMS_DRAW_ID) && max_draws > 1) ||
++                      stride > 255 * 4;
++   const uint32_t packets = split ? MIN2(max_draws, V3DV_MAX_INDIRECT_COUNT_PACKETS) : 1;
++
++   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
++   const uint32_t views = pass->multiview_enabled ?
++      util_bitcount(pass->subpasses[cmd_buffer->state.subpass_idx].view_mask) : 1;
++   /* entries: per packet a branch, plus the count of the single packet */
++   const uint32_t entries = packets * views + (split ? 0 : views);
++
++   struct v3dv_bo *table_bo;
++   uint32_t *table;
++   uint32_t table_addr = v3dv_driver_alloc(cmd_buffer, entries * 16, 16,
++                                           &table_bo, (void **) &table);
++   if (!table_addr)
++      return;
++
++   /* The compute job goes before the job that records the draws. */
++   if (!cmd_buffer->state.job)
++      v3dv_cmd_buffer_subpass_resume(cmd_buffer, cmd_buffer->state.subpass_idx);
++   struct v3dv_xfb_op op = { 0 };
++   op.flags = V3DV_DRIVER_OP_DRAWCOUNT;
++   op.cnt[0] = count_buffer->mem->bo->offset + count_buffer->mem_offset + count_offset;
++   op.size[0] = MIN2(max_draws, split ? V3DV_MAX_INDIRECT_COUNT_PACKETS : max_draws);
++   op.sub_addr = table_addr;
++   op.mask = entries;
++   struct v3dv_bo *bos[2] = { count_buffer->mem->bo, table_bo };
++   struct v3dv_job *csd = v3dv_driver_op_run(cmd_buffer, &op, bos, 2);
++   if (!csd)
++      return;
++
++   uint32_t e = 0;
++   struct v3dv_job *job0 = NULL;
++   for (uint32_t i = 0; i < packets; i++) {
++      const VkDeviceSize record = offset + (VkDeviceSize)i * stride;
++      cmd_buffer_set_draw_params(cmd_buffer, i, 0, buffer->mem->bo,
++                                 buffer->mem_offset + record + field_offset);
++
++      uint32_t view_mask = pass->multiview_enabled ?
++         pass->subpasses[cmd_buffer->state.subpass_idx].view_mask : 1;
++      while (view_mask) {
++         const uint32_t view = u_bit_scan(&view_mask);
++         cmd_buffer_set_view_index(cmd_buffer, pass->multiview_enabled ? view : 0);
++         v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, indexed, true, 0);
++         struct v3dv_job *job = cmd_buffer->state.job;
++         if (!job0) {
++            job0 = job;
++            job->serialize |= V3DV_BARRIER_COMPUTE_BIT;
++            job->needs_bcl_sync = true;
++         }
++         /* A job split while recording would run after the compute job's
++          * other patches; the driver only splits here in debug modes.
++          */
++         assert(job == job0);
++
++         struct v3dv_bo *patch_bo;
++         uint32_t patch = v3dv_cl_emit_patch_branch(cmd_buffer, &job->bcl,
++                                                    &patch_bo);
++         if (!patch)
++            return;
++         v3dv_job_add_bo(csd, patch_bo);
++         const uint32_t guard = e++;
++
++         uint32_t hi;
++         uint32_t count_field =
++            v3d_X(devinfo, cmd_buffer_emit_indirect_patchable)
++               (cmd_buffer, buffer, record, split ? record_size : stride,
++                split ? 1 : max_draws, indexed, &hi);
++         if (!count_field)
++            return;
++         if (!split) {
++            v3dv_job_add_bo(csd, job->bcl.bo);
++            table[4 * e + 0] = count_field;
++            table[4 * e + 1] = max_draws;
++            table[4 * e + 2] = 0;
++            table[4 * e + 3] = hi | 1;
++            e++;
++         }
++         /* The branch goes on to the packet for draws below the count, else
++          * past it.
++          */
++         table[4 * guard + 0] = patch;
++         table[4 * guard + 1] = patch + 4;
++         table[4 * guard + 2] = v3dv_cl_gpu_offset(&job->bcl);
++         table[4 * guard + 3] = i << 1;
++      }
++   }
++   assert(e == entries);
++
++   cmd_buffer_set_draw_params(cmd_buffer, 0, 0, NULL, 0);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdDrawIndirectCount(VkCommandBuffer commandBuffer,
++                          VkBuffer _buffer, VkDeviceSize offset,
++                          VkBuffer countBuffer, VkDeviceSize countBufferOffset,
++                          uint32_t maxDrawCount, uint32_t stride)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   V3DV_FROM_HANDLE(v3dv_buffer, buffer, _buffer);
++   V3DV_FROM_HANDLE(v3dv_buffer, count, countBuffer);
++   cmd_buffer_draw_indirect_count(cmd_buffer, buffer, offset, count,
++                                  countBufferOffset, maxDrawCount, stride,
++                                  false);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
++                                 VkBuffer _buffer, VkDeviceSize offset,
++                                 VkBuffer countBuffer, VkDeviceSize countBufferOffset,
++                                 uint32_t maxDrawCount, uint32_t stride)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   V3DV_FROM_HANDLE(v3dv_buffer, buffer, _buffer);
++   V3DV_FROM_HANDLE(v3dv_buffer, count, countBuffer);
++   cmd_buffer_draw_indirect_count(cmd_buffer, buffer, offset, count,
++                                  countBufferOffset, maxDrawCount, stride,
++                                  true);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ v3dv_CmdDrawIndirect(VkCommandBuffer commandBuffer,
+                      VkBuffer _buffer,
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 7267b9b..116bf9f 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -666,6 +666,17 @@ void v3dv_xfb_job_finish(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *jo
+ bool v3dv_xfb_has_pending(struct v3dv_cmd_buffer *cmd_buffer);
+ void v3dv_xfb_flush_pending(struct v3dv_cmd_buffer *cmd_buffer);
+ void v3dv_cond_pre_draw(struct v3dv_cmd_buffer *cmd_buffer);
++#define V3DV_DRIVER_OP_DRAWCOUNT (1u << 6)
++struct v3dv_xfb_op;
++uint32_t v3dv_driver_alloc(struct v3dv_cmd_buffer *cmd_buffer, uint32_t size,
++                           uint32_t alignment, struct v3dv_bo **bo, void **map);
++struct v3dv_job *
++v3dv_driver_op_run(struct v3dv_cmd_buffer *cmd_buffer,
++                   const struct v3dv_xfb_op *op,
++                   struct v3dv_bo *const *bos, uint32_t bo_count);
++uint32_t v3dv_cl_emit_patch_branch(struct v3dv_cmd_buffer *cmd_buffer,
++                                   struct v3dv_cl *cl, struct v3dv_bo **bo);
++uint32_t v3dv_cl_gpu_offset(struct v3dv_cl *cl);
+ void v3dv_cond_job_finish(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job);
+ struct v3dv_buffer *
+ v3dv_cond_dispatch_counts(struct v3dv_cmd_buffer *cmd_buffer,
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index d6726e2..2395277 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -181,6 +181,8 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_descriptor_update_template       = true,
+       .KHR_depth_stencil_resolve            = true,
+       .KHR_dynamic_rendering                = true,
++      .KHR_draw_indirect_count              = true,
++      .AMD_draw_indirect_count              = true,
+       .KHR_dynamic_rendering_local_read     = true,
+       .KHR_external_fence                   = true,
+       .KHR_external_fence_fd                = true,
+@@ -467,6 +469,9 @@ get_features(const struct v3dv_physical_device *physical_device,
+ 
+       .samplerMirrorClampToEdge = true,
+ 
++      /* The count is written into the command list by a driver compute job */
++      .drawIndirectCount = true,
++
+       /* Extended subgroup types is mandatory by Vulkan 1.2, however, it is
+        * only in effect if the implementation supports non 32-bit types, which
+        * we don't, so in practice setting it to true doesn't have any
+diff --git a/src/broadcom/vulkan/v3dv_xfb.c b/src/broadcom/vulkan/v3dv_xfb.c
+index 512da9b..a8f6b84 100644
+--- a/src/broadcom/vulkan/v3dv_xfb.c
++++ b/src/broadcom/vulkan/v3dv_xfb.c
+@@ -58,6 +58,7 @@
+ #define XFB_STORE (1u << 3)
+ #define XFB_DRAW  (1u << 4)
+ #define XFB_COND  (1u << 5)
++_Static_assert(V3DV_DRIVER_OP_DRAWCOUNT == (1u << 6), "op flag");
+ 
+ #define XFB_SCRATCH_SIZE 16384
+ 
+@@ -106,6 +107,37 @@ get_xfb_cs(const nir_shader_compiler_options *options)
+    nir_def *sub_addr = push_word(&b, offsetof(struct v3dv_xfb_op, sub_addr));
+    nir_def *mask = push_word(&b, offsetof(struct v3dv_xfb_op, mask));
+ 
++   nir_push_if(&b, flag(&b, flags, V3DV_DRIVER_OP_DRAWCOUNT));
++   {
++      /* Indirect count draws: n = min(count, maxDrawCount); "mask" table
++       * entries {patch, a, b, c} at sub_addr. c bit 0 set: the patch is a
++       * record count, written as (c & 0x80000000) | min(n, a). Else the
++       * patch is a branch target, a if (c >> 1) < n, else b.
++       */
++      nir_def *n = nir_umin(&b, load_word(&b, push_word(&b, offsetof(struct v3dv_xfb_op, cnt[0]))),
++                            push_word(&b, offsetof(struct v3dv_xfb_op, size[0])));
++      nir_variable *j = nir_local_variable_create(b.impl, glsl_uint_type(), "j");
++      nir_store_var(&b, j, nir_imm_int(&b, 0), 1);
++      nir_push_loop(&b);
++      {
++         nir_def *jv = nir_load_var(&b, j);
++         nir_break_if(&b, nir_uge(&b, jv, mask));
++         nir_def *e = nir_iadd(&b, sub_addr, nir_ishl_imm(&b, jv, 4));
++         nir_def *patch = load_word(&b, e);
++         nir_def *ea = load_word(&b, nir_iadd_imm(&b, e, 4));
++         nir_def *eb = load_word(&b, nir_iadd_imm(&b, e, 8));
++         nir_def *ec = load_word(&b, nir_iadd_imm(&b, e, 12));
++         nir_def *is_count = nir_ine_imm(&b, nir_iand_imm(&b, ec, 1), 0);
++         nir_def *count = nir_ior(&b, nir_iand_imm(&b, ec, 0x80000000u),
++                                  nir_umin(&b, n, ea));
++         nir_def *target = nir_bcsel(&b, nir_ult(&b, nir_ushr_imm(&b, ec, 1), n),
++                                     ea, eb);
++         store_word(&b, patch, nir_bcsel(&b, is_count, count, target));
++         nir_store_var(&b, j, nir_iadd_imm(&b, jv, 1), 1);
++      }
++      nir_pop_loop(&b, NULL);
++   }
++   nir_push_else(&b, NULL);
+    nir_push_if(&b, flag(&b, flags, XFB_COND));
+    {
+       /* Conditional rendering: mask words at sub_addr become base[1 + i] if
+@@ -193,7 +225,9 @@ get_xfb_cs(const nir_shader_compiler_options *options)
+    }
+    nir_pop_if(&b, NULL);
+    nir_pop_if(&b, NULL);
++   nir_pop_if(&b, NULL);
+ 
++   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+    return b.shader;
+ }
+ 
+@@ -235,6 +269,25 @@ xfb_alloc(struct v3dv_cmd_buffer *cmd_buffer, uint32_t size, uint32_t alignment,
+           struct v3dv_bo **bo_out, void **map_out)
+ {
+    struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
++   if (size > XFB_SCRATCH_SIZE / 2) {
++      /* Large tables get their own BO */
++      struct v3dv_bo *bo =
++         v3dv_bo_alloc(cmd_buffer->device, align(size, 4096), "xfb table", true,
++                       VK_OBJECT_TYPE_COMMAND_BUFFER,
++                       vk_object_to_u64_handle(&cmd_buffer->vk.base));
++      if (!bo || !v3dv_bo_map(cmd_buffer->device, bo, bo->size)) {
++         if (bo)
++            v3dv_bo_free(cmd_buffer->device, bo, 0);
++         v3dv_flag_oom(cmd_buffer, NULL);
++         return 0;
++      }
++      v3dv_cmd_buffer_add_private_obj(cmd_buffer, (uintptr_t) bo,
++                                      v3dv_cmd_buffer_destroy_bo_cb);
++      *bo_out = bo;
++      if (map_out)
++         *map_out = bo->map;
++      return bo->offset;
++   }
+    uint32_t offset = align(xfb->scratch_used, alignment);
+    if (!xfb->scratch || offset + size > xfb->scratch->size) {
+       struct v3dv_bo *bo =
+@@ -301,19 +354,19 @@ xfb_fill_op(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_xfb_op *op,
+    }
+ }
+ 
+-static void
++static struct v3dv_job *
+ xfb_run_op(struct v3dv_cmd_buffer *cmd_buffer, const struct v3dv_xfb_op *op,
+            struct v3dv_bo *const *bos, uint32_t bo_count)
+ {
+    struct v3dv_pipeline *pipeline = get_xfb_pipeline(cmd_buffer->device);
+    if (!pipeline) {
+       v3dv_flag_oom(cmd_buffer, NULL);
+-      return;
++      return NULL;
+    }
+    struct v3dv_job *job =
+       v3dv_cmd_buffer_create_internal_csd(cmd_buffer, pipeline, op, sizeof(*op));
+    if (!job)
+-      return;
++      return NULL;
+    struct v3dv_xfb_state *xfb = &cmd_buffer->state.xfb;
+    if (xfb->off_bo)
+       v3dv_job_add_bo(job, xfb->off_bo);
+@@ -323,6 +376,22 @@ xfb_run_op(struct v3dv_cmd_buffer *cmd_buffer, const struct v3dv_xfb_op *op,
+       if (bos[i])
+          v3dv_job_add_bo(job, bos[i]);
+    }
++   return job;
++}
++
++uint32_t
++v3dv_driver_alloc(struct v3dv_cmd_buffer *cmd_buffer, uint32_t size,
++                  uint32_t alignment, struct v3dv_bo **bo, void **map)
++{
++   return xfb_alloc(cmd_buffer, size, alignment, bo, map);
++}
++
++struct v3dv_job *
++v3dv_driver_op_run(struct v3dv_cmd_buffer *cmd_buffer,
++                   const struct v3dv_xfb_op *op,
++                   struct v3dv_bo *const *bos, uint32_t bo_count)
++{
++   return xfb_run_op(cmd_buffer, op, bos, bo_count);
+ }
+ 
+ static void
+@@ -680,13 +749,18 @@ v3dv_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
+  * is not exposed).
+  */
+ 
+-static void
+-cond_open(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job)
++/* Emits a BRANCH whose 4-byte aligned target a compute job writes and
++ * returns the target's GPU address (0 on OOM). Until then it points at the
++ * next packet.
++ */
++uint32_t
++v3dv_cl_emit_patch_branch(struct v3dv_cmd_buffer *cmd_buffer,
++                          struct v3dv_cl *cl, struct v3dv_bo **bo)
+ {
+-   struct v3dv_cl *cl = &job->bcl;
+    /* NOPs so that the BRANCH address is 4-byte aligned, then BRANCH */
+    v3dv_cl_ensure_space_with_branch(cl, 3 + 5);
+-   v3dv_return_if_oom(cmd_buffer, NULL);
++   if (cmd_buffer->state.oom)
++      return 0;
+    uint8_t *p = (uint8_t *) cl->next;
+    while ((cl->bo->offset + v3dv_cl_offset(cl) + 1) % 4) {
+       *p++ = 1; /* NOP */
+@@ -694,14 +768,30 @@ cond_open(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job)
+    }
+    *p++ = 16; /* BRANCH */
+    const uint32_t patch = cl->bo->offset + v3dv_cl_offset(cl) + 1;
+-   memset(p, 0, 4);
++   memcpy(p, &(uint32_t) { patch + 4 }, 4);
+    p += 4;
+    cl->next = (struct v3dv_cl_out *) p;
++   *bo = cl->bo;
++   return patch;
++}
++
++/* GPU address of the next packet of a CL */
++uint32_t
++v3dv_cl_gpu_offset(struct v3dv_cl *cl)
++{
++   return cl->bo->offset + v3dv_cl_offset(cl);
++}
++
++static void
++cond_open(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job)
++{
++   struct v3dv_bo *bo;
++   uint32_t patch = v3dv_cl_emit_patch_branch(cmd_buffer, &job->bcl, &bo);
++   if (!patch)
++      return;
+    job->cond_open = true;
+-   job->cond_patch_bo = cl->bo;
++   job->cond_patch_bo = bo;
+    job->cond_patch_addr = patch;
+-   /* Fallback before the compute job runs: never used by the GPU */
+-   memcpy(p - 4, &(uint32_t) { patch + 4 }, 4);
+ }
+ 
+ static void
+diff --git a/src/broadcom/vulkan/v3dvx_cmd_buffer.c b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+index 840774f..fbdfa78 100644
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -3388,3 +3388,55 @@ v3dX(cmd_buffer_emit_branch_sub)(struct v3dv_cmd_buffer *cmd_buffer,
+       branch.address = v3dv_cl_address(bo, offset);
+    }
+ }
++
++/* One indirect draw packet whose record count a compute job writes
++ * (vkCmdDraw*IndirectCount): the count field is 4-byte aligned. Returns its
++ * GPU address and, in *hi, the other bits of that word.
++ */
++uint32_t
++v3dX(cmd_buffer_emit_indirect_patchable)(struct v3dv_cmd_buffer *cmd_buffer,
++                                         struct v3dv_buffer *buffer,
++                                         VkDeviceSize offset, uint32_t stride,
++                                         uint32_t records, bool indexed,
++                                         uint32_t *hi)
++{
++   struct v3dv_job *job = cmd_buffer->state.job;
++   const struct vk_dynamic_graphics_state *dyn =
++      &cmd_buffer->vk.dynamic_graphics_state;
++   uint32_t hw_prim_type = v3dv_pipeline_primitive(dyn->ia.primitive_topology);
++   STATIC_ASSERT(cl_packet_length(INDIRECT_INDEXED_INSTANCED_PRIM_LIST) ==
++                 cl_packet_length(INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS));
++
++   v3dv_cl_ensure_space_with_branch(
++      &job->bcl, 3 + cl_packet_length(INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS));
++   if (cmd_buffer->state.oom)
++      return 0;
++   /* opcode, mode byte, then the count word */
++   while ((job->bcl.bo->offset + v3dv_cl_offset(&job->bcl) + 2) % 4)
++      cl_emit(&job->bcl, NOP, nop);
++   const uint32_t field = job->bcl.bo->offset + v3dv_cl_offset(&job->bcl) + 2;
++
++   if (indexed) {
++      uint8_t index_type = ffs(cmd_buffer->state.index_buffer.index_size) - 1;
++      cl_emit(&job->bcl, INDIRECT_INDEXED_INSTANCED_PRIM_LIST, prim) {
++         prim.index_type = index_type;
++         prim.mode = hw_prim_type;
++         prim.enable_primitive_restarts = dyn->ia.primitive_restart_enable;
++         prim.number_of_draw_indirect_indexed_records = records;
++         prim.stride_in_multiples_of_4_bytes = stride >> 2;
++         prim.address = v3dv_cl_address(buffer->mem->bo,
++                                        buffer->mem_offset + offset);
++      }
++      *hi = dyn->ia.primitive_restart_enable ? 0x80000000u : 0;
++   } else {
++      cl_emit(&job->bcl, INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS, prim) {
++         prim.mode = hw_prim_type;
++         prim.number_of_draw_indirect_array_records = records;
++         prim.stride_in_multiples_of_4_bytes = stride >> 2;
++         prim.address = v3dv_cl_address(buffer->mem->bo,
++                                        buffer->mem_offset + offset);
++      }
++      *hi = 0;
++   }
++   return field;
++}
+diff --git a/src/broadcom/vulkan/v3dvx_private.h b/src/broadcom/vulkan/v3dvx_private.h
+index d2d190a..86f4380 100644
+--- a/src/broadcom/vulkan/v3dvx_private.h
++++ b/src/broadcom/vulkan/v3dvx_private.h
+@@ -61,6 +61,12 @@ v3dX(cmd_buffer_emit_xfb_state_op)(struct v3dv_cmd_buffer *cmd_buffer,
+                                    uint32_t offset);
+ void
+ v3dX(cmd_buffer_emit_xfb_flush)(struct v3dv_cmd_buffer *cmd_buffer);
++uint32_t
++v3dX(cmd_buffer_emit_indirect_patchable)(struct v3dv_cmd_buffer *cmd_buffer,
++                                         struct v3dv_buffer *buffer,
++                                         VkDeviceSize offset, uint32_t stride,
++                                         uint32_t records, bool indexed,
++                                         uint32_t *hi);
+ void
+ v3dX(cmd_buffer_emit_branch_sub)(struct v3dv_cmd_buffer *cmd_buffer,
+                                  struct v3dv_bo *bo, uint32_t offset);

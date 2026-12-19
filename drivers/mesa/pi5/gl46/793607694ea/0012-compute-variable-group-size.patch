@@ -1,0 +1,181 @@
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 3258cc05441..db963ab4095 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -299,6 +299,14 @@ struct v3d_uncompiled_shader {
+          * shaders, one per input primitive class (v3d_multiview_gs()).
+          */
+         struct v3d_uncompiled_shader *multiview_gs[5];
++        /* ARB_compute_variable_group_size: the unprocessed NIR of a variable
++         * size compute shader, and the fixed-size shaders made from it for
++         * groups larger than one hardware workgroup (v3d_program.c).
++         */
++        struct nir_shader *variable_src;
++        unsigned variable_count;
++        uint16_t variable_block[8][3];
++        struct v3d_uncompiled_shader *variable_sized[8];
+         /* For caching */
+         unsigned char blake3[BLAKE3_KEY_LEN];
+ };
+@@ -336,6 +344,8 @@ struct v3d_compiled_shader {
+ struct v3d_program_stateobj {
+         struct v3d_uncompiled_shader *bind_vs, *bind_tcs, *bind_tes, *bind_gs,
+                                      *bind_fs, *bind_compute;
++        /* Fixed-size form of bind_compute for this dispatch, or NULL. */
++        struct v3d_uncompiled_shader *compute_sized;
+         struct v3d_compiled_shader *cs, *vs, *tcs_bin, *tcs, *tes_bin, *tes,
+                                    *gs_bin, *gs, *fs, *compute;
+ 
+@@ -1032,6 +1042,7 @@ enum mesa_prim v3d_effective_prim(struct v3d_context *v3d,
+                                   enum mesa_prim mode);
+ void v3d_update_compiled_shaders(struct v3d_context *v3d, enum mesa_prim prim_mode);
+ void v3d_update_compiled_compute(struct v3d_context *v3d);
++bool v3d_select_compute_size(struct v3d_context *v3d, const unsigned block[3]);
+ 
+ bool v3d_rt_format_is_emulated(enum pipe_format f);
+ bool v3d_rt_format_supported(const struct v3d_device_info *devinfo,
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 692e03b1941..6a1b4cc578f 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -552,6 +552,13 @@ static void *
+ v3d_uncompiled_shader_create(struct pipe_context *pctx,
+                              enum pipe_shader_ir type, void *ir)
+ {
++        nir_shader *variable_src = NULL;
++        if (type == PIPE_SHADER_IR_NIR &&
++            (((nir_shader *)ir)->info.stage == MESA_SHADER_COMPUTE ||
++             ((nir_shader *)ir)->info.stage == MESA_SHADER_KERNEL) &&
++            ((nir_shader *)ir)->info.workgroup_size_variable &&
++            command_compute_supported(&v3d_context(pctx)->screen->devinfo))
++                variable_src = nir_shader_clone(NULL, ir);
+         nir_shader *copy = NULL;
+         if (type == PIPE_SHADER_IR_NIR &&
+             v3d_context(pctx)->screen->devinfo.ver == 71 &&
+@@ -559,6 +566,10 @@ v3d_uncompiled_shader_create(struct pipe_context *pctx,
+                 copy = nir_shader_clone(NULL, ir);
+ 
+         struct v3d_uncompiled_shader *so = command_uncompiled(pctx, type, ir, false);
++        if (so)
++                so->variable_src = variable_src;
++        else
++                ralloc_free(variable_src);
+         if (!copy || !so) {
+                 ralloc_free(copy);
+                 return so;
+@@ -1705,6 +1716,8 @@ v3d_update_compiled_compute(struct v3d_context *v3d)
+ 
+         v3d->prog.compute =
+                 v3d_get_compiled_shader(v3d, key, sizeof(*key),
++                                        v3d->prog.compute_sized ?
++                                        v3d->prog.compute_sized :
+                                         v3d->prog.bind_compute);
+ 
+         v3d->dirty &= ~(V3D_DIRTY_UNCOMPILED_COMPUTE | V3D_DIRTY_COMPTEX);
+@@ -1935,6 +1948,13 @@ v3d_shader_state_delete(struct pipe_context *pctx, void *hwcso)
+         struct v3d_uncompiled_shader *so = hwcso;
+         nir_shader *s = so->base.ir.nir;
+ 
++        for (unsigned i = 0; i < so->variable_count; i++) {
++                if (v3d->prog.compute_sized == so->variable_sized[i])
++                        v3d->prog.compute_sized = NULL;
++                v3d_shader_state_delete(pctx, so->variable_sized[i]);
++        }
++        ralloc_free(so->variable_src);
++
+         /* Deleting a duplicate must not invalidate the active program. */
+         const struct v3d_uncompiled_shader *bound = NULL;
+         switch (s->info.stage) {
+@@ -2033,9 +2053,62 @@ v3d_compute_state_bind(struct pipe_context *pctx, void *state)
+         struct v3d_context *v3d = v3d_context(pctx);
+ 
+         v3d->prog.bind_compute = state;
++        v3d->prog.compute_sized = NULL;
+         v3d->dirty |= V3D_DIRTY_UNCOMPILED_COMPUTE;
+ }
+ 
++/* ARB_compute_variable_group_size beyond one hardware workgroup (256
++ * invocations): build the shader again from its source with the dispatch's
++ * size fixed, so that command_lower_fixed_compute folds it onto the hardware
++ * group as for any fixed-size shader. Groups that fit run the variable shader
++ * directly (sizes come from uniforms). Returns false on failure.
++ */
++bool
++v3d_select_compute_size(struct v3d_context *v3d, const unsigned block[3])
++{
++        struct v3d_uncompiled_shader *so = v3d->prog.bind_compute;
++        struct v3d_uncompiled_shader *sized = NULL;
++        if (so && so->variable_src &&
++            block[0] * block[1] * block[2] > V3D_MAX_CSD_WG_SIZE) {
++                for (unsigned i = 0; i < so->variable_count; i++) {
++                        if (so->variable_block[i][0] == block[0] &&
++                            so->variable_block[i][1] == block[1] &&
++                            so->variable_block[i][2] == block[2])
++                                sized = so->variable_sized[i];
++                }
++                if (!sized) {
++                        nir_shader *s = nir_shader_clone(NULL, so->variable_src);
++                        s->info.workgroup_size_variable = false;
++                        for (unsigned i = 0; i < 3; i++)
++                                s->info.workgroup_size[i] = block[i];
++                        sized = v3d_uncompiled_shader_create(&v3d->base,
++                                                             PIPE_SHADER_IR_NIR, s);
++                        if (!sized)
++                                return false;
++                        if (so->variable_count == ARRAY_SIZE(so->variable_sized)) {
++                                /* Keep the most recent sizes. */
++                                if (v3d->prog.compute_sized == so->variable_sized[0])
++                                        v3d->prog.compute_sized = NULL;
++                                v3d_shader_state_delete(&v3d->base, so->variable_sized[0]);
++                                memmove(&so->variable_sized[0], &so->variable_sized[1],
++                                        (so->variable_count - 1) * sizeof(so->variable_sized[0]));
++                                memmove(&so->variable_block[0], &so->variable_block[1],
++                                        (so->variable_count - 1) * sizeof(so->variable_block[0]));
++                                so->variable_count--;
++                        }
++                        so->variable_sized[so->variable_count] = sized;
++                        for (unsigned i = 0; i < 3; i++)
++                                so->variable_block[so->variable_count][i] = block[i];
++                        so->variable_count++;
++                }
++        }
++        if (sized != v3d->prog.compute_sized) {
++                v3d->prog.compute_sized = sized;
++                v3d->dirty |= V3D_DIRTY_UNCOMPILED_COMPUTE;
++        }
++        return true;
++}
++
+ static void *
+ v3d_create_compute_state(struct pipe_context *pctx,
+                          const struct pipe_compute_state *cso)
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index cc243fd246a..870f12ecb04 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -260,6 +260,10 @@ v3d_init_compute_caps(struct v3d_screen *screen)
+         if (command_compute_supported(&screen->devinfo)) {
+                 caps->max_threads_per_block = 1024;
+                 caps->max_block_size[0] = caps->max_block_size[1] = 1024;
++                /* Variable sizes above one hardware group are rebuilt with
++                 * the dispatch's size fixed (v3d_select_compute_size).
++                 */
++                caps->max_variable_threads_per_block = 1024;
+         }
+ 
+         /* GL_MAX_COMPUTE_SHARED_MEMORY_SIZE */
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index ddb9277dfa5..4fae1d3db3b 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -2333,6 +2333,10 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+                                                         V3D_FLUSH_ALWAYS, true);
+         }
+ 
++        if (!v3d_select_compute_size(v3d, info->block)) {
++                mesa_loge("Failed to build the fixed-size compute shader");
++                return;
++        }
+         v3d_update_compiled_compute(v3d);
+         if (!v3d->prog.compute || v3d->prog.compute->point_mode != point ||
+             v3d->prog.compute->point_extent != point_extent) {

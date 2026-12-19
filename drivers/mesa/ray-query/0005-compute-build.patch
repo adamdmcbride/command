@@ -1,0 +1,461 @@
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -99,6 +99,7 @@
+ v3dv_flags = [v3d_simulator_arg, '-DCOMMAND_V3D_RQ']
+ libv3dv_files += files(
+   '../../gallium/frontends/lavapipe/command_ray.cpp',
++  '../../gallium/frontends/lavapipe/command_bvh.cpp',
+   '../../gallium/frontends/lavapipe/nir/lvp_nir_ray_tracing.c',
+   '../../gallium/frontends/lavapipe/nir/lvp_nir_lower_ray_queries.c',
+ )
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -4694,3 +4694,52 @@
+    state->suspending = false;
+    state->resuming = false;
+ }
++
++/* Private compute backend. Keep the application's compute bindings intact. */
++#include "command_bvh.h"
++#include "vk_acceleration_structure.h"
++
++VKAPI_ATTR VkDeviceAddress VKAPI_CALL
++v3dv_GetAccelerationStructureDeviceAddressKHR(
++   VkDevice d, const VkAccelerationStructureDeviceAddressInfoKHR *info)
++{
++   VK_FROM_HANDLE(vk_device, dev, d);
++   VK_FROM_HANDLE(vk_acceleration_structure, as, info->accelerationStructure);
++   /* V3DV buffers only share the object header with vk_buffer. */
++   VkBufferDeviceAddressInfo addr = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
++      .buffer = (VkBuffer)as->buffer,
++   };
++   return dev->dispatch_table.GetBufferDeviceAddress(d, &addr) + as->offset;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_GetAccelerationStructureBuildSizesKHR(
++   VkDevice device, VkAccelerationStructureBuildTypeKHR type,
++   const VkAccelerationStructureBuildGeometryInfoKHR *info,
++   const uint32_t *counts, VkAccelerationStructureBuildSizesInfoKHR *sizes)
++{
++   command_bvh_sizes(info, counts, sizes);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdBuildAccelerationStructuresKHR(
++   VkCommandBuffer cb, uint32_t n, const VkAccelerationStructureBuildGeometryInfoKHR *infos,
++   const VkAccelerationStructureBuildRangeInfoKHR *const *ranges)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd, cb);
++   struct vk_device *dev = &cmd->device->vk;
++   struct v3dv_pipeline *pipeline = cmd->state.compute.pipeline;
++   uint32_t constants[ARRAY_SIZE(cmd->state.push_constants_data)];
++   const uint32_t size = cmd->state.push_constants_size;
++   memcpy(constants, cmd->state.push_constants_data, sizeof(constants));
++   VkResult r = command_bvh_record(vk_device_to_handle(dev), &dev->dispatch_table,
++                                   cb, n, infos, ranges, true);
++   if (r != VK_SUCCESS)
++      vk_command_buffer_set_error(&cmd->vk, r);
++   cmd->state.compute.pipeline = pipeline;
++   cmd->state.dirty |= V3DV_CMD_DIRTY_COMPUTE_PIPELINE;
++   memcpy(cmd->state.push_constants_data, constants, sizeof(constants));
++   cmd->state.push_constants_size = size;
++   cmd->state.dirty_push_constants_stages |= VK_SHADER_STAGE_COMPUTE_BIT;
++}
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -458,6 +458,7 @@
+    for (unsigned i = 0; i < pCreateInfo->poolSizeCount; ++i) {
+       /* Verify supported descriptor type */
+       switch(pCreateInfo->pPoolSizes[i].type) {
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+@@ -743,6 +744,7 @@
+       uint32_t binding_number = binding->binding;
+ 
+       switch (binding->descriptorType) {
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+          break;
+@@ -1059,6 +1061,18 @@
+           src_binding_layout->plane_stride);
+ }
+ 
++
++#include "vk_acceleration_structure.h"
++/* The builder stores the address in the two private header words at 24. */
++static VkDescriptorBufferInfo
++command_root(VkAccelerationStructureKHR handle)
++{
++   VK_FROM_HANDLE(vk_acceleration_structure, as, handle);
++   if (!as)
++      return (VkDescriptorBufferInfo) {0};
++   return (VkDescriptorBufferInfo) { (VkBuffer)as->buffer, as->offset + 24, 8 };
++}
++
+ static void
+ write_buffer_descriptor(struct v3dv_descriptor *descriptor,
+                         VkDescriptorType desc_type,
+@@ -1258,6 +1272,13 @@
+ 
+       for (uint32_t j = 0; j < descriptor_count; ++j) {
+          switch(writeset->descriptorType) {
++         case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
++            const VkWriteDescriptorSetAccelerationStructureKHR *as =
++               vk_find_struct_const(writeset->pNext, WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
++            VkDescriptorBufferInfo info = command_root(as->pAccelerationStructures[j]);
++            write_buffer_descriptor(descriptor, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &info);
++            break;
++         }
+ 
+          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+          case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+@@ -1465,6 +1486,15 @@
+          binding_layout->descriptor_index;
+ 
+       switch (entry->type) {
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
++         for (uint32_t j = 0; j < entry->array_count; j++) {
++            VkAccelerationStructureKHR as;
++            memcpy(&as, pData + entry->offset + j * entry->stride, sizeof(as));
++            VkDescriptorBufferInfo info = command_root(as);
++            write_buffer_descriptor(descriptor + entry->array_element + j,
++                                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &info);
++         }
++         break;
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include <assert.h>
++#include "command_bvh.h"
+ #include <fcntl.h>
+ #include <stdbool.h>
+ #include <string.h>
+@@ -174,6 +175,9 @@
+       .KHR_16bit_storage                    = true,
+       .KHR_bind_memory2                     = true,
+       .KHR_buffer_device_address            = true,
++      .KHR_acceleration_structure = command_bvh_enabled(),
++      .KHR_deferred_host_operations = command_bvh_enabled(),
++      .KHR_ray_query = command_bvh_enabled(),
+       .KHR_copy_commands2                   = true,
+       .KHR_create_renderpass2               = true,
+       .KHR_dedicated_allocation             = true,
+@@ -453,6 +457,8 @@
+       .vulkanMemoryModelDeviceScope = true,
+       .vulkanMemoryModelAvailabilityVisibilityChains = true,
+ 
++      .accelerationStructure = command_bvh_enabled(),
++      .rayQuery = command_bvh_enabled(),
+       .bufferDeviceAddress = true,
+       .bufferDeviceAddressCaptureReplay = false,
+       .bufferDeviceAddressMultiDevice = false,
+@@ -1130,6 +1136,12 @@
+ 
+       /* Compute limits */
+       .maxComputeSharedMemorySize               = V3D_MAX_COMPUTE_SHARED_MEMORY_SIZE,
++      .maxGeometryCount = (1u << 23),
++      .maxInstanceCount = (1u << 23),
++      .maxPrimitiveCount = (1u << 23),
++      .maxPerStageDescriptorAccelerationStructures = 8,
++      .maxDescriptorSetAccelerationStructures = 8,
++      .minAccelerationStructureScratchOffsetAlignment = 8,
+       .maxComputeWorkGroupCount                 = { V3D_MAX_CSD_WG_COUNT,
+                                                     V3D_MAX_CSD_WG_COUNT,
+                                                     V3D_MAX_CSD_WG_COUNT },
+@@ -2260,6 +2272,7 @@
+ 
+    v3dv_utrace_context_fini(device);
+    device->vk.dispatch_table.DeviceWaitIdle(_device);
++   command_bvh_finish(_device, &device->vk.dispatch_table);
+    for (uint32_t i = 0; i < device->queue_count; i++)
+       queue_finish(&device->queues[i]);
+    vk_free2(&device->vk.alloc, pAllocator, device->queues);
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -618,6 +618,7 @@
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+       return &pipeline->shared_data->maps[broadcom_stage]->ubo_map;
++   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+       return &pipeline->shared_data->maps[broadcom_stage]->ssbo_map;
+@@ -646,6 +647,7 @@
+ 
+    switch (binding_layout->type) {
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
++   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+--- a/src/gallium/frontends/lavapipe/lvp_acceleration_structure.c
++++ b/src/gallium/frontends/lavapipe/lvp_acceleration_structure.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "lvp_acceleration_structure.h"
++#include "command_bvh.h"
+ #include "lvp_entrypoints.h"
+ #include "lvp_private.h"
+ 
+@@ -517,6 +518,10 @@
+ {
+    VK_FROM_HANDLE(lvp_device, device, _device);
+ 
++   if (command_bvh_enabled()) {
++      command_bvh_sizes(pBuildInfo, pMaxPrimitiveCounts, pSizeInfo);
++      return;
++   }
+    vk_get_as_build_sizes(_device, buildType, pBuildInfo, pMaxPrimitiveCounts,
+                          pSizeInfo, &device->accel_struct_args);
+ }
+@@ -638,7 +643,13 @@
+ 
+    lvp_enqueue_save_state(commandBuffer);
+ 
+-   vk_cmd_build_acceleration_structures(commandBuffer, &device->vk, &device->meta,
++   if (command_bvh_enabled()) {
++      VkResult r = command_bvh_record(vk_device_to_handle(&device->vk), &device->vk.dispatch_table,
++                                     commandBuffer, infoCount, pInfos, ppBuildRangeInfos, false);
++      if (r != VK_SUCCESS)
++         vk_command_buffer_set_error(&cmd_buffer->vk, r);
++   } else
++      vk_cmd_build_acceleration_structures(commandBuffer, &device->vk, &device->meta,
+                                         infoCount, pInfos, ppBuildRangeInfos, &device->accel_struct_args);
+ 
+    lvp_enqueue_restore_state(commandBuffer);
+--- a/src/gallium/frontends/lavapipe/lvp_device.c
++++ b/src/gallium/frontends/lavapipe/lvp_device.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "lvp_private.h"
++#include "command_bvh.h"
+ #include "lp_texture_handle.h"
+ #include "lvp_conv.h"
+ #include "lvp_acceleration_structure.h"
+@@ -2107,6 +2108,7 @@
+ {
+    VK_FROM_HANDLE(lvp_device, device, _device);
+ 
++   command_bvh_finish(_device, &device->vk.dispatch_table);
+    vk_meta_device_finish(&device->vk, &device->meta);
+ 
+    util_dynarray_foreach(&device->bda_texture_handles, struct lp_texture_handle *, handle)
+--- a/src/gallium/frontends/lavapipe/meson.build
++++ b/src/gallium/frontends/lavapipe/meson.build
+@@ -26,6 +26,7 @@
+ 
+ liblvp_files = files(
+     'command_ray.cpp',
++    'command_bvh.cpp',
+     'nir/lvp_nir_lower_cooperative_matrix.c',
+     'nir/lvp_nir_lower_descriptor_heaps.c',
+     'nir/lvp_nir_lower_exec_graph.c',
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -271,6 +271,7 @@
+ endif
+ nvk_files += files(
+   '../../gallium/frontends/lavapipe/command_ray.cpp',
++  '../../gallium/frontends/lavapipe/command_bvh.cpp',
+   '../../gallium/frontends/lavapipe/nir/lvp_nir_ray_tracing.c',
+   '../../gallium/frontends/lavapipe/nir/lvp_nir_lower_ray_queries.c',
+ )
+--- a/src/nouveau/vulkan/nvk_cmd_meta.c
++++ b/src/nouveau/vulkan/nvk_cmd_meta.c
+@@ -590,3 +590,46 @@
+       nvk_cmd_fill_memory_ce(cmd, pDstRange->address, pDstRange->size, data);
+    }
+ }
++
++/* Private compute backend. Keep the application's compute bindings intact. */
++#include "command_bvh.h"
++#include "vk_acceleration_structure.h"
++
++VKAPI_ATTR VkDeviceAddress VKAPI_CALL
++nvk_GetAccelerationStructureDeviceAddressKHR(
++   VkDevice d, const VkAccelerationStructureDeviceAddressInfoKHR *info)
++{
++   VK_FROM_HANDLE(vk_device, dev, d);
++   VK_FROM_HANDLE(vk_acceleration_structure, as, info->accelerationStructure);
++   /* V3DV buffers only share the object header with vk_buffer. */
++   VkBufferDeviceAddressInfo addr = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
++      .buffer = (VkBuffer)as->buffer,
++   };
++   return dev->dispatch_table.GetBufferDeviceAddress(d, &addr) + as->offset;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++nvk_GetAccelerationStructureBuildSizesKHR(
++   VkDevice device, VkAccelerationStructureBuildTypeKHR type,
++   const VkAccelerationStructureBuildGeometryInfoKHR *info,
++   const uint32_t *counts, VkAccelerationStructureBuildSizesInfoKHR *sizes)
++{
++   command_bvh_sizes(info, counts, sizes);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++nvk_CmdBuildAccelerationStructuresKHR(
++   VkCommandBuffer cb, uint32_t n, const VkAccelerationStructureBuildGeometryInfoKHR *infos,
++   const VkAccelerationStructureBuildRangeInfoKHR *const *ranges)
++{
++   VK_FROM_HANDLE(nvk_cmd_buffer, cmd, cb);
++   struct vk_device *dev = &nvk_cmd_buffer_device(cmd)->vk;
++   struct nvk_meta_save_compute save;
++   nvk_meta_begin_compute(cmd, &save);
++   VkResult r = command_bvh_record(vk_device_to_handle(dev), &dev->dispatch_table,
++                                   cb, n, infos, ranges, true);
++   if (r != VK_SUCCESS)
++      vk_command_buffer_set_error(&cmd->vk, r);
++   nvk_meta_end_compute(cmd, &save);
++}
+--- a/src/nouveau/vulkan/nvk_descriptor_set.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set.c
+@@ -286,6 +286,18 @@
+       nvk_ubo_descriptor(w->pdev, addr_range);
+ }
+ 
++
++#include "vk_acceleration_structure.h"
++/* The builder stores the address in the two private header words at 24. */
++static VkDescriptorBufferInfo
++command_root(VkAccelerationStructureKHR handle)
++{
++   VK_FROM_HANDLE(vk_acceleration_structure, as, handle);
++   if (!as)
++      return (VkDescriptorBufferInfo) {0};
++   return (VkDescriptorBufferInfo) { (VkBuffer)as->buffer, as->offset + 24, 8 };
++}
++
+ static void
+ write_ssbo_desc(struct nvk_descriptor_writer *w,
+                 const VkDescriptorBufferInfo *const info,
+@@ -389,6 +401,15 @@
+       nvk_descriptor_writer_next_set(&w, set);
+ 
+       switch (write->descriptorType) {
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
++         const VkWriteDescriptorSetAccelerationStructureKHR *as =
++            vk_find_struct_const(write->pNext, WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
++         for (uint32_t j = 0; j < write->descriptorCount; j++) {
++            VkDescriptorBufferInfo info = command_root(as->pAccelerationStructures[j]);
++            write_ssbo_desc(&w, &info, write->dstBinding, write->dstArrayElement + j);
++         }
++         break;
++      }
+       case VK_DESCRIPTOR_TYPE_SAMPLER:
+       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+@@ -528,6 +549,15 @@
+       assert(write->dstSet == VK_NULL_HANDLE);
+ 
+       switch (write->descriptorType) {
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
++         const VkWriteDescriptorSetAccelerationStructureKHR *as =
++            vk_find_struct_const(write->pNext, WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
++         for (uint32_t j = 0; j < write->descriptorCount; j++) {
++            VkDescriptorBufferInfo info = command_root(as->pAccelerationStructures[j]);
++            write_ssbo_desc(&w, &info, write->dstBinding, write->dstArrayElement + j);
++         }
++         break;
++      }
+       case VK_DESCRIPTOR_TYPE_SAMPLER:
+       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+       case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+@@ -983,6 +1013,14 @@
+          }
+          break;
+ 
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
++         for (uint32_t j = 0; j < entry->array_count; j++) {
++            VkAccelerationStructureKHR as;
++            memcpy(&as, data + entry->offset + j * entry->stride, sizeof(as));
++            VkDescriptorBufferInfo info = command_root(as);
++            write_ssbo_desc(w, &info, entry->binding, entry->array_element + j);
++         }
++         break;
+       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+          for (uint32_t j = 0; j < entry->array_count; j++) {
+             const VkDescriptorBufferInfo *info =
+--- a/src/nouveau/vulkan/nvk_descriptor_set_layout.c
++++ b/src/nouveau/vulkan/nvk_descriptor_set_layout.c
+@@ -89,6 +89,7 @@
+       break;
+ 
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
++   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+       *stride = *alignment = sizeof(union nvk_buffer_descriptor);
+       break;
+--- a/src/nouveau/vulkan/nvk_device.c
++++ b/src/nouveau/vulkan/nvk_device.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "nvk_device.h"
++#include "command_bvh.h"
+ 
+ #include "nvk_cmd_buffer.h"
+ #include "nvk_entrypoints.h"
+@@ -447,6 +448,7 @@
+ 
+    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+ 
++   command_bvh_finish(_device, &dev->vk.dispatch_table);
+    if (dev->nvkmd && NAK_CAN_PRINTF)
+       nvk_destroy_printf(dev);
+ 
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "nvk_physical_device.h"
++#include "command_bvh.h"
+ 
+ #include "nak.h"
+ #include "nvk_buffer.h"
+@@ -125,6 +126,9 @@
+       .KHR_16bit_storage = true,
+       .KHR_bind_memory2 = true,
+       .KHR_buffer_device_address = true,
++      .KHR_acceleration_structure = command_bvh_enabled(),
++      .KHR_deferred_host_operations = command_bvh_enabled(),
++      .KHR_ray_query = command_bvh_enabled(),
+       .KHR_calibrated_timestamps = true,
+       .KHR_compute_shader_derivatives = info->cls_eng3d >= TURING_A,
+       .KHR_cooperative_matrix = info->cls_eng3d >= TURING_A,
+@@ -458,6 +462,8 @@
+       .separateDepthStencilLayouts = true,
+       .hostQueryReset = true,
+       .timelineSemaphore = true,
++      .accelerationStructure = command_bvh_enabled(),
++      .rayQuery = command_bvh_enabled(),
+       .bufferDeviceAddress = true,
+       .bufferDeviceAddressCaptureReplay = true,
+       .bufferDeviceAddressMultiDevice = false,
+@@ -943,6 +949,12 @@
+          NVK_MAX_SHARED_SIZE,
+          info->sm_smem_sizes_kB[info->sm_smem_size_count - 1] * 1024
+       ),
++      .maxGeometryCount = (1u << 23),
++      .maxInstanceCount = (1u << 23),
++      .maxPrimitiveCount = (1u << 23),
++      .maxPerStageDescriptorAccelerationStructures = 8,
++      .maxDescriptorSetAccelerationStructures = 8,
++      .minAccelerationStructureScratchOffsetAlignment = 8,
+       .maxComputeWorkGroupCount = {0x7fffffff, 65535, 65535},
+       .maxComputeWorkGroupInvocations = 1024,
+       .maxComputeWorkGroupSize = {1024, 1024, 64},

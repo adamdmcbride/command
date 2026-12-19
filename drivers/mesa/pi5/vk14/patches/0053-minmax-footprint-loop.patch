@@ -1,0 +1,219 @@
+diff --git a/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.cpp b/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.cpp
+index 90f3304..65ddc96 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.cpp
++++ b/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.cpp
+@@ -262,92 +262,95 @@ level_gather(nir_builder *b, struct red *r, nir_def *coord, nir_def *l, nir_def
+         return nir_vec(b, comp, t->def.num_components);
+ }
+ 
+-/* Reduced footprint of one level: linear is a run-time boolean */
++/* Reduced footprint of levels l0 and (when two) l1 for the per-corner
++ * dimensions (1D, 3D, cubes): one loop, kept rolled, over the texels of the
++ * footprint, so a lookup costs one fetch in the code however many corners
++ * and levels it reads. Unrolled (as it was), a 3D lookup became 32 fetches
++ * and Quake II RTX's physical_sky shader 62k instructions (74 s to compile).
++ */
+ nir_def *
+-level(nir_builder *b, struct red *r, nir_def *coord, nir_def *l, nir_def *linear)
++footprint_loop(nir_builder *b, struct red *r, nir_def *coord, nir_def *l0, nir_def *l1,
++               nir_def *two, nir_def *linear)
+ {
+         nir_tex_instr *t = r->tex;
+-        nir_def *res;
+-        if (r->gather)
+-                return level_gather(b, r, coord, l, linear);
+-        nir_push_if(b, linear);
++        nir_function_impl *impl = b->impl;
++        const glsl_type *vt = glsl_vector_type(t->def.bit_size == 16 ? GLSL_TYPE_FLOAT16 :
++                                               GLSL_TYPE_FLOAT, t->def.num_components);
++        nir_variable *acc = nir_local_variable_create(impl, vt, "red_acc");
++        nir_variable *iv = nir_local_variable_create(impl, glsl_uint_type(), "red_i");
++        nir_store_var(b, acc, nir_imm_zero(b, t->def.num_components, t->def.bit_size), ~0u);
++        nir_store_var(b, iv, nir_imm_int(b, 0), 1);
++        const unsigned corners = 1u << r->n;
++        nir_def *per = nir_bcsel(b, linear, nir_imm_int(b, corners), nir_imm_int(b, 1));
++        nir_def *count = nir_bcsel(b, two, nir_ishl_imm(b, per, 1), per);
++
++        nir_loop *loop = nir_push_loop(b);
++        loop->control = nir_loop_control_dont_unroll;
+         {
++                nir_def *i = nir_load_var(b, iv);
++                nir_break_if(b, nir_uge(b, i, count));
++                nir_def *second = nir_bcsel(b, linear, nir_ushr_imm(b, i, r->n), i);
++                nir_def *l = nir_bcsel(b, nir_i2b(b, second), l1, l0);
++                nir_def *k = nir_bcsel(b, linear, nir_iand_imm(b, i, corners - 1), nir_imm_int(b, 0));
+                 nir_def *size = nir_i2f32(b, level_query(b, r, nir_texop_txs, nir_f2i32(b, l)));
+-                nir_def *u[3], *f[3], *i0[3], *inv[3];
++
++                nir_def *u[3], *inv[3], *sz[3];
+                 struct cube face;
+                 if (r->cube) {
+                         face = cube_face(b, coord);
+-                        nir_def *sz = nir_channel(b, size, 0);
+-                        u[0] = nir_fadd_imm(b, nir_fmul(b, face.s, sz), -0.5);
+-                        u[1] = nir_fadd_imm(b, nir_fmul(b, face.t, sz), -0.5);
+-                        inv[0] = inv[1] = nir_frcp(b, sz);
++                        nir_def *s0 = nir_channel(b, size, 0);
++                        u[0] = nir_fadd_imm(b, nir_fmul(b, face.s, s0), -0.5);
++                        u[1] = nir_fadd_imm(b, nir_fmul(b, face.t, s0), -0.5);
++                        inv[0] = inv[1] = nir_frcp(b, s0);
+                 } else {
+                         for (unsigned j = 0; j < r->n; j++) {
+-                                nir_def *sz = nir_bcsel(b, r->unnorm, nir_imm_float(b, 1.0),
+-                                                        nir_channel(b, size, j));
+-                                u[j] = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, coord, j), sz), -0.5);
++                                sz[j] = nir_bcsel(b, r->unnorm, nir_imm_float(b, 1.0),
++                                                  nir_channel(b, size, j));
++                                u[j] = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, coord, j), sz[j]), -0.5);
+                                 if (r->offset)
+                                         u[j] = nir_fadd(b, u[j], nir_i2f32(b, nir_channel(b, r->offset, j)));
+-                                inv[j] = nir_frcp(b, sz);
++                                inv[j] = nir_frcp(b, sz[j]);
+                         }
+                 }
++                /* Corner k of the linear footprint; a corner one texel up on
++                 * axis j weighs fract(u[j]) and counts only when that is > 0.
++                 */
++                nir_def *pc[3], *used = nir_imm_true(b);
+                 for (unsigned j = 0; j < r->n; j++) {
+-                        i0[j] = nir_ffloor(b, u[j]);
+-                        f[j] = nir_fsub(b, u[j], i0[j]);
+-                }
+-                nir_def *acc = NULL;
+-                for (unsigned k = 0; k < (1u << r->n); k++) {
+-                        nir_def *pc[3];
+-                        for (unsigned j = 0; j < r->n; j++)
+-                                pc[j] = nir_fmul(b, nir_fadd_imm(b, i0[j], ((k >> j) & 1) ? 1.5 : 0.5),
+-                                                 inv[j]);
+-                        nir_def *c;
+-                        if (r->cube) {
+-                                nir_def *d = cube_dir(b, &face, pc[0], pc[1]);
+-                                c = t->is_array ?
+-                                        nir_vec4(b, nir_channel(b, d, 0), nir_channel(b, d, 1),
+-                                                 nir_channel(b, d, 2), nir_channel(b, coord, 3)) : d;
+-                        } else {
+-                                nir_def *comp[4];
+-                                for (unsigned j = 0; j < t->coord_components; j++)
+-                                        comp[j] = j < r->n ? pc[j] : nir_channel(b, coord, j);
+-                                c = nir_vec(b, comp, t->coord_components);
+-                        }
+-                        nir_def *v = fetch(b, r, c, l);
+-                        if (!acc) {
+-                                acc = v;
+-                                continue;
+-                        }
+-                        /* A corner one texel up on axis j weighs f[j] */
+-                        nir_def *used = nir_imm_true(b);
+-                        for (unsigned j = 0; j < r->n; j++) {
+-                                if ((k >> j) & 1)
+-                                        used = nir_iand(b, used, nir_fgt_imm(b, f[j], 0.0));
+-                        }
+-                        acc = nir_bcsel(b, used, reduce2(b, r, acc, v), acc);
++                        nir_def *i0 = nir_ffloor(b, u[j]);
++                        nir_def *bit = nir_iand_imm(b, nir_ushr_imm(b, k, j), 1);
++                        pc[j] = nir_fmul(b, nir_fadd(b, nir_fadd_imm(b, i0, 0.5), nir_u2f32(b, bit)), inv[j]);
++                        used = nir_iand(b, used, nir_ior(b, nir_ieq_imm(b, bit, 0),
++                                                         nir_fgt_imm(b, nir_fsub(b, u[j], i0), 0.0)));
+                 }
+-                res = acc;
+-        }
+-        nir_push_else(b, NULL);
+-        nir_def *c = coord;
+-        if (r->offset && !r->cube) {
+-                /* Nearest with an offset: shift by whole texels */
+-                nir_def *size = nir_i2f32(b, level_query(b, r, nir_texop_txs, nir_f2i32(b, l)));
+-                nir_def *comp[4];
+-                for (unsigned j = 0; j < t->coord_components; j++) {
+-                        comp[j] = nir_channel(b, coord, j);
+-                        if (j < r->n) {
+-                                nir_def *sz = nir_bcsel(b, r->unnorm, nir_imm_float(b, 1.0),
+-                                                        nir_channel(b, size, j));
+-                                comp[j] = nir_fadd(b, comp[j],
+-                                                   nir_fdiv(b, nir_i2f32(b, nir_channel(b, r->offset, j)), sz));
++                nir_def *c_lin, *c_near = coord;
++                if (r->cube) {
++                        nir_def *d = cube_dir(b, &face, pc[0], pc[1]);
++                        c_lin = t->is_array ?
++                                nir_vec4(b, nir_channel(b, d, 0), nir_channel(b, d, 1),
++                                         nir_channel(b, d, 2), nir_channel(b, coord, 3)) : d;
++                } else {
++                        nir_def *comp[4], *near[4];
++                        for (unsigned j = 0; j < t->coord_components; j++) {
++                                comp[j] = j < r->n ? pc[j] : nir_channel(b, coord, j);
++                                near[j] = nir_channel(b, coord, j);
++                                /* Nearest with an offset: shift by whole texels */
++                                if (j < r->n && r->offset)
++                                        near[j] = nir_fadd(b, near[j],
++                                                           nir_fdiv(b, nir_i2f32(b, nir_channel(b, r->offset, j)), sz[j]));
+                         }
++                        c_lin = nir_vec(b, comp, t->coord_components);
++                        c_near = nir_vec(b, near, t->coord_components);
+                 }
+-                c = nir_vec(b, comp, t->coord_components);
++                nir_def *v = fetch(b, r, nir_bcsel(b, linear, c_lin, c_near), l);
++                nir_def *a = nir_load_var(b, acc);
++                nir_def *first = nir_ieq_imm(b, i, 0);
++                nir_def *keep = nir_bcsel(b, used, reduce2(b, r, a, v), a);
++                nir_store_var(b, acc, nir_bcsel(b, first, v, keep), ~0u);
++                nir_store_var(b, iv, nir_iadd_imm(b, i, 1), 1);
+         }
+-        nir_def *near = fetch(b, r, c, l);
+-        nir_pop_if(b, NULL);
+-        return nir_if_phi(b, res, near);
++        nir_pop_loop(b, loop);
++        return nir_load_var(b, acc);
+ }
+ 
+ bool
+@@ -480,30 +483,29 @@ lower(nir_builder *b, nir_tex_instr *t)
+                 nir_def *min_lin = nir_i2b(b, nir_iand_imm(b, word, V3D_SAMPLER_MIN_LINEAR));
+                 nir_def *mip_lin = nir_i2b(b, nir_iand_imm(b, word, V3D_SAMPLER_MIPMAP_LINEAR));
+ 
+-                nir_push_if(b, nir_fle_imm(b, lod, 0.0));
+-                nir_def *mag = level(b, &r, coord, zero, mag_lin);
+-                nir_push_else(b, NULL);
+-                nir_def *d = nir_fmin(b, lod, top);
+-                nir_def *min;
+-                nir_push_if(b, mip_lin);
+-                {
+-                        nir_def *l0 = nir_ffloor(b, d);
+-                        nir_def *l1 = nir_fmin(b, nir_fadd_imm(b, l0, 1.0), top);
+-                        nir_def *fr = nir_fsub(b, d, l0);
+-                        nir_def *r0 = level(b, &r, coord, l0, min_lin);
+-                        nir_def *r1 = level(b, &r, coord, l1, min_lin);
+-                        nir_def *lin = nir_bcsel(b, nir_fgt_imm(b, fr, 0.0),
+-                                                 reduce2(b, &r, r0, r1), r0);
+-                        nir_push_else(b, NULL);
+-                        /* nearest level: ceil(d + 0.5) - 1 */
+-                        nir_def *l = nir_fmax(b, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, d, 0.5)),
+-                                                              -1.0), zero);
+-                        nir_def *nr = level(b, &r, coord, l, min_lin);
++                /* Levels: magnified, level 0; linear mipmap, floor(d) and
++                 * the next level when the fraction is non-zero; nearest
++                 * mipmap, ceil(d + 0.5) - 1.
++                 */
++                nir_def *is_mag = nir_fle_imm(b, lod, 0.0);
++                nir_def *d = nir_fmin(b, nir_fmax(b, lod, zero), top);
++                nir_def *fl = nir_ffloor(b, d);
++                nir_def *near_l = nir_fmax(b, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, d, 0.5)),
++                                                           -1.0), zero);
++                nir_def *l0 = nir_bcsel(b, is_mag, zero, nir_bcsel(b, mip_lin, fl, near_l));
++                nir_def *l1 = nir_fmin(b, nir_fadd_imm(b, l0, 1.0), top);
++                nir_def *two = nir_iand(b, nir_inot(b, is_mag),
++                                        nir_iand(b, mip_lin, nir_fgt_imm(b, nir_fsub(b, d, fl), 0.0)));
++                nir_def *linear = nir_bcsel(b, is_mag, mag_lin, min_lin);
++                if (r.gather) {
++                        nir_def *r0 = level_gather(b, &r, coord, l0, linear);
++                        nir_push_if(b, two);
++                        nir_def *r1 = reduce2(b, &r, r0, level_gather(b, &r, coord, l1, linear));
+                         nir_pop_if(b, NULL);
+-                        min = nir_if_phi(b, lin, nr);
++                        red_res = nir_if_phi(b, r1, r0);
++                } else {
++                        red_res = footprint_loop(b, &r, coord, l0, l1, two, linear);
+                 }
+-                nir_pop_if(b, NULL);
+-                red_res = nir_if_phi(b, mag, min);
+         }
+         nir_push_else(b, NULL);
+         nir_tex_instr *orig = nir_instr_as_tex(nir_instr_clone(b->shader, &t->instr));

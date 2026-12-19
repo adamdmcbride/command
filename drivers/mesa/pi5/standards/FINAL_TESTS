@@ -1,0 +1,45 @@
+# Pi 5 standards lane: test commands for the R-0687 final run (for the bundle/run owner, the Pi perf lane)
+#
+# Run on the Pi from ~/claude-standards; binaries are in bin/, sources in probes/ (built with
+# g++ -O1 -std=c++17 -Wall src/X.cpp -lEGL -lGLESv2). Replace KIT with the bundled driver's kit directory
+# (one with libgallium + egl.json; LD_LIBRARY_PATH=KIT __EGL_VENDOR_LIBRARY_FILENAMES=KIT/egl.json).
+# Every line goes under: flock ~/claude-gpu.lock command-fan-max -- env -u DISPLAY -u WAYLAND_DISPLAY -u LD_PRELOAD
+#   timeout -k 10 <secs> ... with a throwaway HOME and MESA_SHADER_CACHE_DISABLE=true.
+# Visual parts (R-0684) need the live session: XDG_RUNTIME_DIR, WAYLAND_DISPLAY, DBUS_SESSION_BUS_ADDRESS taken from
+# /proc/$(pgrep -x plasmashell)/environ (XDG_RUNTIME_DIR=/run/command-kde, WAYLAND_DISPLAY=kde02).
+#
+# == A. ES extension probes (surfaceless; each prints a summary line, pass = fail=0) ============== ~3 min
+bin/esreg                  # ESREG pass=N fail=0       texture_lod, nonconst globals, precision_high, stencil1/4, multiview timer
+bin/esext3                 # ESEXT3 pass=N fail=0      QCOM_alpha_test (ES2+ES3), multisampled_compatibility, debug_marker
+bin/srgbov                 # SRGBOV pass=3 fail=0      EXT_texture_format_sRGB_override
+bin/esext                  # earlier ES extension batch probe
+bin/f32probe               # F32PROBE_DONE             RGBA32F nearest/linear (data, no pass/fail)
+bin/yuvt2                  # RESULT ... PASS 13/13     EXT_YUV_target (+ TIME lines: video_out timings, 1080p/4K)
+bin/snorm; bin/memobj; bin/mvprobe; bin/msrtt; bin/msinterp; bin/clock; bin/sepxfb; bin/tesscount; bin/tessmulti
+#                          # each prints RESULT/PASS lines; tessellation probes need the hw tess patch
+# Fault injection for oomclean/oomfault (must end without a signal; "V3D job dropped" lines are expected):
+for s in CL:1 CL:3 CL:8 tile_alloc:1 tile_alloc:4 TSDA:1 TSDA:4 query:1 resource:2 resource:12 resource:40; do
+  V3D_FAIL_BO=$s bin/esreg; echo "rc=$?"; done
+#
+# == B. EGL ======================================================================================= ~15 min
+bin/eglcs surfaceless      # 10/10 colour spaces PASS
+bin/extlist2               # extension strings: client, devices, surfaceless, GBM (data for caps-*.json)
+# dEQP-EGL, all cases except the reset ones (resumable; results in runs/egl-$KIT/results.txt):
+KIT=<kit> BUDGET=1000 ./egl-run.sh            # repeat until no cases remain; default SKIP drops reset_context
+#
+# == C. Colour spaces / HDR on the real display (visual, live KDE session) ======================== ~5 min
+bin/eglcs wayland          # srgb, linear, bt2020_linear, bt2020_pq, display_p3_linear, scrgb_linear PASS;
+#                          # SMPTE2086 / CTA861.3 metadata; hlg, display_p3, p3 passthrough, scrgb are not exposed by kwin
+WL=kde02 KIT=<kit> BUDGET=1000 ./egl-run.sh   # dEQP-EGL with windows (this lane's deqp-eglwl build)
+#
+# == D. VA-API (HEVC on the Pi decoder; kit = libva-v4l2-request with va/sand128 + va/tfu) ======== ~10 min
+./pi-va.sh 1920x1080 120 main 30              # frame-by-frame vs ffmpeg software decode: bad=0
+./pi-va.sh 3840x2160 60 main10 30             # needs ~250 MB CMA free (CmaFree in /proc/meminfo)
+./va-gi.sh                                    # vaGetImage: TFU in place / TFU+copy / CPU, 0 mismatches, timings
+bin/vaegl ; bin/vaplane ; bin/p030gl          # VA surface -> EGLImage (NV12, P030), visual: run in the live session
+./va-msp.sh                                   # HEVC Main Still Picture through VA
+#
+# == E. GPU-RESET CASES: keep apart; run only in the coordinated reset slot (kwin aborts on a V3D reset) ==
+# dEQP-EGL robustness.reset_context.* (52 cases, infinite-loop shaders on purpose):
+SKIP='^$' TAG=reset ONLY='\.robustness\.reset_context\.' KIT=<kit> BUDGET=900 ./egl-run.sh
+# Check dmesg | grep -c "v3d.*Resetting GPU" before and after; KDE needs time to come back.

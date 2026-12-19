@@ -1,0 +1,421 @@
+diff --git a/src/compiler/nir/meson.build b/src/compiler/nir/meson.build
+index dc6add5..7773ca5 100644
+--- a/src/compiler/nir/meson.build
++++ b/src/compiler/nir/meson.build
+@@ -187,6 +187,7 @@ else
+   'nir_lower_indirect_derefs_to_if_else_trees.c',
+   'nir_lower_input_attachments.c',
+   'nir_lower_int64.c',
++  'nir_narrow_global_addresses.cpp',
+   'nir_lower_interpolation.c',
+   'nir_lower_int_to_float.c',
+   'nir_lower_io.c',
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index 47c9cdc..8089a7c 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -6944,6 +6944,7 @@ bool nir_split_64bit_vec3_and_vec4(nir_shader *shader);
+ 
+ nir_lower_int64_options nir_lower_int64_op_to_options_mask(nir_op opcode);
+ bool nir_lower_int64(nir_shader *shader);
++bool nir_narrow_global_addresses(nir_shader *shader);
+ bool nir_lower_int64_float_conversions(nir_shader *shader);
+ 
+ nir_lower_doubles_options nir_lower_doubles_op_to_options_mask(nir_op opcode);
+diff --git a/src/compiler/nir/nir_narrow_global_addresses.cpp b/src/compiler/nir/nir_narrow_global_addresses.cpp
+new file mode 100644
+index 0000000..87915da
+--- /dev/null
++++ b/src/compiler/nir/nir_narrow_global_addresses.cpp
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: MIT
++/*
++ * Narrow 64-bit global addresses to 32 bits at the memory access.
++ *
++ * OpenCL SPIR-V modules use the Physical64 addressing model (spirv64, as
++ * AdaptiveCpp SYCL, chipStar and clspv's 64-bit mode emit), so pointers are
++ * 64-bit in NIR and 8 bytes in struct layouts, matching the host. Devices with
++ * a 32-bit flat GPU address space (V3D, Haswell A32 stateless) can still run
++ * such kernels: pointer arithmetic stays 64-bit (int64 lowering handles it),
++ * the base-pointer system values are loaded as 32-bit and zero-extended, and
++ * every global access takes the low 32 bits of its address. Addresses above
++ * 4 GiB cannot occur on such devices, so nothing is lost.
++ *
++ * Learned from nir_lower_explicit_io's address formats and Panfrost's
++ * pan_nir_lower_mem_to_global; written for Mesa's generic NIR so any 32-bit
++ * device driver gets it from rusticl without driver changes.
++ */
++#include "nir.h"
++#include "nir_builder.h"
++
++static int
++global_address_src(nir_intrinsic_op op)
++{
++   switch (op) {
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant:
++   case nir_intrinsic_global_atomic:
++   case nir_intrinsic_global_atomic_swap:
++      return 0;
++   case nir_intrinsic_store_global:
++      return 1;
++   default:
++      return -1;
++   }
++}
++
++static bool
++narrow(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_scratch_base_ptr:
++   case nir_intrinsic_load_shared_base_ptr:
++   case nir_intrinsic_load_global_base_ptr:
++   case nir_intrinsic_load_constant_base_ptr: {
++      if (intr->def.bit_size != 64)
++         return false;
++      intr->def.bit_size = 32;
++      b->cursor = nir_after_instr(&intr->instr);
++      nir_def_rewrite_uses_after(&intr->def, nir_u2u64(b, &intr->def));
++      return true;
++   }
++   default:
++      break;
++   }
++
++   int s = global_address_src(intr->intrinsic);
++   if (s < 0 || intr->src[s].ssa->bit_size != 64)
++      return false;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_src_rewrite(&intr->src[s], nir_u2u32(b, intr->src[s].ssa));
++   return true;
++}
++
++extern "C" bool
++nir_narrow_global_addresses(nir_shader *shader)
++{
++   return nir_shader_intrinsics_pass(shader, narrow, nir_metadata_control_flow, nullptr);
++}
+diff --git a/src/gallium/frontends/rusticl/core/device.rs b/src/gallium/frontends/rusticl/core/device.rs
+index 844444b..bc04765 100644
+--- a/src/gallium/frontends/rusticl/core/device.rs
++++ b/src/gallium/frontends/rusticl/core/device.rs
+@@ -39,6 +39,7 @@ use std::ops::Deref;
+ use std::os::raw::*;
+ use std::sync::Mutex;
+ use std::sync::MutexGuard;
++use std::sync::OnceLock;
+ 
+ /// Contains basic stuff we need to partially initialize Device
+ pub struct DeviceBase {
+@@ -64,6 +65,8 @@ pub struct Device {
+     pub base: CLObjectBase<CL_INVALID_DEVICE>,
+     dev_base: DeviceBase,
+     pub lib_clc: NirShader,
++    /// libclc for SPIR-V modules of the other pointer width, loaded on first use.
++    lib_clc_other: OnceLock<Option<NirShader>>,
+ }
+ 
+ impl Deref for Device {
+@@ -1522,6 +1525,25 @@ impl DeviceBase {
+ }
+ 
+ impl Device {
++    /// libclc matching a module's pointer width.
++    pub fn lib_clc_for(&self, address_bits: u32) -> Option<&NirShader> {
++        if address_bits == self.address_bits() {
++            return Some(&self.lib_clc);
++        }
++        self.lib_clc_other
++            .get_or_init(|| {
++                let mut opts = self.spirv_to_nir_opts();
++                let mut caps = *opts.caps;
++                caps.Float64 = true;
++                caps.Int64 = true;
++                caps.GenericPointer = true;
++                opts.caps = &caps;
++                opts.address_bits = address_bits;
++                spirv::SPIRVBin::get_lib_clc(self.screen(), opts)
++            })
++            .as_ref()
++    }
++
+     pub fn mem_base_addr_align_bytes(&self) -> usize {
+         // CL spec: the minimum value is the size of the largest OpenCL built-in data type
+         // supported by the device (long16 in FULL profile, long16 or int16 in EMBEDDED profile).
+@@ -1610,6 +1632,7 @@ impl Device {
+             base: CLObjectBase::new_no_dispatch(RusticlTypes::Device),
+             dev_base: dev_base,
+             lib_clc: lib_clc?,
++            lib_clc_other: OnceLock::new(),
+         })
+     }
+ 
+diff --git a/src/gallium/frontends/rusticl/core/kernel.rs b/src/gallium/frontends/rusticl/core/kernel.rs
+index e1a58a2..429e490 100644
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -498,6 +498,8 @@ pub struct NirKernelBuild {
+     input_size: u32,
+     printf_info: Option<NirPrintfInfo>,
+     compiled_args: Vec<CompiledKernelArg>,
++    /// Pointer width of the kernel's SPIR-V (sizes pointer and size_t inputs).
++    address_bits: u32,
+ }
+ 
+ // SAFETY: `CSOWrapper` is only safe to use if the device supports `pipe_caps.shareable_shaders` and
+@@ -510,6 +512,7 @@ impl NirKernelBuild {
+         let cb = Self::create_nir_constant_buffer(dev, &out.nir);
+         let shared_size = out.nir.shared_size() as u64;
+         let printf_info = out.nir.take_printf_info();
++        let address_bits = unsafe { rusticl_nir_ptr_size(out.nir.get_nir()) };
+ 
+         let nir_or_cso = if dev.shareable_shaders() {
+             // SAFETY: The device supports shareable shaders, upholding the
+@@ -528,6 +531,7 @@ impl NirKernelBuild {
+             input_size: out.input_size,
+             printf_info: printf_info,
+             compiled_args: out.compiled_args,
++            address_bits: address_bits,
+         }
+     }
+ 
+@@ -843,7 +847,10 @@ fn compile_nir_variant(
+             .nir_shader_compiler_options(mesa_shader_stage::MESA_SHADER_COMPUTE)
+     };
+ 
+-    if dev.address_bits() == 64 {
++    // The kernel's own pointer width (its SPIR-V addressing model), which may be wider than
++    // the device's.
++    let kernel_address_bits = unsafe { rusticl_nir_ptr_size(nir.get_nir()) };
++    if kernel_address_bits == 64 {
+         address_bits_ptr_type = unsafe { glsl_uint64_t_type() };
+         address_bits_base_type = glsl_base_type::GLSL_TYPE_UINT64;
+ 
+@@ -1059,6 +1066,11 @@ fn compile_nir_variant(
+         shared_address_format,
+     );
+ 
++    // spirv64 on a 32-bit device: 64-bit pointers and layouts, 32-bit memory accesses.
++    if kernel_address_bits > dev.address_bits() {
++        nir_pass!(nir, nir_narrow_global_addresses);
++    }
++
+     if nir_options.lower_int64_options.0 != 0 && !nir_options.late_lower_int64 {
+         nir_pass!(nir, nir_lower_int64);
+     }
+@@ -1247,7 +1259,7 @@ pub(super) fn convert_spirv_to_nir(
+     dev: &'static Device,
+ ) -> Result<SPIRVToNirResult, &'static CStr> {
+     let cache = dev.screen().shader_cache();
+-    let key = build.hash_key(cache.as_ref(), name, &dev.lib_clc);
++    let key = build.hash_key(cache.as_ref(), name, build.lib_clc(dev)?);
+     let spirv_info = build.kernel_info(name).unwrap();
+ 
+     match cache
+@@ -1264,7 +1276,7 @@ pub(super) fn convert_spirv_to_nir(
+                 nir.print();
+             }
+ 
+-            let (mut args, nir) = compile_nir_to_args(dev, nir, args, &dev.lib_clc)?;
++            let (mut args, nir) = compile_nir_to_args(dev, nir, args, build.lib_clc(dev)?)?;
+             let (default_build, optimized) = compile_nir_remaining(dev, nir, &args, name);
+ 
+             for build in [Some(&default_build), optimized.as_ref()].into_iter() {
+@@ -1316,12 +1328,14 @@ struct KernelExecBuilder<'a> {
+     resources: Vec<&'a PipeResource>,
+     resource_offsets: Vec<usize>,
+     workgroup_id_offset_loc: Option<usize>,
++    address_bits: u32,
+ }
+ 
+ impl<'a> KernelExecBuilder<'a> {
+-    fn new(dev: &'static Device, input_size: u32, num_globals: usize) -> Self {
++    fn new(dev: &'static Device, address_bits: u32, input_size: u32, num_globals: usize) -> Self {
+         Self {
+             dev: dev,
++            address_bits: address_bits,
+             input: Vec::with_capacity(input_size as usize),
+             resources: Vec::with_capacity(num_globals),
+             resource_offsets: Vec::with_capacity(num_globals),
+@@ -1336,7 +1350,7 @@ impl<'a> KernelExecBuilder<'a> {
+     }
+ 
+     fn add_pointer(&mut self, address: u64) {
+-        if self.dev.address_bits() == 64 {
++        if self.address_bits == 64 {
+             let address: u64 = address;
+             self.input.extend_from_slice(&address.to_ne_bytes());
+         } else {
+@@ -1346,7 +1360,7 @@ impl<'a> KernelExecBuilder<'a> {
+     }
+ 
+     fn add_sysval(&mut self, vals: &[usize; 3]) {
+-        if self.dev.address_bits() == 64 {
++        if self.address_bits == 64 {
+             let vals64 = vals.map(|v| v as u64);
+             self.input
+                 .extend_from_slice(unsafe { as_byte_slice(&vals64) });
+@@ -1394,7 +1408,7 @@ impl<'a> KernelExecBuilder<'a> {
+     /// Sets the workgroup id offsets within the kernel input buffer to the provided values.
+     fn set_workgroup_id_offset(&mut self, offset: [usize; 3]) {
+         if let Some(workgroup_id_offset_loc) = self.workgroup_id_offset_loc {
+-            if self.dev.address_bits() == 64 {
++            if self.address_bits == 64 {
+                 let val = offset.map(|v| v as u64);
+                 self.input[workgroup_id_offset_loc..workgroup_id_offset_loc + 24]
+                     .copy_from_slice(unsafe { as_byte_slice(&val) });
+@@ -1746,7 +1760,7 @@ impl Kernel {
+ 
+             let nir_kernel_build = &nir_kernel_builds[variant];
+             let mut exec_builder =
+-                KernelExecBuilder::new(ctx.dev, nir_kernel_build.input_size, buffer_arcs.len() + 2);
++                KernelExecBuilder::new(ctx.dev, nir_kernel_build.address_bits, nir_kernel_build.input_size, buffer_arcs.len() + 2);
+             // Set it once so we get the alignment padding right
+             let static_local_size: u64 = nir_kernel_build.shared_size;
+             let mut variable_local_size: u64 = static_local_size;
+@@ -1761,7 +1775,7 @@ impl Kernel {
+ 
+             let null_ptr;
+             let null_ptr_v3;
+-            if ctx.dev.address_bits() == 64 {
++            if nir_kernel_build.address_bits == 64 {
+                 null_ptr = [0u8; 8].as_slice();
+                 null_ptr_v3 = [0u8; 24].as_slice();
+             } else {
+@@ -1877,7 +1891,7 @@ impl Kernel {
+                                 let pot = cmp::min(*size, 0x80);
+                                 variable_local_size = variable_local_size
+                                     .next_multiple_of(pot.next_power_of_two() as u64);
+-                                if ctx.dev.address_bits() == 64 {
++                                if nir_kernel_build.address_bits == 64 {
+                                     let variable_local_size: [u8; 8] =
+                                         variable_local_size.to_ne_bytes();
+                                     exec_builder.add_values(&variable_local_size);
+diff --git a/src/gallium/frontends/rusticl/core/program.rs b/src/gallium/frontends/rusticl/core/program.rs
+index 4ece7d6..15b7023 100644
+--- a/src/gallium/frontends/rusticl/core/program.rs
++++ b/src/gallium/frontends/rusticl/core/program.rs
+@@ -239,6 +239,18 @@ impl DeviceProgramBuild {
+         self.spirv.as_ref()?.kernel_info(kernel_name)
+     }
+ 
++    /// libclc for this build's SPIR-V pointer width.
++    pub fn lib_clc<'d>(&self, device: &'d Device) -> Result<&'d NirShader, &'static CStr> {
++        let bits = self
++            .spirv
++            .as_ref()
++            .and_then(|s| s.address_bits())
++            .unwrap_or(device.address_bits());
++        device
++            .lib_clc_for(bits)
++            .ok_or(c"libclc for the module's address width not found")
++    }
++
+     pub fn to_nir(&self, kernel: &CStr, device: &Device) -> Result<NirShader, &'static CStr> {
+         assert_eq!(self.status, CL_BUILD_SUCCESS as cl_build_status);
+ 
+@@ -253,7 +265,7 @@ impl DeviceProgramBuild {
+                     .screen
+                     .nir_shader_compiler_options(mesa_shader_stage::MESA_SHADER_COMPUTE),
+                 device.spirv_to_nir_opts(),
+-                &device.lib_clc,
++                self.lib_clc(device)?,
+                 log.as_mut(),
+             )
+             .ok_or(c"spirv_to_nir failed");
+diff --git a/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs b/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
+index f2a46fe..96da1d2 100644
+--- a/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
++++ b/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
+@@ -103,6 +103,34 @@ pub struct SPIRVToNirOptions<'a> {
+ }
+ 
+ impl SPIRVBin {
++    /// The pointer width the module was written for (its OpMemoryModel addressing model).
++    pub fn address_bits(&self) -> Option<u32> {
++        if self.spirv.data.is_null() || self.spirv.size < 24 {
++            return None;
++        }
++        let words =
++            unsafe { slice::from_raw_parts(self.spirv.data.cast::<u32>(), self.spirv.size / 4) };
++        if words[0] != 0x07230203 {
++            return None;
++        }
++        let mut i = 5;
++        while i < words.len() {
++            let wc = (words[i] >> 16) as usize;
++            if words[i] & 0xffff == 14 && wc >= 3 && i + 1 < words.len() {
++                return match words[i + 1] {
++                    1 => Some(32),
++                    2 => Some(64),
++                    _ => None,
++                };
++            }
++            if wc == 0 {
++                break;
++            }
++            i += wc;
++        }
++        None
++    }
++
+     pub fn from_clc(
+         source: &CString,
+         args: &[CString],
+@@ -339,10 +367,15 @@ impl SPIRVBin {
+         &self,
+         entry_point: &CStr,
+         nir_options: *const nir_shader_compiler_options,
+-        spirv_to_nir_options: SPIRVToNirOptions,
++        mut spirv_to_nir_options: SPIRVToNirOptions,
+         libclc: &NirShader,
+         log: Option<&mut Vec<CString>>,
+     ) -> Option<NirShader> {
++        // Address formats follow the module (spirv64 on a 32-bit device keeps 64-bit pointers;
++        // the device narrows them at the memory access).
++        if let Some(bits) = self.address_bits() {
++            spirv_to_nir_options.address_bits = bits;
++        }
+         let spirv_options =
+             Self::get_spirv_options(false, libclc.get_nir(), spirv_to_nir_options, log);
+ 
+@@ -364,7 +397,7 @@ impl SPIRVBin {
+     pub fn get_lib_clc(screen: &PipeScreen, options: SPIRVToNirOptions) -> Option<NirShader> {
+         let nir_options =
+             screen.nir_shader_compiler_options(mesa_shader_stage::MESA_SHADER_COMPUTE);
+-        let address_bits = screen.compute_caps().address_bits;
++        let address_bits = options.address_bits;
+         let spirv_options = Self::get_spirv_options(false, ptr::null(), options, None);
+         let shader_cache = DiskCacheBorrowed::as_ptr(&screen.shader_cache());
+ 
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.c b/src/gallium/frontends/rusticl/rusticl_nir.c
+index 11d7474..4b210cd 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.c
++++ b/src/gallium/frontends/rusticl/rusticl_nir.c
+@@ -126,6 +126,14 @@ rusticl_lower_input_instr(struct nir_builder *b, nir_instr *instr, void *_)
+    return load_result;
+ }
+ 
++
++/* The pointer width the kernel's SPIR-V was written for (its addressing model). */
++unsigned
++rusticl_nir_ptr_size(const nir_shader *nir)
++{
++   return nir->info.cs.ptr_size ? nir->info.cs.ptr_size : 32;
++}
++
+ bool
+ rusticl_lower_inputs(nir_shader *shader)
+ {
+diff --git a/src/gallium/frontends/rusticl/rusticl_nir.h b/src/gallium/frontends/rusticl/rusticl_nir.h
+index 2a737ba..cf202d2 100644
+--- a/src/gallium/frontends/rusticl/rusticl_nir.h
++++ b/src/gallium/frontends/rusticl/rusticl_nir.h
+@@ -19,5 +19,6 @@ struct rusticl_lower_state {
+ };
+ 
+ bool rusticl_lower_intrinsics(nir_shader *nir, struct rusticl_lower_state *state);
++unsigned rusticl_nir_ptr_size(const nir_shader *nir);
+ bool rusticl_lower_inputs(nir_shader *nir);
+ bool rusticl_insert_libclc_config(nir_shader *nir);

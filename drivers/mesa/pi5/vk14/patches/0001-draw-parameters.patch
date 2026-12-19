@@ -1,0 +1,789 @@
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 509b21b..3814b28 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -4059,6 +4059,16 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                 ntq_store_def(c, &instr->def, 0, vir_uniform(c, QUNIFORM_DRAW_ID, 0));
+                 break;
+ 
++        case nir_intrinsic_load_first_vertex:
++                ntq_store_def(c, &instr->def, 0,
++                              vir_uniform(c, QUNIFORM_FIRST_VERTEX, 0));
++                break;
++
++        case nir_intrinsic_load_draw_param_addr_v3d:
++                ntq_store_def(c, &instr->def, 0,
++                              vir_uniform(c, QUNIFORM_DRAW_PARAM_ADDR, 0));
++                break;
++
+         case nir_intrinsic_load_tlb_color_brcm:
+                 vir_emit_tlb_color_read(c, instr);
+                 break;
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index fe3cae4..27b13ac 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -318,6 +318,14 @@ enum quniform_contents {
+ 
+         /* Signed GL base vertex, distinct from first vertex and draw ID. */
+         QUNIFORM_GL_BASE_VERTEX,
++
++        /* Vulkan BaseVertex (firstVertex or vertexOffset) of a direct draw. */
++        QUNIFORM_FIRST_VERTEX,
++
++        /* GPU address of the BaseVertex field of the indirect draw record
++         * being drawn, or 0 for a direct draw.
++         */
++        QUNIFORM_DRAW_PARAM_ADDR,
+ };
+ 
+ static inline uint32_t v3d_unit_data_create(uint32_t unit, uint32_t value)
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index dd774d5..93018d4 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -3062,13 +3062,78 @@ cmd_buffer_set_view_index(struct v3dv_cmd_buffer *cmd_buffer,
+    }
+ }
+ 
++/* Which draw-dependent uniforms the vertex shader stages of the pipeline
++ * read. Pipelines are immutable once created, so concurrent scans store the
++ * same value.
++ */
++static uint8_t
++pipeline_draw_params(struct v3dv_pipeline *pipeline)
++{
++   uint8_t p = pipeline->draw_params;
++   if (p & V3DV_DRAW_PARAMS_SCANNED)
++      return p;
++
++   p = V3DV_DRAW_PARAMS_SCANNED;
++   const enum broadcom_shader_stage stages[] = {
++      BROADCOM_SHADER_VERTEX, BROADCOM_SHADER_VERTEX_BIN,
++   };
++   for (uint32_t s = 0; s < ARRAY_SIZE(stages); s++) {
++      struct v3dv_shader_variant *variant =
++         pipeline->shared_data ? pipeline->shared_data->variants[stages[s]] : NULL;
++      if (!variant)
++         continue;
++      const struct v3d_uniform_list *u = &variant->prog_data.base->uniforms;
++      for (uint32_t i = 0; i < u->count; i++) {
++         if (u->contents[i] == QUNIFORM_DRAW_ID)
++            p |= V3DV_DRAW_PARAMS_DRAW_ID;
++         else if (u->contents[i] == QUNIFORM_FIRST_VERTEX ||
++                  u->contents[i] == QUNIFORM_DRAW_PARAM_ADDR)
++            p |= V3DV_DRAW_PARAMS_FIRST_VERTEX;
++      }
++   }
++   pipeline->draw_params = p;
++   return p;
++}
++
++/* Sets DrawIndex and BaseVertex for the next draw. The vertex uniform
++ * streams are only rewritten if the bound pipeline reads a value that
++ * changes.
++ */
++static void
++cmd_buffer_set_draw_params(struct v3dv_cmd_buffer *cmd_buffer,
++                           uint32_t draw_id, int32_t first_vertex,
++                           struct v3dv_bo *bo, uint32_t offset)
++{
++   struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
++   struct v3dv_pipeline *pipeline = state->gfx.pipeline;
++   const uint8_t p = pipeline ? pipeline_draw_params(pipeline) : 0;
++
++   bool dirty = false;
++   if ((p & V3DV_DRAW_PARAMS_DRAW_ID) && state->draw_id != draw_id)
++      dirty = true;
++   if ((p & V3DV_DRAW_PARAMS_FIRST_VERTEX) &&
++       (state->first_vertex != first_vertex || state->draw_param_bo != bo ||
++        state->draw_param_offset != offset))
++      dirty = true;
++
++   state->draw_id = draw_id;
++   state->first_vertex = first_vertex;
++   state->draw_param_bo = bo;
++   state->draw_param_offset = offset;
++   if (dirty)
++      state->dirty |= V3DV_CMD_DIRTY_DRAW_ID;
++}
++
+ static void
+ cmd_buffer_draw(struct v3dv_cmd_buffer *cmd_buffer,
+-                struct v3dv_draw_info *info)
++                struct v3dv_draw_info *info,
++                uint32_t draw_id)
+ {
+    uint32_t vertex_count =
+       info->vertex_count * info->instance_count;
+ 
++   cmd_buffer_set_draw_params(cmd_buffer, draw_id, info->first_vertex, NULL, 0);
++
+    struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+    if (likely(!pass->multiview_enabled)) {
+       cmd_buffer_set_view_index(cmd_buffer, 0);
+@@ -3085,6 +3150,36 @@ cmd_buffer_draw(struct v3dv_cmd_buffer *cmd_buffer,
+    }
+ }
+ 
++static void
++cmd_buffer_draw_indexed(struct v3dv_cmd_buffer *cmd_buffer,
++                        uint32_t indexCount, uint32_t instanceCount,
++                        uint32_t firstIndex, int32_t vertexOffset,
++                        uint32_t firstInstance, uint32_t draw_id)
++{
++   uint32_t vertex_count = indexCount * instanceCount;
++
++   cmd_buffer_set_draw_params(cmd_buffer, draw_id, vertexOffset, NULL, 0);
++
++   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
++   if (likely(!pass->multiview_enabled)) {
++      cmd_buffer_set_view_index(cmd_buffer, 0);
++      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
++      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
++         (cmd_buffer, indexCount, instanceCount,
++          firstIndex, vertexOffset, firstInstance);
++      return;
++   }
++
++   uint32_t view_mask = pass->subpasses[cmd_buffer->state.subpass_idx].view_mask;
++   while (view_mask) {
++      cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&view_mask));
++      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
++      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
++         (cmd_buffer, indexCount, instanceCount,
++          firstIndex, vertexOffset, firstInstance);
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ v3dv_CmdDraw(VkCommandBuffer commandBuffer,
+              uint32_t vertexCount,
+@@ -3102,7 +3197,74 @@ v3dv_CmdDraw(VkCommandBuffer commandBuffer,
+    info.first_instance = firstInstance;
+    info.first_vertex = firstVertex;
+ 
+-   cmd_buffer_draw(cmd_buffer, &info);
++   cmd_buffer_draw(cmd_buffer, &info, 0);
++}
++
++/* Multi-draw whose vertex shader doesn't read DrawIndex or BaseVertex: the
++ * draws share one uniform state, so they go out as consecutive packets after
++ * a single pre-draw (from upstream Mesa !46894).
++ */
++static void
++cmd_buffer_draw_multi(struct v3dv_cmd_buffer *cmd_buffer,
++                      bool indexed,
++                      uint32_t draw_count,
++                      const void *draws,
++                      uint32_t stride,
++                      uint32_t instance_count,
++                      uint32_t first_instance,
++                      const int32_t *vertex_offset,
++                      uint32_t vertex_count)
++{
++   const struct v3d_device_info *devinfo = &cmd_buffer->device->devinfo;
++   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
++   uint32_t view_mask = pass->multiview_enabled ?
++      pass->subpasses[cmd_buffer->state.subpass_idx].view_mask : 1;
++
++   cmd_buffer_set_draw_params(cmd_buffer, 0, 0, NULL, 0);
++
++   while (view_mask) {
++      const uint32_t view = u_bit_scan(&view_mask);
++      cmd_buffer_set_view_index(cmd_buffer, pass->multiview_enabled ? view : 0);
++
++      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, indexed, false, vertex_count);
++
++      /* Update the draw count to properly size the tile state. */
++      cmd_buffer->state.job->draw_count += draw_count - 1;
++
++      const uint8_t *src = draws;
++      for (uint32_t i = 0; i < draw_count; i++, src += stride) {
++         /* V3D 4.2 needs a CLE command between draws to flush a binner FIFO,
++          * see v3dv_cmd_buffer_emit_pre_draw().
++          */
++         if (i > 0 && devinfo->ver == 42)
++            v3d_X(devinfo, cmd_buffer_emit_default_point_size)(cmd_buffer);
++
++         if (indexed) {
++            const VkMultiDrawIndexedInfoEXT *draw = (const void *)src;
++            v3d_X(devinfo, cmd_buffer_emit_draw_indexed)
++               (cmd_buffer, draw->indexCount, instance_count, draw->firstIndex,
++                vertex_offset ? *vertex_offset : draw->vertexOffset, first_instance);
++         } else {
++            const VkMultiDrawInfoEXT *draw = (const void *)src;
++            struct v3dv_draw_info info = {
++               .vertex_count = draw->vertexCount,
++               .instance_count = instance_count,
++               .first_vertex = draw->firstVertex,
++               .first_instance = first_instance,
++            };
++            v3d_X(devinfo, cmd_buffer_emit_draw)(cmd_buffer, &info);
++         }
++         v3dv_return_if_oom(cmd_buffer, NULL);
++      }
++   }
++}
++
++static bool
++cmd_buffer_reads_draw_params(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
++   return pipeline && (pipeline_draw_params(pipeline) &
++                       (V3DV_DRAW_PARAMS_DRAW_ID | V3DV_DRAW_PARAMS_FIRST_VERTEX));
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -3119,19 +3281,34 @@ v3dv_CmdDrawMultiEXT(VkCommandBuffer commandBuffer,
+ 
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+ 
+-   uint32_t i = 0;
+-   vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride) {
+-      cmd_buffer->state.draw_id = i;
+-      cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DRAW_ID;
++   if (cmd_buffer_reads_draw_params(cmd_buffer)) {
++      uint32_t i = 0;
++      vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride) {
++         struct v3dv_draw_info info = {};
++         info.vertex_count = draw->vertexCount;
++         info.instance_count = instanceCount;
++         info.first_instance = firstInstance;
++         info.first_vertex = draw->firstVertex;
+ 
+-      struct v3dv_draw_info info = {};
+-      info.vertex_count = draw->vertexCount;
+-      info.instance_count = instanceCount;
+-      info.first_instance = firstInstance;
+-      info.first_vertex = draw->firstVertex;
++         cmd_buffer_draw(cmd_buffer, &info, i);
++      }
++      /* DrawIndex starts at zero for every new draw command. */
++      cmd_buffer_set_draw_params(cmd_buffer, 0, 0, NULL, 0);
++      return;
++   }
+ 
+-      cmd_buffer_draw(cmd_buffer, &info);
++   uint32_t vertex_count = 0;
++   const struct v3dv_job *job = cmd_buffer->state.job;
++
++   /* The vertex count only feeds the double-buffer score. */
++   if (job && job->can_use_double_buffer) {
++      uint32_t i = 0;
++      vk_foreach_multi_draw(draw, i, pVertexInfo, drawCount, stride)
++         vertex_count += draw->vertexCount * instanceCount;
+    }
++
++   cmd_buffer_draw_multi(cmd_buffer, false, drawCount, pVertexInfo, stride,
++                         instanceCount, firstInstance, NULL, vertex_count);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -3147,26 +3324,8 @@ v3dv_CmdDrawIndexed(VkCommandBuffer commandBuffer,
+ 
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+ 
+-   uint32_t vertex_count = indexCount * instanceCount;
+-
+-   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+-   if (likely(!pass->multiview_enabled)) {
+-      cmd_buffer_set_view_index(cmd_buffer, 0);
+-      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+-         (cmd_buffer, indexCount, instanceCount,
+-          firstIndex, vertexOffset, firstInstance);
+-      return;
+-   }
+-
+-   uint32_t view_mask = pass->subpasses[cmd_buffer->state.subpass_idx].view_mask;
+-   while (view_mask) {
+-      cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&view_mask));
+-      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+-         (cmd_buffer, indexCount, instanceCount,
+-          firstIndex, vertexOffset, firstInstance);
+-   }
++   cmd_buffer_draw_indexed(cmd_buffer, indexCount, instanceCount, firstIndex,
++                           vertexOffset, firstInstance, 0);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -3183,32 +3342,83 @@ v3dv_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer,
+ 
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+ 
+-   uint32_t i = 0;
+-   vk_foreach_multi_draw_indexed(draw, i, pIndexInfo, drawCount, stride) {
+-      uint32_t vertex_count = draw->indexCount * instanceCount;
+-      int32_t vertexOffset = pVertexOffset ? *pVertexOffset : draw->vertexOffset;
++   if (cmd_buffer_reads_draw_params(cmd_buffer)) {
++      uint32_t i = 0;
++      vk_foreach_multi_draw_indexed(draw, i, pIndexInfo, drawCount, stride) {
++         int32_t vertexOffset = pVertexOffset ? *pVertexOffset : draw->vertexOffset;
++         cmd_buffer_draw_indexed(cmd_buffer, draw->indexCount, instanceCount,
++                                 draw->firstIndex, vertexOffset, firstInstance, i);
++      }
++      cmd_buffer_set_draw_params(cmd_buffer, 0, 0, NULL, 0);
++      return;
++   }
++
++   uint32_t vertex_count = 0;
++   const struct v3dv_job *job = cmd_buffer->state.job;
++
++   /* The vertex count only feeds the double-buffer score. */
++   if (job && job->can_use_double_buffer) {
++      uint32_t i = 0;
++      vk_foreach_multi_draw_indexed(draw, i, pIndexInfo, drawCount, stride)
++         vertex_count += draw->indexCount * instanceCount;
++   }
++
++   cmd_buffer_draw_multi(cmd_buffer, true, drawCount, pIndexInfo, stride,
++                         instanceCount, firstInstance, pVertexOffset,
++                         vertex_count);
++}
++
++/* Indirect draws. When the vertex shader reads BaseVertex, or reads
++ * DrawIndex and there is more than one record, every record gets its own
++ * packet and uniforms: DrawIndex is the record number and BaseVertex is read
++ * by the shader from the record (field_offset bytes into it).
++ */
++static void
++cmd_buffer_draw_indirect_common(struct v3dv_cmd_buffer *cmd_buffer,
++                                struct v3dv_buffer *buffer,
++                                VkDeviceSize offset,
++                                uint32_t drawCount,
++                                uint32_t stride,
++                                bool indexed)
++{
++   const struct v3d_device_info *devinfo = &cmd_buffer->device->devinfo;
++   struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
++   const uint8_t p = pipeline ? pipeline_draw_params(pipeline) : 0;
++   const uint32_t field_offset = indexed ?
++      offsetof(VkDrawIndexedIndirectCommand, vertexOffset) :
++      offsetof(VkDrawIndirectCommand, firstVertex);
++   const bool split = (p & V3DV_DRAW_PARAMS_FIRST_VERTEX) ||
++                      ((p & V3DV_DRAW_PARAMS_DRAW_ID) && drawCount > 1);
++
++   const uint32_t packets = split ? drawCount : 1;
++   const uint32_t per_packet = split ? 1 : drawCount;
+ 
+-      cmd_buffer->state.draw_id = i;
+-      cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_DRAW_ID;
++   for (uint32_t i = 0; i < packets; i++) {
++      const VkDeviceSize record = offset + (VkDeviceSize)i * stride;
++      cmd_buffer_set_draw_params(cmd_buffer, i, 0, buffer->mem->bo,
++                                 buffer->mem_offset + record + field_offset);
+ 
+       struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+-      if (likely(!pass->multiview_enabled)) {
+-         cmd_buffer_set_view_index(cmd_buffer, 0);
+-         v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+-         v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+-            (cmd_buffer, draw->indexCount, instanceCount,
+-             draw->firstIndex, vertexOffset, firstInstance);
+-         continue;
+-      }
+-      uint32_t view_mask = pass->subpasses[cmd_buffer->state.subpass_idx].view_mask;
++      uint32_t view_mask = pass->multiview_enabled ?
++         pass->subpasses[cmd_buffer->state.subpass_idx].view_mask : 1;
+       while (view_mask) {
+-         cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&view_mask));
+-         v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, false, vertex_count);
+-         v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indexed)
+-            (cmd_buffer, draw->indexCount, instanceCount,
+-             draw->firstIndex, vertexOffset, firstInstance);
++         const uint32_t view = u_bit_scan(&view_mask);
++         cmd_buffer_set_view_index(cmd_buffer, pass->multiview_enabled ? view : 0);
++         v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, indexed, true, 0);
++         if (indexed) {
++            v3d_X(devinfo, cmd_buffer_emit_indexed_indirect)
++               (cmd_buffer, buffer, record, per_packet, stride);
++         } else {
++            v3d_X(devinfo, cmd_buffer_emit_draw_indirect)
++               (cmd_buffer, buffer, record, per_packet, stride);
++         }
+       }
+    }
++
++   /* Direct draws that follow start again from DrawIndex 0 and a uniform
++    * BaseVertex.
++    */
++   cmd_buffer_set_draw_params(cmd_buffer, 0, 0, NULL, 0);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -3225,22 +3435,8 @@ v3dv_CmdDrawIndirect(VkCommandBuffer commandBuffer,
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+    V3DV_FROM_HANDLE(v3dv_buffer, buffer, _buffer);
+ 
+-   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+-   if (likely(!pass->multiview_enabled)) {
+-      cmd_buffer_set_view_index(cmd_buffer, 0);
+-      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, false, true, 0);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indirect)
+-         (cmd_buffer, buffer, offset, drawCount, stride);
+-      return;
+-   }
+-
+-   uint32_t view_mask = pass->subpasses[cmd_buffer->state.subpass_idx].view_mask;
+-   while (view_mask) {
+-      cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&view_mask));
+-      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, false, true, 0);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_draw_indirect)
+-         (cmd_buffer, buffer, offset, drawCount, stride);
+-   }
++   cmd_buffer_draw_indirect_common(cmd_buffer, buffer, offset, drawCount,
++                                   stride, false);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -3257,22 +3453,8 @@ v3dv_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+    V3DV_FROM_HANDLE(v3dv_buffer, buffer, _buffer);
+ 
+-   struct v3dv_render_pass *pass = cmd_buffer->state.pass;
+-   if (likely(!pass->multiview_enabled)) {
+-      cmd_buffer_set_view_index(cmd_buffer, 0);
+-      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, true, 0);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_indexed_indirect)
+-         (cmd_buffer, buffer, offset, drawCount, stride);
+-      return;
+-   }
+-
+-   uint32_t view_mask = pass->subpasses[cmd_buffer->state.subpass_idx].view_mask;
+-   while (view_mask) {
+-      cmd_buffer_set_view_index(cmd_buffer, u_bit_scan(&view_mask));
+-      v3dv_cmd_buffer_emit_pre_draw(cmd_buffer, true, true, 0);
+-      v3d_X((&cmd_buffer->device->devinfo), cmd_buffer_emit_indexed_indirect)
+-         (cmd_buffer, buffer, offset, drawCount, stride);
+-   }
++   cmd_buffer_draw_indirect_common(cmd_buffer, buffer, offset, drawCount,
++                                   stride, true);
+ }
+ 
+ static void
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 7f0511b..1778ba6 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -493,6 +493,13 @@ struct v3dv_cmd_buffer_state {
+    /* Current draw ID for multidraw */
+    uint32_t draw_id;
+ 
++   /* shaderDrawParameters: BaseVertex of the current direct draw, or the
++    * BO and offset of the BaseVertex field of the current indirect record.
++    */
++   int32_t first_vertex;
++   struct v3dv_bo *draw_param_bo;
++   uint32_t draw_param_offset;
++
+    /* Used to flag OOM conditions during command buffer recording */
+    bool oom;
+ 
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index b7af387..64347f0 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -221,6 +221,8 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_shader_quad_control              = device->devinfo.ver >= 71,
+       .KHR_shader_relaxed_extended_instruction = true,
+       .KHR_shader_subgroup_extended_types   = true,
++      .KHR_shader_draw_parameters           = true,
++      .KHR_shader_subgroup_uniform_control_flow = true,
+       .KHR_shader_subgroup_rotate           = device->devinfo.ver >= 71,
+       .KHR_sampler_mirror_clamp_to_edge     = true,
+       .KHR_sampler_ycbcr_conversion         = true,
+@@ -340,7 +342,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .sampleRateShading = true,
+       .dualSrcBlend = true,
+       .logicOp = true,
+-      .multiDrawIndirect = false,
++      .multiDrawIndirect = true,
+       .drawIndirectFirstInstance = true,
+       .depthClamp = physical_device->devinfo.ver >= 71,
+       .depthClampZeroOne = physical_device->devinfo.ver >= 71,
+@@ -410,7 +412,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .variablePointers = true,
+       .protectedMemory = false,
+       .samplerYcbcrConversion = true,
+-      .shaderDrawParameters = false,
++      .shaderDrawParameters = true,
+ 
+       /* Vulkan 1.2 */
+       .hostQueryReset = true,
+@@ -649,6 +651,11 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* VK_KHR_shader_maximal_reconvergence */
+       .shaderMaximalReconvergence = true,
+ 
++      /* VK_KHR_shader_subgroup_uniform_control_flow: implied by maximal
++       * reconvergence, which V3D's per-lane condition masks already give.
++       */
++      .shaderSubgroupUniformControlFlow = true,
++
+       /* VK_KHR_shader_quad_control */
+       .shaderQuadControl = physical_device->devinfo.ver >= 71,
+ 
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index bc77efa..6ac58cf 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -2227,6 +2227,50 @@ link_shaders(nir_shader *producer, nir_shader *consumer)
+    }
+ }
+ 
++/* shaderDrawParameters: BaseVertex (load_first_vertex) of a direct draw is a
++ * uniform. An indirect draw only has it in the GPU buffer, so the driver
++ * passes the address of the record field instead (0 for direct draws) and
++ * the shader reads it. DrawIndex is always a uniform: indirect draws whose
++ * vertex shader reads it are split into one packet per record.
++ */
++static bool
++lower_draw_parameters(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_VERTEX ||
++       !BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FIRST_VERTEX))
++      return false;
++
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   struct util_dynarray loads;
++   util_dynarray_init(&loads, NULL);
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_intrinsic &&
++             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_first_vertex)
++            util_dynarray_append_typed(&loads, nir_intrinsic_instr *, nir_instr_as_intrinsic(instr));
++      }
++   }
++
++   nir_builder b = nir_builder_create(impl);
++   util_dynarray_foreach(&loads, nir_intrinsic_instr *, it) {
++      nir_intrinsic_instr *intr = *it;
++      b.cursor = nir_before_instr(&intr->instr);
++      nir_def *addr = nir_load_draw_param_addr_v3d(&b, 32);
++      nir_def *direct = nir_load_first_vertex(&b);
++      nir_push_if(&b, nir_ine_imm(&b, addr, 0));
++      nir_def *mem = nir_load_global_constant(&b, 1, 32,
++                                              nir_vec2(&b, addr, nir_imm_int(&b, 0)),
++                                              .align_mul = 4);
++      nir_pop_if(&b, NULL);
++      nir_def *res = nir_if_phi(&b, mem, direct);
++      nir_def_rewrite_uses(&intr->def, res);
++      nir_instr_remove(&intr->instr);
++   }
++   util_dynarray_fini(&loads);
++   nir_progress(true, impl, nir_metadata_none);
++   return true;
++}
++
+ static VkResult
+ pipeline_lower_nir(struct v3dv_pipeline *pipeline,
+                    struct v3dv_pipeline_stage *p_stage,
+@@ -2262,6 +2306,8 @@ pipeline_lower_nir(struct v3dv_pipeline *pipeline,
+    /* Expand dynamically indexed texture/image arrays */
+    NIR_PASS(_, p_stage->nir, lower_dynamic_deref_indexing);
+ 
++   NIR_PASS(_, p_stage->nir, lower_draw_parameters);
++
+    /* Apply the actual pipeline layout to UBOs, SSBOs, and textures */
+    bool needs_default_sampler_state = false;
+    VkResult result = VK_SUCCESS;
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.h b/src/broadcom/vulkan/v3dv_pipeline.h
+index 07f775d..cfec579 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.h
++++ b/src/broadcom/vulkan/v3dv_pipeline.h
+@@ -339,6 +339,10 @@ struct v3dv_pipeline_executable_data {
+    char *qpu_str;
+ };
+ 
++#define V3DV_DRAW_PARAMS_SCANNED      (1 << 0)
++#define V3DV_DRAW_PARAMS_DRAW_ID      (1 << 1)
++#define V3DV_DRAW_PARAMS_FIRST_VERTEX (1 << 2)
++
+ struct v3dv_pipeline {
+    struct vk_object_base base;
+ 
+@@ -365,6 +369,11 @@ struct v3dv_pipeline {
+    /* Whether any stage in this pipeline uses VK_KHR_buffer_device_address */
+    bool uses_buffer_device_address;
+ 
++   /* V3DV_DRAW_PARAMS_* bits: vertex shader uniforms that depend on the
++    * draw (scanned on first use, see v3dv_pipeline_draw_params()).
++    */
++   uint8_t draw_params;
++
+    /* Spilling memory requirements */
+    struct {
+       struct v3dv_bo *bo;
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index 926e85c..a46cd3f 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -694,6 +694,22 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+          cl_aligned_u32(&uniforms, job->cmd_buffer->state.draw_id);
+          break;
+ 
++      case QUNIFORM_FIRST_VERTEX:
++         cl_aligned_u32(&uniforms, job->cmd_buffer->state.first_vertex);
++         break;
++
++      case QUNIFORM_DRAW_PARAM_ADDR: {
++         struct v3dv_bo *bo = job->cmd_buffer->state.draw_param_bo;
++         if (bo) {
++            v3dv_job_add_bo(job, bo);
++            cl_aligned_u32(&uniforms, bo->offset +
++                           job->cmd_buffer->state.draw_param_offset);
++         } else {
++            cl_aligned_u32(&uniforms, 0);
++         }
++         break;
++      }
++
+       case QUNIFORM_LINE_WIDTH:
+          cl_aligned_u32(&uniforms,
+                         job->cmd_buffer->vk.dynamic_graphics_state.rs.line.width);
+diff --git a/src/broadcom/vulkan/v3dvx_cmd_buffer.c b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+index fbcc0d8..3303a76 100644
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -3043,6 +3043,43 @@ v3dX(cmd_buffer_emit_draw_indexed)(struct v3dv_cmd_buffer *cmd_buffer,
+    }
+ }
+ 
++/* The indirect draw packets store the stride between records in 8 bits,
++ * in units of 4 bytes.
++ */
++#define V3D_MAX_INDIRECT_STRIDE (255 * 4)
++
++struct v3dv_indirect_draw_split {
++   uint32_t packets;
++   uint32_t draws_per_packet;
++   uint32_t stride;
++};
++
++static struct v3dv_indirect_draw_split
++get_indirect_draw_split(uint32_t draw_count, uint32_t stride,
++                        uint32_t record_size)
++{
++   /* stride is ignored for a single draw, so it can hold any value. */
++   if (draw_count == 1)
++      stride = record_size;
++
++   if (stride <= V3D_MAX_INDIRECT_STRIDE) {
++      return (struct v3dv_indirect_draw_split) {
++         .packets = 1,
++         .draws_per_packet = draw_count,
++         .stride = stride,
++      };
++   }
++
++   /* Vulkan allows strides larger than V3D_MAX_INDIRECT_STRIDE. For such
++    * case, we emit one packet per draw.
++    */
++   return (struct v3dv_indirect_draw_split) {
++      .packets = draw_count,
++      .draws_per_packet = 1,
++      .stride = record_size,
++   };
++}
++
+ void
+ v3dX(cmd_buffer_emit_draw_indirect)(struct v3dv_cmd_buffer *cmd_buffer,
+                                     struct v3dv_buffer *buffer,
+@@ -3057,16 +3094,23 @@ v3dX(cmd_buffer_emit_draw_indirect)(struct v3dv_cmd_buffer *cmd_buffer,
+       &cmd_buffer->vk.dynamic_graphics_state;
+    uint32_t hw_prim_type = v3dv_pipeline_primitive(dyn->ia.primitive_topology);
+ 
+-   v3dv_cl_ensure_space_with_branch(
+-      &job->bcl, cl_packet_length(INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS));
+-   v3dv_return_if_oom(cmd_buffer, NULL);
++   const struct v3dv_indirect_draw_split split =
++      get_indirect_draw_split(drawCount, stride,
++                              sizeof(VkDrawIndirectCommand));
+ 
+-   cl_emit(&job->bcl, INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS, prim) {
+-      prim.mode = hw_prim_type;
+-      prim.number_of_draw_indirect_array_records = drawCount;
+-      prim.stride_in_multiples_of_4_bytes = stride >> 2;
+-      prim.address = v3dv_cl_address(buffer->mem->bo,
+-                                     buffer->mem_offset + offset);
++   for (uint32_t i = 0; i < split.packets; i++) {
++      v3dv_cl_ensure_space_with_branch(
++         &job->bcl, cl_packet_length(INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS));
++      v3dv_return_if_oom(cmd_buffer, NULL);
++
++      cl_emit(&job->bcl, INDIRECT_VERTEX_ARRAY_INSTANCED_PRIMS, prim) {
++         prim.mode = hw_prim_type;
++         prim.number_of_draw_indirect_array_records = split.draws_per_packet;
++         prim.stride_in_multiples_of_4_bytes = split.stride >> 2;
++         prim.address = v3dv_cl_address(buffer->mem->bo,
++                                        buffer->mem_offset + offset +
++                                        (uint64_t)i * stride);
++      }
+    }
+ }
+ 
+@@ -3085,18 +3129,25 @@ v3dX(cmd_buffer_emit_indexed_indirect)(struct v3dv_cmd_buffer *cmd_buffer,
+    uint32_t hw_prim_type = v3dv_pipeline_primitive(dyn->ia.primitive_topology);
+    uint8_t index_type = ffs(cmd_buffer->state.index_buffer.index_size) - 1;
+ 
+-   v3dv_cl_ensure_space_with_branch(
+-      &job->bcl, cl_packet_length(INDIRECT_INDEXED_INSTANCED_PRIM_LIST));
+-   v3dv_return_if_oom(cmd_buffer, NULL);
++   const struct v3dv_indirect_draw_split split =
++      get_indirect_draw_split(drawCount, stride,
++                              sizeof(VkDrawIndexedIndirectCommand));
+ 
+-   cl_emit(&job->bcl, INDIRECT_INDEXED_INSTANCED_PRIM_LIST, prim) {
+-      prim.index_type = index_type;
+-      prim.mode = hw_prim_type;
+-      prim.enable_primitive_restarts = dyn->ia.primitive_restart_enable;
+-      prim.number_of_draw_indirect_indexed_records = drawCount;
+-      prim.stride_in_multiples_of_4_bytes = stride >> 2;
+-      prim.address = v3dv_cl_address(buffer->mem->bo,
+-                                     buffer->mem_offset + offset);
++   for (uint32_t i = 0; i < split.packets; i++) {
++      v3dv_cl_ensure_space_with_branch(
++         &job->bcl, cl_packet_length(INDIRECT_INDEXED_INSTANCED_PRIM_LIST));
++      v3dv_return_if_oom(cmd_buffer, NULL);
++
++      cl_emit(&job->bcl, INDIRECT_INDEXED_INSTANCED_PRIM_LIST, prim) {
++         prim.index_type = index_type;
++         prim.mode = hw_prim_type;
++         prim.enable_primitive_restarts = dyn->ia.primitive_restart_enable;
++         prim.number_of_draw_indirect_indexed_records = split.draws_per_packet;
++         prim.stride_in_multiples_of_4_bytes = split.stride >> 2;
++         prim.address = v3dv_cl_address(buffer->mem->bo,
++                                        buffer->mem_offset + offset +
++                                        (uint64_t)i * stride);
++      }
+    }
+ }
+ 
+diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
+index e780081..2952d29 100644
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -285,6 +285,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    case nir_intrinsic_load_rasterization_stream:
+    case nir_intrinsic_load_num_vertices:
+    case nir_intrinsic_load_fb_layers_v3d:
++   case nir_intrinsic_load_draw_param_addr_v3d:
+    case nir_intrinsic_load_fep_w_v3d:
+    case nir_intrinsic_load_tcs_num_patches_amd:
+    case nir_intrinsic_load_tcs_tess_levels_to_tes_amd:
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 844e56f..2b329b5 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -2544,6 +2544,10 @@ store("tlb_sample_color_v3d", [1], [BASE, COMPONENT, SRC_TYPE], [])
+ # the target framebuffer
+ intrinsic("load_fb_layers_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+ 
++# GPU address of the BaseVertex value of the current indirect draw record, or 0
++# for a direct draw, whose BaseVertex is the load_first_vertex uniform.
++intrinsic("load_draw_param_addr_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
++
+ # V3D-specific intrinsic to load W coordinate from the fragment shader payload
+ intrinsic("load_fep_w_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+ 

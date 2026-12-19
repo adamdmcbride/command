@@ -1,0 +1,68 @@
+--- a/src/gallium/drivers/v3d/images.cpp
++++ b/src/gallium/drivers/v3d/images.cpp
+@@ -22,8 +22,18 @@
+ constexpr uint64_t bit(unsigned i) {
+     return uint64_t{1} << i;
+ }
+-unsigned slots(const nir_shader *shader) {
+-    return std::min<unsigned>(shader->info.num_images, PIPE_MAX_SHADER_IMAGES);
++unsigned slots(const nir_shader *shader, const nir_intrinsic_instr *op) {
++    auto n = std::min<unsigned>(shader->info.num_images, PIPE_MAX_SHADER_IMAGES);
++    if (op->intrinsic != nir_intrinsic_image_samples)
++        return n;
++    // A declaration count is not a binding limit. A lowered shader can retain
++    // only the indexed intrinsic and images_used after gathering information.
++    if (nir_src_is_const(op->src[0]))
++        return PIPE_MAX_SHADER_IMAGES;
++    for (unsigned i = PIPE_MAX_SHADER_IMAGES; i > n; --i)
++        if (BITSET_TEST(shader->info.images_used, i - 1))
++            return i;
++    return n ? n : PIPE_MAX_SHADER_IMAGES;
+ }
+ bool handled(nir_intrinsic_instr *op) {
+     switch (op->intrinsic) {
+@@ -123,7 +133,7 @@
+ void lower(nir_builder *b, nir_intrinsic_instr *op, const command_images &views) {
+     const bool direct = nir_src_is_const(op->src[0]);
+     const bool value = op->intrinsic != nir_intrinsic_image_store;
+-    const unsigned n = slots(b->shader);
++    const unsigned n = slots(b->shader, op);
+     b->cursor = nir_before_instr(&op->instr);
+     if (op->intrinsic == nir_intrinsic_image_samples) {
+         nir_def_rewrite_uses(&op->def, image_samples(b, op, views, n));
+@@ -193,7 +203,6 @@
+ 
+ extern "C" uint64_t command_image_mask(nir_shader *shader) {
+     uint64_t mask = 0;
+-    auto n = slots(shader);
+     nir_foreach_function_impl(fn, shader) nir_foreach_block(block, fn)
+         nir_foreach_instr(ins, block) {
+         if (ins->type != nir_instr_type_intrinsic)
+@@ -201,11 +210,16 @@
+         auto op = nir_instr_as_intrinsic(ins);
+         if (!handled(op))
+             continue;
+-        if (!nir_src_is_const(op->src[0]))
+-            return n == 64 ? UINT64_MAX : bit(n) - 1;
++        const unsigned n = slots(shader, op);
++        if (!nir_src_is_const(op->src[0])) {
++            mask |= n == 64 ? UINT64_MAX : bit(n) - 1;
++            continue;
++        }
+         auto i = nir_src_as_uint(op->src[0]);
+         if (i < n)
+             mask |= bit(i);
++        else if (op->intrinsic == nir_intrinsic_image_samples)
++            mask = UINT64_MAX >> (64 - PIPE_MAX_SHADER_IMAGES);
+     }
+     return mask;
+ }
+@@ -213,7 +227,7 @@
+ extern "C" void command_image_digest(const command_images *views, unsigned char *id) {
+     // Same byte stream for the in-memory and disk caches. Zeroed unused
+     // slots cannot accidentally import a format from a different stage.
+-    static constexpr char version[] = "v3d71-gl-image-store-v3-gs";
++    static constexpr char version[] = "v3d71-gl-image-store-v4-sample-slots";
+     blake3_hasher h;
+     _mesa_blake3_init(&h);
+     _mesa_blake3_update(&h, version, sizeof version);

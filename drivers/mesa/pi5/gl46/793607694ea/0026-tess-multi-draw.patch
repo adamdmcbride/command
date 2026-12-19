@@ -1,0 +1,48 @@
+diff --git a/src/gallium/drivers/v3d/patches/route.hpp b/src/gallium/drivers/v3d/patches/route.hpp
+index 3d613ee181e..358a3d642a3 100644
+--- a/src/gallium/drivers/v3d/patches/route.hpp
++++ b/src/gallium/drivers/v3d/patches/route.hpp
+@@ -5,6 +5,7 @@
+ #include "feedback.hpp"
+ #include <new>
+ #include "util/u_debug.h"
++#include "util/log.h"
+ #include "interleave.hpp"
+ 
+ namespace mesh {
+@@ -30,6 +31,16 @@ struct Route {
+             if (errors && *errors == before && state.last != PATCH_OK &&
+                 state.last != PATCH_EMPTY)
+                 ++*errors;
++            // A dropped draw is otherwise silent: name the reason once.
++            static unsigned reported;
++            static const char *const names[]={"idle","ok","empty","unsupported draw",
++                "unsupported stage","unsupported binding","capacity","allocation",
++                "compile","no reply"};
++            if (state.last>PATCH_EMPTY && unsigned(state.last)<sizeof(names)/sizeof(names[0]) &&
++                !(reported&(1u<<state.last))) {
++                reported|=1u<<state.last;
++                mesa_logw("v3d: a tessellated draw was dropped (%s)",names[state.last]);
++            }
+         }
+     };
+     // What the state tracker binds: the compute route's program and the
+@@ -166,6 +177,18 @@ struct Route {
+             state.forward(c,info,id,args,range,n);
+             return;
+         }
++        // Multi-draws (glMultiDrawElementsBaseVertex and friends) of
++        // patches run as one emulated draw per range, as util_draw_multi.
++        if (n>1 && range) {
++            unsigned drawid=id;
++            for (unsigned i=0;i<n;i++) {
++                if (args || (range[i].count && info->instance_count))
++                    draw(c,info,drawid,args,&range[i],1);
++                if (info->increment_draw_id)
++                    drawid++;
++            }
++            return;
++        }
+         Capture scope(state);
+         state.calls++;
+         if (!n || (!args && !info->instance_count)) {state.last=PATCH_EMPTY;return;}

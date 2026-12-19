@@ -1,0 +1,1672 @@
+diff --git a/meson.build b/meson.build
+index e02af0e..d611d0e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -754,7 +754,7 @@ if with_gallium_d3d12 and not _with_gallium_d3d12_video.disabled()
+   pre_args += '-DHAVE_GALLIUM_D3D12_VIDEO'
+ endif
+ 
+-with_bvh = with_amd_vk or with_intel_vk or with_swrast_vk or with_freedreno_vk
++with_bvh = with_amd_vk or with_intel_vk or with_swrast_vk or with_freedreno_vk or with_broadcom_vk
+ _glslang_preamble_version = '12.2'
+ 
+ # GLSL has interesting version output and Meson doesn't parse it correctly as of
+diff --git a/src/broadcom/vulkan/bvh/copy.comp b/src/broadcom/vulkan/bvh/copy.comp
+new file mode 100644
+index 0000000..fd04ad3
+--- /dev/null
++++ b/src/broadcom/vulkan/bvh/copy.comp
+@@ -0,0 +1,101 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Acceleration structure copy, serialize and deserialize (grid-stride over
++ * the structure's compacted size, 16 bytes per step). Serialized data is
++ * vk_accel_struct_serialization_header, the instance BLAS addresses, then
++ * the structure; the two UUIDs come in the push constants. Instance BLAS addresses
++ * are taken from the list on deserialize (the BLASes may have moved) and
++ * the self pointer is rewritten in every mode.
++ */
++
++#version 460
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++#extension GL_EXT_scalar_block_layout : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++#include "vk_bvh_defines.h"
++#include "v3dv_bvh.h"
++
++TYPE(v3dv_bvh_header, 8);
++TYPE(v3dv_bvh_instance_node, 8);
++
++layout(push_constant) uniform CONSTS {
++   v3dv_copy_args args;
++};
++
++void main()
++{
++   const uint32_t serial_head = SIZEOF(vk_accel_struct_serialization_header);
++   uint64_t src = args.src_addr, dst = args.dst_addr;
++   uint64_t instances_list = 0;
++   uint32_t instance_count;
++
++   if (args.mode == V3DV_COPY_MODE_DESERIALIZE) {
++      instance_count = uint32_t(DEREF(REF(vk_accel_struct_serialization_header)(src)).instance_count);
++      instances_list = src + serial_head;
++      src = src + serial_head + 8 * instance_count;
++   } else {
++      instance_count = DEREF(REF(v3dv_bvh_header)(src)).instance_count;
++      if (args.mode == V3DV_COPY_MODE_SERIALIZE) {
++         instances_list = dst + serial_head;
++         dst = dst + serial_head + 8 * instance_count;
++      }
++   }
++
++   const v3dv_bvh_header h = DEREF(REF(v3dv_bvh_header)(src));
++   const uint32_t size = h.compacted_size;
++   const uint32_t stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x * 16;
++   const uint32_t inst_begin = h.leaf_nodes_offset;
++   const uint32_t inst_size = SIZEOF(v3dv_bvh_instance_node);
++
++   if (gl_GlobalInvocationID.x == 0 && args.mode == V3DV_COPY_MODE_SERIALIZE) {
++      vk_accel_struct_serialization_header s;
++      s.serialization_size = h.serialization_size;
++      s.deserialization_size = h.compacted_size;
++      s.instance_count = instance_count;
++      for (uint32_t w = 0; w < 8; w++)
++         DEREF(INDEX(uint32_t, args.dst_addr, w)) = args.uuids[w];
++      DEREF(REF(uint64_t)(args.dst_addr + 32)) = s.serialization_size;
++      DEREF(REF(uint64_t)(args.dst_addr + 40)) = s.deserialization_size;
++      DEREF(REF(uint64_t)(args.dst_addr + 48)) = s.instance_count;
++   }
++
++   /* Each 16-byte step patches the 8-byte fields that fall inside it, so no
++    * other workgroup can overwrite a fix-up.
++    */
++   for (uint32_t off = gl_GlobalInvocationID.x * 16; off < size; off += stride) {
++      uvec4 v = DEREF(REF(uvec4)(src + off));
++      if (off == 32) /* v3dv_bvh_header.self_ptr is bytes 40-47 */
++         v.zw = unpackUint2x32(dst);
++      if (args.mode == V3DV_COPY_MODE_DESERIALIZE && instance_count > 0 && off + 16 > inst_begin) {
++         uint32_t k0 = off >= inst_begin ? (off - inst_begin) / inst_size : 0;
++         for (uint32_t k = k0; k <= k0 + 1 && k < instance_count; k++) {
++            uint32_t p = inst_begin + k * inst_size; /* bvh_ptr, 8-aligned */
++            if (p >= off && p + 8 <= off + 16) {
++               uvec2 a = unpackUint2x32(DEREF(INDEX(uint64_t, instances_list, k)));
++               if (p == off)
++                  v.xy = a;
++               else
++                  v.zw = a;
++            }
++         }
++      }
++      DEREF(REF(uvec4)(dst + off)) = v;
++   }
++
++   if (args.mode == V3DV_COPY_MODE_SERIALIZE) {
++      for (uint32_t k = gl_GlobalInvocationID.x; k < instance_count;
++           k += gl_NumWorkGroups.x * gl_WorkGroupSize.x)
++         DEREF(INDEX(uint64_t, instances_list, k)) =
++            DEREF(REF(v3dv_bvh_instance_node)(src + inst_begin + k * inst_size)).bvh_ptr;
++   }
++}
+diff --git a/src/broadcom/vulkan/bvh/encode.comp b/src/broadcom/vulkan/bvh/encode.comp
+new file mode 100644
+index 0000000..2750fa6
+--- /dev/null
++++ b/src/broadcom/vulkan/bvh/encode.comp
+@@ -0,0 +1,187 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/* IR -> V3DV nodes, one invocation per node (leaves first, then internal
++ * nodes), all in parallel: the IR's internal node j goes to slot
++ * count - 1 - j, so the root (the last IR node) is first. Invocation 0 also
++ * writes the header. Follows Lavapipe's CPU encoder (lvp_encode_as).
++ */
++
++#version 460
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++#extension GL_EXT_scalar_block_layout : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++#include "vk_bvh_defines.h"
++#include "v3dv_bvh.h"
++
++TYPE(v3dv_bvh_header, 8);
++TYPE(v3dv_bvh_box_node, 4);
++TYPE(v3dv_bvh_triangle_node, 4);
++TYPE(v3dv_bvh_aabb_node, 4);
++TYPE(v3dv_bvh_instance_node, 8);
++
++layout(push_constant) uniform CONSTS {
++   v3dv_encode_args args;
++};
++
++uint32_t ir_leaf_size()
++{
++   switch (args.geometry_type) {
++   case VK_GEOMETRY_TYPE_TRIANGLES_KHR: return SIZEOF(vk_ir_triangle_node);
++   case VK_GEOMETRY_TYPE_AABBS_KHR: return SIZEOF(vk_ir_aabb_node);
++   default: return SIZEOF(vk_ir_instance_node);
++   }
++}
++
++uint32_t out_leaf_size()
++{
++   switch (args.geometry_type) {
++   case VK_GEOMETRY_TYPE_TRIANGLES_KHR: return SIZEOF(v3dv_bvh_triangle_node);
++   case VK_GEOMETRY_TYPE_AABBS_KHR: return SIZEOF(v3dv_bvh_aabb_node);
++   default: return SIZEOF(v3dv_bvh_instance_node);
++   }
++}
++
++uint32_t leaf_type()
++{
++   switch (args.geometry_type) {
++   case VK_GEOMETRY_TYPE_TRIANGLES_KHR: return v3dv_bvh_node_triangle;
++   case VK_GEOMETRY_TYPE_AABBS_KHR: return v3dv_bvh_node_aabb;
++   default: return v3dv_bvh_node_instance;
++   }
++}
++
++uint32_t pack_sbt_offset_and_flags(uint32_t sbt_offset, uint32_t flags)
++{
++   uint32_t ret = sbt_offset;
++   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR) != 0)
++      ret |= V3DV_INSTANCE_FORCE_OPAQUE;
++   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR) == 0)
++      ret |= V3DV_INSTANCE_NO_FORCE_NOT_OPAQUE;
++   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) != 0)
++      ret |= V3DV_INSTANCE_TRIANGLE_FACING_CULL_DISABLE;
++   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR) != 0)
++      ret |= V3DV_INSTANCE_TRIANGLE_FLIP_FACING;
++   return ret;
++}
++
++/* Grow a box slightly for watertight traversal, as Lavapipe does */
++vk_aabb widen(vk_aabb b)
++{
++   const float eps = 1.1920928955078125e-7; /* FLT_EPSILON */
++   b.min -= max(abs(b.min), vec3(1.0)) * eps;
++   b.max += max(abs(b.max), vec3(1.0)) * eps;
++   return b;
++}
++
++void main()
++{
++   const uint32_t leaf_count = args.leaf_node_count;
++   const uint32_t internal_count = DEREF(REF(vk_ir_header)(args.header)).ir_internal_node_count;
++   const uint32_t ir_leaf = ir_leaf_size();
++   const uint32_t out_leaf = out_leaf_size();
++   const uint32_t root_offset = leaf_count * ir_leaf; /* first IR internal node */
++   const uint32_t leaf_nodes_offset = V3DV_BVH_ROOT_NODE_OFFSET +
++                                      internal_count * SIZEOF(v3dv_bvh_box_node);
++   const uint32_t i = gl_GlobalInvocationID.x;
++
++   if (i == 0) {
++      v3dv_bvh_header h;
++      h.bounds = internal_count > 0 ?
++         DEREF(INDEX(vk_ir_box_node, OFFSET(args.intermediate_bvh, root_offset),
++                     internal_count - 1)).base.aabb :
++         vk_aabb(vec3(INFINITY), vec3(-INFINITY));
++      h.compacted_size = args.compacted_size;
++      h.serialization_size = args.serialization_size;
++      h.instance_count = args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? leaf_count : 0;
++      h.leaf_nodes_offset = leaf_nodes_offset;
++      h.self_ptr = args.output_bvh;
++      h.internal_node_count = internal_count;
++      h.copy_dispatch_size[0] = (args.compacted_size + 16 * 64 - 1) / (16 * 64);
++      h.copy_dispatch_size[1] = 1;
++      h.copy_dispatch_size[2] = 1;
++      DEREF(REF(v3dv_bvh_header)(args.output_bvh)) = h;
++      /* No internal node: an empty root that misses everything */
++      if (internal_count == 0) {
++         v3dv_bvh_box_node n;
++         n.bounds[0] = vk_aabb(vec3(NAN), vec3(NAN));
++         n.bounds[1] = n.bounds[0];
++         n.children[0] = V3DV_BVH_INVALID_NODE;
++         n.children[1] = V3DV_BVH_INVALID_NODE;
++         DEREF(REF(v3dv_bvh_box_node)(OFFSET(args.output_bvh, V3DV_BVH_ROOT_NODE_OFFSET))) = n;
++      }
++   }
++
++   if (i < leaf_count) {
++      VOID_REF src = OFFSET(args.intermediate_bvh, i * ir_leaf);
++      VOID_REF dst = OFFSET(args.output_bvh, leaf_nodes_offset + i * out_leaf);
++      if (args.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
++         vk_ir_triangle_node t = DEREF(REF(vk_ir_triangle_node)(src));
++         v3dv_bvh_triangle_node o;
++         o.coords = t.coords;
++         o.padding = 0;
++         o.primitive_id = t.triangle_id;
++         o.geometry_id_and_flags = t.geometry_id_and_flags;
++         DEREF(REF(v3dv_bvh_triangle_node)(dst)) = o;
++      } else if (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
++         vk_ir_aabb_node a = DEREF(REF(vk_ir_aabb_node)(src));
++         v3dv_bvh_aabb_node o;
++         o.bounds = a.base.aabb;
++         o.primitive_id = a.primitive_id;
++         o.geometry_id_and_flags = a.geometry_id_and_flags;
++         DEREF(REF(v3dv_bvh_aabb_node)(dst)) = o;
++      } else {
++         vk_ir_instance_node n = DEREF(REF(vk_ir_instance_node)(src));
++         v3dv_bvh_instance_node o;
++         o.bvh_ptr = n.base_ptr;
++         o.custom_instance_and_mask = n.custom_instance_and_mask;
++         o.sbt_offset_and_flags = pack_sbt_offset_and_flags(n.sbt_offset_and_flags & 0xffffff,
++                                                            n.sbt_offset_and_flags >> 24);
++         o.padding = 0;
++         o.instance_id = n.instance_id;
++         o.otw_matrix = n.otw_matrix;
++         /* world to object: inverse of the 3x3 part, translation applied */
++         mat3 m = transpose(mat3(n.otw_matrix));
++         mat3 inv = inverse(m);
++         vec3 t = vec3(n.otw_matrix[0][3], n.otw_matrix[1][3], n.otw_matrix[2][3]);
++         vec3 it = -(inv * t);
++         mat3 r = transpose(inv);
++         o.wto_matrix = mat3x4(vec4(r[0], it.x), vec4(r[1], it.y), vec4(r[2], it.z));
++         DEREF(REF(v3dv_bvh_instance_node)(dst)) = o;
++      }
++   }
++
++   if (i < internal_count) {
++      vk_ir_box_node ir = DEREF(INDEX(vk_ir_box_node, OFFSET(args.intermediate_bvh, root_offset),
++                                      internal_count - 1 - i));
++      v3dv_bvh_box_node o;
++      for (uint32_t c = 0; c < 2; c++) {
++         uint32_t child = ir.children[c];
++         if (child == VK_BVH_INVALID_NODE) {
++            o.bounds[c] = vk_aabb(vec3(NAN), vec3(NAN));
++            o.children[c] = V3DV_BVH_INVALID_NODE;
++            continue;
++         }
++         uint32_t off = child & ~3u;
++         o.bounds[c] = widen(DEREF(REF(vk_ir_node)(OFFSET(args.intermediate_bvh, off))).aabb);
++         if (off < root_offset) {
++            o.children[c] = (leaf_nodes_offset + (off / ir_leaf) * out_leaf) | leaf_type();
++         } else {
++            uint32_t src_index = (off - root_offset) / SIZEOF(vk_ir_box_node);
++            uint32_t dst_index = internal_count - 1 - src_index;
++            o.children[c] = (V3DV_BVH_ROOT_NODE_OFFSET + dst_index * SIZEOF(v3dv_bvh_box_node)) |
++                            v3dv_bvh_node_internal;
++         }
++      }
++      DEREF(INDEX(v3dv_bvh_box_node, OFFSET(args.output_bvh, V3DV_BVH_ROOT_NODE_OFFSET), i)) = o;
++   }
++}
+diff --git a/src/broadcom/vulkan/bvh/fill.comp b/src/broadcom/vulkan/bvh/fill.comp
+new file mode 100644
+index 0000000..3c22bc1
+--- /dev/null
++++ b/src/broadcom/vulkan/bvh/fill.comp
+@@ -0,0 +1,34 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/* vk_device::cmd_fill_buffer_addr: fills words at a device address */
++
++#version 460
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++#extension GL_EXT_scalar_block_layout : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(buffer_reference, scalar, buffer_reference_align = 4) buffer words_ref {
++   uint32_t w[];
++};
++
++layout(push_constant) uniform CONSTS {
++   uint64_t addr;
++   uint32_t words;
++   uint32_t data;
++};
++
++void main()
++{
++   const uint32_t stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
++   words_ref dst = words_ref(addr);
++   for (uint32_t i = gl_GlobalInvocationID.x; i < words; i += stride)
++      dst.w[i] = data;
++}
+diff --git a/src/broadcom/vulkan/bvh/init.comp b/src/broadcom/vulkan/bvh/init.comp
+new file mode 100644
+index 0000000..5e309a3
+--- /dev/null
++++ b/src/broadcom/vulkan/bvh/init.comp
+@@ -0,0 +1,42 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/* The builder's IR header at the start of a build (VK_IR_HEADER_INIT) */
++
++#version 460
++
++#extension GL_GOOGLE_include_directive : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++#extension GL_EXT_scalar_block_layout : require
++
++layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
++
++#include "vk_bvh_defines.h"
++
++layout(push_constant) uniform CONSTS {
++   uint64_t header;
++};
++
++void main()
++{
++   const uint32_t words = SIZEOF(vk_ir_header) / 4;
++   const uint32_t i = gl_LocalInvocationID.x;
++   if (i >= words)
++      return;
++   /* zero, then the non-zero fields of VK_IR_HEADER_INIT */
++   uint32_t v = 0;
++   if (i < 3)
++      v = 0x7fffffff;                       /* min_bounds */
++   else if (i < 6)
++      v = 0x80000000;                       /* max_bounds */
++   else if (i == 9 || i == 10)
++      v = 1;                                /* dispatch_size_y, z */
++   else if (i == 11 || i == 12 || i == 16)
++      v = TASK_INDEX_INVALID;               /* sync_data task_counts, current_phase_end_counter */
++   DEREF(INDEX(uint32_t, header, i)) = v;
++}
+diff --git a/src/broadcom/vulkan/bvh/v3dv_bvh.h b/src/broadcom/vulkan/bvh/v3dv_bvh.h
+new file mode 100644
+index 0000000..530dca9
+--- /dev/null
++++ b/src/broadcom/vulkan/bvh/v3dv_bvh.h
+@@ -0,0 +1,109 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/* V3DV acceleration structure layout, shared by C++ and GLSL. It follows
++ * Lavapipe's two-wide layout (lvp_acceleration_structure.h), built on the
++ * GPU: the common builder makes the IR, encode.comp writes these nodes.
++ *
++ *   header | internal nodes (root first) | leaf nodes
++ *
++ * Node ids are byte offsets from the header with the type in the low two
++ * bits. Addresses are 64-bit in the layout; V3D uses the low word.
++ */
++
++#ifndef V3DV_BVH_H
++#define V3DV_BVH_H
++
++#ifdef VULKAN
++#define V3DV_BVH_U64 uint64_t
++#else
++#include "bvh/vk_bvh_defines.h"
++#define V3DV_BVH_U64 uint64_t
++#endif
++
++#define v3dv_bvh_node_triangle 0
++#define v3dv_bvh_node_internal 1
++#define v3dv_bvh_node_instance 2
++#define v3dv_bvh_node_aabb     3
++
++#define V3DV_GEOMETRY_OPAQUE (1u << 31)
++
++#define V3DV_INSTANCE_FORCE_OPAQUE                 (1u << 31)
++#define V3DV_INSTANCE_NO_FORCE_NOT_OPAQUE          (1u << 30)
++#define V3DV_INSTANCE_TRIANGLE_FACING_CULL_DISABLE (1u << 29)
++#define V3DV_INSTANCE_TRIANGLE_FLIP_FACING         (1u << 28)
++
++#define V3DV_BVH_INVALID_NODE 0xFFFFFFFFu
++
++/* Traversal stack entries per query (private memory). The encoder flags
++ * trees deeper than this in the header; see v3dv_bvh_header.max_depth.
++ */
++#define V3DV_BVH_STACK_SIZE 64
++
++struct v3dv_bvh_triangle_node {
++   float coords[3][3];
++   uint32_t padding;
++   uint32_t primitive_id;
++   uint32_t geometry_id_and_flags; /* flags in the upper 4 bits */
++};
++
++struct v3dv_bvh_aabb_node {
++   vk_aabb bounds;
++   uint32_t primitive_id;
++   uint32_t geometry_id_and_flags;
++};
++
++struct v3dv_bvh_instance_node {
++   V3DV_BVH_U64 bvh_ptr;
++   uint32_t custom_instance_and_mask; /* low 24: custom index, high 8: mask */
++   uint32_t sbt_offset_and_flags;     /* low 24: SBT offset, high bits: V3DV_INSTANCE_* */
++   mat3x4 wto_matrix;
++   uint32_t padding;
++   uint32_t instance_id;
++   mat3x4 otw_matrix;
++};
++
++struct v3dv_bvh_box_node {
++   vk_aabb bounds[2];
++   uint32_t children[2];
++};
++
++struct v3dv_bvh_header {
++   vk_aabb bounds;
++   uint32_t compacted_size;
++   uint32_t serialization_size;
++   uint32_t instance_count;
++   uint32_t leaf_nodes_offset;
++   V3DV_BVH_U64 self_ptr;
++   uint32_t internal_node_count;
++   uint32_t copy_dispatch_size[3];
++};
++
++#define V3DV_BVH_ROOT_NODE_OFFSET 64 /* sizeof(struct v3dv_bvh_header) */
++#define V3DV_BVH_ROOT_NODE (V3DV_BVH_ROOT_NODE_OFFSET | v3dv_bvh_node_internal)
++
++struct v3dv_encode_args {
++   V3DV_BVH_U64 intermediate_bvh;
++   V3DV_BVH_U64 output_bvh;       /* the header */
++   V3DV_BVH_U64 header;           /* the IR header */
++   uint32_t leaf_node_count;
++   uint32_t geometry_type;
++   uint32_t compacted_size;
++   uint32_t serialization_size;
++};
++
++#define V3DV_COPY_MODE_COPY        0
++#define V3DV_COPY_MODE_SERIALIZE   1
++#define V3DV_COPY_MODE_DESERIALIZE 2
++
++struct v3dv_copy_args {
++   V3DV_BVH_U64 src_addr;
++   V3DV_BVH_U64 dst_addr;
++   uint32_t mode;
++   uint32_t padding;
++   uint32_t uuids[8]; /* serialize: driver UUID, then compatibility UUID */
++};
++
++#endif
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index 2cb2699..100717a 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -43,6 +43,7 @@ libv3dv_files = files(
+   'v3dv_device.c',
+   'v3dv_device.h',
+   'v3dv_event.c',
++  'v3dv_acceleration_structure.cpp',
+   'v3dv_fp64.cpp',
+   'v3dv_fp64.h',
+   'v3dv_format_table.h',
+@@ -105,6 +106,22 @@ foreach bc : [['bc_rgtc1_spv.h', 'rgtc.comp', []],
+   )
+ endforeach
+ 
++# VK_KHR_acceleration_structure: node encode, copy and IR header init
++# shaders (bvh/, v3dv_acceleration_structure.cpp) over the common builder
++foreach s : ['encode', 'copy', 'init', 'fill']
++  libv3dv_files += custom_target(
++    s + '.spv.h',
++    input : files('bvh/' + s + '.comp'),
++    output : s + '.spv.h',
++    command : [
++      prog_glslang, '-V', '-I' + vk_bvh_include_dir,
++      '-I' + meson.current_source_dir() / 'bvh', '--target-env', 'spirv1.5',
++      '-x', '-o', '@OUTPUT@', '@INPUT@', glslang_quiet, vk_glsl_shader_preamble,
++    ],
++    depend_files : [vk_bvh_includes, files('bvh/v3dv_bvh.h')],
++  )
++endforeach
++
+ files_per_version = files(
+   'v3dvx_cmd_buffer.c',
+   'v3dvx_descriptor_set.c',
+diff --git a/src/broadcom/vulkan/v3dv_acceleration_structure.cpp b/src/broadcom/vulkan/v3dv_acceleration_structure.cpp
+new file mode 100644
+index 0000000..2f0ca2b
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_acceleration_structure.cpp
+@@ -0,0 +1,474 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * Copyright © 2021 Bas Nieuwenhuizen
++ * Copyright © 2024 Valve Corporation
++ * SPDX-License-Identifier: MIT
++ */
++
++/* VK_KHR_acceleration_structure on V3D (R-0667), on the GPU: Mesa's common
++ * builder (vk_acceleration_structure.c) makes the IR with its compute
++ * shaders, bvh/encode.comp writes V3DV's nodes (bvh/v3dv_bvh.h) and
++ * bvh/copy.comp copies, serializes and deserializes. The driver plumbing
++ * follows Turnip's tu_acceleration_structure.cc. C++ (R-0663); V3DV state
++ * is reached through the hooks in v3dv_rt.h.
++ */
++
++#include <cstring>
++
++#include "v3dv_rt.h"
++
++#include "util/macros.h"
++#include "util/u_math.h"
++#include "vk_acceleration_structure.h"
++#include "vk_buffer.h"
++#include "vk_command_buffer.h"
++#include "vk_device.h"
++#include "vk_meta.h"
++#include "vk_physical_device.h"
++
++#include "bvh/v3dv_bvh.h"
++
++namespace {
++
++const uint32_t encode_spv[] = {
++#include "encode.spv.h"
++};
++
++const uint32_t copy_spv[] = {
++#include "copy.spv.h"
++};
++
++const uint32_t init_spv[] = {
++#include "init.spv.h"
++};
++
++const uint32_t fill_spv[] = {
++#include "fill.spv.h"
++};
++
++/* vk_acceleration_structure plus the VkBuffer it lives in */
++struct v3dv_as {
++   struct vk_acceleration_structure vk;
++   VkBuffer buffer;
++   VkDeviceSize buffer_offset;
++};
++
++static_assert(sizeof(v3dv_bvh_header) == V3DV_BVH_ROOT_NODE_OFFSET, "header size");
++static_assert(sizeof(v3dv_bvh_box_node) == 56, "box node size");
++static_assert(sizeof(v3dv_bvh_triangle_node) % 8 == 0, "triangle node padding");
++static_assert(sizeof(v3dv_bvh_aabb_node) % 8 == 0, "aabb node padding");
++static_assert(sizeof(v3dv_bvh_instance_node) % 8 == 0, "instance node padding");
++static_assert(offsetof(v3dv_bvh_header, self_ptr) == 40, "copy.comp patches bytes 40-47");
++
++/* V3D_CHANNELS: the subgroup size the builder's subgroup operations see */
++constexpr uint32_t subgroup_size = 16;
++
++VkResult
++get_pipeline(struct vk_device *dev, const char *name, const uint32_t *spv,
++             size_t spv_size, uint32_t push_size, VkPipeline *pipeline,
++             VkPipelineLayout *layout)
++{
++   struct vk_meta_device *meta = v3dv_rt_meta(dev);
++   const size_t key_size = strlen(name);
++   const VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size };
++
++   VkResult result = vk_meta_get_pipeline_layout(dev, meta, NULL, &range, name,
++                                                 key_size, layout);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkPipeline cached = vk_meta_lookup_pipeline(meta, name, key_size);
++   if (cached != VK_NULL_HANDLE) {
++      *pipeline = cached;
++      return VK_SUCCESS;
++   }
++
++   VkShaderModuleCreateInfo module = {};
++   module.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
++   module.codeSize = spv_size;
++   module.pCode = spv;
++
++   VkComputePipelineCreateInfo info = {};
++   info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
++   info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++   info.stage.pNext = &module;
++   info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++   info.stage.pName = "main";
++   info.layout = *layout;
++
++   return vk_meta_create_compute_pipeline(dev, meta, &info, name, key_size, pipeline);
++}
++
++uint32_t
++leaf_size(VkGeometryTypeKHR type)
++{
++   switch (type) {
++   case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
++      return sizeof(v3dv_bvh_triangle_node);
++   case VK_GEOMETRY_TYPE_AABBS_KHR:
++      return sizeof(v3dv_bvh_aabb_node);
++   case VK_GEOMETRY_TYPE_INSTANCES_KHR:
++      return sizeof(v3dv_bvh_instance_node);
++   default:
++      return 0;
++   }
++}
++
++/* header | max(leaves, 2) - 1 internal nodes | leaves */
++uint64_t
++as_size(VkGeometryTypeKHR type, uint32_t leaf_count)
++{
++   const uint32_t internal = MAX2(leaf_count, 2) - 1;
++   return align64(sizeof(v3dv_bvh_header) + internal * sizeof(v3dv_bvh_box_node) +
++                  uint64_t(leaf_count) * leaf_size(type), 16);
++}
++
++uint64_t
++serialization_size(VkGeometryTypeKHR type, uint32_t leaf_count)
++{
++   const uint32_t instances = type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? leaf_count : 0;
++   return sizeof(vk_accel_struct_serialization_header) + 8 * uint64_t(instances) +
++          as_size(type, leaf_count);
++}
++
++VkDeviceSize
++get_as_size(VkDevice, const struct vk_acceleration_structure_build_state *state)
++{
++   return as_size(vk_get_as_geometry_type(state->build_info), state->leaf_node_count);
++}
++
++void
++get_build_config(VkDevice, struct vk_acceleration_structure_build_state *)
++{
++}
++
++void
++dispatch(struct vk_command_buffer *cmd, uint32_t x)
++{
++   cmd->base.device->dispatch_table.CmdDispatch(vk_command_buffer_to_handle(cmd), x, 1, 1);
++}
++
++void
++push(struct vk_command_buffer *cmd, VkPipelineLayout layout, const void *data, uint32_t size)
++{
++   cmd->base.device->dispatch_table.CmdPushConstants(vk_command_buffer_to_handle(cmd), layout,
++                                                     VK_SHADER_STAGE_COMPUTE_BIT, 0, size, data);
++}
++
++void
++bind(struct vk_command_buffer *cmd, VkPipeline pipeline)
++{
++   cmd->base.device->dispatch_table.CmdBindPipeline(vk_command_buffer_to_handle(cmd),
++                                                    VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
++}
++
++void
++init_scratch(VkCommandBuffer commandBuffer,
++             const struct vk_acceleration_structure_build_state *states,
++             uint32_t build_count)
++{
++   VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
++   VkPipeline pipeline;
++   VkPipelineLayout layout;
++   VkResult result = get_pipeline(cmd->base.device, "v3dv-bvh-init", init_spv,
++                                  sizeof(init_spv), sizeof(uint64_t), &pipeline, &layout);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(cmd, result);
++      return;
++   }
++   bind(cmd, pipeline);
++   for (uint32_t i = 0; i < build_count; i++) {
++      const uint64_t header = states[i].build_info->scratchData.deviceAddress +
++                              states[i].scratch.header_offset;
++      push(cmd, layout, &header, sizeof(header));
++      dispatch(cmd, 1);
++   }
++   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
++}
++
++void
++encode(VkCommandBuffer commandBuffer, struct vk_device *, struct vk_meta_device *,
++       const struct vk_acceleration_structure_build_args *,
++       struct vk_acceleration_structure_build_state *states, uint32_t build_count,
++       bool)
++{
++   VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
++   VkPipeline pipeline;
++   VkPipelineLayout layout;
++
++   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
++
++   VkResult result = get_pipeline(cmd->base.device, "v3dv-bvh-encode", encode_spv,
++                                  sizeof(encode_spv), sizeof(v3dv_encode_args),
++                                  &pipeline, &layout);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(cmd, result);
++      return;
++   }
++   bind(cmd, pipeline);
++
++   for (uint32_t i = 0; i < build_count; i++) {
++      const struct vk_acceleration_structure_build_state *state = &states[i];
++      VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
++      const VkGeometryTypeKHR type = vk_get_as_geometry_type(state->build_info);
++      const uint64_t scratch = state->build_info->scratchData.deviceAddress;
++
++      v3dv_encode_args args = {};
++      args.intermediate_bvh = scratch + state->scratch.ir_offset;
++      args.output_bvh = vk_acceleration_structure_get_va(dst);
++      args.header = scratch + state->scratch.header_offset;
++      args.leaf_node_count = state->leaf_node_count;
++      args.geometry_type = type;
++      args.compacted_size = uint32_t(as_size(type, state->leaf_node_count));
++      args.serialization_size = uint32_t(serialization_size(type, state->leaf_node_count));
++      push(cmd, layout, &args, sizeof(args));
++      dispatch(cmd, DIV_ROUND_UP(MAX2(state->leaf_node_count, 1u), 64));
++   }
++}
++
++const struct vk_acceleration_structure_build_ops build_ops = [] {
++   vk_acceleration_structure_build_ops ops = {};
++   ops.get_build_config = get_build_config;
++   ops.get_as_size = get_as_size;
++   ops.init_scratch = init_scratch;
++   ops.encode = encode;
++   return ops;
++}();
++
++vk_acceleration_structure_build_args
++build_args()
++{
++   vk_acceleration_structure_build_args args = {};
++   args.subgroup_size = subgroup_size;
++   args.bvh_bounds_offset = offsetof(v3dv_bvh_header, bounds);
++   args.morton_sort_workgroup_size = 256;
++   args.morton_sort_kvs_per_thread = 2;
++   return args;
++}
++
++void
++copy(VkCommandBuffer commandBuffer, uint64_t src, uint64_t dst, uint32_t mode)
++{
++   VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
++   VkPipeline pipeline;
++   VkPipelineLayout layout;
++   VkResult result = get_pipeline(cmd->base.device, "v3dv-bvh-copy", copy_spv,
++                                  sizeof(copy_spv), sizeof(v3dv_copy_args),
++                                  &pipeline, &layout);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(cmd, result);
++      return;
++   }
++   void *saved = v3dv_rt_save_compute(cmd);
++   bind(cmd, pipeline);
++   v3dv_copy_args args = {};
++   args.src_addr = src;
++   args.dst_addr = dst;
++   args.mode = mode;
++   if (mode == V3DV_COPY_MODE_SERIALIZE) {
++      uint8_t uuids[2 * VK_UUID_SIZE];
++      v3dv_rt_uuids(cmd->base.device, uuids, uuids + VK_UUID_SIZE);
++      memcpy(args.uuids, uuids, sizeof(args.uuids));
++   }
++   push(cmd, layout, &args, sizeof(args));
++   /* grid-stride: 64 groups of 64 invocations, 16 bytes each per step */
++   dispatch(cmd, 64);
++   v3dv_rt_restore_compute(cmd, saved);
++}
++
++struct fill_args {
++   uint64_t addr;
++   uint32_t words;
++   uint32_t data;
++};
++
++/* vk_device::cmd_fill_buffer_addr: a grid-stride compute fill. CSD jobs
++ * run in order, so the builder's own barriers cover it.
++ */
++void
++fill_addr(VkCommandBuffer commandBuffer, VkDeviceAddress addr, VkDeviceSize size,
++          uint32_t data)
++{
++   VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
++   if (size < 4)
++      return;
++   VkPipeline pipeline;
++   VkPipelineLayout layout;
++   VkResult result = get_pipeline(cmd->base.device, "v3dv-fill-addr", fill_spv,
++                                  sizeof(fill_spv), sizeof(fill_args), &pipeline, &layout);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(cmd, result);
++      return;
++   }
++   void *saved = v3dv_rt_save_compute(cmd);
++   bind(cmd, pipeline);
++   fill_args args = {};
++   args.addr = addr;
++   args.words = uint32_t(size / 4);
++   args.data = data;
++   push(cmd, layout, &args, sizeof(args));
++   dispatch(cmd, MIN2(DIV_ROUND_UP(args.words, 64u), 256u));
++   v3dv_rt_restore_compute(cmd, saved);
++}
++
++} /* namespace */
++
++extern "C" {
++
++VkResult
++v3dv_rt_device_init(struct vk_device *dev)
++{
++   VkResult result = vk_meta_device_init(dev, v3dv_rt_meta(dev));
++   if (result != VK_SUCCESS)
++      return result;
++   dev->as_build_ops = &build_ops;
++   dev->cmd_dispatch_unaligned = v3dv_rt_dispatch_unaligned;
++   dev->cmd_fill_buffer_addr = fill_addr;
++   return VK_SUCCESS;
++}
++
++void
++v3dv_rt_device_finish(struct vk_device *dev)
++{
++   vk_meta_device_finish(dev, v3dv_rt_meta(dev));
++}
++
++uint64_t
++v3dv_rt_as_descriptor_offset(VkAccelerationStructureKHR handle, VkBuffer *buffer)
++{
++   VK_FROM_HANDLE(vk_acceleration_structure, as, handle);
++   if (!as) {
++      *buffer = VK_NULL_HANDLE;
++      return 0;
++   }
++   const v3dv_as *a = reinterpret_cast<const v3dv_as *>(as);
++   *buffer = a->buffer;
++   return a->buffer_offset + offsetof(v3dv_bvh_header, self_ptr);
++}
++
++/* V3DV buffers are not vk_buffers: the structure keeps its device address
++ * (vk_acceleration_structure::addr, buffer NULL) and its VkBuffer.
++ */
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_CreateAccelerationStructureKHR(VkDevice _device,
++                                    const VkAccelerationStructureCreateInfoKHR *pCreateInfo,
++                                    const VkAllocationCallbacks *pAllocator,
++                                    VkAccelerationStructureKHR *pAccelerationStructure)
++{
++   VK_FROM_HANDLE(vk_device, device, _device);
++   v3dv_as *a = static_cast<v3dv_as *>(
++      vk_object_zalloc(device, pAllocator, sizeof(v3dv_as),
++                       VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR));
++   if (!a)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   VkBufferDeviceAddressInfo info = {};
++   info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
++   info.buffer = pCreateInfo->buffer;
++   a->vk.buffer = nullptr;
++   a->vk.addr = device->dispatch_table.GetBufferDeviceAddress(_device, &info) + pCreateInfo->offset;
++   a->vk.offset = pCreateInfo->offset;
++   a->vk.size = pCreateInfo->size;
++   a->buffer = pCreateInfo->buffer;
++   a->buffer_offset = pCreateInfo->offset;
++   *pAccelerationStructure = vk_acceleration_structure_to_handle(&a->vk);
++   return VK_SUCCESS;
++}
++
++/* Property queries: a header field, read on the GPU into the query */
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer commandBuffer,
++                                                 uint32_t count,
++                                                 const VkAccelerationStructureKHR *structures,
++                                                 VkQueryType type, VkQueryPool pool,
++                                                 uint32_t first)
++{
++   uint32_t field, times = 1;
++   switch (type) {
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
++      field = offsetof(v3dv_bvh_header, serialization_size);
++      break;
++   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
++      field = offsetof(v3dv_bvh_header, instance_count);
++      times = sizeof(uint64_t);
++      break;
++   default: /* compacted size, size: structures are never compacted further */
++      field = offsetof(v3dv_bvh_header, compacted_size);
++      break;
++   }
++   for (uint32_t i = 0; i < count; i++) {
++      VK_FROM_HANDLE(vk_acceleration_structure, as, structures[i]);
++      const v3dv_as *a = reinterpret_cast<const v3dv_as *>(as);
++      v3dv_rt_as_property_query(commandBuffer, pool, first + i, a->buffer,
++                                a->buffer_offset + field, times);
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t infoCount,
++                                       const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
++                                       const VkAccelerationStructureBuildRangeInfoKHR *const *ppBuildRangeInfos)
++{
++   VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
++   struct vk_device *dev = cmd->base.device;
++   const vk_acceleration_structure_build_args args = build_args();
++
++   void *saved = v3dv_rt_save_compute(cmd);
++   vk_cmd_build_acceleration_structures(commandBuffer, dev, v3dv_rt_meta(dev), infoCount,
++                                        pInfos, ppBuildRangeInfos, &args);
++   v3dv_rt_restore_compute(cmd, saved);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdCopyAccelerationStructureKHR(VkCommandBuffer commandBuffer,
++                                     const VkCopyAccelerationStructureInfoKHR *pInfo)
++{
++   VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
++   VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
++   /* Compaction keeps the full size: the layout has no slack to drop */
++   copy(commandBuffer, vk_acceleration_structure_get_va(src),
++        vk_acceleration_structure_get_va(dst), V3DV_COPY_MODE_COPY);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
++                                             const VkCopyMemoryToAccelerationStructureInfoKHR *pInfo)
++{
++   VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
++   copy(commandBuffer, pInfo->src.deviceAddress, vk_acceleration_structure_get_va(dst),
++        V3DV_COPY_MODE_DESERIALIZE);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
++                                             const VkCopyAccelerationStructureToMemoryInfoKHR *pInfo)
++{
++   VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
++   copy(commandBuffer, vk_acceleration_structure_get_va(src), pInfo->dst.deviceAddress,
++        V3DV_COPY_MODE_SERIALIZE);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_GetAccelerationStructureBuildSizesKHR(VkDevice _device,
++                                           VkAccelerationStructureBuildTypeKHR buildType,
++                                           const VkAccelerationStructureBuildGeometryInfoKHR *pBuildInfo,
++                                           const uint32_t *pMaxPrimitiveCounts,
++                                           VkAccelerationStructureBuildSizesInfoKHR *pSizeInfo)
++{
++   const vk_acceleration_structure_build_args args = build_args();
++   vk_get_as_build_sizes(_device, buildType, pBuildInfo, pMaxPrimitiveCounts, pSizeInfo, &args);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_GetDeviceAccelerationStructureCompatibilityKHR(VkDevice _device,
++                                                    const VkAccelerationStructureVersionInfoKHR *pVersionInfo,
++                                                    VkAccelerationStructureCompatibilityKHR *pCompatibility)
++{
++   VK_FROM_HANDLE(vk_device, dev, _device);
++   uint8_t uuids[2 * VK_UUID_SIZE];
++   v3dv_rt_uuids(dev, uuids, uuids + VK_UUID_SIZE);
++   *pCompatibility = memcmp(pVersionInfo->pVersionData, uuids, sizeof(uuids)) == 0 ?
++      VK_ACCELERATION_STRUCTURE_COMPATIBILITY_COMPATIBLE_KHR :
++      VK_ACCELERATION_STRUCTURE_COMPATIBILITY_INCOMPATIBLE_KHR;
++}
++
++} /* extern "C" */
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index ebfc36b..4293e2c 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -26,6 +26,7 @@
+ #include "v3dv_cmd_buffer.h"
+ #include "v3dv_image.h"
+ #include "v3dv_entrypoints.h"
++#include "v3dv_rt.h"
+ #include "v3dv_pass.h"
+ #include "v3dv_version_dispatch.h"
+ #include "vk_format.h"
+@@ -5249,6 +5250,30 @@ cmd_buffer_emit_pre_dispatch(struct v3dv_cmd_buffer *cmd_buffer)
+    cmd_buffer->state.dirty_push_constants_stages &= ~VK_SHADER_STAGE_COMPUTE_BIT;
+ }
+ 
++/* VK_KHR_acceleration_structure: cmd_dispatch_unaligned launches its last
++ * group with fewer invocations by giving the CSD a smaller workgroup size
++ * (the hardware masks the lanes past it). 0 means the shader's size.
++ */
++static uint32_t
++csd_wg_size(const struct v3d_compute_prog_data *cpd, uint32_t limit)
++{
++   const uint32_t wg_size = cpd->local_size[0] * cpd->local_size[1] *
++                            cpd->local_size[2];
++   return limit && limit < wg_size ? limit : wg_size;
++}
++
++static struct v3dv_job *
++cmd_buffer_create_csd_job_sized(struct v3dv_cmd_buffer *cmd_buffer,
++                                uint32_t base_offset_x,
++                                uint32_t base_offset_y,
++                                uint32_t base_offset_z,
++                                uint32_t group_count_x,
++                                uint32_t group_count_y,
++                                uint32_t group_count_z,
++                                uint32_t **wg_uniform_offsets_out,
++                                uint32_t *wg_size_out,
++                                uint32_t wg_size_limit);
++
+ static struct v3dv_job *
+ cmd_buffer_create_csd_job(struct v3dv_cmd_buffer *cmd_buffer,
+                           uint32_t base_offset_x,
+@@ -5259,6 +5284,26 @@ cmd_buffer_create_csd_job(struct v3dv_cmd_buffer *cmd_buffer,
+                           uint32_t group_count_z,
+                           uint32_t **wg_uniform_offsets_out,
+                           uint32_t *wg_size_out)
++{
++   return cmd_buffer_create_csd_job_sized(cmd_buffer, base_offset_x,
++                                          base_offset_y, base_offset_z,
++                                          group_count_x, group_count_y,
++                                          group_count_z,
++                                          wg_uniform_offsets_out,
++                                          wg_size_out, 0);
++}
++
++static struct v3dv_job *
++cmd_buffer_create_csd_job_sized(struct v3dv_cmd_buffer *cmd_buffer,
++                                uint32_t base_offset_x,
++                                uint32_t base_offset_y,
++                                uint32_t base_offset_z,
++                                uint32_t group_count_x,
++                                uint32_t group_count_y,
++                                uint32_t group_count_z,
++                                uint32_t **wg_uniform_offsets_out,
++                                uint32_t *wg_size_out,
++                                uint32_t wg_size_limit)
+ {
+    struct v3dv_device *device = cmd_buffer->device;
+    struct v3dv_pipeline *pipeline = cmd_buffer->state.compute.pipeline;
+@@ -5295,9 +5340,7 @@ cmd_buffer_create_csd_job(struct v3dv_cmd_buffer *cmd_buffer,
+       cs_variant->prog_data.cs;
+ 
+    const uint32_t num_wgs = group_count_x * group_count_y * group_count_z;
+-   const uint32_t wg_size = cpd->local_size[0] *
+-                            cpd->local_size[1] *
+-                            cpd->local_size[2];
++   const uint32_t wg_size = csd_wg_size(cpd, wg_size_limit);
+ 
+    uint32_t wgs_per_sg =
+       v3d_csd_choose_workgroups_per_supergroup(
+@@ -5444,6 +5487,52 @@ v3dv_cmd_buffer_create_internal_csd_groups(struct v3dv_cmd_buffer *cmd_buffer,
+    return job;
+ }
+ 
++/* Ray tracing (v3dv_rt.h): the application's compute state around the
++ * acceleration structure builder's dispatches.
++ */
++struct v3dv_rt_saved_compute {
++   struct v3dv_pipeline *pipeline;
++   struct v3dv_descriptor_state descriptor_state;
++   uint32_t push[MAX_PUSH_CONSTANTS_SIZE / 4];
++};
++
++void *
++v3dv_rt_save_compute(struct vk_command_buffer *vk_cmd)
++{
++   struct v3dv_cmd_buffer *cmd_buffer =
++      container_of(vk_cmd, struct v3dv_cmd_buffer, vk);
++   struct v3dv_rt_saved_compute *saved =
++      vk_alloc(&cmd_buffer->device->vk.alloc, sizeof(*saved), 8,
++               VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (!saved) {
++      v3dv_flag_oom(cmd_buffer, NULL);
++      return NULL;
++   }
++   saved->pipeline = cmd_buffer->state.compute.pipeline;
++   saved->descriptor_state = cmd_buffer->state.compute.descriptor_state;
++   memcpy(saved->push, cmd_buffer->state.push_constants_data, sizeof(saved->push));
++   return saved;
++}
++
++void
++v3dv_rt_restore_compute(struct vk_command_buffer *vk_cmd, void *_saved)
++{
++   struct v3dv_cmd_buffer *cmd_buffer =
++      container_of(vk_cmd, struct v3dv_cmd_buffer, vk);
++   struct v3dv_rt_saved_compute *saved = _saved;
++   if (!saved)
++      return;
++   cmd_buffer->state.compute.pipeline = saved->pipeline;
++   cmd_buffer->state.compute.descriptor_state = saved->descriptor_state;
++   memcpy(cmd_buffer->state.push_constants_data, saved->push, sizeof(saved->push));
++   cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_COMPUTE_PIPELINE |
++                              V3DV_CMD_DIRTY_COMPUTE_DESCRIPTOR_SETS |
++                              V3DV_CMD_DIRTY_PUSH_CONSTANTS |
++                              V3DV_CMD_DIRTY_PUSH_CONSTANTS_UBO;
++   cmd_buffer->state.dirty_push_constants_stages |= VK_SHADER_STAGE_ALL;
++   vk_free(&cmd_buffer->device->vk.alloc, saved);
++}
++
+ /* An internal compute job with descriptor set 0 written from 'writes' (set
+  * layout: layout's set 0, a push descriptor layout). The application's
+  * compute descriptor state is restored afterwards.
+@@ -5527,6 +5616,40 @@ v3dv_CmdDispatchBase(VkCommandBuffer commandBuffer,
+                        groupCountX, groupCountY, groupCountZ);
+ }
+ 
++/* vk_device::cmd_dispatch_unaligned for the common BVH builder: x
++ * invocations of a 1D compute shader, the last workgroup partial.
++ */
++void
++v3dv_rt_dispatch_unaligned(VkCommandBuffer commandBuffer, uint32_t x,
++                           uint32_t y, uint32_t z)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   struct v3dv_pipeline *pipeline = cmd_buffer->state.compute.pipeline;
++   const struct v3d_compute_prog_data *cpd =
++      pipeline->shared_data->variants[BROADCOM_SHADER_COMPUTE]->prog_data.cs;
++   const uint32_t lx = cpd->local_size[0];
++   const bool one_d = cpd->local_size[1] == 1 && cpd->local_size[2] == 1;
++   if (!x || !y || !z)
++      return;
++   if (!one_d) {
++      /* not used by the builder: whole groups along each axis */
++      v3dv_CmdDispatchBase(commandBuffer, 0, 0, 0, DIV_ROUND_UP(x, lx),
++                           DIV_ROUND_UP(y, cpd->local_size[1]),
++                           DIV_ROUND_UP(z, cpd->local_size[2]));
++      return;
++   }
++   cmd_buffer_emit_pre_dispatch(cmd_buffer);
++   const uint32_t whole = x / lx, rem = x % lx;
++   cmd_buffer_dispatch(cmd_buffer, 0, 0, 0, whole, y, z);
++   if (rem) {
++      struct v3dv_job *job =
++         cmd_buffer_create_csd_job_sized(cmd_buffer, whole, 0, 0, 1, y, z,
++                                         NULL, NULL, rem);
++      list_addtail(&job->list_link, &cmd_buffer->jobs);
++      cmd_buffer->state.job = NULL;
++   }
++}
++
+ 
+ static void
+ cmd_buffer_dispatch_indirect(struct v3dv_cmd_buffer *cmd_buffer,
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 68ba19a..2db27f9 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -747,6 +747,10 @@ void v3dv_cmd_buffer_stats_copy(struct v3dv_cmd_buffer *cmd_buffer,
+                                 VkDeviceSize stride, VkQueryResultFlags flags);
+ void v3dv_cmd_buffer_stats_begin(struct v3dv_cmd_buffer *cmd_buffer,
+                                  struct v3dv_query_pool *pool, uint32_t query);
++void v3dv_cmd_buffer_as_property_query(struct v3dv_cmd_buffer *cmd_buffer,
++                                       struct v3dv_query_pool *pool,
++                                       uint32_t query, struct v3dv_bo *bo,
++                                       uint32_t addr, uint32_t times);
+ void v3dv_cmd_buffer_stats_end(struct v3dv_cmd_buffer *cmd_buffer,
+                                struct v3dv_query_pool *pool, uint32_t query);
+ void v3dv_cmd_buffer_stats_flush(struct v3dv_cmd_buffer *cmd_buffer,
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.c b/src/broadcom/vulkan/v3dv_descriptor_set.c
+index 0845632..4d5f15b 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -32,6 +32,7 @@
+ #include "v3dv_version_dispatch.h"
+ #include "vk_ycbcr_conversion.h"
+ #include "vk_descriptor_update_template.h"
++#include "v3dv_rt.h"
+ 
+ /* Sampler state record plus the P1 bits bindless handles OR in
+  * (V3D_BINDLESS_SAMPLER_P1_OFFSET).
+@@ -480,6 +481,7 @@ v3dv_CreateDescriptorPool(VkDevice _device,
+    for (unsigned i = 0; i < pCreateInfo->poolSizeCount; ++i) {
+       /* Verify supported descriptor type */
+       switch(pCreateInfo->pPoolSizes[i].type) {
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+@@ -780,6 +782,7 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+       uint32_t binding_number = binding->binding;
+ 
+       switch (binding->descriptorType) {
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+          break;
+@@ -802,7 +805,13 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+          break;
+       }
+ 
+-      set_layout->binding[binding_number].type = binding->descriptorType;
++      /* An acceleration structure descriptor is a storage buffer holding
++       * the structure's address (v3dv_rt_as_descriptor_offset), so the
++       * compiler and the descriptor BO treat the binding as one.
++       */
++      set_layout->binding[binding_number].type =
++         binding->descriptorType == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR ?
++         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : binding->descriptorType;
+       set_layout->binding[binding_number].array_size = binding->descriptorCount;
+ 
+       /* Binding flags are indexed like pCreateInfo->pBindings, not like
+@@ -1427,6 +1436,18 @@ v3dv_UpdateDescriptorSets(VkDevice  _device,
+ 
+       for (uint32_t j = 0; j < descriptor_count; ++j) {
+          switch(writeset->descriptorType) {
++         case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
++            const VkWriteDescriptorSetAccelerationStructureKHR *as_write =
++               vk_find_struct_const(writeset->pNext,
++                                    WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
++            VkDescriptorBufferInfo info = { .range = 8 };
++            info.offset = v3dv_rt_as_descriptor_offset(as_write->pAccelerationStructures[j],
++                                                       &info.buffer);
++            write_buffer_descriptor(device, descriptor, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
++                                    set, binding_layout,
++                                    writeset->dstArrayElement + j, &info);
++            break;
++         }
+ 
+          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+          case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+@@ -1682,6 +1703,19 @@ v3dv_UpdateDescriptorSetWithTemplate(
+          binding_layout->descriptor_index;
+ 
+       switch (entry->type) {
++      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
++         for (uint32_t j = 0; j < entry->array_count; j++) {
++            VkAccelerationStructureKHR as;
++            memcpy(&as, (const uint8_t *)pData + entry->offset + j * entry->stride,
++                   sizeof(as));
++            VkDescriptorBufferInfo info = { .range = 8 };
++            info.offset = v3dv_rt_as_descriptor_offset(as, &info.buffer);
++            write_buffer_descriptor(device, descriptor + entry->array_element + j,
++                                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, set, binding_layout,
++                                    entry->array_element + j, &info);
++         }
++         break;
++
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 6260e59..24ee6ab 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -38,6 +38,7 @@
+ #endif
+ 
+ #include "v3dv_device.h"
++#include "v3dv_rt.h"
+ #include "v3dv_cmd_buffer.h"
+ #include "v3dv_image.h"
+ #include "v3dv_entrypoints.h"
+@@ -175,6 +176,48 @@ v3dv_descriptor_indexing(const struct v3dv_physical_device *device)
+    return device->devinfo.ver >= 71 && on;
+ }
+ 
++/* Ray tracing (R-0667, v3dv_rt.h): acceleration structures built on the
++ * GPU. Opt-in with V3DV_RT=1 while it is brought up on the Pi; on by
++ * default once it passes there.
++ */
++bool
++v3dv_rt_enabled(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("V3DV_RT");
++      on = e && e[0] == '1';
++   }
++   return on;
++}
++
++/* Acceleration structure descriptors are bindless storage buffers, so ray
++ * tracing needs descriptor indexing (the bound maps hold 8 storage buffers,
++ * fewer than the 16 acceleration structures Vulkan requires).
++ */
++static bool
++rt_supported(const struct v3dv_physical_device *device)
++{
++   return device->devinfo.ver >= 71 && v3dv_rt_enabled() &&
++          v3dv_descriptor_indexing(device);
++}
++
++struct vk_meta_device *
++v3dv_rt_meta(struct vk_device *dev)
++{
++   return &container_of(dev, struct v3dv_device, vk)->rt_meta;
++}
++
++void
++v3dv_rt_uuids(struct vk_device *dev, uint8_t driver_uuid[VK_UUID_SIZE],
++              uint8_t cache_uuid[VK_UUID_SIZE])
++{
++   const struct v3dv_physical_device *pdevice =
++      container_of(dev, struct v3dv_device, vk)->pdevice;
++   memcpy(driver_uuid, pdevice->driver_uuid, VK_UUID_SIZE);
++   memcpy(cache_uuid, pdevice->pipeline_cache_uuid, VK_UUID_SIZE);
++}
++
+ static void
+ get_device_extensions(const struct v3dv_physical_device *device,
+                       struct vk_device_extension_table *ext)
+@@ -188,6 +231,8 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_8bit_storage                     = true,
+       .KHR_16bit_storage                    = true,
+       .KHR_bind_memory2                     = true,
++      .KHR_acceleration_structure           = rt_supported(device),
++      .KHR_deferred_host_operations         = rt_supported(device),
+       .KHR_buffer_device_address            = true,
+       .KHR_copy_commands2                   = true,
+       .KHR_create_renderpass2               = true,
+@@ -540,6 +585,14 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .bufferDeviceAddressCaptureReplay = false,
+       .bufferDeviceAddressMultiDevice = false,
+ 
++      /* VK_KHR_acceleration_structure (v3dv_acceleration_structure.cpp) */
++      .accelerationStructure = rt_supported(physical_device),
++      .accelerationStructureCaptureReplay = false,
++      .accelerationStructureIndirectBuild = false,
++      .accelerationStructureHostCommands = false,
++      .descriptorBindingAccelerationStructureUpdateAfterBind =
++         rt_supported(physical_device),
++
+       /* Vulkan 1.3 */
+       .inlineUniformBlock  = true,
+       /* Inline buffers work like push constants, so after their are bound
+@@ -1361,6 +1414,18 @@ get_device_properties(const struct v3dv_physical_device *device,
+       .maxPerStageDescriptorSamplers = bindless ? bl : V3D_MAX_TEXTURE_SAMPLERS,
+       .maxPerStageDescriptorUniformBuffers = bindless ? bl : MAX_UNIFORM_BUFFERS,
+       .maxPerStageDescriptorStorageBuffers = bindless ? bl : MAX_STORAGE_BUFFERS,
++
++      /* VK_KHR_acceleration_structure (only with descriptor indexing, see
++       * rt_supported()): 24-bit ids in the node layout
++       */
++      .maxGeometryCount = (1u << 24) - 1,
++      .maxInstanceCount = (1u << 24) - 1,
++      .maxPrimitiveCount = (1u << 24) - 1,
++      .maxPerStageDescriptorAccelerationStructures = bl,
++      .maxPerStageDescriptorUpdateAfterBindAccelerationStructures = bl,
++      .maxDescriptorSetAccelerationStructures = bl,
++      .maxDescriptorSetUpdateAfterBindAccelerationStructures = bl,
++      .minAccelerationStructureScratchOffsetAlignment = 64,
+       .maxPerStageDescriptorSampledImages = bindless ? bl : MAX_SAMPLED_IMAGES,
+       .maxPerStageDescriptorStorageImages = bindless ? bl : MAX_STORAGE_IMAGES,
+       .maxPerStageDescriptorInputAttachments = bindless ? bl : MAX_INPUT_ATTACHMENTS,
+@@ -2689,6 +2754,13 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
++   if (device->vk.enabled_extensions.KHR_acceleration_structure) {
++      result = v3dv_rt_device_init(&device->vk);
++      if (result != VK_SUCCESS)
++         goto fail;
++      device->rt_initialized = true;
++   }
++
+    *pDevice = v3dv_device_to_handle(device);
+ 
+    return VK_SUCCESS;
+@@ -2699,6 +2771,8 @@ fail:
+    v3dv_event_free_resources(device);
+    v3dv_query_free_resources(device);
+    v3dv_bc_finish(device);
++   if (device->rt_initialized)
++      v3dv_rt_device_finish(&device->vk);
+    v3dv_bo_free(device, device->default_attribute_float, 0);
+    v3dv_bo_free(device, device->null_bo, 0);
+    v3dv_bo_free(device, device->clock_bo, 0);
+@@ -2740,6 +2814,8 @@ v3dv_DestroyDevice(VkDevice _device,
+ 
+    v3dv_query_free_resources(device);
+    v3dv_bc_finish(device);
++   if (device->rt_initialized)
++      v3dv_rt_device_finish(&device->vk);
+ 
+    destroy_device_meta(device);
+    v3dv_pipeline_cache_finish(&device->default_pipeline_cache);
+diff --git a/src/broadcom/vulkan/v3dv_device.h b/src/broadcom/vulkan/v3dv_device.h
+index faf9022..a614f64 100644
+--- a/src/broadcom/vulkan/v3dv_device.h
++++ b/src/broadcom/vulkan/v3dv_device.h
+@@ -29,6 +29,7 @@
+ #include "v3dv_limits.h"
+ #include "v3dv_pipeline.h"
+ #include "vk_device.h"
++#include "vk_meta.h"
+ #include "vk_device_memory.h"
+ #include "vk_instance.h"
+ #include "vk_physical_device.h"
+@@ -211,6 +212,10 @@ struct v3dv_meta_texel_buffer_copy_pipeline {
+ struct v3dv_device {
+    struct vk_device vk;
+ 
++   /* Ray tracing (v3dv_rt.h): vk_meta pipelines of the common builder */
++   struct vk_meta_device rt_meta;
++   bool rt_initialized;
++
+    struct v3dv_instance *instance;
+    struct v3dv_physical_device *pdevice;
+ 
+diff --git a/src/broadcom/vulkan/v3dv_query.c b/src/broadcom/vulkan/v3dv_query.c
+index 150927b..2bc5b6a 100644
+--- a/src/broadcom/vulkan/v3dv_query.c
++++ b/src/broadcom/vulkan/v3dv_query.c
+@@ -250,10 +250,19 @@ v3dv_CreateQueryPool(VkDevice _device,
+ {
+    V3DV_FROM_HANDLE(v3dv_device, device, _device);
+ 
++   /* acceleration structure property queries: pipeline statistics records
++    * with one value (v3dv_cmd_buffer_as_property_query)
++    */
++   const bool as_query =
++      pCreateInfo->queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR ||
++      pCreateInfo->queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ||
++      pCreateInfo->queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ||
++      pCreateInfo->queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR;
+    assert(pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION ||
+           pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP ||
+           pCreateInfo->queryType == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR ||
+-          pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS);
++          pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS ||
++          as_query);
+    assert(pCreateInfo->queryCount > 0);
+ 
+    struct v3dv_query_pool *pool =
+@@ -262,7 +271,9 @@ v3dv_CreateQueryPool(VkDevice _device,
+    if (pool == NULL)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   pool->query_type = pCreateInfo->queryType;
++   pool->query_type = as_query ? VK_QUERY_TYPE_PIPELINE_STATISTICS
++                               : pCreateInfo->queryType;
++   pool->as_query_type = as_query ? pCreateInfo->queryType : 0;
+    pool->query_count = pCreateInfo->queryCount;
+ 
+    uint32_t query_idx = 0;
+@@ -318,7 +329,7 @@ v3dv_CreateQueryPool(VkDevice _device,
+       break;
+    }
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+-      pool->stats.flags = pCreateInfo->pipelineStatistics;
++      pool->stats.flags = as_query ? 1 : pCreateInfo->pipelineStatistics;
+       const uint32_t bo_size = pool->query_count * V3DV_STATS_RECORD_SIZE;
+       pool->stats.bo = v3dv_bo_alloc(device, bo_size, "query:s", true,
+                                      VK_OBJECT_TYPE_QUERY_POOL,
+diff --git a/src/broadcom/vulkan/v3dv_query.h b/src/broadcom/vulkan/v3dv_query.h
+index 24760bf..a713d98 100644
+--- a/src/broadcom/vulkan/v3dv_query.h
++++ b/src/broadcom/vulkan/v3dv_query.h
+@@ -71,6 +71,11 @@ struct v3dv_query {
+ struct v3dv_query_pool {
+    struct vk_object_base base;
+ 
++   /* VK_KHR_acceleration_structure: the property query type, 0 otherwise
++    * (such pools are pipeline statistics pools with one value)
++    */
++   VkQueryType as_query_type;
++
+    /* Per-pool Vulkan resources required to implement GPU-side query
+     * functions (only occlusion queries for now).
+     */
+diff --git a/src/broadcom/vulkan/v3dv_query_stats.c b/src/broadcom/vulkan/v3dv_query_stats.c
+index 5dc2397..237c775 100644
+--- a/src/broadcom/vulkan/v3dv_query_stats.c
++++ b/src/broadcom/vulkan/v3dv_query_stats.c
+@@ -38,6 +38,7 @@
+ #include "v3dv_image.h"
+ #include "v3dv_pipeline.h"
+ #include "v3dv_query.h"
++#include "v3dv_rt.h"
+ 
+ /* primitives of n vertices: n >= c ? (n - b) / a : 0, as a | b << 8 | c << 16 */
+ static uint32_t
+@@ -269,3 +270,38 @@ v3dv_cmd_buffer_stats_end(struct v3dv_cmd_buffer *cmd_buffer,
+    info->count = draw_views(cmd_buffer);
+    info->stats = s;
+ }
++
++/* VK_KHR_acceleration_structure property queries use pipeline statistics
++ * records with one value (word 0, the statistics flags are bit 0): the
++ * value is times x the 32-bit word at addr in bo (a field of the
++ * structure's header), then the query becomes available.
++ */
++void
++v3dv_cmd_buffer_as_property_query(struct v3dv_cmd_buffer *cmd_buffer,
++                                  struct v3dv_query_pool *pool, uint32_t query,
++                                  struct v3dv_bo *bo, uint32_t addr,
++                                  uint32_t times)
++{
++   struct v3dv_xfb_op op = { 0 };
++   op.flags = V3DV_DRIVER_OP_STATS_END;
++   op.rec_addr = v3dv_stats_record_address(pool, query);
++   op.cnt[0] = addr;
++   op.cnt[2] = times;   /* records, all at addr (stride 0) */
++   op.size[3] = 1 | 1u << 25;
++   op.mask = 1;
++   stats_run(cmd_buffer, &op, pool, bo, NULL);
++}
++
++void
++v3dv_rt_as_property_query(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
++                          uint32_t query, VkBuffer _buffer, VkDeviceSize offset,
++                          uint32_t times)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   V3DV_FROM_HANDLE(v3dv_query_pool, pool, queryPool);
++   V3DV_FROM_HANDLE(v3dv_buffer, buffer, _buffer);
++   struct v3dv_bo *bo = buffer->mem->bo;
++   v3dv_cmd_buffer_as_property_query(cmd_buffer, pool, query, bo,
++                                     bo->offset + buffer->mem_offset + offset,
++                                     times);
++}
+diff --git a/src/broadcom/vulkan/v3dv_rt.h b/src/broadcom/vulkan/v3dv_rt.h
+new file mode 100644
+index 0000000..d533786
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_rt.h
+@@ -0,0 +1,60 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Ray tracing (R-0667): the C++ units (v3dv_acceleration_structure.cpp)
++ * and the few V3DV state hooks they call, implemented in the C files that
++ * own that state. Only Mesa runtime types cross this boundary.
++ */
++
++#ifndef V3DV_RT_H
++#define V3DV_RT_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <vulkan/vulkan_core.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct vk_device;
++struct vk_meta_device;
++struct vk_command_buffer;
++
++/* v3dv_cmd_buffer.c: the application's compute state (pipeline, push
++ * constants, descriptor sets) around driver-internal dispatches. Save
++ * returns a snapshot (NULL on OOM, flagged on the command buffer) that
++ * restore consumes.
++ */
++void *v3dv_rt_save_compute(struct vk_command_buffer *cmd);
++void v3dv_rt_restore_compute(struct vk_command_buffer *cmd, void *saved);
++/* vk_device::cmd_dispatch_unaligned: x invocations, the last group partial */
++void v3dv_rt_dispatch_unaligned(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z);
++
++/* v3dv_query_stats.c: query of pool becomes times x the 32-bit word at
++ * offset in buffer (GPU, after earlier work)
++ */
++void v3dv_rt_as_property_query(VkCommandBuffer cmd, VkQueryPool pool, uint32_t query,
++                               VkBuffer buffer, VkDeviceSize offset, uint32_t times);
++
++/* v3dv_device.c */
++struct vk_meta_device *v3dv_rt_meta(struct vk_device *dev);
++void v3dv_rt_uuids(struct vk_device *dev, uint8_t driver_uuid[VK_UUID_SIZE],
++                   uint8_t cache_uuid[VK_UUID_SIZE]);
++bool v3dv_rt_enabled(void);
++
++/* v3dv_acceleration_structure.cpp */
++VkResult v3dv_rt_device_init(struct vk_device *dev);
++void v3dv_rt_device_finish(struct vk_device *dev);
++/* The 8 bytes a descriptor of an acceleration structure points at (the
++ * structure's address, in its header); 0 for VK_NULL_HANDLE.
++ */
++uint64_t v3dv_rt_as_descriptor_offset(VkAccelerationStructureKHR handle, VkBuffer *buffer);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/broadcom/vulkan/v3dv_xfb.c b/src/broadcom/vulkan/v3dv_xfb.c
+index 74ae3cb..9ac651d 100644
+--- a/src/broadcom/vulkan/v3dv_xfb.c
++++ b/src/broadcom/vulkan/v3dv_xfb.c
+@@ -154,7 +154,14 @@ build_stats(nir_builder *b, nir_def *flags)
+             nir_break_if(b, nir_uge(b, jv, draws));
+             nir_def *r = nir_iadd(b, ind, nir_imul(b, jv, stride));
+             nir_def *n = load_word(b, r);
+-            nir_def *inst = load_word(b, nir_iadd_imm(b, r, 4));
++            /* size[3] bit 25: one word per record (instance count 1),
++             * for acceleration structure property queries
++             */
++            nir_def *one_word = nir_ine_imm(b, nir_iand_imm(b, mode, 1u << 25), 0);
++            nir_push_if(b, nir_inot(b, one_word));
++            nir_def *inst_read = load_word(b, nir_iadd_imm(b, r, 4));
++            nir_pop_if(b, NULL);
++            nir_def *inst = nir_if_phi(b, inst_read, nir_imm_int(b, 1));
+             nir_def *prims = nir_bcsel(b, nir_uge(b, n, fc),
+                                        nir_udiv(b, nir_isub(b, n, fb), fa),
+                                        nir_imm_int(b, 0));
+diff --git a/src/broadcom/vulkan/v3dvx_descriptor_set.c b/src/broadcom/vulkan/v3dvx_descriptor_set.c
+index 01ee5d5..f63eb94 100644
+--- a/src/broadcom/vulkan/v3dvx_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dvx_descriptor_set.c
+@@ -61,6 +61,7 @@ v3dX(descriptor_bo_size)(VkDescriptorType type)
+          V3DV_DESCRIPTOR_INFO_SIZE;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
++   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: /* a storage buffer */
+       return V3DV_DESCRIPTOR_INFO_SIZE;
+    default:
+       return 0;

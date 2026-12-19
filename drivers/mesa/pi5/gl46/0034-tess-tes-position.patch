@@ -1,0 +1,86 @@
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 0d23dc3..c043816 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -149,6 +149,30 @@ bool ready(pipe_context *c) {
+            c->bind_sampler_states && c->set_vertex_buffers && c->create_vertex_elements_state;
+ }
+ 
++// A stage whose position the linker removed (no later stage reads it, or
++// its constant value moved into the next stage) still gets a position row
++// in the emulation's layouts: write one that nothing reads.
++static void add_position(nir_shader *s) {
++    if(s->info.outputs_written&VARYING_BIT_POS)return;
++    auto impl=nir_shader_get_entrypoint(s);
++    auto vb=nir_builder_at(nir_after_impl(impl));
++    nir_io_semantics sem{};
++    sem.location=VARYING_SLOT_POS;sem.num_slots=1;
++    auto store=nir_intrinsic_instr_create(s,nir_intrinsic_store_output);
++    store->num_components=4;
++    store->src[0]=nir_src_for_ssa(nir_imm_vec4(&vb,0,0,0,1));
++    store->src[1]=nir_src_for_ssa(nir_imm_int(&vb,0));
++    nir_intrinsic_set_base(store,0);
++    nir_intrinsic_set_range(store,1);
++    nir_intrinsic_set_component(store,0);
++    nir_intrinsic_set_write_mask(store,0xf);
++    nir_intrinsic_set_src_type(store,nir_type_float32);
++    nir_intrinsic_set_io_semantics(store,sem);
++    nir_builder_instr_insert(&vb,&store->instr);
++    nir_progress(true,impl,nir_metadata_control_flow);
++    s->info.outputs_written|=VARYING_BIT_POS;
++}
++
+ nir_shader *normalize(nir_shader *s) {
+     if(!s) return nullptr;
+     const unsigned limit=s->info.stage==MESA_SHADER_VERTEX?PIPE_MAX_SAMPLERS:PATCH_SAMPLERS;
+@@ -220,13 +244,15 @@ nir_shader *normalize(nir_shader *s) {
+         // undefined inputs to phi nodes. Resolve these before SSBO stores.
+         nir_opt_undef(s);
+         nir_lower_undef_to_zero(s,nullptr);
+-    }else if(tcs){
+-        // A control shader that leaves lanes of an output (a dvec3's padding,
+-        // a component it never writes) undefined: any value is a valid
+-        // result, and the compute TCS stores whole SSBO words, so make it 0
+-        // (KHR-GL40 gpu_shader_fp64.fp64.varyings).
++    }else if(tcs||s->info.stage==MESA_SHADER_TESS_EVAL){
++        // A control or evaluation shader that leaves lanes of an output (a
++        // dvec3's padding, a component it never writes) undefined: any value
++        // is a valid result, and the emulation stores whole words, so make
++        // it 0 (KHR-GL40 gpu_shader_fp64.fp64.varyings).
+         nir_opt_undef(s);
+         nir_lower_undef_to_zero(s,nullptr);
++        if(!tcs&&s->info.io_lowered)
++            add_position(s);
+     }
+     nir_shader_gather_info(s,nir_shader_get_entrypoint(s));
+     return s;
+@@ -613,27 +639,8 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+     // The linker can move every VS output into the control shader as a
+     // constant (KHR-GL40 fp64 max_uniform_components, cull_distance
+     // coverage: gl_Position = vec4(1, 0, 0, 1)), leaving a VS with no
+-    // outputs. The fetch layout always has a position row: write one the
+-    // control shader does not read.
+-    if(!(source->info.outputs_written&VARYING_BIT_POS)) {
+-        auto impl=nir_shader_get_entrypoint(source.get());
+-        auto vb=nir_builder_at(nir_after_impl(impl));
+-        nir_io_semantics sem{};
+-        sem.location=VARYING_SLOT_POS;sem.num_slots=1;
+-        auto store=nir_intrinsic_instr_create(source.get(),nir_intrinsic_store_output);
+-        store->num_components=4;
+-        store->src[0]=nir_src_for_ssa(nir_imm_vec4(&vb,0,0,0,1));
+-        store->src[1]=nir_src_for_ssa(nir_imm_int(&vb,0));
+-        nir_intrinsic_set_base(store,0);
+-        nir_intrinsic_set_range(store,1);
+-        nir_intrinsic_set_component(store,0);
+-        nir_intrinsic_set_write_mask(store,0xf);
+-        nir_intrinsic_set_src_type(store,nir_type_float32);
+-        nir_intrinsic_set_io_semantics(store,sem);
+-        nir_builder_instr_insert(&vb,&store->instr);
+-        nir_progress(true,impl,nir_metadata_control_flow);
+-        source->info.outputs_written|=VARYING_BIT_POS;
+-    }
++    // outputs. The fetch layout always has a position row.
++    add_position(source.get());
+     // Specialize the implicit stage once per draw. Never install it on the
+     // context, so a change to widths, levels or explicit stages takes effect.
+     patch_state draw=state;

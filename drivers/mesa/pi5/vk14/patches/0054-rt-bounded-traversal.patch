@@ -1,0 +1,64 @@
+diff --git a/src/broadcom/vulkan/v3dv_nir_ray_query.cpp b/src/broadcom/vulkan/v3dv_nir_ray_query.cpp
+index 2a53eb3..61f726c 100644
+--- a/src/broadcom/vulkan/v3dv_nir_ray_query.cpp
++++ b/src/broadcom/vulkan/v3dv_nir_ray_query.cpp
+@@ -475,9 +475,17 @@ rq_build_aabb_case(nir_builder *b, const struct rq_ray_traversal_args *args,
+ static void
+ rq_build_push_stack(nir_builder *b, const struct rq_ray_traversal_args *args, nir_def *node)
+ {
++   /* A full stack drops the push (that subtree is not visited) rather than
++    * write past the array: a BVH deeper than the stack, or a malformed one,
++    * must not corrupt scratch or loop forever.
++    */
+    nir_def *stack_ptr = nir_load_deref(b, args->vars.stack_ptr);
+-   nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr), node, 0x1);
+-   nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, nir_load_deref(b, args->vars.stack_ptr), 1), 0x1);
++   nir_push_if(b, nir_ult_imm(b, stack_ptr, RQ_MAX_TLAS_DEPTH + RQ_MAX_BLAS_DEPTH));
++   {
++      nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr), node, 0x1);
++      nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, stack_ptr, 1), 0x1);
++   }
++   nir_pop_if(b, NULL);
+ }
+ 
+ static nir_def *
+@@ -514,10 +522,26 @@ rq_build_ray_traversal(nir_builder *b, const struct rq_ray_traversal_args *args)
+       .no_skip_aabbs = nir_ieq_imm(b, nir_iand_imm(b, args->flags, SpvRayFlagsSkipAABBsKHRMask), 0),
+    };
+ 
++   /* Bounded: a ray visits far fewer nodes than this in any real BVH; a
++    * malformed one (cycles, garbage after a bad address) ends the traversal
++    * with the hits committed so far instead of hanging the GPU.
++    */
++   nir_variable *visits = nir_local_variable_create(b->impl, glsl_uint_type(), "visits");
++   nir_store_var(b, visits, nir_imm_int(b, 0), 0x1);
++
+    nir_loop *loop = nir_push_loop(b);
+    {
+       nir_loop_add_continue_construct(loop);
+ 
++      nir_def *nv = nir_load_var(b, visits);
++      nir_push_if(b, nir_uge_imm(b, nv, RQ_MAX_NODE_VISITS));
++      {
++         nir_store_var(b, incomplete, nir_imm_false(b), 0x1);
++         nir_jump(b, nir_jump_break);
++      }
++      nir_pop_if(b, NULL);
++      nir_store_var(b, visits, nir_iadd_imm(b, nv, 1), 0x1);
++
+       nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.current_node), V3DV_BVH_INVALID_NODE));
+       {
+          nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.stack_ptr), 0));
+diff --git a/src/broadcom/vulkan/v3dv_nir_rt.h b/src/broadcom/vulkan/v3dv_nir_rt.h
+index faaff71..20eef45 100644
+--- a/src/broadcom/vulkan/v3dv_nir_rt.h
++++ b/src/broadcom/vulkan/v3dv_nir_rt.h
+@@ -21,6 +21,8 @@ namespace v3dv_rt {
+ 
+ constexpr unsigned RQ_MAX_TLAS_DEPTH = 24;
+ constexpr unsigned RQ_MAX_BLAS_DEPTH = 29;
++/* Per traversal call: guards against malformed BVHs (see the loop) */
++constexpr unsigned RQ_MAX_NODE_VISITS = 1u << 16;
+ 
+ /* V3D global memory takes 32-bit addresses */
+ nir_def *gload(nir_builder *b, unsigned num_components, unsigned bit_size, nir_def *addr);

@@ -1,0 +1,171 @@
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -3998,6 +3998,11 @@
+                 ntq_store_def(c, &instr->def, 0, vir_MOV(c, c->vid));
+                 break;
+ 
++        case nir_intrinsic_load_base_vertex:
++                ntq_store_def(c, &instr->def, 0,
++                              vir_uniform(c, QUNIFORM_GL_BASE_VERTEX, 0));
++                break;
++
+         case nir_intrinsic_load_draw_id:
+                 ntq_store_def(c, &instr->def, 0, vir_uniform(c, QUNIFORM_DRAW_ID, 0));
+                 break;
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -315,6 +315,9 @@
+         QUNIFORM_BLEND_CONSTANT_G,
+         QUNIFORM_BLEND_CONSTANT_B,
+         QUNIFORM_BLEND_CONSTANT_A,
++
++        /* Signed GL base vertex, distinct from first vertex and draw ID. */
++        QUNIFORM_GL_BASE_VERTEX,
+ };
+ 
+ static inline uint32_t v3d_unit_data_create(uint32_t unit, uint32_t value)
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -100,6 +100,7 @@
+ #define V3D_DIRTY_NOPERSPECTIVE_FLAGS (1ull << 43)
+ #define V3D_DIRTY_SSBO                (1ull << 44)
+ #define V3D_DIRTY_DRAW_ID             (1ull << 45)
++#define V3D_DIRTY_GL_BASE_VERTEX      (1ull << 46)
+ 
+ #define V3D_MAX_FS_INPUTS 64
+ 
+@@ -767,6 +768,7 @@
+         uint32_t in_syncobj;
+ 
+         struct util_dynarray global_buffers;
++        unsigned command_base_vertex;
+         /** @} */
+ };
+ 
+--- a/src/gallium/drivers/v3d/v3d_count.cpp
++++ b/src/gallium/drivers/v3d/v3d_count.cpp
+@@ -5,6 +5,37 @@
+ #include <cstdint>
+ #include <cstring>
+ 
++// Private GL path. Keep the original hardware fetch and gl_VertexID.
++// In an indexed indirect command the fourth word is the signed bias.
++// The same word in a non-indexed command is the base instance, never a bias.
++bool v3d_shader_base_vertex(pipe_context *ctx, const pipe_draw_info *info,
++                            const pipe_draw_indirect_info *indirect,
++                            const pipe_draw_start_count_bias *draw, unsigned *bits)
++{
++   static_assert(sizeof(unsigned) == sizeof(uint32_t));
++   if (!info->index_size) {
++      *bits = 0;
++      return true;
++   }
++   if (!indirect || !indirect->buffer) {
++      *bits = static_cast<uint32_t>(draw->index_bias);
++      return true;
++   }
++   const uint64_t end = uint64_t(indirect->offset) + 5 * sizeof(uint32_t);
++   if (indirect->draw_count != 1 || indirect->indirect_draw_count ||
++       indirect->count_from_stream_output || (indirect->offset & 3) ||
++       end > indirect->buffer->width0 || end > INT32_MAX)
++      return false;
++   pipe_transfer *transfer = nullptr;
++   const void *p = pipe_buffer_map_range(ctx, indirect->buffer, indirect->offset + 12,
++                                         sizeof(uint32_t), PIPE_MAP_READ, &transfer);
++   if (!p || !transfer)
++      return false;
++   std::memcpy(bits, p, sizeof(uint32_t));
++   pipe_buffer_unmap(ctx, transfer);
++   return true;
++}
++
+ // A packet with several records shares one uniform stream. Preserve the
+ // original compact batch when the vertex shader never reads that stream's ID.
+ bool v3d_split_draw_id(bool reads_id, unsigned records, unsigned stride)
+--- a/src/gallium/drivers/v3d/v3d_count.h
++++ b/src/gallium/drivers/v3d/v3d_count.h
+@@ -7,6 +7,10 @@
+ struct pipe_context;
+ struct pipe_draw_info;
+ struct pipe_draw_indirect_info;
++struct pipe_draw_start_count_bias;
++bool v3d_shader_base_vertex(struct pipe_context *, const struct pipe_draw_info *,
++                            const struct pipe_draw_indirect_info *,
++                            const struct pipe_draw_start_count_bias *, unsigned *);
+ bool v3d_split_draw_id(bool reads_id, unsigned records, unsigned stride);
+ bool v3d_update_draw_id(unsigned *current, unsigned next);
+ bool v3d_resolve_count(struct pipe_context *, const struct pipe_draw_info *,
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -273,6 +273,9 @@
+                 uint32_t data = uinfo->data[i];
+ 
+                 switch (uinfo->contents[i]) {
++                case QUNIFORM_GL_BASE_VERTEX:
++                        cl_aligned_u32(&uniforms, v3d->command_base_vertex);
++                        break;
+                 case QUNIFORM_DRAW_ID:
+                         cl_aligned_u32(&uniforms, v3d->command_draw_id);
+                         break;
+@@ -496,6 +499,9 @@
+ 
+         for (int i = 0; i < shader->prog_data.base->uniforms.count; i++) {
+                 switch (shader->prog_data.base->uniforms.contents[i]) {
++                case QUNIFORM_GL_BASE_VERTEX:
++                        dirty |= V3D_DIRTY_GL_BASE_VERTEX;
++                        break;
+                 case QUNIFORM_DRAW_ID:
+                         dirty |= V3D_DIRTY_DRAW_ID;
+                         break;
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1188,13 +1188,16 @@
+ #endif
+ 
+ #if V3D_VERSION == 71
++        const bool reads_bias = info->index_size && v3d->prog.bind_vs &&
++                BITSET_TEST(v3d->prog.bind_vs->base.ir.nir->info.system_values_read,
++                            SYSTEM_VALUE_BASE_VERTEX);
+         const bool reads_id = indirect && indirect->buffer &&
+                 v3d->prog.bind_vs &&
+                 BITSET_TEST(v3d->prog.bind_vs->base.ir.nir->info.system_values_read,
+                             SYSTEM_VALUE_DRAW_ID);
+         struct pipe_draw_indirect_info resolved;
+         if (indirect && indirect->buffer &&
+-            (indirect->indirect_draw_count ||
++            (reads_bias || indirect->indirect_draw_count ||
+              v3d_split_draw_id(reads_id, indirect->draw_count, indirect->stride))) {
+                 if (!v3d_resolve_count(pctx, info, indirect, &resolved)) {
+                         mesa_loge("Failed to resolve V3D indirect count");
+@@ -1202,7 +1205,7 @@
+                 }
+                 if (!resolved.draw_count)
+                         return;
+-                if (v3d_split_draw_id(reads_id, resolved.draw_count, resolved.stride)) {
++                if (v3d_split_draw_id(reads_id || reads_bias, resolved.draw_count, resolved.stride)) {
+                         /* Each record gets a distinct ID even across empty entries. */
+                         unsigned count = resolved.draw_count;
+                         unsigned step = resolved.stride;
+@@ -1216,6 +1219,11 @@
+                         return;
+                 }
+                 indirect = &resolved;
++        }
++        unsigned shader_bias = 0;
++        if (reads_bias && !v3d_shader_base_vertex(pctx, info, indirect, draws, &shader_bias)) {
++                mesa_loge("Failed to read V3D shader base vertex");
++                return;
+         }
+ #endif
+ 
+@@ -1469,6 +1477,10 @@
+ #if V3D_VERSION == 71
+         if (v3d_update_draw_id(&v3d->command_draw_id, drawid_offset))
+                 v3d->dirty |= V3D_DIRTY_DRAW_ID;
++        if (v3d->command_base_vertex != shader_bias) {
++                v3d->command_base_vertex = shader_bias;
++                v3d->dirty |= V3D_DIRTY_GL_BASE_VERTEX;
++        }
+ #endif
+         v3dX(emit_state)(pctx);
+ 

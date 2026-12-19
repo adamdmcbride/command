@@ -1,0 +1,631 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index 76b3478..9ffee87 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -24,6 +24,7 @@ libbroadcom_compiler_files = files(
+   'v3d_viewport.cpp',
+   'v3d_packed.cpp',
+   'v3d_tcs_pack.cpp',
++  'v3d_yuv_chroma.cpp',
+   'v3d_nir_lower_image_load_store.c',
+   'v3d_nir_lower_line_smooth.c',
+   'v3d_nir_lower_load_store_bitsize.c',
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 6a364d3..7b72a10 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2121,7 +2121,8 @@ vir_emit_tlb_color_write(struct v3d_compile *c, unsigned rt,
+                         b = color[0];
+                 }
+ 
+-                if (c->fs_key->command_yuv && rt == 1) {
++                if ((c->fs_key->command_yuv && rt == 1) ||
++                    (c->fs_key->command_yuv_chroma && rt == 0)) {
+                         r = color[1];
+                         g = color[2];
+                 }
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 45159b4..51387e1 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -386,6 +386,12 @@ struct v3d_fs_key {
+         bool command_views;
+         /* GL_EXT_YUV_target: RT1 is the chroma shadow, written with RT0's .yz */
+         bool command_yuv;
++        /* GL_EXT_YUV_target chroma pass: RT0 is the half-size chroma plane,
++         * written with the output's .yz; the shader computes luma pixels
++         * (v3d_yuv_chroma.cpp). 1: at the 2x2 block centre; 2: one sample per
++         * luma pixel, box-averaged by the 4x store resolve.
++         */
++        uint8_t command_yuv_chroma;
+         bool is_points;
+         bool is_lines;
+         bool line_smoothing;
+@@ -1850,6 +1856,7 @@ extern "C" {
+ #endif
+ bool v3d_tcs_needs_pack(const nir_shader *s);
+ bool v3d_nir_lower_tcs_pack(nir_shader *s);
++bool v3d_nir_lower_yuv_chroma(nir_shader *s, bool box);
+ bool v3d_nir_split_dynamic_patch_stores(nir_shader *s);
+ #ifdef __cplusplus
+ }
+diff --git a/src/broadcom/compiler/v3d_yuv_chroma.cpp b/src/broadcom/compiler/v3d_yuv_chroma.cpp
+new file mode 100644
+index 0000000..259d227
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_yuv_chroma.cpp
+@@ -0,0 +1,145 @@
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * GL_EXT_YUV_target chroma pass (gallium/drivers/v3d/yuv_target.cpp): the
++ * fragment shader runs over the half-size chroma plane, but must compute the
++ * values of the full-size luma pixels.
++ *
++ *  - gl_FragCoord.xy is moved back to luma pixels.
++ *  - Box mode (the default): the pass renders 4x MSAA with sample-rate
++ *    shading and the tile store resolves the four samples. V3D's four sample
++ *    positions lie one in each quadrant of the chroma pixel, i.e. one per luma
++ *    pixel of its 2x2 block, so sample i is shaded as luma pixel
++ *    (2x + (i & 1), 2y + (i >> 1)): every interpolated input is evaluated at
++ *    that pixel's centre (offset +-0.25 chroma pixels) and gl_FragCoord is
++ *    that pixel's centre. The resolve then stores the exact 2x2 box average,
++ *    whatever the shader computes.
++ *  - Centre mode: one sample at the block centre (V3D_YUV_CHROMA=centre).
++ */
++#include "v3d_compiler.h"
++#include "compiler/nir/nir.h"
++#include "compiler/nir/nir_builder.h"
++
++extern "C" bool v3d_nir_lower_yuv_chroma(nir_shader *s, bool box);
++
++namespace {
++
++const nir_variable *
++input_var(nir_shader *s, unsigned base, unsigned component)
++{
++        nir_foreach_shader_in_variable(var, s) {
++                const unsigned slots = glsl_count_attribute_slots(var->type, false);
++                if (base >= var->data.driver_location &&
++                    base < var->data.driver_location + slots &&
++                    (slots > 1 || component >= var->data.location_frac))
++                        return var;
++        }
++        return nullptr;
++}
++
++bool
++interpolated(gl_varying_slot loc, const nir_variable *var)
++{
++        if (!var || var->data.interpolation == INTERP_MODE_FLAT)
++                return false;
++        switch (loc) {
++        case VARYING_SLOT_POS:
++        case VARYING_SLOT_FACE:
++        case VARYING_SLOT_PNTC:
++        case VARYING_SLOT_PRIMITIVE_ID:
++        case VARYING_SLOT_LAYER:
++        case VARYING_SLOT_VIEWPORT:
++                return false;
++        default:
++                return true;
++        }
++}
++
++} /* namespace */
++
++extern "C" bool
++v3d_nir_lower_yuv_chroma(nir_shader *s, bool box)
++{
++        nir_function_impl *impl = nir_shader_get_entrypoint(s);
++        nir_builder b = nir_builder_at(nir_before_impl(impl));
++
++        /* The offset from the chroma pixel centre to the shaded luma pixel's
++         * centre, in chroma pixels.
++         */
++        nir_def *off[2];
++        if (box) {
++                nir_def *id = nir_load_sample_id(&b);
++                nir_def *q = nir_imm_float(&b, 0.25f), *mq = nir_imm_float(&b, -0.25f);
++                off[0] = nir_bcsel(&b, nir_ine_imm(&b, nir_iand_imm(&b, id, 1), 0), q, mq);
++                off[1] = nir_bcsel(&b, nir_ine_imm(&b, nir_iand_imm(&b, id, 2), 0), q, mq);
++                s->info.fs.uses_sample_shading = true;
++        } else {
++                off[0] = off[1] = nir_imm_float(&b, 0.0f);
++        }
++        nir_def *offset = nir_vec2(&b, off[0], off[1]);
++
++        bool progress = false;
++        nir_foreach_block(block, impl) {
++                nir_foreach_instr_safe(instr, block) {
++                        if (instr->type != nir_instr_type_intrinsic)
++                                continue;
++                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                        if (intr->intrinsic != nir_intrinsic_load_input)
++                                continue;
++                        const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++                        const gl_varying_slot loc = (gl_varying_slot) sem.location;
++                        const unsigned comp = nir_intrinsic_component(intr);
++                        const unsigned n = intr->def.num_components;
++
++                        if (loc == VARYING_SLOT_POS) {
++                                /* Luma pixel centre: 2 * (chroma centre + offset). */
++                                b.cursor = nir_after_instr(instr);
++                                nir_def *ch[NIR_MAX_VEC_COMPONENTS];
++                                for (unsigned i = 0; i < n; i++) {
++                                        ch[i] = nir_channel(&b, &intr->def, i);
++                                        const unsigned c = comp + i;
++                                        if (c < 2) {
++                                                nir_def *centre = nir_fadd_imm(&b, nir_ffloor(&b, ch[i]), 0.5);
++                                                ch[i] = nir_fmul_imm(&b, nir_fadd(&b, centre, off[c]), 2.0);
++                                        }
++                                }
++                                nir_def *pos = nir_vec(&b, ch, n);
++                                nir_def_rewrite_uses_after(&intr->def, pos);
++                                progress = true;
++                                continue;
++                        }
++
++                        if (!box)
++                                continue;
++                        const nir_variable *var = input_var(s, nir_intrinsic_base(intr), comp);
++                        if (!interpolated(loc, var))
++                                continue;
++
++                        b.cursor = nir_before_instr(instr);
++                        nir_intrinsic_instr *bary =
++                                nir_intrinsic_instr_create(s, nir_intrinsic_load_barycentric_at_offset);
++                        nir_def_init(&bary->instr, &bary->def, 2, 32);
++                        bary->src[0] = nir_src_for_ssa(offset);
++                        nir_intrinsic_set_interp_mode(bary, var->data.interpolation);
++                        nir_builder_instr_insert(&b, &bary->instr);
++
++                        nir_intrinsic_instr *load =
++                                nir_intrinsic_instr_create(s, nir_intrinsic_load_interpolated_input);
++                        nir_def_init(&load->instr, &load->def, n, intr->def.bit_size);
++                        load->num_components = n;
++                        load->src[0] = nir_src_for_ssa(&bary->def);
++                        load->src[1] = nir_src_for_ssa(intr->src[0].ssa);
++                        nir_intrinsic_set_base(load, nir_intrinsic_base(intr));
++                        nir_intrinsic_set_component(load, comp);
++                        nir_intrinsic_set_dest_type(load, nir_intrinsic_dest_type(intr));
++                        nir_intrinsic_set_io_semantics(load, sem);
++                        nir_builder_instr_insert(&b, &load->instr);
++                        nir_def_replace(&intr->def, &load->def);
++                        progress = true;
++                }
++        }
++        if (box)
++                BITSET_SET(s->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID);
++        return nir_progress(true, impl, nir_metadata_control_flow);
++}
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 6d2108c..1748c8d 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -1486,6 +1486,11 @@ v3d_nir_lower_16bit_norm(nir_shader *s, struct v3d_compile *c)
+ static void
+ v3d_nir_lower_fs_early(struct v3d_compile *c)
+ {
++        if (c->fs_key->command_yuv_chroma) {
++                NIR_PASS(_, c->s, v3d_nir_lower_yuv_chroma,
++                         c->fs_key->command_yuv_chroma == 2);
++        }
++
+         if (c->fs_key->line_smoothing) {
+                 NIR_PASS(_, c->s, v3d_nir_lower_line_smooth);
+                 NIR_PASS(_, c->s, nir_lower_global_vars_to_local);
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 37ab120..afd8f31 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -971,7 +971,9 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+                 v3d->blend->base.rt[0].blend_enable &&
+                 util_blend_state_is_dual(&v3d->blend->base, 0);
+ 
+-        key->command_yuv = v3d->yuv.luma != NULL;
++        key->command_yuv = v3d->yuv.luma != NULL && !v3d->yuv.planes;
++        key->command_yuv_chroma = v3d->yuv.pass != V3D_YUV_PASS_CHROMA ? 0 :
++                                  v3d->yuv.chroma_box ? 2 : 1;
+ 
+         for (int i = 0; i < v3d->framebuffer.nr_cbufs; i++) {
+                 const struct pipe_surface *cbuf = &v3d->framebuffer.cbufs[i];
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 5c1d8fb..1da810c 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1525,6 +1525,61 @@ v3d_multiview_draw(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                       V3D_DIRTY_VIEW_INDEX;
+ }
+ 
++/* GL_EXT_YUV_target with no depth/stencil buffer: draws and clears run once
++ * per NV12 plane (yuv_target.cpp). The chroma pass binds the chroma plane at
++ * its own size; it counts no queries and writes no transform feedback.
++ */
++struct v3d_yuv_saved {
++        struct pipe_framebuffer_state fb;
++        struct pipe_viewport_state viewport;
++        struct pipe_scissor_state scissor;
++        unsigned num_targets;
++        bool active_queries;
++};
++
++static void
++v3d_yuv_enter_chroma(struct v3d_context *v3d, struct v3d_yuv_saved *s)
++{
++        struct pipe_context *pctx = &v3d->base;
++        struct pipe_framebuffer_state fb = {0};
++        struct pipe_viewport_state vp;
++        struct pipe_scissor_state half;
++
++        memset(s, 0, sizeof(*s));
++        util_copy_framebuffer_state(&s->fb, &v3d->framebuffer);
++        s->viewport = vp = v3d->views.viewport[0];
++        s->scissor = v3d->views.scissor[0];
++        s->num_targets = v3d->streamout.num_targets;
++        s->active_queries = v3d->active_queries;
++
++        v3d->yuv.pass = V3D_YUV_PASS_CHROMA;
++        util_copy_framebuffer_state(&fb, &v3d->framebuffer);
++        v3d_yuv_chroma_framebuffer(&v3d->yuv, &fb);
++        pctx->set_framebuffer_state(pctx, &fb);
++        util_unreference_framebuffer_state(&fb);
++        v3d_yuv_chroma_viewport(&vp);
++        pctx->set_viewport_states(pctx, 0, 1, &vp);
++        pctx->set_scissor_states(pctx, 0, 1, v3d_yuv_chroma_scissor(&s->scissor, &half));
++        v3d->streamout.num_targets = 0;
++        v3d->active_queries = false;
++        v3d->dirty |= V3D_DIRTY_OQ | V3D_DIRTY_STREAMOUT;
++}
++
++static void
++v3d_yuv_leave_chroma(struct v3d_context *v3d, struct v3d_yuv_saved *s)
++{
++        struct pipe_context *pctx = &v3d->base;
++
++        v3d->yuv.pass = V3D_YUV_PASS_NONE;
++        v3d->streamout.num_targets = s->num_targets;
++        v3d->active_queries = s->active_queries;
++        pctx->set_framebuffer_state(pctx, &s->fb);
++        util_unreference_framebuffer_state(&s->fb);
++        pctx->set_viewport_states(pctx, 0, 1, &s->viewport);
++        pctx->set_scissor_states(pctx, 0, 1, &s->scissor);
++        v3d->dirty |= V3D_DIRTY_OQ | V3D_DIRTY_STREAMOUT;
++}
++
+ static void
+ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+              unsigned drawid_offset,
+@@ -1586,6 +1641,15 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ 
+         struct v3d_context *yuv_v3d = v3d_context(pctx);
+         v3d_yuv_before_draw(pctx, &yuv_v3d->yuv, yuv_v3d->blitter->running);
++        if (v3d_yuv_split(&yuv_v3d->yuv)) {
++                struct v3d_yuv_saved saved;
++                yuv_v3d->yuv.pass = V3D_YUV_PASS_LUMA;
++                v3d_draw_vbo(pctx, info, drawid_offset, indirect, draws, 1);
++                v3d_yuv_enter_chroma(yuv_v3d, &saved);
++                v3d_draw_vbo(pctx, info, drawid_offset, indirect, draws, 1);
++                v3d_yuv_leave_chroma(yuv_v3d, &saved);
++                return;
++        }
+ 
+         /* Transform feedback supplies the vertex count only. The CPU
+          * instance count remains authoritative, unlike a command buffer. */
+@@ -2923,6 +2987,20 @@ v3d_clear(struct pipe_context *pctx, unsigned buffers,
+                 return;
+         }
+ #endif
++        if (v3d_yuv_split(&v3d->yuv) && (buffers & PIPE_CLEAR_COLOR0)) {
++                struct v3d_yuv_saved saved;
++                struct pipe_scissor_state half;
++                v3d->yuv.pass = V3D_YUV_PASS_LUMA;
++                v3d_clear(pctx, buffers, color_clear_mask, stencil_clear_mask,
++                          scissor_state, color, depth, stencil);
++                v3d_yuv_enter_chroma(v3d, &saved);
++                v3d_clear(pctx, PIPE_CLEAR_COLOR0,
++                          v3d_yuv_chroma_clear_mask(color_clear_mask), 0,
++                          v3d_yuv_chroma_scissor(scissor_state, &half),
++                          color, depth, stencil);
++                v3d_yuv_leave_chroma(v3d, &saved);
++                return;
++        }
+         buffers = v3d_yuv_before_clear(pctx, &v3d->yuv, v3d->blitter->running,
+                                        buffers, color_clear_mask,
+                                        scissor_state != NULL);
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index a532093..ab2b462 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -342,7 +342,9 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                          */
+                         config.rasterizer_oversample_mode =
+                                 v3d->rasterizer->base.multisample ||
+-                                v3d->sample_mask != 0xf;
++                                v3d->sample_mask != 0xf ||
++                                (v3d->yuv.pass == V3D_YUV_PASS_CHROMA &&
++                                 v3d->yuv.chroma_box);
+ 
+                         config.direct3d_provoking_vertex =
+                                 v3d->rasterizer->base.flatshade_first;
+diff --git a/src/gallium/drivers/v3d/yuv_target.cpp b/src/gallium/drivers/v3d/yuv_target.cpp
+index 35a34b5..ac8f236 100644
+--- a/src/gallium/drivers/v3d/yuv_target.cpp
++++ b/src/gallium/drivers/v3d/yuv_target.cpp
+@@ -7,20 +7,26 @@
+  * The TMU can't sample a YCbCr format natively (the hw lane's probe: type 39
+  * returns zeros, type 40 reads only the base pointer), so the image is
+  * sampled as two planes (an R8 view of the luma plane and an RG8 view of the
+- * chroma plane, built by the state tracker). For rendering, the TLB writes
+- * every render target at the same resolution, so:
++ * chroma plane, built by the state tracker). The TLB writes every render
++ * target of a job at the same resolution, so rendering is split by plane:
+  *
+- *  - Render target 0 is the luma plane itself, rendered as R8.
+- *  - Render target 1 is a full-resolution RG8 shadow of the chroma plane,
+- *    written with the shader's (U, V) (the compiler maps the YUV output's
+- *    .yz to it, see command_yuv in nir_to_vir.c).
+- *  - Before the first draw of a binding, the shadow is loaded from the
+- *    chroma plane (nearest upsample) unless a full clear makes that moot.
+- *  - The shadow is resolved into the half-resolution chroma plane with one
+- *    linear-filtered blit: each destination texel samples the centre of its
+- *    2x2 source block, so it is the exact average of the four. The resolve
+- *    runs at the next pipe flush, or before the next draw that doesn't
+- *    render to this target (which might sample it).
++ *  - Without a depth/stencil buffer (the usual case: decoders, compositors,
++ *    colour conversion), every draw and clear runs twice. The luma pass
++ *    renders the luma plane as R8 at full size. The chroma pass renders the
++ *    chroma plane as RG8 at half size, with the viewport and scissor halved,
++ *    gl_FragCoord scaled back to luma pixels, and the YUV output's .yz written
++ *    (command_yuv_chroma in nir_to_vir.c). Each chroma texel is the shader
++ *    evaluated at the centre of its 2x2 luma block, which for interpolated
++ *    values and bilinear texture reads is their 2x2 average. Each plane is
++ *    loaded and stored by its own job, so there is no shadow, no load blit
++ *    and no resolve: the cost is that of rendering the two planes separately.
++ *  - With a depth/stencil buffer the planes can't share it at two sizes, so
++ *    render target 1 is a full-resolution RG8 shadow of the chroma plane,
++ *    written with the YUV output's .yz (command_yuv). The shadow is loaded from
++ *    the chroma plane before the first draw of a binding (unless a full clear
++ *    or glInvalidateFramebuffer makes that moot) and resolved into the plane
++ *    with one linear-filtered blit (the exact 2x2 average) at the next flush,
++ *    or before the next draw that doesn't render to this target.
+  *
+  * All of it runs on the GPU. Only LINEAR and UIF imports are rendered to;
+  * SAND128 can't be written by the TLB, so a SAND target drops its color
+@@ -29,6 +35,7 @@
+ #include "yuv_target.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <new>
+ 
+ #include "pipe/p_context.h"
+@@ -36,6 +43,7 @@
+ #include "pipe/p_state.h"
+ #include "util/format/u_format.h"
+ #include "util/log.h"
++#include "util/u_debug.h"
+ #include "util/u_inlines.h"
+ 
+ extern "C" uint64_t v3d_external_epoch_read(uint64_t *epoch);
+@@ -203,6 +211,10 @@ extern "C" bool
+ v3d_yuv_set_framebuffer(pipe_context *pctx, v3d_yuv_context *y,
+                         pipe_framebuffer_state *fb)
+ {
++        /* The chroma pass binds the chroma plane itself; the target stays. */
++        if (y->pass == V3D_YUV_PASS_CHROMA)
++                return y->luma != nullptr;
++
+         pipe_resource *luma = fb->nr_cbufs >= 1 ? fb->cbufs[0].texture : nullptr;
+         if (luma && (luma->format != PIPE_FORMAT_NV12 || !luma->next))
+                 luma = nullptr;
+@@ -210,6 +222,7 @@ v3d_yuv_set_framebuffer(pipe_context *pctx, v3d_yuv_context *y,
+         if (luma != y->luma)
+                 y->prepared = false;
+         y->luma = nullptr;
++        y->planes = false;
+         if (!luma)
+                 return false;
+ 
+@@ -225,6 +238,18 @@ v3d_yuv_set_framebuffer(pipe_context *pctx, v3d_yuv_context *y,
+                 return false;
+         }
+ 
++        /* Idempotent: the blitter restores the rewritten state. */
++        fb->cbufs[0].format = PIPE_FORMAT_R8_UNORM;
++        if (!fb->zsbuf.texture) {
++                static const bool centre =
++                        debug_get_option("V3D_YUV_CHROMA", nullptr) &&
++                        !strcmp(debug_get_option("V3D_YUV_CHROMA", ""), "centre");
++                y->chroma_box = !centre;
++                y->planes = true;
++                y->luma = luma;
++                return true;
++        }
++
+         pipe_resource *plane = luma->next;
+         v3d_yuv_plane_info info;
+         Chroma *c = chroma_of(plane, &info);
+@@ -244,8 +269,6 @@ v3d_yuv_set_framebuffer(pipe_context *pctx, v3d_yuv_context *y,
+                         return false;
+         }
+ 
+-        /* Idempotent: the blitter restores the rewritten state. */
+-        fb->cbufs[0].format = PIPE_FORMAT_R8_UNORM;
+         pipe_surface *rt1 = &fb->cbufs[1];
+         if (rt1->texture != c->full) {
+                 pipe_resource_reference(&rt1->texture, c->full);
+@@ -265,20 +288,81 @@ v3d_yuv_before_draw(pipe_context *pctx, v3d_yuv_context *y,
+                     bool blitter_running)
+ {
+         if (!blitter_running) {
+-                if (y->pending && (!y->luma || y->pending != y->luma->next))
++                if (y->pending && (!y->luma || y->planes ||
++                                   y->pending != y->luma->next))
+                         resolve(pctx, y);
+-                if (y->luma && !y->prepared)
++                if (y->luma && !y->planes && !y->prepared)
+                         prepare(pctx, y);
+         }
+-        if (y->luma)
++        if (y->luma && !y->planes)
+                 mark_written(y);
+ }
+ 
++extern "C" bool
++v3d_yuv_split(const v3d_yuv_context *y)
++{
++        return y->luma && y->planes && y->pass == V3D_YUV_PASS_NONE;
++}
++
++extern "C" void
++v3d_yuv_chroma_framebuffer(const v3d_yuv_context *y, pipe_framebuffer_state *fb)
++{
++        pipe_resource *plane = y->luma->next;
++        pipe_resource_reference(&fb->cbufs[0].texture, plane);
++        fb->cbufs[0].format = PIPE_FORMAT_R8G8_UNORM;
++        /* Box mode: 4x tile buffer, resolved on store (the
++         * EXT_multisampled_render_to_texture path).
++         */
++        fb->cbufs[0].nr_samples = y->chroma_box ? 4 : 0;
++        fb->samples = y->chroma_box ? 4 : 0;
++        for (unsigned i = 1; i < fb->nr_cbufs; i++)
++                pipe_resource_reference(&fb->cbufs[i].texture, nullptr);
++        fb->nr_cbufs = 1;
++        fb->width = plane->width0;
++        fb->height = plane->height0;
++}
++
++extern "C" void
++v3d_yuv_chroma_viewport(pipe_viewport_state *vp)
++{
++        for (unsigned i = 0; i < 2; i++) {
++                vp->scale[i] *= 0.5f;
++                vp->translate[i] *= 0.5f;
++        }
++}
++
++extern "C" const pipe_scissor_state *
++v3d_yuv_chroma_scissor(const pipe_scissor_state *in, pipe_scissor_state *tmp)
++{
++        if (!in)
++                return nullptr;
++        /* Chroma texel x samples luma x' = 2x + 1, which is inside
++         * [minx, maxx) exactly when minx / 2 <= x < maxx / 2.
++         */
++        tmp->minx = in->minx / 2;
++        tmp->miny = in->miny / 2;
++        tmp->maxx = in->maxx / 2;
++        tmp->maxy = in->maxy / 2;
++        return tmp;
++}
++
++extern "C" uint32_t
++v3d_yuv_chroma_clear_mask(uint32_t mask)
++{
++        /* U and V are the clear colour's G and B. */
++        return (mask & ~0xfu) | ((mask >> 1) & 0x3u) | 0xcu;
++}
++
+ extern "C" unsigned
+ v3d_yuv_before_clear(pipe_context *pctx, v3d_yuv_context *y,
+                      bool blitter_running, unsigned buffers,
+                      uint32_t color_clear_mask, bool scissored)
+ {
++        if (y->luma && y->planes) {
++                if (y->pending)
++                        v3d_yuv_before_draw(pctx, y, blitter_running);
++                return buffers;
++        }
+         if (y->luma && (buffers & PIPE_CLEAR_COLOR0)) {
+                 /* A full clear overwrites the whole shadow: no load. */
+                 if (!scissored && (color_clear_mask & 0xf) == 0xf)
+@@ -295,7 +379,9 @@ v3d_yuv_clear_color(const v3d_yuv_context *y, unsigned rt,
+                     const union pipe_color_union *color,
+                     union pipe_color_union *tmp)
+ {
+-        if (!y->luma || rt != 1)
++        const unsigned chroma_rt = y->pass == V3D_YUV_PASS_CHROMA ? 0 :
++                                   y->planes ? ~0u : 1;
++        if (!y->luma || rt != chroma_rt)
+                 return color;
+         tmp->f[0] = color->f[1];
+         tmp->f[1] = color->f[2];
+@@ -308,7 +394,9 @@ extern "C" unsigned
+ v3d_yuv_rt_colormask(const v3d_yuv_context *y, unsigned rt, unsigned mask0,
+                      unsigned mask)
+ {
+-        if (!y->luma || rt != 1)
++        const unsigned chroma_rt = y->pass == V3D_YUV_PASS_CHROMA ? 0 :
++                                   y->planes ? ~0u : 1;
++        if (!y->luma || rt != chroma_rt)
+                 return mask;
+         /* U and V are the shader's G and B. */
+         return ((mask0 >> 1) & (PIPE_MASK_R | PIPE_MASK_G)) |
+@@ -329,6 +417,11 @@ v3d_yuv_invalidate(pipe_context *pctx, v3d_yuv_context *y, pipe_resource *prsc)
+         if (prsc->format != PIPE_FORMAT_NV12 || !prsc->next)
+                 return;
+         pipe_resource *plane = prsc->next;
++        /* The state tracker invalidates the attachment, which is the luma
++         * plane: the chroma plane's contents are undefined too, so its job
++         * needn't load them either.
++         */
++        pctx->invalidate_resource(pctx, plane);
+         v3d_yuv_plane_info info;
+         Chroma *c = chroma_of(plane, &info);
+         if (!c)
+diff --git a/src/gallium/drivers/v3d/yuv_target.h b/src/gallium/drivers/v3d/yuv_target.h
+index 904af06..58eeb15 100644
+--- a/src/gallium/drivers/v3d/yuv_target.h
++++ b/src/gallium/drivers/v3d/yuv_target.h
+@@ -20,6 +20,8 @@ extern "C" {
+ struct pipe_context;
+ struct pipe_resource;
+ struct pipe_framebuffer_state;
++struct pipe_viewport_state;
++struct pipe_scissor_state;
+ union pipe_color_union;
+ 
+ /* Per-context state. */
+@@ -32,8 +34,20 @@ struct v3d_yuv_context {
+         struct pipe_resource *pending;
+         /* The shadow of the bound target holds its chroma plane's content. */
+         bool prepared;
++        /* No depth/stencil buffer: each draw and clear runs once per plane
++         * (luma full size, chroma half size), with no shadow.
++         */
++        bool planes;
++        /* The plane being rendered: V3D_YUV_PASS_*. */
++        uint8_t pass;
++        /* The chroma pass renders 4x and the store box-averages each 2x2
++         * luma block (unless V3D_YUV_CHROMA=centre).
++         */
++        bool chroma_box;
+ };
+ 
++enum { V3D_YUV_PASS_NONE, V3D_YUV_PASS_LUMA, V3D_YUV_PASS_CHROMA };
++
+ /* What yuv_target.cpp needs from a v3d_resource (v3d_resource.c). */
+ struct v3d_yuv_plane_info {
+         uint64_t *writes;
+@@ -72,6 +86,19 @@ v3d_yuv_clear_color(const struct v3d_yuv_context *y, unsigned rt,
+                     union pipe_color_union *tmp);
+ unsigned v3d_yuv_rt_colormask(const struct v3d_yuv_context *y, unsigned rt,
+                               unsigned mask0, unsigned mask);
++/* Whether this draw or clear must be split into a luma and a chroma pass. */
++bool v3d_yuv_split(const struct v3d_yuv_context *y);
++/* The chroma pass's state: the chroma plane as the only render target at its
++ * own size (fb is a refcounted copy), and the viewport and scissor scaled to
++ * it.
++ */
++void v3d_yuv_chroma_framebuffer(const struct v3d_yuv_context *y,
++                                struct pipe_framebuffer_state *fb);
++void v3d_yuv_chroma_viewport(struct pipe_viewport_state *vp);
++const struct pipe_scissor_state *
++v3d_yuv_chroma_scissor(const struct pipe_scissor_state *in,
++                       struct pipe_scissor_state *tmp);
++uint32_t v3d_yuv_chroma_clear_mask(uint32_t mask);
+ void v3d_yuv_flush(struct pipe_context *pctx, struct v3d_yuv_context *y);
+ /* glInvalidateFramebuffer on an NV12 target: its chroma need not be loaded. */
+ void v3d_yuv_invalidate(struct pipe_context *pctx, struct v3d_yuv_context *y,

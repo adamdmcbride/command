@@ -1,0 +1,145 @@
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 2a83f7b..210e853 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -5658,10 +5658,17 @@ VkResult
+ v3dv_rt_create_pipeline(VkDevice device, VkPipelineCache cache,
+                         VkPipelineCreateFlags2KHR flags, VkPipelineLayout layout,
+                         nir_shader *nir, const VkAllocationCallbacks *alloc,
+-                        void *rt, VkPipeline *out)
++                        void *rt, VkPipeline *out, bool *cache_hit)
+ {
++   /* the inner compute pipeline reports whether the kernel came from a cache */
++   VkPipelineCreationFeedback feedback = { 0 };
++   const VkPipelineCreationFeedbackCreateInfo feedback_info = {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
++      .pPipelineCreationFeedback = &feedback,
++   };
+    const VkPipelineCreateFlags2CreateInfoKHR flags2 = {
+       .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR,
++      .pNext = &feedback_info,
+       .flags = flags & (VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT_KHR |
+                         VK_PIPELINE_CREATE_2_CAPTURE_STATISTICS_BIT_KHR |
+                         VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR |
+@@ -5683,6 +5690,8 @@ v3dv_rt_create_pipeline(VkDevice device, VkPipelineCache cache,
+                                              &out_flags);
+    if (result == VK_SUCCESS)
+       v3dv_pipeline_from_handle(*out)->rt = rt;
++   *cache_hit = feedback.flags &
++                VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+    return result;
+ }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_ray_tracing_pipeline.cpp b/src/broadcom/vulkan/v3dv_ray_tracing_pipeline.cpp
+index 03936be..f500661 100644
+--- a/src/broadcom/vulkan/v3dv_ray_tracing_pipeline.cpp
++++ b/src/broadcom/vulkan/v3dv_ray_tracing_pipeline.cpp
+@@ -112,21 +112,31 @@ call_frame(uint32_t stack_size)
+    return align(stack_size, 16) + 16;
+ }
+ 
+-/* Shader group handles: the first word is a device-unique index the kernel
+- * compares the binding table entries with; 0 matches no group. Replayed
+- * indices move the allocator past them.
++/* Shader group handles: the first word is the index the kernel compares the
++ * binding table entries with; 0 matches no group. A pipeline that neither is
++ * a library nor links one only sees its own handles, so its groups get
++ * LOCAL_HANDLE | (group index + 1): the kernel then depends only on the
++ * create info and the pipeline caches can find it again. Groups of libraries
++ * (and the own groups of a pipeline linking libraries) take device-unique
++ * indices below LOCAL_HANDLE, since a library's handles stay valid where it
++ * is linked. Replayed device-unique indices move the allocator past them.
+  */
++constexpr uint32_t LOCAL_HANDLE = 0x80000000u;
+ std::atomic<uint32_t> next_handle{0};
+ 
+ uint32_t
+ new_handle()
+ {
+-   return ++next_handle;
++   const uint32_t h = ++next_handle;
++   assert(h < LOCAL_HANDLE);
++   return h;
+ }
+ 
+ void
+ reserve_handle(uint32_t handle)
+ {
++   if (handle & LOCAL_HANDLE)
++      return;
+    uint32_t cur = next_handle.load();
+    while (cur < handle && !next_handle.compare_exchange_weak(cur, handle))
+       ;
+@@ -1673,14 +1683,16 @@ build_kernel(struct vk_device *dev, rt_pipeline *pipeline, std::vector<nir_shade
+ }
+ 
+ void
+-creation_feedback(const VkRayTracingPipelineCreateInfoKHR *info, int64_t start)
++creation_feedback(const VkRayTracingPipelineCreateInfoKHR *info, int64_t start,
++                  bool cache_hit = false)
+ {
+    const VkPipelineCreationFeedbackCreateInfo *fb =
+       static_cast<const VkPipelineCreationFeedbackCreateInfo *>(
+          vk_find_struct_const(info->pNext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO));
+    if (!fb)
+       return;
+-   fb->pPipelineCreationFeedback->flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
++   fb->pPipelineCreationFeedback->flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT |
++      (cache_hit ? VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT : 0);
+    fb->pPipelineCreationFeedback->duration = os_time_get_nano() - start;
+    for (uint32_t i = 0; i < fb->pipelineStageCreationFeedbackCount; i++)
+       fb->pPipelineStageCreationFeedbacks[i].flags = 0;
+@@ -1698,6 +1710,8 @@ create_pipeline(VkDevice _device, VkPipelineCache cache,
+    const bool replay = flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SHADER_GROUP_HANDLE_CAPTURE_REPLAY_BIT_KHR;
+ 
+    rt_pipeline *rt = new rt_pipeline;
++   const bool local_handles = !library &&
++      !(info->pLibraryInfo && info->pLibraryInfo->libraryCount);
+ 
+    /* the pipeline's own groups (handles: new, or the replayed ones) */
+    for (uint32_t i = 0; i < info->groupCount; i++) {
+@@ -1729,7 +1743,7 @@ create_pipeline(VkDevice _device, VkPipelineCache cache,
+       if (dst.handle)
+          reserve_handle(dst.handle);
+       else
+-         dst.handle = new_handle();
++         dst.handle = local_handles ? LOCAL_HANDLE | (i + 1) : new_handle();
+       rt->groups.push_back(dst);
+    }
+ 
+@@ -1779,10 +1793,12 @@ create_pipeline(VkDevice _device, VkPipelineCache cache,
+ 
+    nir_shader *kernel = NULL;
+    void *mem_ctx = ralloc_context(NULL);
++   bool cache_hit = false;
+    if (result == VK_SUCCESS) {
+       const uint32_t max_depth = MIN2(info->maxPipelineRayRecursionDepth, MAX_RECURSION);
+       kernel = build_kernel(dev, rt, stages, flags, max_depth, mem_ctx);
+-      result = v3dv_rt_create_pipeline(_device, cache, flags, info->layout, kernel, alloc, rt, out);
++      result = v3dv_rt_create_pipeline(_device, cache, flags, info->layout, kernel, alloc, rt, out,
++                                       &cache_hit);
+    }
+ 
+    for (nir_shader *s : stages)
+@@ -1795,7 +1811,7 @@ create_pipeline(VkDevice _device, VkPipelineCache cache,
+       return result;
+    }
+ 
+-   creation_feedback(info, start);
++   creation_feedback(info, start, cache_hit);
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_rt.h b/src/broadcom/vulkan/v3dv_rt.h
+index ef35f9a..808971b 100644
+--- a/src/broadcom/vulkan/v3dv_rt.h
++++ b/src/broadcom/vulkan/v3dv_rt.h
+@@ -77,7 +77,7 @@ const struct nir_shader_compiler_options *v3dv_rt_nir_options(struct vk_device *
+ VkResult v3dv_rt_create_pipeline(VkDevice device, VkPipelineCache cache,
+                                  VkPipelineCreateFlags2KHR flags, VkPipelineLayout layout,
+                                  struct nir_shader *nir, const VkAllocationCallbacks *alloc,
+-                                 void *rt, VkPipeline *out);
++                                 void *rt, VkPipeline *out, bool *cache_hit);
+ void *v3dv_rt_pipeline_data(VkPipeline pipeline);
+ /* A ray tracing pipeline library: a pipeline object with no kernel that
+  * owns rt (VK_KHR_pipeline_library)

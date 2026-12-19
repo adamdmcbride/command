@@ -1,0 +1,83 @@
+From 7c7df2bf2378c22387100c04f68c3f3ce968a226 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 20:55:04 -0500
+Subject: [PATCH 2/4] v3dv: validate on-disk pipeline cache blobs before use
+
+A cache blob whose descriptor maps share the render/binning map was freed
+twice on the failure path, and stage indices and prog_data sizes read from
+the blob were trusted (assert only). Validate them and free each map once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/broadcom/vulkan/v3dv_pipeline_cache.c | 31 +++++++++++++++++++----
+ 1 file changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/src/broadcom/vulkan/v3dv_pipeline_cache.c b/src/broadcom/vulkan/v3dv_pipeline_cache.c
+index 00ecfb3..ff7487c 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline_cache.c
++++ b/src/broadcom/vulkan/v3dv_pipeline_cache.c
+@@ -548,9 +548,16 @@ shader_variant_create_from_blob(struct v3dv_device *device,
+ 
+    enum broadcom_shader_stage stage = blob_read_uint32(blob);
+ 
++   if (blob->overrun || stage >= BROADCOM_SHADER_STAGES)
++      return NULL;
++
+    uint32_t prog_data_size = blob_read_uint32(blob);
+-   /* FIXME: as we include the stage perhaps we can avoid prog_data_size? */
+-   assert(prog_data_size == v3d_prog_data_size(broadcom_shader_stage_to_gl(stage)));
++   /* The blob comes from disk and may have been written by another build:
++    * reject entries whose layout doesn't match instead of trusting them.
++    */
++   if (blob->overrun ||
++       prog_data_size != v3d_prog_data_size(broadcom_shader_stage_to_gl(stage)))
++      return NULL;
+ 
+    const void *prog_data = blob_read_bytes(blob, prog_data_size);
+    if (blob->overrun)
+@@ -607,7 +614,10 @@ v3dv_pipeline_shared_data_create_from_blob(struct v3dv_pipeline_cache *cache,
+       const struct v3dv_descriptor_maps *current_maps =
+          blob_read_bytes(blob, sizeof(struct v3dv_descriptor_maps));
+ 
+-      if (blob->overrun)
++      /* The blob comes from disk: never trust the stage index, and never
++       * overwrite (and leak) a map that was already loaded.
++       */
++      if (blob->overrun || stage >= BROADCOM_SHADER_STAGES || maps[stage])
+          goto fail;
+ 
+       maps[stage] = vk_zalloc2(&cache->device->vk.alloc, NULL,
+@@ -629,8 +639,12 @@ v3dv_pipeline_shared_data_create_from_blob(struct v3dv_pipeline_cache *cache,
+ 
+    for (uint8_t count = 0; count < variant_count; count++) {
+       uint8_t stage = blob_read_uint8(blob);
++      if (blob->overrun || stage >= BROADCOM_SHADER_STAGES || variants[stage])
++         goto fail;
+       struct v3dv_shader_variant *variant =
+          shader_variant_create_from_blob(cache->device, blob);
++      if (!variant)
++         goto fail;
+       variants[stage] = variant;
+    }
+ 
+@@ -652,8 +666,15 @@ v3dv_pipeline_shared_data_create_from_blob(struct v3dv_pipeline_cache *cache,
+ 
+ fail:
+    for (int i = 0; i < BROADCOM_SHADER_STAGES; i++) {
+-      if (maps[i])
+-         vk_free2(&cache->device->vk.alloc, NULL, maps[i]);
++      if (maps[i]) {
++         /* Render and binning stages share one map: free it only once. */
++         struct v3dv_descriptor_maps *m = maps[i];
++         for (int j = i; j < BROADCOM_SHADER_STAGES; j++) {
++            if (maps[j] == m)
++               maps[j] = NULL;
++         }
++         vk_free2(&cache->device->vk.alloc, NULL, m);
++      }
+       if (variants[i])
+          v3dv_shader_variant_destroy(cache->device, variants[i]);
+    }
+-- 
+2.47.3
+

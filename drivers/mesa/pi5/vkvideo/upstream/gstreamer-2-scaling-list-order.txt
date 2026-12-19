@@ -1,0 +1,48 @@
+DRAFT, NOT SENT. For GStreamer (gitlab.freedesktop.org/gstreamer/gstreamer, label "vulkan").
+Written by the Pi 5 Vulkan Video lane, 2026-12-19. Present in 1.28.1 and in main (vkh265dec.c
+sha256 613e5489..., fetched 2026-12-19).
+
+Subject: vulkanh265dec: scaling lists handed to Vulkan in raster order; Vulkan expects
+         coded (up-right diagonal) order
+
+Summary
+-------
+_copy_scaling_list() in ext/vulkan/vkh265dec.c converts every list with
+gst_h265_quant_matrix_{4x4,8x8}_get_raster_from_uprightdiagonal() before storing it in
+StdVideoH265ScalingLists. GstH265ScalingList already keeps the lists in the order they are
+coded (up-right diagonal scan, H.265 7.3.4 / 6.5.3), and that coded order is what the other
+producers of StdVideoH265ScalingLists hand to drivers:
+
+- FFmpeg libavcodec/vulkan_hevc.c keeps raster lists internally and converts them to diagonal
+  order for Vulkan:
+  vksl->ScalingList8x8[i][j] = sl->sl[1][i][8 * ff_hevc_diag_scan8x8_y[j] + ff_hevc_diag_scan8x8_x[j]]
+- The Vulkan CTS (dEQP-VK.video.decode.h265.*, which uses the Khronos Vulkan Video samples
+  parser) passes its lists in coded order. Its explicit-scaling-list cases (ITU SLIST_A and
+  SLIST_B) pass on drivers that read coded order.
+
+So, for any stream with explicit scaling lists, GStreamer gives a driver a different matrix from
+the one FFmpeg and the CTS give it, and on such a driver the pictures come out wrong. The
+default lists are not affected, because those are taken from the runtime when no list is present.
+
+Reproduction (Raspberry Pi 5, Mesa V3DV with Vulkan Video H.265 decode, GStreamer 1.28.1,
+FFmpeg 8.0.1; the same driver build for both):
+- Clips: hevc-itu-slist-a.h265 and hevc-itu-slist-b.h265 (ITU-T H.265 conformance SLIST_A/B,
+  832x480, 65 frames), from the Khronos sample bucket
+  https://storage.googleapis.com/vulkan-video-samples/hevc/.
+- Reference: ffmpeg -i CLIP -pix_fmt nv12 -f framemd5 ref.md5 (software decoder).
+- FFmpeg: ffmpeg -hwaccel vulkan -hwaccel_output_format vulkan -i CLIP
+  -vf hwdownload,format=nv12 -f framemd5 vk.md5. All 65 frames match, for both clips.
+- GStreamer: gst-launch-1.0 filesrc location=CLIP ! h265parse ! vulkanh265dec !
+  vulkandownload ! videoconvert ! video/x-raw,format=NV12 ! filesink, with each frame
+  hashed. All 65 frames differ, for both clips.
+- dEQP-VK.video.decode.h265.*slist_a* and *slist_b*: Pass on the same driver.
+
+Suggested fix: copy the lists unchanged (they are already in coded order):
+    memcpy (vk_scaling_lists->ScalingList4x4[i], scaling_list->scaling_lists_4x4[i], 16);
+and do the same for 8x8, 16x16 and 32x32. The DC coefficients are already correct. If a
+driver is known to have depended on the raster order, that driver has the same mismatch with
+FFmpeg and the CTS. The Vulkan spec text for StdVideoH265ScalingLists should say which order it
+means, so a spec clarification may be worth asking for on the Vulkan-Docs tracker as well.
+
+Our driver keeps the coded-order interpretation (it is what passes the CTS) and has no
+workaround for this one: the two orders cannot be told apart from the data.

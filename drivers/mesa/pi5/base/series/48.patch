@@ -1,0 +1,436 @@
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -2,8 +2,10 @@
+ # SPDX-License-Identifier: MIT
+ 
+ files_libv3d = files(
++  'soft64.cpp',
+   'patches/patch_program.cpp',
+   'patches/dispatch.cpp',
++  'patch_caps.cpp',
+   'cube_nir.cpp',
+   'images.cpp',
+   'geometry.cpp',
+@@ -66,10 +68,23 @@
+ 
+ endforeach
+ 
++v3d_math_generator = executable(
++  'v3d_math_generator', 'emit.cpp',
++  dependencies : [idep_nir_headers, dep_clock, dep_thread, idep_getopt, idep_mesautil],
++  include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux],
++  link_with : [libglsl_standalone],
++  install : false,
++)
++v3d_math = custom_target(
++  'v3d_math.h', input : 'context.vert', output : 'v3d_math.h',
++  command : [v3d_math_generator, '@INPUT@', '@OUTPUT@'],
++)
++
+ libv3d = static_library(
+   'v3d',
+   [
+     files_libv3d,
++    v3d_math,
+     v3d_xml_pack,
+   ],
+   include_directories : [
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -928,6 +928,18 @@
+         v3d_init_compute_caps(screen);
+         v3d_init_screen_caps(screen);
+ 
++        if (screen->devinfo.ver == 71 && screen->devinfo.rev == 10 &&
++            screen->devinfo.compat_rev == 2 && screen->has_csd && screen->has_cache_flush) {
++                extern void v3d_install_soft64(struct pipe_screen *);
++                v3d_install_soft64(pscreen);
++                extern bool v3d_init_patch_caps(const struct pipe_screen *,
++                                                struct pipe_shader_caps *, struct pipe_caps *);
++                if (!v3d_init_patch_caps(pscreen,
++                                         (struct pipe_shader_caps *)pscreen->shader_caps,
++                                         (struct pipe_caps *)&pscreen->caps))
++                        goto fail;
++        }
++
+         return pscreen;
+ 
+ fail:
+--- a/src/gallium/include/pipe/p_screen.h
++++ b/src/gallium/include/pipe/p_screen.h
+@@ -897,6 +897,10 @@
+     * is used.
+     */
+    struct pipe_screen* (*get_driver_pipe_screen)(struct pipe_screen *screen);
++
++   /* Optional same-build shader math compiled independently of user GLSL.
++    * Returns a newly owned library or NULL on failure. */
++   struct nir_shader *(*load_fp64_library)(const struct nir_shader_compiler_options *);
+ };
+ 
+ 
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -358,7 +358,10 @@
+       screen->caps.prefer_imm_arrays_as_constbuf;
+    c->GLSLTessLevelsAsInputs =
+       screen->caps.glsl_tess_levels_as_inputs;
+-   c->PrimitiveRestartForPatches = false;
++   c->PrimitiveRestartForPatches = screen->caps.patch_restart_on_gpu &&
++                                   (screen->caps.supported_prim_modes_with_restart &
++                                    screen->caps.supported_prim_modes &
++                                    BITFIELD_BIT(MESA_PRIM_PATCHES)) != 0;
+ 
+    unsigned vertex_pipeline_max_combined_texture_image_units =
+       c->Program[MESA_SHADER_VERTEX].MaxTextureImageUnits +
+@@ -1727,6 +1730,9 @@
+       extensions->ARB_ES3_compatibility = GL_TRUE;
+    }
+ 
++   if (screen->load_fp64_library && api == API_OPENGL_CORE && GLSLVersion >= 330)
++      extensions->ARB_gpu_shader_fp64 = GL_TRUE;
++
+    if (screen->caps.doubles) {
+       extensions->ARB_gpu_shader_fp64 = GL_TRUE;
+       extensions->ARB_vertex_attrib_64bit = GL_TRUE;
+--- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
++++ b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+@@ -601,7 +601,13 @@
+           * build the support code.  The support code depends on higher versions of
+           * desktop GLSL, so it will fail to compile (below) anyway.
+           */
+-         if (_mesa_is_desktop_gl(st->ctx) && st->ctx->Const.GLSLVersion >= 400)
++         if (_mesa_is_desktop_gl(ctx) && ctx->screen->load_fp64_library) {
++            ctx->SoftFP64 = ctx->screen->load_fp64_library(options);
++            if (!ctx->SoftFP64) {
++               linker_error(shader_program, "failed to load double-precision math library");
++               return false;
++            }
++         } else if (_mesa_is_desktop_gl(st->ctx) && st->ctx->Const.GLSLVersion >= 400)
+             st->ctx->SoftFP64 = glsl_float64_funcs_to_nir(st->ctx, options);
+          else
+             _mesa_warning(NULL, "Mesa full software implementation of FP64 requires OpenGL >= 4.0\n");
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2401,6 +2401,8 @@
+                 NIR_PASS(progress, s, nir_opt_cse);
+                 /* before peephole_select as it can generate 64 bit bcsels */
+                 NIR_PASS(progress, s, nir_lower_64bit_phis);
++                if (s->options->lower_doubles_options & nir_lower_fp64_full_software)
++                        NIR_PASS(progress, s, nir_lower_int64);
+ 
+                 nir_opt_peephole_select_options peephole_select_options = {
+                         .limit = 0,
+--- a/src/gallium/auxiliary/util/u_vbuf.c
++++ b/src/gallium/auxiliary/util/u_vbuf.c
+@@ -1446,6 +1446,8 @@
+    const uint32_t used_vb_mask = mgr->ve->used_vb_mask;
+    uint32_t user_vb_mask = mgr->user_vb_mask & used_vb_mask;
+    unsigned fixed_restart_index = info->index_size ? util_prim_restart_index_from_size(info->index_size) : 0;
++   const bool rewrite_marker = mgr->caps.rewrite_restart_index &&
++      !(info->mode == MESA_PRIM_PATCHES && pipe->screen->caps.patch_restart_on_gpu);
+    struct pipe_resource *releasebuf = NULL;
+    struct pipe_resource *releasebufs[PIPE_MAX_ATTRIBS];
+    unsigned release_count = 0;
+@@ -1466,7 +1468,7 @@
+        (info->index_size != 1 || !mgr->caps.rewrite_ubyte_ibs) &&
+        (!info->primitive_restart ||
+         info->restart_index == fixed_restart_index ||
+-        !mgr->caps.rewrite_restart_index) &&
++        !rewrite_marker) &&
+        (!info->primitive_restart || mgr->caps.supported_restart_modes & BITFIELD_BIT(info->mode)) &&
+        mgr->caps.supported_prim_modes & BITFIELD_BIT(info->mode)) {
+ 
+@@ -1757,7 +1759,7 @@
+ 
+       if ((new_info.index_size == 1 && mgr->caps.rewrite_ubyte_ibs) ||
+           (new_info.primitive_restart &&
+-           ((new_info.restart_index != fixed_restart_index && mgr->caps.rewrite_restart_index) ||
++           ((new_info.restart_index != fixed_restart_index && rewrite_marker) ||
+            !(mgr->caps.supported_restart_modes & BITFIELD_BIT(new_info.mode)))) ||
+           !(mgr->caps.supported_prim_modes & BITFIELD_BIT(new_info.mode))) {
+          util_primconvert_save_flatshade_first(mgr->pc, mgr->flatshade_first);
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -1074,6 +1074,8 @@
+    bool sampler_reduction_minmax_arb;
+    bool allow_dynamic_vao_fastpath;
+    bool emulate_nonfixed_primitive_restart;
++   /* PATCHES accepts raw restart tokens, including nonfixed ones. */
++   bool patch_restart_on_gpu;
+    bool prefer_back_buffer_reuse;
+    bool draw_vertex_state;
+    bool prefer_pot_aligned_varyings;
+--- a/src/mesa/main/draw.c
++++ b/src/mesa/main/draw.c
+@@ -1541,6 +1541,13 @@
+    ctx->Driver.UnmapBuffer(ctx, ctx->Array.VAO->IndexBufferObj, MAP_INTERNAL);
+ }
+ #endif
++static inline bool
++draw_restart_enabled(const struct gl_context *ctx, GLenum mode, unsigned shift)
++{
++   return ctx->Array._PrimitiveRestart[shift] &&
++          (mode != GL_PATCHES || ctx->Const.PrimitiveRestartForPatches);
++}
++
+ 
+ /**
+  * Inner support for both _mesa_DrawElements and _mesa_DrawRangeElements.
+@@ -1614,13 +1621,13 @@
+ 
+       if (st->cso_context->draw_vbo == tc_draw_vbo &&
+           cso_draw_mode_supported(st->cso_context, mode, 1 << index_size_shift,
+-                                  ctx->Array._PrimitiveRestart[index_size_shift],
++                                  draw_restart_enabled(ctx, mode, index_size_shift),
+                                   ctx->Array._RestartIndex[index_size_shift])) {
+          assert(!st->draw_needs_minmax_index);
+          struct pipe_resource *index_buffer = index_bo->buffer;
+          struct tc_draw_single *draw =
+             tc_add_draw_single_call(st->pipe, index_buffer);
+-         bool primitive_restart = ctx->Array._PrimitiveRestart[index_size_shift];
++         bool primitive_restart = draw_restart_enabled(ctx, mode, index_size_shift);
+ 
+          /* This must be set exactly like u_threaded_context sets it, not like
+           * it would be set for draw_vbo.
+@@ -1658,7 +1665,7 @@
+    info.mode = mode;
+    info.index_size = 1 << index_size_shift;
+    /* Packed section begin. */
+-   info.primitive_restart = ctx->Array._PrimitiveRestart[index_size_shift];
++   info.primitive_restart = draw_restart_enabled(ctx, mode, index_size_shift);
+    info.has_user_indices = index_bo == NULL;
+    info.index_bounds_valid = index_bounds_valid;
+    info.increment_draw_id = false;
+@@ -2039,7 +2046,7 @@
+    info.mode = mode;
+    info.index_size = 1 << index_size_shift;
+    /* Packed section begin. */
+-   info.primitive_restart = ctx->Array._PrimitiveRestart[index_size_shift];
++   info.primitive_restart = draw_restart_enabled(ctx, mode, index_size_shift);
+    info.has_user_indices = index_bo == NULL;
+    info.index_bounds_valid = false;
+    info.increment_draw_id = primcount > 1;
+@@ -2501,7 +2508,7 @@
+       info.mode = mode;
+       info.index_size = 1 << index_size_shift;
+       /* Packed section begin. */
+-      info.primitive_restart = ctx->Array._PrimitiveRestart[index_size_shift];
++      info.primitive_restart = draw_restart_enabled(ctx, mode, index_size_shift);
+       info.has_user_indices = false;
+       info.index_bounds_valid = false;
+       info.increment_draw_id = primcount > 1;
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patch_caps.cpp
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: MIT
++// Share the revision and feature checks used for installing patch callbacks.
++#include "pipe/p_screen.h"
++#include "patches/route.hpp"
++
++extern "C" bool
++v3d_init_patch_caps(const pipe_screen *dev, pipe_shader_caps *out, pipe_caps *base)
++{
++    const auto &compute = dev->shader_caps[MESA_SHADER_COMPUTE];
++    const auto &vertex = dev->shader_caps[MESA_SHADER_VERTEX];
++    if (vertex.max_outputs < 16 || !base->compute ||
++        out[MESA_SHADER_TESS_CTRL].max_instructions ||
++        out[MESA_SHADER_TESS_EVAL].max_instructions)
++        return false;
++    pipe_shader_caps stages[2]{};
++    for (unsigned i = 0; i != 2; ++i) {
++        // Control runs in compute, evaluation runs in a vertex program.
++        const auto &source = i ? vertex : compute;
++        const unsigned units = PATCH_SAMPLERS + (i ? mesh::internal_views : 0);
++        if (!source.max_instructions || !source.integers || !source.indirect_const_addr ||
++            !(source.supported_irs & (1u << PIPE_SHADER_IR_NIR)) ||
++            source.max_const_buffers < 13 || source.max_texture_samplers < units ||
++            source.max_sampler_views < units)
++            return false;
++        auto &stage = stages[i];
++        stage.max_instructions = source.max_instructions;
++        stage.max_alu_instructions = source.max_alu_instructions;
++        stage.max_tex_indirections = source.max_tex_indirections;
++        stage.max_tex_instructions = source.max_tex_instructions;
++        stage.max_control_flow_depth = source.max_control_flow_depth;
++        stage.max_temps = source.max_temps;
++        stage.max_inputs = i ? 32 : 16;
++        stage.max_outputs = i ? 16 : 32;
++        stage.max_const_buffer0_size = source.max_const_buffer0_size;
++        stage.max_const_buffers = MIN2(PATCH_CONSTANT_SLOTS, source.max_const_buffers);
++        stage.indirect_const_addr = true;
++        stage.integers = true;
++        stage.supported_irs = 1u << PIPE_SHADER_IR_NIR;
++        stage.max_texture_samplers = PATCH_SAMPLERS;
++        stage.max_sampler_views = PATCH_SAMPLERS;
++    }
++    out[MESA_SHADER_TESS_CTRL] = stages[0];
++    out[MESA_SHADER_TESS_EVAL] = stages[1];
++    base->max_shader_patch_varyings = 30;
++    base->supported_prim_modes |= BITFIELD_BIT(MESA_PRIM_PATCHES);
++    base->supported_prim_modes_with_restart |= BITFIELD_BIT(MESA_PRIM_PATCHES);
++    base->patch_restart_on_gpu = true;
++    return true;
++}
+--- /dev/null
++++ b/src/gallium/drivers/v3d/soft64.cpp
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: MIT
++// Build-time Mesa helper library. No application-supplied NIR is accepted.
++// The application still compiles and links its own GLSL using the state tracker.
++#include "pipe/p_screen.h"
++#include "compiler/nir/nir.h"
++#include "compiler/nir/nir_serialize.h"
++#include "util/blob.h"
++#include <cstdint>
++#include "v3d_math.h"
++
++static nir_shader *load_math(const nir_shader_compiler_options *options)
++{
++    constexpr auto bytes = sizeof(v3d_math);
++    if (!bytes || bytes > 8388608)
++        return nullptr;
++    blob_reader reader{};
++    blob_reader_init(&reader, v3d_math, bytes);
++    auto lib = nir_deserialize(nullptr, options, &reader);
++    if (!lib || reader.overrun || reader.current != reader.end) {
++        ralloc_free(lib);
++        return nullptr;
++    }
++    nir_validate_shader(lib, "V3D double library");
++    return lib;
++}
++
++extern "C" void v3d_install_soft64(pipe_screen *dev)
++{
++    const auto base = dev->nir_options[MESA_SHADER_VERTEX];
++    static const auto extended = [base]{
++        auto ops = *base;
++        ops.lower_doubles_options = static_cast<nir_lower_doubles_options>(
++            nir_lower_fp64_full_software | nir_lower_ddiv | nir_lower_dsub |
++            nir_lower_dceil | nir_lower_dsqrt | nir_lower_drcp | nir_lower_drsq);
++        return ops;
++    }();
++    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; ++i)
++        if (dev->nir_options[i] == base)
++            dev->nir_options[i] = &extended;
++    dev->load_fp64_library = load_math;
++}
+--- /dev/null
++++ b/src/gallium/drivers/v3d/context.vert
+@@ -0,0 +1,2 @@
++#version 450
++void main() {gl_Position = vec4(0.0);}
+--- /dev/null
++++ b/src/gallium/drivers/v3d/screen_opts.inc
+@@ -0,0 +1,56 @@
++// Derived from V3D Mesa 4e819fca v3d_screen_get_compiler_options (7.1).
++  options.compact_arrays=true;
++  options.lower_uadd_sat=true;
++  options.lower_usub_sat=true;
++  options.lower_iadd_sat=true;
++  options.lower_extract_byte=true;
++  options.lower_extract_word=true;
++  options.lower_insert_byte=true;
++  options.lower_insert_word=true;
++  options.lower_bitfield_insert=true;
++  options.lower_bitfield_extract=true;
++  options.lower_bitfield_extract16=true;
++  options.lower_bitfield_extract8=true;
++  options.lower_bitfield_reverse=true;
++  options.lower_bit_count=true;
++  options.lower_cs_local_id_to_index=true;
++  options.lower_ffract=true;
++  options.lower_fmod=true;
++  options.lower_pack_unorm_2x16=true;
++  options.lower_pack_snorm_2x16=true;
++  options.lower_pack_unorm_4x8=true;
++  options.lower_pack_snorm_4x8=true;
++  options.lower_unpack_unorm_4x8=true;
++  options.lower_unpack_snorm_4x8=true;
++  options.lower_pack_half_2x16=true;
++  options.lower_unpack_half_2x16=true;
++  options.lower_pack_32_2x16=true;
++  options.lower_pack_32_2x16_split=true;
++  options.lower_unpack_32_2x16_split=true;
++  options.lower_fdiv=true;
++  options.lower_find_lsb=true;
++  options.lower_flrp32=true;
++  options.lower_fpow=true;
++  options.lower_fsqrt=true;
++  options.lower_ifind_msb=true;
++  options.lower_isign=true;
++  options.lower_hadd=true;
++  options.lower_fisnormal=true;
++  options.lower_mul_high=true;
++  options.lower_wpos_pntc=true;
++  options.lower_to_scalar=true;
++  options.lower_interpolate_at=true;
++  options.lower_int64_options=static_cast<nir_lower_int64_options>(nir_lower_bcsel64 | nir_lower_bit_count64 | nir_lower_conv64 | nir_lower_divmod64 | nir_lower_iabs64 | nir_lower_iadd64 | nir_lower_icmp64 | nir_lower_imul_2x32_64 | nir_lower_imul64 | nir_lower_ineg64 | nir_lower_logic64 | nir_lower_minmax64 | nir_lower_shift64 | nir_lower_ufind_msb64);
++  options.lower_fquantize2f16=true;
++  options.lower_ufind_msb=true;
++  options.has_fsub=true;
++  options.has_isub=true;
++  options.has_imul24=true;
++  options.has_umul24=true;
++  options.has_uclz=true;
++  options.divergence_analysis_options=nir_divergence_multiple_workgroup_per_compute_subgroup;
++  options.max_unroll_iterations=16;
++  options.max_samples=4;
++  options.force_indirect_unrolling_sampler=true;
++  options.scalarize_ddx=true;
++  options.max_varying_expression_cost=4;
+--- /dev/null
++++ b/src/gallium/drivers/v3d/emit.cpp
+@@ -0,0 +1,51 @@
++#include "pipe/p_screen.h"
++#include "compiler/nir/nir_serialize.h"
++#include "util/blob.h"
++// SPDX-License-Identifier: MIT
++// Offline-only. Compile dynamic input shader arithmetic using Mesa's fp64 library.
++#include "compiler/nir/nir_builder.h"
++#include "mesa/main/mtypes.h"
++#include "compiler/glsl/standalone.h"
++#include "compiler/glsl/glsl_to_nir.h"
++#include <cmath>
++#include <cstdio>
++#include <cstdint>
++#include <algorithm>
++#include <array>
++#include <vector>
++#include <limits>
++#include <cstdlib>
++#include <cstring>
++#define CHECK(x) do {if(!(x)){fprintf(stderr,"line %d %s\n",__LINE__,#x);exit(1);}}while(0)
++static gl_context context;
++int main(int argc, char **argv) {
++    CHECK(argc==3);setvbuf(stdout,nullptr,_IOLBF,0);
++    standalone_options flags{};flags.glsl_version=450;
++    auto program=standalone_compile_shader(&flags,1,argv+1,&context);
++    CHECK(program);
++    nir_shader_compiler_options options{};
++#include "screen_opts.inc"
++    options.lower_doubles_options=static_cast<nir_lower_doubles_options>(
++        nir_lower_fp64_full_software|nir_lower_ddiv|nir_lower_dsub|nir_lower_dceil|nir_lower_dsqrt|nir_lower_drcp|nir_lower_drsq);
++    context.screen->nir_options[MESA_SHADER_VERTEX]=&options;
++    auto lib=glsl_float64_funcs_to_nir(&context,&options);
++    CHECK(lib);
++    unsigned funcs=0;nir_foreach_function(f,lib){funcs+=!!f->impl;}
++    printf("soft_fp64_functions=%u\n",funcs);
++    CHECK(funcs==63);
++    blob binary{};
++    blob_init(&binary);
++    nir_serialize(&binary,lib,false);
++    CHECK(!binary.out_of_memory && binary.size && binary.size < (1u<<23));
++    printf("library_bytes=%zu\n",binary.size);
++    FILE *stream=fopen(argv[2],"wb");
++    CHECK(stream);
++    CHECK(fprintf(stream,"alignas(16) static constexpr unsigned char v3d_math[] = {\n")>0);
++    for (size_t i=0;i<binary.size;++i)
++        CHECK(fprintf(stream,"0x%02x,%s",unsigned(binary.data[i]),i%16==15?"\n":"")>0);
++    CHECK(fputs("\n};\n",stream)>=0 && !fclose(stream));
++    blob_finish(&binary);
++    ralloc_free(lib);
++    standalone_compiler_cleanup(program,&context);
++    return 0;
++}

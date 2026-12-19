@@ -1,0 +1,170 @@
+--- /dev/null
++++ b/src/mesa/state_tracker/quotient.hpp
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdint>
++namespace binary64 {
++template<class Ops> struct Divide {
++    using W=typename Ops::Word;
++    struct Pair { W lo,hi; };
++    struct Number { Pair sig; W exp; };
++    Ops op;
++    W c(uint32_t k) const {return op.constant(k);}
++    W pick(W test,W x,W y) const {return op.pick(test,x,y);}
++    Pair select(W t,Pair x,Pair y) const {return {pick(t,x.lo,y.lo),pick(t,x.hi,y.hi)};}
++    Pair left(Pair a,W dist) const {
++        W s=dist&c(31);
++        W carry=pick(s==c(0),c(0),a.lo>>((c(0)-s)&c(31)));
++        return select(dist<c(32),{a.lo<<s,(a.hi<<s)|carry},{c(0),a.lo<<s});
++    }
++    Pair right(Pair a,W dist) const {
++        W s=dist&c(31);
++        W carry=pick(s==c(0),c(0),a.hi<<((c(0)-s)&c(31)));
++        return select(dist<c(32),{(a.lo>>s)|carry,a.hi>>s},{a.hi>>s,c(0)});
++    }
++    Number normalize(Pair frac,W e) const {
++        const W shift=pick(frac.hi==c(0),c(52)-op.msb(frac.lo),c(20)-op.msb(frac.hi));
++        const Pair normal={frac.lo,frac.hi|c(1<<20)};
++        return {select(e==c(0),left(frac,shift),normal),pick(e==c(0),c(1)-shift,e)};
++    }
++    Pair twice(Pair a) const {return {a.lo<<c(1),(a.hi<<c(1))|(a.lo>>c(31))};}
++    W high_difference(Pair a,Pair b) const {
++        return a.hi-b.hi-pick(a.lo<b.lo,c(1),c(0));
++    }
++    Pair divide(Pair a,Pair b) const {
++        W zero=c(0),one=c(1),infinity=c(0x7ff00000),mask=c(0xfffff);
++        W sign=(a.hi^b.hi)&c(0x80000000);
++        W ae=(a.hi>>c(20))&c(2047),be=(b.hi>>c(20))&c(2047);
++        Pair af{a.lo,a.hi&mask},bf{b.lo,b.hi&mask};
++        auto x=normalize(af,ae),y=normalize(bf,be);
++        // Keep the biased exponent positive through subnormal arithmetic.
++        W less=high_difference(x.sig,y.sig)>>c(31);
++        W e=x.exp+c(3071)-y.exp-less;
++        Pair rem=select(less==one,twice(x.sig),x.sig);
++        // 1 <= rem/y < 2. Each step yields one quotient bit. Both
++        // significands stay below 2^54 so the subtraction sign is reliable.
++        W hi=zero,lo=zero;
++        for(int i=0;i<53;i++){
++            W h=high_difference(rem,y.sig);
++            W take=h<c(0x80000000);
++            W bit=pick(take,one,zero);
++            if(i<21)hi=(hi<<one)|bit;
++            else lo=(lo<<one)|bit;
++            rem=select(take,{rem.lo-y.sig.lo,h},rem);
++            if(i<52)rem=twice(rem);
++        }
++        Pair q{lo,hi};
++        // Normal results round from the exact remainder. For subnormals
++        // combine the discarded quotient bits and remainder before rounding.
++        Pair r2=twice(rem);
++        W ge=high_difference(r2,y.sig)<c(0x80000000);
++        W diff=(r2.lo^y.sig.lo)|(r2.hi^y.sig.hi);
++        W normal_step=pick(ge,pick((diff|(lo&one))!=zero,one,zero),zero);
++        W sub=e<c(2049);
++        W dist=(c(2048)-e)&c(63);
++        Pair g=right(q,dist), restored=left(g,dist);
++        W sticky=rem.hi|rem.lo|(restored.lo^lo)|(restored.hi^hi);
++        Pair tail=right(g,one);
++        W sub_step=g.lo&one&pick((sticky|(tail.lo&one))!=zero,one,zero);
++        W step=pick(sub,sub_step,normal_step);
++        Pair rounded=select(sub,tail,q);
++        W low=rounded.lo+step;
++        W high=rounded.hi+pick(low<rounded.lo,one,zero)+pick(sub,zero,(e-c(2049))<<c(20));
++        Pair z{zero,zero},inf{zero,infinity},nan{zero,c(0x7ff80000)};
++        Pair out=select(e<c(4095),{low,high},inf);
++        out=select(e<c(1996),z,out);
++        W az=(ae|af.lo|af.hi)==zero,bz=(be|bf.lo|bf.hi)==zero;
++        W ai=ae==c(2047),bi=be==c(2047);
++        out=select(bi,z,out);out=select(ai,inf,out);
++        out=select(bz,inf,out);out=select(az,z,out);
++        out=select(az&bz,nan,out);out=select(ai&bi,nan,out);
++        out=select(ai&((af.hi|af.lo)!=zero),nan,out);
++        out=select(bi&((bf.hi|bf.lo)!=zero),nan,out);
++        out.hi=out.hi|sign;
++        return out;
++    }
++};
++}
+--- /dev/null
++++ b/src/mesa/state_tracker/quotient_nir.hpp
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "quotient.hpp"
++#include "compiler/nir/nir_builder.h"
++namespace binary64 {
++// Scalar NIR primitives shared with the private V3D arithmetic implementation.
++struct WordIR {
++    nir_builder *b;
++    nir_def *v;
++    WordIR operator+(WordIR r) const { return {b, nir_iadd(b, v, r.v)}; }
++    WordIR operator-(WordIR r) const { return {b, nir_isub(b, v, r.v)}; }
++    WordIR operator^(WordIR r) const { return {b, nir_ixor(b, v, r.v)}; }
++    WordIR operator&(WordIR r) const { return {b, nir_iand(b, v, r.v)}; }
++    WordIR operator|(WordIR r) const { return {b, nir_ior(b, v, r.v)}; }
++    WordIR operator<<(WordIR r) const { return {b, nir_ishl(b, v, r.v)}; }
++    WordIR operator>>(WordIR r) const { return {b, nir_ushr(b, v, r.v)}; }
++    WordIR operator<(WordIR r) const { return {b, nir_ult(b, v, r.v)}; }
++    WordIR operator==(WordIR r) const { return {b, nir_ieq(b, v, r.v)}; }
++    WordIR operator!=(WordIR r) const { return {b, nir_ine(b, v, r.v)}; }
++};
++struct Emit {
++    using Word = WordIR;
++    nir_builder *b;
++    Word constant(uint32_t k) const { return {b, nir_imm_int(b, int32_t(k))}; }
++    Word msb(Word x) const { return constant(31) - Word{b, nir_uclz(b, x.v)}; }
++    Word pick(Word test, Word a, Word c) const {
++        return {b, nir_bcsel(b, test.v, a.v, c.v)};
++    }
++};
++
++inline bool replace_division(nir_builder *b,nir_alu_instr *alu,void *) {
++    if(alu->op!=nir_op_fdiv || alu->def.bit_size!=64)return false;
++    b->cursor=nir_before_instr(&alu->instr);
++    auto *left=nir_ssa_for_alu_src(b,alu,0);
++    auto *right=nir_ssa_for_alu_src(b,alu,1);
++    nir_def *words[NIR_MAX_VEC_COMPONENTS];
++    using D=Divide<Emit>;
++    for(unsigned i=0;i<alu->def.num_components;i++){
++        auto unpack=[&](nir_def* src){
++            auto v=nir_channel(b,src,i);
++            return D::Pair{{b,nir_unpack_64_2x32_split_x(b,v)},
++                           {b,nir_unpack_64_2x32_split_y(b,v)}};
++        };
++        auto z=D{{b}}.divide(unpack(left),unpack(right));
++        words[i]=nir_pack_64_2x32_split(b,z.lo.v,z.hi.v);
++    }
++    auto *value=alu->def.num_components==1 ? words[0] : nir_vec(b,words,alu->def.num_components);
++    nir_def_rewrite_uses(&alu->def,value);
++    nir_instr_remove(&alu->instr);
++    return true;
++}
++inline bool lower(nir_shader *s){
++    if(!(s->options->lower_doubles_options & nir_lower_fp64_full_software) ||
++       !(s->options->lower_doubles_options & nir_lower_ddiv))return false;
++    return nir_shader_alu_pass(s,replace_division,nir_metadata_control_flow,nullptr);
++}
++} // namespace binary64
+--- a/src/mesa/state_tracker/st_glsl_to_nir.cpp
++++ b/src/mesa/state_tracker/st_glsl_to_nir.cpp
+@@ -55,6 +55,7 @@
+ #include "compiler/glsl/string_to_uint_map.h"
+ 
+ #include "util/log.h"
++#include "quotient_nir.hpp"
+ 
+ static int
+ type_size(const struct glsl_type *type)
+@@ -329,6 +330,11 @@
+           * accidentally lowering a 32-bit frexp here.
+           */
+          NIR_PASS(lowered_64bit_ops, nir, nir_lower_frexp);
++
++         /* The private V3D screen supplies the FP64 library. Handle real
++          * division before generic lowering creates a reciprocal. */
++         if (screen->load_fp64_library && st->ctx->SoftFP64)
++            NIR_PASS(lowered_64bit_ops, nir, binary64::lower);
+ 
+          NIR_PASS(lowered_64bit_ops, nir, nir_lower_doubles,
+                   st->ctx->SoftFP64, nir->options->lower_doubles_options);

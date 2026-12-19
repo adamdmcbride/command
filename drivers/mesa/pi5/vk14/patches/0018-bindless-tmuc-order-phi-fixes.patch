@@ -1,0 +1,176 @@
+diff --git a/src/broadcom/compiler/v3d_tex.c b/src/broadcom/compiler/v3d_tex.c
+index 56e7f78..adc3226 100644
+--- a/src/broadcom/compiler/v3d_tex.c
++++ b/src/broadcom/compiler/v3d_tex.c
+@@ -74,6 +74,31 @@ v3d_tmuc_register(void)
+  * by the shader) write every parameter of the lookup this way: writes to
+  * tmuc stay in order, unlike the wrtmuc signal.
+  */
++/* Makes a value that is the same in every executing lane the same in all
++ * 16 lanes. The TMU takes a config parameter written from a register from
++ * a fixed lane, whatever the condition: in divergent control flow (the
++ * non-uniform handle loop) that lane may not be executing and hold a stale
++ * handle. Lanes that do not execute contribute 0 to an OR across lanes.
++ */
++static struct qreg
++vir_uniformize(struct v3d_compile *c, struct qreg value)
++{
++        if (!vir_in_nonuniform_control_flow(c) || value.file == QFILE_SMALL_IMM ||
++            value.file == QFILE_LOAD_IMM)
++                return value;
++        vir_set_pf(c, vir_MOV_dest(c, vir_nop_reg(), c->execute),
++                   V3D_QPU_PF_PUSHZ);
++        struct qreg v = vir_MOV(c, vir_SEL(c, V3D_QPU_COND_IFA, value,
++                                           vir_uniform_ui(c, 0)));
++        struct qreg eidx = vir_EIDX(c);
++        for (unsigned k = 1; k < V3D_CHANNELS; k <<= 1) {
++                struct qreg other =
++                        vir_SHUFFLE(c, v, vir_XOR(c, eidx, vir_uniform_ui(c, k)));
++                v = vir_OR(c, v, other);
++        }
++        return v;
++}
++
+ static void
+ vir_TMUC_REG(struct v3d_compile *c, struct qreg value)
+ {
+@@ -262,6 +287,40 @@ vir_tex_handle_srcs(struct v3d_compile *c,
+         }
+ }
+ 
++/* The config parameter 2 bits that handle_tex_src sets, without emitting
++ * anything (constant offsets; disable_autolod for cube LOD).
++ */
++static void
++tex_p2_from_srcs(nir_tex_instr *instr,
++                 struct V3D42_TMU_CONFIG_PARAMETER_2 *p2_unpacked)
++{
++        unsigned non_array_components = instr->op != nir_texop_lod ?
++                instr->coord_components - instr->is_array :
++                instr->coord_components;
++
++        for (unsigned i = 0; i < instr->num_srcs; i++) {
++                nir_src *src = &instr->src[i].src;
++                switch (instr->src[i].src_type) {
++                case nir_tex_src_offset:
++                        if (!nir_src_is_const(*src))
++                                break;
++                        p2_unpacked->offset_s = nir_src_comp_as_int(*src, 0);
++                        if (non_array_components >= 2)
++                                p2_unpacked->offset_t = nir_src_comp_as_int(*src, 1);
++                        if (non_array_components >= 3)
++                                p2_unpacked->offset_r = nir_src_comp_as_int(*src, 2);
++                        break;
++                case nir_tex_src_lod:
++                        if (instr->op != nir_texop_txf &&
++                            instr->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
++                                p2_unpacked->disable_autolod = true;
++                        break;
++                default:
++                        break;
++                }
++        }
++}
++
+ static unsigned
+ get_required_tex_tmu_writes(struct v3d_compile *c, nir_tex_instr *instr)
+ {
+@@ -316,9 +375,11 @@ v3d_vir_emit_tex(struct v3d_compile *c, nir_tex_instr *instr)
+         const int sh_idx = nir_tex_instr_src_index(instr, nir_tex_src_sampler_handle);
+         const bool bindless = th_idx >= 0 || sh_idx >= 0;
+         struct qreg tex_handle = th_idx >= 0 ?
+-                ntq_get_src(c, instr->src[th_idx].src, 0) : c->undef;
++                vir_uniformize(c, ntq_get_src(c, instr->src[th_idx].src, 0)) :
++                c->undef;
+         struct qreg sampler_handle = sh_idx >= 0 ?
+-                ntq_get_src(c, instr->src[sh_idx].src, 0) : c->undef;
++                vir_uniformize(c, ntq_get_src(c, instr->src[sh_idx].src, 0)) :
++                c->undef;
+ 
+         const unsigned tmu_writes = get_required_tex_tmu_writes(c, instr);
+ 
+@@ -336,9 +397,18 @@ v3d_vir_emit_tex(struct v3d_compile *c, nir_tex_instr *instr)
+         if (ntq_tmu_fifo_overflow(c, dest_components))
+                 ntq_flush_tmu(c);
+ 
+-        /* Process tex sources emitting corresponding TMU writes */
++        /* Process tex sources emitting corresponding TMU writes. Bindless
++         * lookups write their config through the ordered tmuc register,
++         * which must come before any other register of the lookup (the TMU
++         * takes the config of a lookup from the tmuc writes that precede its
++         * first data write), so their sources are written after the config:
++         * here only the p2 bits that sources set are worked out.
++         */
+         struct qreg s = { };
+-        vir_tex_handle_srcs(c, instr, &p2_unpacked, &s, NULL);
++        if (!bindless)
++                vir_tex_handle_srcs(c, instr, &p2_unpacked, &s, NULL);
++        else
++                tex_p2_from_srcs(instr, &p2_unpacked);
+ 
+         uint32_t p0_packed;
+         V3D42_TMU_CONFIG_PARAMETER_0_pack(NULL,
+@@ -451,6 +521,9 @@ v3d_vir_emit_tex(struct v3d_compile *c, nir_tex_instr *instr)
+                         vir_WRTMUC(c, QUNIFORM_CONSTANT, p2_packed);
+         }
+ 
++        if (bindless)
++                vir_tex_handle_srcs(c, instr, &p2_unpacked, &s, NULL);
++
+         /* Emit retiring TMU write */
+         struct qinst *retiring;
+         if (instr->op == nir_texop_txf) {
+@@ -672,7 +745,8 @@ v3d_vir_emit_image_load_store(struct v3d_compile *c,
+         unsigned format = nir_intrinsic_format(instr);
+         const bool bindless = image_op(instr) != instr->intrinsic;
+         unsigned unit = bindless ? 0 : nir_src_as_uint(instr->src[0]);
+-        struct qreg handle = bindless ? ntq_get_src(c, instr->src[0], 0) : c->undef;
++        struct qreg handle = bindless ?
++                vir_uniformize(c, ntq_get_src(c, instr->src[0], 0)) : c->undef;
+ 
+         struct V3D42_TMU_CONFIG_PARAMETER_0 p0_unpacked = {
+         };
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index e9e4349..147ba54 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -1520,6 +1520,12 @@ lower_bindless_buffer_access(nir_builder *b, nir_intrinsic_instr *instr,
+    const enum gl_access_qualifier access = nir_intrinsic_has_access(instr) ?
+       nir_intrinsic_access(instr) : 0;
+ 
++   /* The zero of an out-of-bounds load is a phi source: it must come
++    * before the branch (a phi is the first instruction of its block and
++    * its sources dominate their predecessors).
++    */
++   nir_def *zero = nir_intrinsic_infos[instr->intrinsic].has_dest ?
++      nir_imm_zero(b, instr->def.num_components, instr->def.bit_size) : NULL;
+    nir_push_if(b, in_bounds);
+    nir_def *value = NULL;
+    switch (instr->intrinsic) {
+@@ -1561,7 +1567,6 @@ lower_bindless_buffer_access(nir_builder *b, nir_intrinsic_instr *instr,
+    nir_pop_if(b, NULL);
+ 
+    if (value) {
+-      nir_def *zero = nir_imm_zero(b, value->num_components, value->bit_size);
+       nir_def_replace(&instr->def, nir_if_phi(b, value, zero));
+    } else {
+       nir_instr_remove(&instr->instr);
+diff --git a/src/broadcom/vulkan/v3dv_xfb.c b/src/broadcom/vulkan/v3dv_xfb.c
+index 67725f7..d39a0d5 100644
+--- a/src/broadcom/vulkan/v3dv_xfb.c
++++ b/src/broadcom/vulkan/v3dv_xfb.c
+@@ -181,11 +181,13 @@ get_xfb_cs(const nir_shader_compiler_options *options)
+             nir_def *off_i = nir_iadd_imm(&b, off_addr, 4 * i);
+ 
+             /* INIT: from the counter buffer, or zero */
++            /* phi sources must dominate their predecessors: zero first */
++            nir_def *zero = nir_imm_int(&b, 0);
+             nir_push_if(&b, flag(&b, flags, XFB_INIT));
+             nir_push_if(&b, nir_ine_imm(&b, cnt, 0));
+             nir_def *from_cnt = load_word(&b, cnt);
+             nir_pop_if(&b, NULL);
+-            nir_def *init = nir_if_phi(&b, from_cnt, nir_imm_int(&b, 0));
++            nir_def *init = nir_if_phi(&b, from_cnt, zero);
+             nir_push_else(&b, NULL);
+             nir_def *kept = load_word(&b, off_i);
+             nir_pop_if(&b, NULL);

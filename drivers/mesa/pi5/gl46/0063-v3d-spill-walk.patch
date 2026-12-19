@@ -1,0 +1,211 @@
+v3d: spill only within the victim's live range
+
+v3d_spill_reg() walked the whole program for every victim, testing each
+instruction for the end of a TMU sequence and scanning its sources; with
+thousands of victims in a 100k-instruction shader (software fp64) that walk
+was a large share of compile time. Every use and def of the victim lies in
+its live range. The walk now starts at the range, with the TMU-sequence state
+rebuilt from the last sequence end before it (the state the full walk would
+hold there), and stops once past the range with no spill postponed.
+
+The live ranges stay exact during a deferred batch: instead of renumbering
+every instruction after each victim (which left the intervals of the later
+victims in the old numbering), instructions inserted while spilling take the
+ip of the instruction they are emitted for (c->spill_ip), so ips never
+decrease along the program, and the program is renumbered once, before the
+batch's graph update. Without deferral each victim still renumbers and
+updates the graph. The compiled code is identical.
+
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 67be06d..77dc6f0 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -915,6 +915,11 @@ struct v3d_compile {
+          * register allocation
+          */
+         bool spilling;
++        /* While spilling: the ip given to inserted instructions (the ip of
++         * the instruction they are emitted for), so that ips never decrease
++         * along the program and live intervals stay exact during a batch.
++         */
++        int32_t spill_ip;
+ 
+         /**
+          * Register spilling's per-thread base address, shared between each
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 4d0ccdc..3265573 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -431,7 +431,7 @@ vir_branch_inst(struct v3d_compile *c, enum v3d_qpu_branch_cond cond)
+ static void
+ vir_emit(struct v3d_compile *c, struct qinst *inst)
+ {
+-        inst->ip = -1;
++        inst->ip = c->spilling ? c->spill_ip : -1;
+ 
+         switch (c->cursor.mode) {
+         case vir_cursor_add:
+diff --git a/src/broadcom/compiler/vir_register_allocate.c b/src/broadcom/compiler/vir_register_allocate.c
+index 942f755..fd8135f 100644
+--- a/src/broadcom/compiler/vir_register_allocate.c
++++ b/src/broadcom/compiler/vir_register_allocate.c
+@@ -516,6 +516,7 @@ v3d_emit_spill_tmua(struct v3d_compile *c,
+                     struct qreg *fill_dst)
+ {
+         assert(ip >= 0);
++        c->spill_ip = ip;
+ 
+         /* Load a uniform with the spill offset and add it to the spill base
+          * to obtain the TMUA address. It can be of class ANY because we know
+@@ -623,6 +624,7 @@ v3d_emit_tmu_spill(struct v3d_compile *c,
+                    uint32_t spill_offset)
+ {
+         assert(inst->qpu.type == V3D_QPU_INSTR_TYPE_ALU);
++        c->spill_ip = ip;
+         assert(inst->dst.file == QFILE_TEMP);
+ 
+         c->cursor = vir_after_inst(position);
+@@ -782,6 +784,57 @@ v3d_update_spill_graph(struct v3d_compile *c,
+         }
+ }
+ 
++/* Where v3d_spill_reg()'s walk over a block starts for a live range that
++ * starts at 'ip': the block's first instruction at or after it, and in
++ * *start_of_tmu_sequence the value the walk from the start of the block would
++ * hold there. Before that instruction the walk only tracks TMU sequences, so
++ * rebuild that state from the last end of a TMU sequence before it (the
++ * state is clear at block starts: TMU sequences do not cross blocks).
++ */
++static struct qinst *
++spill_walk_start(struct v3d_compile *c, struct qblock *block, int32_t ip,
++                 struct qinst **start_of_tmu_sequence)
++{
++        struct qinst *first = NULL;
++        vir_for_each_inst(inst, block) {
++                if (inst->ip >= ip) {
++                        first = inst;
++                        break;
++                }
++        }
++        assert(first);
++
++        struct qinst *from = NULL;
++        for (struct list_head *l = first->link.prev;
++             l != &block->instructions; l = l->prev) {
++                struct qinst *inst = list_entry(l, struct qinst, link);
++                if (is_end_of_tmu_sequence(c->devinfo, inst, block)) {
++                        from = inst;
++                        break;
++                }
++        }
++
++        struct qinst *start = NULL;
++        struct list_head *l = from ? &from->link : block->instructions.next;
++        for (; l != &first->link; l = l->next) {
++                struct qinst *inst = list_entry(l, struct qinst, link);
++                if (inst == from)
++                        start = NULL;
++                if (!start && qinst_writes_tmu(c->devinfo, inst))
++                        start = inst;
++        }
++        *start_of_tmu_sequence = start;
++        return first;
++}
++
++static void
++v3d_renumber_ips(struct v3d_compile *c)
++{
++        int32_t ip = 0;
++        vir_for_each_inst_inorder(inst, c)
++                inst->ip = ip++;
++}
++
+ static void
+ v3d_spill_reg(struct v3d_compile *c,
+               int *acc_nodes,
+@@ -804,6 +857,8 @@ v3d_spill_reg(struct v3d_compile *c,
+                 c->spill_size += V3D_CHANNELS * sizeof(uint32_t);
+ 
+                 if (spill_offset == 0) {
++                        /* Emitted at the start of the program. */
++                        c->spill_ip = 0;
+                         v3d_setup_spill_base(c);
+ 
+                         /* Don't allocate our spill base to rf0 to avoid
+@@ -844,9 +899,40 @@ v3d_spill_reg(struct v3d_compile *c,
+         struct qinst *start_of_tmu_sequence = NULL;
+         struct qinst *postponed_spill = NULL;
+         struct qreg postponed_spill_temp = { 0 };
++
++        /* Every use and def of the victim lies in its live range, and spill
++         * code inserted since the intervals were computed repeats its
++         * neighbour's ip, so ips never decrease along the program. Outside the
++         * range the walk only tracks TMU sequences: start each block at the
++         * range (spill_walk_start() rebuilds the TMU state there), walk
++         * every later block whole as before, and stop once past the range
++         * with no spill postponed.
++         */
++        const int32_t range_start = c->temp_start[spill_temp];
++        const int32_t range_end = c->temp_end[spill_temp];
++        bool walking = false;
+         vir_for_each_block(block, c) {
+-                vir_for_each_inst_safe(inst, block) {
++                if (list_is_empty(&block->instructions))
++                        continue;
++                struct qinst *walk_first;
++                if (walking) {
++                        walk_first = list_first_entry(&block->instructions,
++                                                      struct qinst, link);
++                } else {
++                        if (list_last_entry(&block->instructions,
++                                            struct qinst, link)->ip <
++                            range_start)
++                                continue;
++                        walk_first = spill_walk_start(c, block, range_start,
++                                                      &start_of_tmu_sequence);
++                        walking = true;
++                }
++                list_for_each_entry_from_safe(struct qinst, inst, walk_first,
++                                              &block->instructions, link) {
+                         int32_t ip = inst->ip;
++                        if (ip > range_end && !postponed_spill)
++                                goto walk_done;
++                        c->spill_ip = ip;
+ 
+                         /* Track when we're in between a TMU setup and the final
+                          * LDTMU or TMUWT from that TMU setup. We can't spill/fill any
+@@ -1009,6 +1095,7 @@ v3d_spill_reg(struct v3d_compile *c,
+                         }
+                 }
+         }
++walk_done:
+ 
+         /* Make sure c->last_thrsw is the actual last thrsw, not just one we
+          * inserted in our most recent unspill.
+@@ -1026,12 +1113,13 @@ v3d_spill_reg(struct v3d_compile *c,
+         ra_reset_node_interference(c->g, spill_node);
+         BITSET_CLEAR(c->spillable, spill_temp);
+ 
+-        /* Rebuild program ips */
+-        int32_t ip = 0;
+-        vir_for_each_inst_inorder(inst, c)
+-                inst->ip = ip++;
+-
++        /* Rebuild program ips. A deferred batch keeps the ips the live
++         * intervals were computed with until its graph update: inserted
++         * instructions repeat their neighbour's ip, so the next victim's
++         * live range still bounds its walk.
++         */
+         if (!defer_graph_update) {
++                v3d_renumber_ips(c);
+                 v3d_update_spill_graph(c, c->spill_start_num_temps,
+                                        spill_type == SPILL_TYPE_TMU,
+                                        num_temps_before_spills);
+@@ -1901,6 +1989,7 @@ v3d_register_allocate(struct v3d_compile *c)
+                                 assert(ra_get_node_class(c->g, node));
+                         }
+ #endif
++                        v3d_renumber_ips(c);
+                         v3d_update_spill_graph(c, first_batch_temp,
+                                                spill_base_edges_dirty,
+                                                num_temps_before_spills);

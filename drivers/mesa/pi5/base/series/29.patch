@@ -1,0 +1,300 @@
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 5aa61c6..ceac7da 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -13,6 +13,22 @@
+ #include <cstdint>
+ #include <limits>
+ 
++extern "C" void v3d_patch_end_count(patch_state *s,patch_counter *q) {
++    if(s->generated==q)s->generated=nullptr;
++}
++extern "C" void v3d_patch_drop_count(patch_state *s,patch_counter *q) {
++    v3d_patch_end_count(s,q);
++    pipe_resource_reference(&q->buffer,nullptr);
++}
++extern "C" void v3d_patch_begin_count(patch_state *s,patch_counter *q) {
++    // Reusing a query must never clear a buffer still owned by a pending job.
++    v3d_patch_drop_count(s,q);
++    if(!s->generated)s->generated=q;
++}
++extern "C" uint64_t v3d_patch_merge_count(uint32_t start,uint32_t end,const uint32_t *words) {
++    const uint32_t ordinary=end-start;
++    return ordinary+(uint64_t(words[1])<<32)+words[0];
++}
+ extern "C" bool v3d_patch_install(pipe_context *c) {
+     return mesh::Route<v3d_patch_access>::install(c);
+ }
+@@ -211,7 +227,7 @@ struct Batch {
+             if(auto attr=fetch.buffers[i])input[i]={attr,0,attr->width0};
+         input[1]=private_data[0];
+         if(index) input[2]={index,0,index->width0};
+-        auto program=Stages::prepare(dev,g,private_data,st.control,st.evaluation);
++        auto program=Stages::prepare(dev,g,private_data,st.control,st.evaluation,saved.generated!=nullptr);
+         if(!program) return PATCH_BAD_STAGE;
+         if(!supports_textures(dev,saved.tex[MESA_SHADER_VERTEX],pre.get(),0)||
+            !supports_textures(dev,saved.tex[MESA_SHADER_TESS_CTRL],program->controls.get(),0)||
+@@ -288,9 +304,10 @@ struct Batch {
+             pipe_shader_buffer control[]={v[0],v[1],input[input_count-1]};
+             dispatch(1,g.out,control,3,2);
+         }else dispatch(1,g.out,v.data(),2,2);
+-        pipe_shader_buffer mesh[]={v[2],v[1],v[3],v[4]};
++        pipe_shader_buffer mesh[]={v[2],v[1],v[3],v[4],{}};
++        if(saved.generated)mesh[4]={saved.generated->buffer,0,8};
+         restore.compute.bind(MESA_SHADER_COMPUTE,{});
+-        dispatch(2,64,mesh,4,13);
++        dispatch(2,64,mesh,saved.generated?5:4,saved.generated?29:13);
+         Constants::bind(ctx,saved,MESA_SHADER_TESS_EVAL,MESA_SHADER_VERTEX,used.mask[MESA_SHADER_TESS_EVAL]);
+         ctx->bind_vs_state(ctx,vs);
+         ctx->bind_vertex_elements_state(ctx,ve);
+@@ -362,7 +379,8 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+                      dev->caps.signed_vertex_buffer_offset))
+             return PATCH_BAD_BINDING;
+     }
+-    if(std::max(f.slots,4u)>dev->shader_caps[MESA_SHADER_COMPUTE].max_shader_buffers)
++    const unsigned mesh_slots=b.generated?5:4;
++    if(std::max(f.slots,mesh_slots)>dev->shader_caps[MESA_SHADER_COMPUTE].max_shader_buffers)
+         return PATCH_CAPACITY;
+     auto per_batch=std::min(16u,dev->caps.max_texel_buffer_elements/(coord_stride/2));
+     if(!per_batch)return PATCH_CAPACITY;
+@@ -432,7 +450,20 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+         instance+=instances;
+     }
+     if(pos!=count) return PATCH_CAPACITY;
+-    Restore restore(ctx,b,used,f.slots);
++    if(b.generated&&!b.generated->buffer){
++        if(!ctx->buffer_map||!ctx->buffer_unmap)return PATCH_BAD_BINDING;
++        auto buffer=pipe_buffer_create(dev,PIPE_BIND_SHADER_BUFFER,PIPE_USAGE_DEFAULT,8);
++        if(!buffer)return PATCH_ALLOC;
++        pipe_transfer *transfer=nullptr;
++        auto words=static_cast<uint32_t*>(pipe_buffer_map_range(ctx,buffer,0,8,PIPE_MAP_WRITE,&transfer));
++        if(!words){pipe_resource_reference(&buffer,nullptr);return PATCH_ALLOC;}
++        words[0]=words[1]=0;
++        pipe_buffer_unmap(ctx,transfer);
++        b.generated->buffer=buffer;
++    }
++    // Window and restart preparation append a table binding to f.slots.
++    // Use the final range even when the generated counter is absent.
++    Restore restore(ctx,b,used,std::max(f.slots,mesh_slots));
+     if(paged){
+         for(uint64_t page=0;page<pages;++page){
+             if(page)scratch.before_reuse(ctx,b);
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.h b/src/gallium/drivers/v3d/patches/dispatch.h
+index 7591a3a..4d2712b 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -12,7 +12,13 @@ struct patch_textures {
+     struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+     void *samplers[PIPE_MAX_SAMPLERS];
+ };
++/* One lazy buffer per primitives-generated query, independent of
++ * stream output storage. Only the owning query releases this slot. */
++struct patch_counter {
++    struct pipe_resource *buffer;
++};
+ struct patch_bindings {
++    struct patch_counter *generated;
+     void (*submit_readers)(struct pipe_context *,struct pipe_resource *);
+     unsigned target_count;
+     uint32_t (*capture_count)(struct pipe_context *);
+@@ -35,6 +41,7 @@ enum patch_result {
+     PATCH_BAD_BINDING, PATCH_CAPACITY, PATCH_ALLOC, PATCH_COMPILE, PATCH_NO_REPLY
+ };
+ struct patch_state {
++    struct patch_counter *generated;
+     pipe_draw_func forward;
+     struct nir_shader *control, *evaluation;
+     float outer[4], inner[2];
+@@ -42,6 +49,10 @@ struct patch_state {
+     enum patch_result last;
+     uint64_t calls, batches, patches, dispatched, indirect;
+ };
++void v3d_patch_begin_count(struct patch_state *,struct patch_counter *);
++void v3d_patch_end_count(struct patch_state *,struct patch_counter *);
++void v3d_patch_drop_count(struct patch_state *,struct patch_counter *);
++uint64_t v3d_patch_merge_count(uint32_t start,uint32_t end,const uint32_t *words);
+ struct patch_state *v3d_patch_access(struct pipe_context *, struct patch_bindings *);
+ const struct nir_shader_compiler_options *v3d_patch_control_options(const struct nir_shader_compiler_options *);
+ bool v3d_patch_install(struct pipe_context *);
+diff --git a/src/gallium/drivers/v3d/patches/mesh.hpp b/src/gallium/drivers/v3d/patches/mesh.hpp
+index aebeaca..95d2556 100644
+--- a/src/gallium/drivers/v3d/patches/mesh.hpp
++++ b/src/gallium/drivers/v3d/patches/mesh.hpp
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Generate one mesh and one indexed indirect command per patch. All addresses
+-// are bounded by constant strides; no counter, atomic allocation or CPU read.
++// are bounded by constant strides; no atomic allocation or CPU read.
+ #pragma once
+ #include "compiler/nir/nir_builder.h"
+ #include "tess/control.hpp"
+@@ -19,6 +19,7 @@ struct Generator {
+     nir_builder *b=&B;
+     Spacing spacing;
+     bool clockwise,points;
++    unsigned count_divisor=0;
+     D patch,lane,vertex_base,index_base,command;
+     explicit Generator(const nir_shader_compiler_options *opts,Spacing mode,bool cw,bool point_mode):
+         B(nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,opts,"poly_mesh")),
+@@ -114,6 +115,19 @@ struct Generator {
+         auto first=nir_push_if(b,eq(lane,0));
+         store(3,command,nir_vec4(b,n,c(1),index_base,c(0)));
+         store(3,inc(command,4),c(0));
++        // Each command has one instance. Count complete output primitives
++        // once, before clipping and independent of stream output capacity.
++        if(count_divisor){
++            D delta=nir_udiv_imm(b,n,count_divisor);
++            D prior=nir_ssbo_atomic(b,32,c(4),c(0),delta,
++                                    .access=ACCESS_COHERENT,.atomic_op=nir_atomic_op_iadd);
++            // Only observe the result after all submissions complete. Each
++            // low-word wrap contributes exactly one increment to the high word.
++            auto carry=nir_push_if(b,nir_ult(b,nir_inot(b,prior),delta));
++            nir_ssbo_atomic(b,32,c(4),c(4),c(1),
++                            .access=ACCESS_COHERENT,.atomic_op=nir_atomic_op_iadd);
++            nir_pop_if(b,carry);
++        }
+         nir_pop_if(b,first);
+     }
+     // Border vertices follow the perimeter CCW. The inner grid omits
+@@ -258,7 +272,11 @@ struct Generator {
+         args(points?plus(border,inside):scale(faces,3));nir_pop_if(b,special);
+     }
+ 
+-    nir_shader *make(control::Grid g,Domain domain){
++    nir_shader *make(control::Grid g,Domain domain,bool counted=false){
++        if(counted){
++            b->shader->info.num_ssbos=5;
++            count_divisor=points?1:domain==Domain::Isoline?2:3;
++        }
+         auto id=nir_load_workgroup_id(b);
+         patch=plus(nir_channel(b,id,0),scale(nir_channel(b,id,1),g.patches));
+         lane=nir_channel(b,nir_load_local_invocation_id(b),0);
+diff --git a/src/gallium/drivers/v3d/patches/patch_program.cpp b/src/gallium/drivers/v3d/patches/patch_program.cpp
+index 197e7a5..31417b8 100644
+--- a/src/gallium/drivers/v3d/patches/patch_program.cpp
++++ b/src/gallium/drivers/v3d/patches/patch_program.cpp
+@@ -4,7 +4,7 @@
+ 
+ namespace mesh {
+ std::unique_ptr<Stages> Stages::prepare(pipe_screen *dev,control::Grid g,const Views &v,
+-                                          nir_shader *tcs,nir_shader *tes){
++                                          nir_shader *tcs,nir_shader *tes,bool counted){
+         if(!dev||!tcs||!tes||tcs->info.stage!=MESA_SHADER_TESS_CTRL||
+            tes->info.stage!=MESA_SHADER_TESS_EVAL||tcs->info.tess.tcs_vertices_out!=g.out||
+            tcs->xfb_info||
+@@ -15,7 +15,7 @@ std::unique_ptr<Stages> Stages::prepare(pipe_screen *dev,control::Grid g,const V
+         const auto &limits=dev->compute_caps;
+         if(limits.max_threads_per_block<64||limits.max_block_size[0]<64||
+            limits.max_grid_size[0]<g.patches||limits.max_grid_size[1]<g.instances||
+-           dev->shader_caps[MESA_SHADER_COMPUTE].max_shader_buffers<4||
++           dev->shader_caps[MESA_SHADER_COMPUTE].max_shader_buffers<(counted?5:4)||
+            dev->shader_caps[MESA_SHADER_VERTEX].max_sampler_views<2||
+            dev->shader_caps[MESA_SHADER_VERTEX].max_texture_samplers<2||
+            !dev->caps.texture_buffer_objects||
+@@ -59,7 +59,7 @@ std::unique_ptr<Stages> Stages::prepare(pipe_screen *dev,control::Grid g,const V
+               dev->shader_caps[MESA_SHADER_VERTEX].max_outputs||
+            result->vertices->info.num_textures>internal_views+PATCH_SAMPLERS)return {};
+         Generator gen(dev->nir_options[MESA_SHADER_COMPUTE],result->spacing,result->clockwise,tes->info.tess.point_mode);
+-        result->generate.reset(gen.make(g,result->domain));
++        result->generate.reset(gen.make(g,result->domain,counted));
+         if(!result->generate)return {};
+         return result;
+     }
+diff --git a/src/gallium/drivers/v3d/patches/stages.hpp b/src/gallium/drivers/v3d/patches/stages.hpp
+index ee36aa1..5690f66 100644
+--- a/src/gallium/drivers/v3d/patches/stages.hpp
++++ b/src/gallium/drivers/v3d/patches/stages.hpp
+@@ -22,6 +22,6 @@ struct Stages {
+     Domain domain{};
+     bool clockwise{};
+     static std::unique_ptr<Stages> prepare(pipe_screen *dev,control::Grid g,const Views &v,
+-                                          nir_shader *tcs,nir_shader *tes);
++                                          nir_shader *tcs,nir_shader *tes,bool counted=false);
+ };
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index 21e2396..8858ed2 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -536,8 +536,12 @@ v3d_patch_access(struct pipe_context *ctx, struct patch_bindings *b)
+                 b->source = v->prog.bind_vs ? v->prog.bind_vs->base.ir.nir : NULL;
+                 b->cs = v->prog.bind_compute;
+                 b->ve = v->vtx;
++                if (v->active_queries)
++                        b->generated = v->patches.generated;
+                 b->unsupported = v->in_fence_fd >= 0 || v->prog.bind_gs ||
+-                                 v->n_primitives_generated_queries_in_flight ||
++                                 v->n_primitives_generated_queries_in_flight > 1 ||
++                                 (v->n_primitives_generated_queries_in_flight &&
++                                  !v->patches.generated) ||
+                                  v->cond_query || !v->prog.bind_fs ||
+                                  (v->prog.bind_vs && v->prog.bind_vs->num_tf_specs);
+                 b->target_count = v->streamout.num_targets;
+diff --git a/src/gallium/drivers/v3d/v3d_query_pipe.c b/src/gallium/drivers/v3d/v3d_query_pipe.c
+index ccb708c..aa06b20 100644
+--- a/src/gallium/drivers/v3d/v3d_query_pipe.c
++++ b/src/gallium/drivers/v3d/v3d_query_pipe.c
+@@ -30,7 +30,8 @@
+  * bracketed by the start and end of counting, even across FBO transitions.
+  *
+  * For the transform feedback PRIMITIVES_GENERATED/WRITTEN queries, we have to
+- * do the calculations in software at draw time.
++ * do the calculations in software at draw time for direct draws.
++ * Patch draws accumulate generated counts in the compute shader.
+  */
+ 
+ #include "v3d_query.h"
+@@ -58,6 +59,7 @@ struct v3d_query_pipe
+ 
+         /* These are used for primitive queries */
+         uint32_t start, end;
++        struct patch_counter generated;
+ 
+         /* these fields are used for timestamp queries */
+         uint64_t time_result;
+@@ -82,6 +84,7 @@ v3d_destroy_query_pipe(struct v3d_context *v3d, struct v3d_query *query)
+         if (pquery->sync[1])
+                drmSyncobjDestroy(v3d->fd, pquery->sync[1]);
+         v3d_bo_unreference(&pquery->bo);
++        v3d_patch_drop_count(&v3d->patches, &pquery->generated);
+         free(pquery);
+ }
+ 
+@@ -99,6 +102,7 @@ v3d_begin_query_pipe(struct v3d_context *v3d, struct v3d_query *query)
+                  */
+                 if (v3d->prog.gs)
+                         v3d_update_primitive_counters(v3d);
++                v3d_patch_begin_count(&v3d->patches, &pquery->generated);
+                 pquery->start = v3d->prims_generated;
+                 v3d->n_primitives_generated_queries_in_flight++;
+                 break;
+@@ -177,6 +181,7 @@ v3d_end_query_pipe(struct v3d_context *v3d, struct v3d_query *query)
+                  */
+                 if (v3d->prog.gs)
+                         v3d_update_primitive_counters(v3d);
++                v3d_patch_end_count(&v3d->patches, &pquery->generated);
+                 pquery->end = v3d->prims_generated;
+                 v3d->n_primitives_generated_queries_in_flight--;
+                 break;
+@@ -279,6 +284,21 @@ v3d_get_query_result_pipe(struct v3d_context *v3d, struct v3d_query *query,
+                 vresult->b = pquery->result != 0;
+                 break;
+         case PIPE_QUERY_PRIMITIVES_GENERATED:
++                if (pquery->generated.buffer) {
++                        /* Mesh CSD is submitted immediately. The private BO
++                         * belongs to this query until reuse or destruction. */
++                        struct v3d_bo *bo = v3d_resource(pquery->generated.buffer)->bo;
++                        if (!v3d_bo_wait(bo, wait ? OS_TIMEOUT_INFINITE : 0, "patch-count"))
++                                return false;
++                        /* The explicit wait above is also the availability
++                         * check. Do not follow a poll with an infinite wait. */
++                        const uint32_t *words = v3d_bo_map_unsynchronized(bo);
++                        if (!words)
++                                return false;
++                        vresult->u64 = v3d_patch_merge_count(pquery->start, pquery->end, words);
++                        break;
++                }
++                FALLTHROUGH;
+         case PIPE_QUERY_PRIMITIVES_EMITTED:
+                 vresult->u64 = pquery->end - pquery->start;
+                 break;

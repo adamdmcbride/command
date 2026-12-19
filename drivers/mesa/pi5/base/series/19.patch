@@ -1,0 +1,27 @@
+diff --git a/src/gallium/drivers/v3d/patches/mesh.hpp b/src/gallium/drivers/v3d/patches/mesh.hpp
+index 70a9e3a..aebeaca 100644
+--- a/src/gallium/drivers/v3d/patches/mesh.hpp
++++ b/src/gallium/drivers/v3d/patches/mesh.hpp
+@@ -81,10 +81,18 @@ struct Generator {
+         // Leave at least one quantum at either end. If an inner odd level
+         // of one is promoted to three, the same bound gives step=half-1.
+         auto rounded=nir_f2u32(b,nir_fround_even(b,nir_fdiv(b,nir_imm_float(b,half),f)));
+-        auto min_step=inc(nir_udiv(b,c(half-1),n));
+-        auto denom=inc(nir_umax(b,n,c(3)),-2);
+-        auto max_step=nir_udiv(b,c(half-1),denom);
+-        auto step=nir_umin(b,max_step,nir_umax(b,min_step,rounded));
++        // For n >= 2 the full interval is n*r >= half and (n-2)*r < half.
++        // Check the nearest two steps on either side by multiplication
++        // instead of dividing twice per axis. The offline bound test covers
++        // all clamped binary32 levels and four adjacent quotients each way.
++        auto r=nir_umin(b,rounded,c(half-1));
++        auto full=times(n,r),inner=sub(full,scale(r,2));
++        auto below=nir_b2i32(b,nir_ult(b,full,c(half)));
++        auto far_below=nir_b2i32(b,nir_ult(b,plus(full,n),c(half)));
++        auto above=nir_b2i32(b,nir_uge(b,inner,c(half)));
++        auto far_above=nir_b2i32(b,nir_uge(b,inner,inc(n,half-2)));
++        auto step=sub(plus(r,plus(below,far_below)),plus(above,far_above));
++        if(spacing==Spacing::Odd)step=choose(eq(n,1),c(half-1),step);
+         return {n,step};
+     }
+     D coordinate(Axis a,D i){

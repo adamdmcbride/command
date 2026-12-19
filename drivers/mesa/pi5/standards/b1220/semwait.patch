@@ -1,0 +1,33 @@
+From 369ee1372b31815d13ee870dd34f7b97e6dff0f1 Mon Sep 17 00:00:00 2001
+From: claude <claude@local>
+Date: Sat, 19 Dec 2026 11:20:03 -0500
+Subject: [PATCH] v3d: wait-before-signal for imported semaphores
+
+---
+ src/gallium/drivers/v3d/v3d_fence.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/v3d/v3d_fence.c b/src/gallium/drivers/v3d/v3d_fence.c
+index 0d980cb..fb24d7c 100644
+--- a/src/gallium/drivers/v3d/v3d_fence.c
++++ b/src/gallium/drivers/v3d/v3d_fence.c
+@@ -237,8 +237,14 @@ v3d_fence_server_sync(struct pipe_context *pctx,
+ 
+         if (fence->syncobj) {
+                 int fd = -1;
+-                /* A binary semaphore with no submitted signal has nothing
+-                 * to wait for. */
++                /* Wait-before-signal (as vk_drm_syncobj does): block until a
++                 * fence is attached to the imported syncobj, not until it
++                 * signals, so a wait enqueued before the signalling submit is
++                 * not dropped. rusticl calls this on its queue thread; in GL
++                 * only a wait on a semaphore nobody signals blocks, which
++                 * EXT_semaphore leaves undefined. */
++                drmSyncobjWait(v3d->fd, &fence->syncobj, 1, INT64_MAX,
++                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL);
+                 if (!drmSyncobjExportSyncFile(v3d->fd, fence->syncobj, &fd) && fd >= 0) {
+                         sync_accumulate("v3d", &v3d->in_fence_fd, fd);
+                         close(fd);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,58 @@
+--- a/src/compiler/clc/clc_helpers.cpp	2026-12-19 06:08:05
++++ b/src/compiler/clc/clc_helpers.cpp	2026-12-19 06:08:05
+@@ -32,6 +32,8 @@
+ #include <llvm/IR/DiagnosticInfo.h>
+ #include <llvm/IR/LegacyPassManager.h>
+ #include <llvm/IR/LLVMContext.h>
++#include <llvm/IR/Module.h>
++#include <regex>
+ #include <llvm/IR/Type.h>
+ #include <llvm/MC/TargetRegistry.h>
+ #include <llvm/Target/TargetMachine.h>
+@@ -1154,6 +1156,37 @@
+    }
+ }
+ 
++/* convert_<int type>[_sat]_<rounding>(<int type>): the rounding mode has no
++ * effect on an integer source, and llvm-spirv only maps the names without it
++ * to OpSConvert/OpUConvert (libclc leaves conversions to the translator on
++ * SPIR-V), so these calls would stay unresolved. Use the plain name. */
++static void
++clc_drop_int_convert_rounding(::llvm::Module &mod)
++{
++   static const std::regex re("_Z[0-9]+(convert_(?:u?char|u?short|u?int|u?long)"
++                              "(?:2|3|4|8|16)?(?:_sat)?)_rt[enpz]"
++                              "((?:Dv[0-9]+_)?[cahstijlm])");
++   std::vector<::llvm::Function *> decls;
++   for (auto &F : mod)
++      if (F.isDeclaration())
++         decls.push_back(&F);
++   for (auto *F : decls) {
++      std::smatch m;
++      const std::string name = F->getName().str();
++      if (!std::regex_match(name, m, re))
++         continue;
++      const std::string base = m[1].str();
++      const std::string plain = "_Z" + std::to_string(base.size()) + base + m[2].str();
++      ::llvm::Function *G = mod.getFunction(plain);
++      if (!G) {
++         F->setName(plain);
++      } else if (G->getFunctionType() == F->getFunctionType()) {
++         F->replaceAllUsesWith(G);
++         F->eraseFromParent();
++      }
++   }
++}
++
+ static int
+ llvm_mod_to_spirv(std::unique_ptr<::llvm::Module> mod,
+                   LLVMContext &context,
+@@ -1163,6 +1196,8 @@
+ {
+    std::string log;
+ 
++   clc_drop_int_convert_rounding(*mod);
++
+    SPIRV::VersionNumber version =
+       spirv_version_to_llvm_spirv_translator_version(args->spirv_version);
+    if (version == invalid_spirv_trans_version) {

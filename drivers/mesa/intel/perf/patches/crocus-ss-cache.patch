@@ -1,0 +1,457 @@
+diff --git a/src/gallium/drivers/crocus/crocus_batch.c b/src/gallium/drivers/crocus/crocus_batch.c
+index 868a72b..9756ae6 100644
+--- a/src/gallium/drivers/crocus/crocus_batch.c
++++ b/src/gallium/drivers/crocus/crocus_batch.c
+@@ -41,6 +41,7 @@
+ #include "crocus_bufmgr.h"
+ #include "crocus_context.h"
+ #include "crocus_fence.h"
++#include "crocus_ss_cache.h"
+ 
+ #include "drm-uapi/i915_drm.h"
+ 
+@@ -198,6 +199,7 @@ crocus_init_batch(struct crocus_context *ice,
+    batch->reset = &ice->reset;
+    batch->name = name;
+    batch->contains_fence_signal = false;
++   batch->ss_cache = crocus_ss_cache_create();
+ 
+    if (devinfo->ver >= 7) {
+       batch->fine_fences.uploader =
+@@ -522,6 +524,7 @@ crocus_batch_reset(struct crocus_batch *batch)
+    batch->contains_draw = false;
+    batch->contains_fence_signal = false;
+    batch->state_base_address_emitted = false;
++   crocus_ss_cache_reset(batch->ss_cache);
+    batch->screen->vtbl.batch_reset_dirty(batch);
+ 
+    create_batch(batch);
+@@ -568,6 +571,8 @@ crocus_batch_free(struct crocus_batch *batch)
+    if (batch_has_fine_fence(batch))
+       u_upload_destroy(batch->fine_fences.uploader);
+ 
++   crocus_ss_cache_destroy(batch->ss_cache);
++   batch->ss_cache = NULL;
+    crocus_bo_unreference(batch->command.bo);
+    crocus_bo_unreference(batch->state.bo);
+    batch->command.bo = NULL;
+diff --git a/src/gallium/drivers/crocus/crocus_batch.h b/src/gallium/drivers/crocus/crocus_batch.h
+index ae2f8aa..39e10a7 100644
+--- a/src/gallium/drivers/crocus/crocus_batch.h
++++ b/src/gallium/drivers/crocus/crocus_batch.h
+@@ -86,6 +86,9 @@ struct crocus_batch {
+    struct util_debug_callback *dbg;
+    struct pipe_device_reset_callback *reset;
+ 
++   /** Command: surface states already written into this batch's state buffer. */
++   struct crocus_ss_cache *ss_cache;
++
+    /** What batch is this? (e.g. CROCUS_BATCH_RENDER/COMPUTE) */
+    enum crocus_batch_name name;
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_resource.h b/src/gallium/drivers/crocus/crocus_resource.h
+index 79e868e..858b893 100644
+--- a/src/gallium/drivers/crocus/crocus_resource.h
++++ b/src/gallium/drivers/crocus/crocus_resource.h
+@@ -225,6 +225,9 @@ struct crocus_sampler_view {
+    enum pipe_swizzle swizzle[4];
+    union isl_color_value clear_color;
+ 
++   /** Command: identity for the batch surface-state cache. */
++   uint32_t ss_serial;
++
+    /* A short-cut (not a reference) to the actual resource being viewed.
+     * Multi-planar (or depth+stencil) images may have multiple resources
+     * chained together; this skips having to traverse base->texture->*.
+@@ -254,6 +257,9 @@ struct crocus_surface {
+    union isl_color_value clear_color;
+ 
+    struct pipe_resource *align_res;
++
++   /** Command: identity for the batch surface-state cache. */
++   uint32_t ss_serial;
+ };
+ 
+ /**
+diff --git a/src/gallium/drivers/crocus/crocus_ss_cache.cpp b/src/gallium/drivers/crocus/crocus_ss_cache.cpp
+new file mode 100644
+index 0000000..bf26b61
+--- /dev/null
++++ b/src/gallium/drivers/crocus/crocus_ss_cache.cpp
+@@ -0,0 +1,135 @@
++/*
++ * Command: per-batch SURFACE_STATE offset cache for Crocus.  See crocus_ss_cache.h.
++ * SPDX-License-Identifier: MIT
++ */
++#include "crocus_ss_cache.h"
++
++#include <atomic>
++#include <cstring>
++#include <new>
++
++namespace {
++
++/* Open addressing with a generation stamp, so a reset is O(1).  A batch
++ * rarely holds more than a few hundred distinct surfaces; when the table is
++ * three-quarters full new surfaces are simply not cached. */
++constexpr unsigned kSlots = 1024;
++constexpr unsigned kMaxFill = kSlots * 3 / 4;
++
++struct Slot {
++   crocus_ss_key key;
++   uint32_t offset;
++   uint32_t gen;
++};
++
++uint64_t mix(uint64_t h)
++{
++   h ^= h >> 33;
++   h *= 0xff51afd7ed558ccdull;
++   h ^= h >> 33;
++   return h;
++}
++
++unsigned hash_key(const crocus_ss_key &k)
++{
++   uint64_t h = reinterpret_cast<uintptr_t>(k.obj);
++   h = mix(h ^ (uint64_t(k.serial) << 32 | k.kind));
++   h = mix(h ^ reinterpret_cast<uintptr_t>(k.bo) ^ k.offset);
++   return unsigned(h) & (kSlots - 1);
++}
++
++bool same(const crocus_ss_key &a, const crocus_ss_key &b)
++{
++   return std::memcmp(&a, &b, sizeof(a)) == 0;
++}
++
++std::atomic<uint32_t> g_serial{0};
++
++} // namespace
++
++struct crocus_ss_cache {
++   Slot slots[kSlots];
++   uint32_t gen = 1;
++   unsigned fill = 0;
++};
++
++extern "C" {
++
++struct crocus_ss_cache *
++crocus_ss_cache_create(void)
++{
++   auto *c = new (std::nothrow) crocus_ss_cache;
++   if (c)
++      std::memset(c->slots, 0, sizeof(c->slots));
++   return c;
++}
++
++void
++crocus_ss_cache_destroy(struct crocus_ss_cache *cache)
++{
++   delete cache;
++}
++
++void
++crocus_ss_cache_reset(struct crocus_ss_cache *cache)
++{
++   if (!cache)
++      return;
++   cache->fill = 0;
++   if (++cache->gen == 0) {  /* wrapped: clear stamps once every 2^32 batches */
++      std::memset(cache->slots, 0, sizeof(cache->slots));
++      cache->gen = 1;
++   }
++}
++
++bool
++crocus_ss_cache_find(struct crocus_ss_cache *cache,
++                     const struct crocus_ss_key *key, uint32_t *offset)
++{
++   if (!cache)
++      return false;
++   for (unsigned i = hash_key(*key), n = 0; n < kSlots; i = (i + 1) & (kSlots - 1), n++) {
++      const Slot &s = cache->slots[i];
++      if (s.gen != cache->gen)
++         return false;
++      if (same(s.key, *key)) {
++         *offset = s.offset;
++         return true;
++      }
++   }
++   return false;
++}
++
++void
++crocus_ss_cache_add(struct crocus_ss_cache *cache,
++                    const struct crocus_ss_key *key, uint32_t offset)
++{
++   if (!cache || cache->fill >= kMaxFill)
++      return;
++   for (unsigned i = hash_key(*key);; i = (i + 1) & (kSlots - 1)) {
++      Slot &s = cache->slots[i];
++      if (s.gen != cache->gen) {
++         s.key = *key;
++         s.offset = offset;
++         s.gen = cache->gen;
++         cache->fill++;
++         return;
++      }
++      if (same(s.key, *key)) {
++         s.offset = offset;
++         return;
++      }
++   }
++}
++
++uint32_t
++crocus_ss_next_serial(void)
++{
++   uint32_t s;
++   do
++      s = g_serial.fetch_add(1, std::memory_order_relaxed) + 1;
++   while (s == 0);
++   return s;
++}
++
++} // extern "C"
+diff --git a/src/gallium/drivers/crocus/crocus_ss_cache.h b/src/gallium/drivers/crocus/crocus_ss_cache.h
+new file mode 100644
+index 0000000..31b530e
+--- /dev/null
++++ b/src/gallium/drivers/crocus/crocus_ss_cache.h
+@@ -0,0 +1,66 @@
++/*
++ * Command: per-batch cache of SURFACE_STATE offsets for Crocus.
++ *
++ * Gen4-7 surface states live in the batch's own state buffer, so Crocus
++ * re-encodes every texture, render target and buffer surface each time a
++ * binding table is rebuilt (any texture, blend or shader change).  Iris keeps
++ * surface states in a persistent pool and only rewrites the binding table;
++ * this is the batch-local form of the same idea: a surface whose inputs have
++ * not changed since it was written into the current batch reuses that copy
++ * (and its relocation), so only the binding table is written again.
++ *
++ * The key holds everything a surface state is computed from.  View objects
++ * carry a serial, so a view freed and reallocated at the same address never
++ * matches; BOs cannot be reused while the batch still references them.
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef CROCUS_SS_CACHE_H
++#define CROCUS_SS_CACHE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum crocus_ss_kind {
++   CROCUS_SS_SAMPLER_VIEW = 1,
++   CROCUS_SS_SAMPLER_VIEW_GATHER,
++   CROCUS_SS_RENDER_TARGET,
++   CROCUS_SS_RENDER_TARGET_READ,
++   CROCUS_SS_UBO,
++   CROCUS_SS_NULL,
++};
++
++struct crocus_ss_key {
++   const void *obj;      /* view, surface or buffer resource */
++   const void *bo;
++   const void *aux_bo;   /* aux (HiZ/MCS/CCS) buffer when aux is in use */
++   uint64_t offset;      /* resource offset + buffer offset */
++   uint32_t serial;      /* view/surface serial, 0 for buffers */
++   uint32_t kind;        /* enum crocus_ss_kind */
++   uint32_t aux_usage;
++   uint32_t extra;       /* buffer size, gen4/5 blend bits, null-surface size */
++   uint64_t aux_offset;
++   uint32_t clear[4];    /* clear colour when aux is in use, else 0 */
++};
++
++struct crocus_ss_cache;
++
++struct crocus_ss_cache *crocus_ss_cache_create(void);
++void crocus_ss_cache_destroy(struct crocus_ss_cache *cache);
++/* Called whenever the batch's state buffer starts over. */
++void crocus_ss_cache_reset(struct crocus_ss_cache *cache);
++bool crocus_ss_cache_find(struct crocus_ss_cache *cache,
++                          const struct crocus_ss_key *key, uint32_t *offset);
++void crocus_ss_cache_add(struct crocus_ss_cache *cache,
++                         const struct crocus_ss_key *key, uint32_t offset);
++/* Unique, never-zero serial for a new view or surface. */
++uint32_t crocus_ss_next_serial(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index 337d552..b75cad9 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -113,6 +113,7 @@
+ #include "intel/common/intel_genX_state_elk.h"
+ #include "intel/common/intel_guardband.h"
+ #include "main/macros.h" /* UNCLAMPED_* */
++#include "crocus_ss_cache.h"
+ 
+ /**
+  * Statically assert that PIPE_* enums match the hardware packets.
+@@ -1665,7 +1666,10 @@ crocus_bind_blend_state(struct pipe_context *ctx, void *state)
+    ice->state.cso_blend = cso;
+    ice->state.blend_enables = cso ? cso->blend_enables : 0;
+ 
++#if GFX_VER <= 5
++   /* Command: only gen4/5 put blend enables and write masks in the RT surface state. */
+    ice->state.stage_dirty |= CROCUS_STAGE_DIRTY_BINDINGS_FS;
++#endif
+    ice->state.dirty |= CROCUS_DIRTY_WM;
+ #if GFX_VER >= 6
+    ice->state.dirty |= CROCUS_DIRTY_GEN6_BLEND_STATE;
+@@ -2700,6 +2704,7 @@ crocus_create_sampler_view(struct pipe_context *ctx,
+    }
+ 
+    isv->res = (struct crocus_resource *) tex;
++   isv->ss_serial = crocus_ss_next_serial();
+ 
+    isl_surf_usage_flags_t usage = ISL_SURF_USAGE_TEXTURE_BIT;
+ 
+@@ -2861,6 +2866,7 @@ crocus_create_surface(struct pipe_context *ctx,
+ 
+    if (!surf)
+       return NULL;
++   surf->ss_serial = crocus_ss_next_serial();
+ 
+    pipe_reference_init(&psurf->reference, 1);
+    pipe_resource_reference(&psurf->texture, tex);
+@@ -4937,9 +4943,17 @@ emit_sized_null_surface(struct crocus_batch *batch,
+                         uint32_t *out_offset)
+ {
+    struct isl_device *isl_dev = &batch->screen->isl_dev;
++   const struct crocus_ss_key key = {
++      .offset = (uint64_t)width | (uint64_t)height << 32,
++      .serial = minimum_array_element, .kind = CROCUS_SS_NULL,
++      .extra = layers | levels << 16,
++   };
++   if (crocus_ss_cache_find(batch->ss_cache, &key, out_offset))
++      return;
+    uint32_t *surf = stream_state(batch, isl_dev->ss.size,
+                                  isl_dev->ss.align,
+                                  out_offset);
++   crocus_ss_cache_add(batch->ss_cache, &key, *out_offset);
+    //TODO gen 6 multisample crash
+    isl_null_fill_state(isl_dev, surf,
+                        .size = isl_extent3d(width, height, layers),
+@@ -5086,6 +5100,25 @@ emit_surface_state(struct crocus_batch *batch,
+ 
+ }
+ 
++/* Command: the surface-state cache key for a resource surface. */
++static struct crocus_ss_key
++ss_key(const void *obj, uint32_t serial, enum crocus_ss_kind kind,
++       struct crocus_resource *res, enum isl_aux_usage aux_usage,
++       uint32_t extra)
++{
++   struct crocus_ss_key key = {
++      .obj = obj, .bo = res->bo, .offset = res->offset, .serial = serial,
++      .kind = kind, .aux_usage = aux_usage, .extra = extra,
++   };
++   if (aux_usage != ISL_AUX_USAGE_NONE) {
++      union isl_color_value c = crocus_resource_get_clear_color(res);
++      key.aux_bo = res->aux.bo;
++      key.aux_offset = res->aux.offset;
++      memcpy(key.clear, c.u32, sizeof(key.clear));
++   }
++   return key;
++}
++
+ static uint32_t
+ emit_surface(struct crocus_batch *batch,
+              struct crocus_surface *surf,
+@@ -5106,12 +5139,19 @@ emit_surface(struct crocus_batch *batch,
+    if (surf->align_res)
+       res = (struct crocus_resource *)surf->align_res;
+ 
++   const struct crocus_ss_key key =
++      ss_key(surf, surf->ss_serial, CROCUS_SS_RENDER_TARGET, res, aux_usage,
++             blend_enable | write_disables << 1);
++   if (crocus_ss_cache_find(batch->ss_cache, &key, &offset))
++      return offset;
++
+    uint32_t *surf_state = stream_state(batch, isl_dev->ss.size, isl_dev->ss.align, &offset);
+ 
+    emit_surface_state(batch, res, &surf->surf, adjust_surf, view, true,
+                       aux_usage, blend_enable,
+                       write_disables,
+                       surf_state, offset);
++   crocus_ss_cache_add(batch->ss_cache, &key, offset);
+    return offset;
+ }
+ 
+@@ -5124,11 +5164,16 @@ emit_rt_surface(struct crocus_batch *batch,
+    struct crocus_resource *res = (struct crocus_resource *)surf->base.texture;
+    struct isl_view *view = &surf->read_view;
+    uint32_t offset = 0;
++   const struct crocus_ss_key key =
++      ss_key(surf, surf->ss_serial, CROCUS_SS_RENDER_TARGET_READ, res, aux_usage, 0);
++   if (crocus_ss_cache_find(batch->ss_cache, &key, &offset))
++      return offset;
+    uint32_t *surf_state = stream_state(batch, isl_dev->ss.size, isl_dev->ss.align, &offset);
+ 
+    emit_surface_state(batch, res, &surf->surf, true, view, false,
+                       aux_usage, 0, false,
+                       surf_state, offset);
++   crocus_ss_cache_add(batch->ss_cache, &key, offset);
+    return offset;
+ }
+ 
+@@ -5161,8 +5206,16 @@ emit_ubo_buffer(struct crocus_context *ice,
+    UNUSED struct isl_device *isl_dev = &batch->screen->isl_dev;
+    uint32_t offset = 0;
+ 
++   const struct crocus_ss_key key = {
++      .obj = buffer->buffer, .bo = crocus_resource_bo(buffer->buffer),
++      .offset = buffer->buffer_offset, .kind = CROCUS_SS_UBO,
++      .extra = buffer->buffer_size,
++   };
++   if (crocus_ss_cache_find(batch->ss_cache, &key, &offset))
++      return offset;
+    uint32_t *surf_state = stream_state(batch, isl_dev->ss.size,
+                                        isl_dev->ss.align, &offset);
++   crocus_ss_cache_add(batch->ss_cache, &key, offset);
+    isl_buffer_fill_state(isl_dev, surf_state,
+                          .address = crocus_state_reloc(batch, offset + isl_dev->ss.addr_offset,
+                                                        crocus_resource_bo(buffer->buffer),
+@@ -5213,8 +5266,18 @@ emit_sampler_view(struct crocus_context *ice,
+    UNUSED struct isl_device *isl_dev = &batch->screen->isl_dev;
+    uint32_t offset = 0;
+ 
++   const enum isl_aux_usage ss_aux = isv->base.target == PIPE_BUFFER ?
++      ISL_AUX_USAGE_NONE : crocus_resource_texture_aux_usage(isv->res);
++   const struct crocus_ss_key key =
++      ss_key(isv, isv->ss_serial,
++             for_gather ? CROCUS_SS_SAMPLER_VIEW_GATHER : CROCUS_SS_SAMPLER_VIEW,
++             isv->res, ss_aux, 0);
++   if (crocus_ss_cache_find(batch->ss_cache, &key, &offset))
++      return offset;
++
+    uint32_t *surf_state = stream_state(batch, isl_dev->ss.size,
+                                        isl_dev->ss.align, &offset);
++   crocus_ss_cache_add(batch->ss_cache, &key, offset);
+ 
+    if (isv->base.target == PIPE_BUFFER) {
+       const struct isl_format_layout *fmtl = isl_format_get_layout(isv->view.format);
+diff --git a/src/gallium/drivers/crocus/meson.build b/src/gallium/drivers/crocus/meson.build
+index f6928fc..6c2e1a4 100644
+--- a/src/gallium/drivers/crocus/meson.build
++++ b/src/gallium/drivers/crocus/meson.build
+@@ -5,6 +5,8 @@ files_libcrocus = files(
+   'gen4_blorp_exec.h',
+   'driinfo_crocus.h',
+   'crocus_batch.c',
++  'crocus_ss_cache.cpp',
++  'crocus_ss_cache.h',
+   'crocus_batch.h',
+   'crocus_blit.c',
+   'crocus_bufmgr.c',

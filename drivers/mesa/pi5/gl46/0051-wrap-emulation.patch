@@ -1,0 +1,425 @@
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index a9e2b995..53fad219 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -389,6 +389,15 @@ struct v3d_key {
+          * so that 0 is no swizzle.
+          */
+         uint16_t viewport_swizzle[16];
++        /* GL_CLAMP, GL_MIRROR_CLAMP_EXT and GL_MIRROR_CLAMP_TO_BORDER_EXT
++         * (EXT_texture_mirror_clamp, ATI_texture_mirror_once), per
++         * sampler: the V3D_WRAP_* mode of s, t and r in bits 0-5 (2 bits
++         * each), then the filters. The hardware wrap of those axes is
++         * CLAMP_TO_BORDER; lower_wrap_emulation clamps or mirrors the
++         * coordinate and keeps the filter footprint off the border at the
++         * mirror seam, one explicit-LOD lookup per mip level used.
++         */
++        uint16_t wrap_emulation[V3D_MAX_TEXTURE_SAMPLERS];
+         bool robust_uniform_access;
+         bool robust_storage_access;
+         bool robust_image_access;
+@@ -401,6 +410,12 @@ struct v3d_key {
+  */
+ #define V3D_STATS_SSBO 0xffff
+ 
++#define V3D_WRAP_MIRROR_CLAMP           1  /* GL_MIRROR_CLAMP_EXT, linear */
++#define V3D_WRAP_MIRROR_CLAMP_TO_BORDER 2  /* GL_MIRROR_CLAMP_TO_BORDER_EXT */
++#define V3D_WRAP_CLAMP                  3  /* GL_CLAMP, linear */
++#define V3D_WRAP_MIPMAP                 (1 << 6)  /* min filter uses mip levels */
++#define V3D_WRAP_MIP_LINEAR             (1 << 7)
++
+ struct v3d_fs_key {
+         struct v3d_key base;
+         /* ARB_pipeline_statistics_query: count invocations. */
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 7bab7960..52efb122 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -835,6 +835,219 @@ lower_compute_implicit_lod(nir_builder *b, nir_tex_instr *tex, void *data)
+         return true;
+ }
+ 
++/* GL_CLAMP, GL_MIRROR_CLAMP_EXT and GL_MIRROR_CLAMP_TO_BORDER_EXT
++ * (v3d_key::wrap_emulation). The TMU wraps those axes with CLAMP_TO_BORDER
++ * and the shader changes the coordinate first, as the EXT_texture_mirror_clamp
++ * definitions (and softpipe/llvmpipe) do:
++ *
++ *   GL_CLAMP:                  s' = clamp(s, 0, 1)
++ *   GL_MIRROR_CLAMP_EXT:       s' = min(|s|, 1)
++ *   GL_MIRROR_CLAMP_TO_BORDER: s' = |s|   (the border wrap clamps the rest)
++ *
++ * The level of detail must come from the original coordinate: implicit-LOD
++ * lookups become gradient lookups with its derivatives (scaled by 2^bias),
++ * which nir_lower_tex turns into explicit LOD. Texel offsets apply before
++ * the wrap (u = |s * size + offset|), so they are folded into the
++ * coordinate with the size of each level used; a linear mipmap filter then
++ * makes one lookup per level and blends them.
++ *
++ * Not covered: textureGather, and dynamically indexed sampler arrays (the
++ * sampler is not known here).
++ */
++/* x + (y - x) * t: flrp is already lowered when these passes run, and
++ * V3D has no ffma.
++ */
++static nir_def *
++v3d_lerp(nir_builder *b, nir_def *x, nir_def *y, nir_def *t)
++{
++        return nir_fadd(b, x, nir_fmul(b, nir_fsub(b, y, x), t));
++}
++
++static nir_def *
++wrap_coord(nir_builder *b, nir_tex_instr *tex, uint16_t mode, nir_def *coord,
++           nir_def *offset, nir_def *size)
++{
++        const unsigned n = tex->coord_components - (tex->is_array ? 1 : 0);
++        nir_def *comp[4];
++        for (unsigned j = 0; j < tex->coord_components; j++) {
++                comp[j] = nir_channel(b, coord, j);
++                if (j >= n)
++                        continue;
++                if (offset) {
++                        comp[j] = nir_fadd(b, comp[j],
++                                           nir_fdiv(b, nir_i2f32(b, nir_channel(b, offset, j)),
++                                                    nir_channel(b, size, j)));
++                }
++                switch ((mode >> (2 * j)) & 3) {
++                case V3D_WRAP_CLAMP:
++                        comp[j] = nir_fsat(b, comp[j]);
++                        break;
++                case V3D_WRAP_MIRROR_CLAMP:
++                        comp[j] = nir_fmin(b, nir_fabs(b, comp[j]), nir_imm_float(b, 1.0));
++                        break;
++                case V3D_WRAP_MIRROR_CLAMP_TO_BORDER:
++                        comp[j] = nir_fabs(b, comp[j]);
++                        break;
++                default:
++                        break;
++                }
++        }
++        return nir_vec(b, comp, tex->coord_components);
++}
++
++/* A copy of tex that reads coord (offsets folded) at the explicit lod. */
++static nir_def *
++wrap_lookup_lod(nir_builder *b, nir_tex_instr *tex, nir_def *coord, nir_def *lod)
++{
++        nir_tex_instr *t = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++        /* Insert first: a clone's sources join the use lists on insertion. */
++        nir_builder_instr_insert(b, &t->instr);
++        static const nir_tex_src_type drop[] = {
++                nir_tex_src_lod, nir_tex_src_bias, nir_tex_src_offset,
++                nir_tex_src_ddx, nir_tex_src_ddy,
++        };
++        for (unsigned i = 0; i < ARRAY_SIZE(drop); i++) {
++                int idx = nir_tex_instr_src_index(t, drop[i]);
++                if (idx >= 0)
++                        nir_tex_instr_remove_src(t, idx);
++        }
++        t->op = nir_texop_txl;
++        nir_src_rewrite(&t->src[nir_tex_instr_src_index(t, nir_tex_src_coord)].src, coord);
++        nir_tex_instr_add_src(t, nir_tex_src_lod, lod);
++        return &t->def;
++}
++
++static nir_def *
++wrap_level_size(nir_builder *b, nir_tex_instr *tex, nir_def *level)
++{
++        /* The level must be defined before the query that reads it. */
++        nir_def *l = nir_f2i32(b, level);
++        nir_def *txs = nir_build_texture_query(b, tex, nir_texop_txs,
++                                               tex->coord_components,
++                                               nir_type_int32, false, true);
++        nir_tex_instr *q = nir_instr_as_tex(nir_def_instr(txs));
++        int qlod = nir_tex_instr_src_index(q, nir_tex_src_lod);
++        nir_src_rewrite(&q->src[qlod].src, l);
++        return nir_i2f32(b, txs);
++}
++
++static bool
++lower_wrap_emulation(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++        const struct v3d_key *key = data;
++
++        if (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
++            tex->op != nir_texop_txl)
++                return false;
++        if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
++            tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
++            tex->sampler_dim != GLSL_SAMPLER_DIM_3D)
++                return false;
++        if (tex->is_sparse ||
++            nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
++            nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0 ||
++            nir_tex_instr_src_index(tex, nir_tex_src_projector) >= 0 ||
++            tex->sampler_index >= ARRAY_SIZE(key->wrap_emulation))
++                return false;
++        const uint16_t mode = key->wrap_emulation[tex->sampler_index];
++        if (!(mode & 0x3f))
++                return false;
++        int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++        if (ci < 0)
++                return false;
++
++        b->cursor = nir_before_instr(&tex->instr);
++        nir_def *coord = tex->src[ci].src.ssa;
++        const unsigned n = tex->coord_components - (tex->is_array ? 1 : 0);
++        int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
++        int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
++
++        if (oi < 0) {
++                /* One lookup; only the LOD needs the original coordinate. */
++                nir_def *wrapped = wrap_coord(b, tex, mode, coord, NULL, NULL);
++                if (tex->op != nir_texop_txl) {
++                        nir_def *p = nir_trim_vector(b, coord, n);
++                        nir_def *dx = nir_ddx(b, p), *dy = nir_ddy(b, p);
++                        if (bi >= 0) {
++                                nir_def *k = nir_fexp2(b, nir_f2f32(b, tex->src[bi].src.ssa));
++                                dx = nir_fmul(b, dx, k);
++                                dy = nir_fmul(b, dy, k);
++                                nir_tex_instr_remove_src(tex, bi);
++                        }
++                        nir_tex_instr_add_src(tex, nir_tex_src_ddx, dx);
++                        nir_tex_instr_add_src(tex, nir_tex_src_ddy, dy);
++                        tex->op = nir_texop_txd;
++                }
++                ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++                nir_src_rewrite(&tex->src[ci].src, wrapped);
++                return true;
++        }
++
++        nir_def *offset = tex->src[oi].src.ssa;
++        nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels,
++                                                  1, nir_type_int32, false, false);
++        nir_def *top = nir_i2f32(b, nir_iadd_imm(b, levels, -1));
++
++        /* raw: the LOD the hardware gets; level: the clamped level. */
++        nir_def *raw, *level;
++        if (tex->op == nir_texop_txl) {
++                raw = nir_f2f32(b, tex->src[nir_tex_instr_src_index(tex, nir_tex_src_lod)].src.ssa);
++                level = nir_fclamp(b, raw, nir_imm_float(b, 0.0), top);
++        } else {
++                nir_def *q = nir_build_texture_query(b, tex, nir_texop_lod, 2,
++                                                     nir_type_float32, true, false);
++                if (bi >= 0) {
++                        raw = nir_fadd(b, nir_channel(b, q, 1),
++                                       nir_f2f32(b, tex->src[bi].src.ssa));
++                        level = nir_fclamp(b, raw, nir_imm_float(b, 0.0), top);
++                } else {
++                        raw = nir_channel(b, q, 1);
++                        level = nir_fclamp(b, nir_channel(b, q, 0),
++                                           nir_imm_float(b, 0.0), top);
++                }
++        }
++
++        nir_def *result;
++        const bool float_dest =
++                nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
++        if (!(mode & V3D_WRAP_MIPMAP)) {
++                nir_def *size = wrap_level_size(b, tex, nir_imm_float(b, 0.0));
++                result = wrap_lookup_lod(b, tex, wrap_coord(b, tex, mode, coord, offset, size), raw);
++        } else if ((mode & V3D_WRAP_MIP_LINEAR) && float_dest) {
++                nir_def *mag = nir_fle_imm(b, raw, 0.0);
++                nir_def *l0 = nir_ffloor(b, level);
++                nir_def *l1 = nir_fmin(b, nir_fadd_imm(b, l0, 1.0), top);
++                nir_def *f = nir_bcsel(b, mag, nir_imm_float(b, 0.0),
++                                       nir_fsub(b, level, l0));
++                nir_def *s0 = wrap_level_size(b, tex, l0);
++                nir_def *s1 = wrap_level_size(b, tex, l1);
++                nir_def *r0 = wrap_lookup_lod(b, tex, wrap_coord(b, tex, mode, coord, offset, s0),
++                                              nir_bcsel(b, mag, raw, l0));
++                nir_def *r1 = wrap_lookup_lod(b, tex, wrap_coord(b, tex, mode, coord, offset, s1), l1);
++                result = v3d_lerp(b, r0, r1, nir_f2fN(b, f, r0->bit_size));
++        } else {
++                /* GL's nearest-mipmap level: ceil(lambda + 1/2) - 1. */
++                nir_def *l = nir_fmax(b, nir_fadd_imm(b, nir_fceil(b,
++                                          nir_fadd_imm(b, level, 0.5)), -1.0),
++                                      nir_imm_float(b, 0.0));
++                nir_def *size = wrap_level_size(b, tex, l);
++                result = wrap_lookup_lod(b, tex, wrap_coord(b, tex, mode, coord, offset, size),
++                                         nir_bcsel(b, nir_feq(b, l, nir_imm_float(b, 0.0)), raw, l));
++        }
++        nir_def_replace(&tex->def, result);
++        return true;
++}
++
++static bool
++v3d_has_wrap_emulation(const struct v3d_key *key)
++{
++        for (unsigned i = 0; i < ARRAY_SIZE(key->wrap_emulation); i++) {
++                if (key->wrap_emulation[i] & 0x3f)
++                        return true;
++        }
++        return false;
++}
++
+ /* AMD_gpu_shader_half_float: 16-bit shader inputs and outputs. The VPM and
+  * the varyings move 32-bit words, so a 16-bit load reads the 32-bit value
+  * and converts it, and a 16-bit store converts to 32 bits first.
+@@ -909,6 +1122,19 @@ v3d_lower_nir(struct v3d_compile *c)
+                 NIR_PASS(_, c->s, nir_shader_tex_pass, lower_compute_implicit_lod,
+                          nir_metadata_control_flow, NULL);
+         NIR_PASS(_, c->s, v3d_nir_lower_atomic_wrap);
++        if (v3d_has_wrap_emulation(c->key)) {
++                /* Projection and gradients first, so the wrap emulation
++                 * sees the final coordinate and an explicit LOD.
++                 */
++                const struct nir_lower_tex_options pre = {
++                        .lower_txd = true,
++                        .lower_txp = ~0,
++                        .lower_invalid_implicit_lod = true,
++                };
++                NIR_PASS(_, c->s, nir_lower_tex, &pre);
++                NIR_PASS(_, c->s, nir_shader_tex_pass, lower_wrap_emulation,
++                         nir_metadata_control_flow, (void *)c->key);
++        }
+         NIR_PASS(_, c->s, nir_lower_tex, &tex_options);
+         NIR_PASS(_, c->s, nir_lower_system_values);
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 2bdaff64..7efccc4d 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -1171,6 +1171,8 @@ float v3d_get_real_line_width(struct v3d_context *v3d);
+ 
+ void v3d_ensure_prim_counts_allocated(struct v3d_context *ctx);
+ 
++uint16_t v3d_wrap_emulation(const struct pipe_sampler_state *ss,
++                            enum pipe_texture_target target);
+ void v3d_flag_dirty_sampler_state(struct v3d_context *v3d,
+                                   mesa_shader_stage shader);
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 03251a14..e9eb330c 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -887,6 +887,36 @@ v3d_free_compiled_shader(struct v3d_compiled_shader *shader)
+         ralloc_free(shader);
+ }
+ 
++/* The GL wrap modes the TMU lacks (see v3d_key::wrap_emulation). GL_CLAMP
++ * and GL_MIRROR_CLAMP_EXT are emulated only with linear filtering in both
++ * directions, like the state tracker's own lowering (_mesa_lower_gl_clamp):
++ * otherwise they behave as CLAMP_TO_EDGE and MIRROR_CLAMP_TO_EDGE.
++ */
++uint16_t
++v3d_wrap_emulation(const struct pipe_sampler_state *ss, enum pipe_texture_target target)
++{
++        if (target == PIPE_TEXTURE_CUBE || target == PIPE_TEXTURE_CUBE_ARRAY ||
++            target == PIPE_BUFFER)
++                return 0;
++        const bool linear = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR &&
++                            ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
++        const unsigned wrap[3] = { ss->wrap_s, ss->wrap_t, ss->wrap_r };
++        uint16_t m = 0;
++        for (unsigned a = 0; a < 3; a++) {
++                if (wrap[a] == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER)
++                        m |= V3D_WRAP_MIRROR_CLAMP_TO_BORDER << (2 * a);
++                else if (linear && wrap[a] == PIPE_TEX_WRAP_MIRROR_CLAMP)
++                        m |= V3D_WRAP_MIRROR_CLAMP << (2 * a);
++                else if (linear && wrap[a] == PIPE_TEX_WRAP_CLAMP)
++                        m |= V3D_WRAP_CLAMP << (2 * a);
++        }
++        if (m && ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE)
++                m |= V3D_WRAP_MIPMAP;
++        if (m && ss->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
++                m |= V3D_WRAP_MIP_LINEAR;
++        return m;
++}
++
+ static void
+ v3d_setup_shared_key(struct v3d_context *v3d, struct v3d_key *key,
+                      struct v3d_texture_stateobj *texstate)
+@@ -902,6 +932,12 @@ v3d_setup_shared_key(struct v3d_context *v3d, struct v3d_key *key,
+                 if (devinfo->ver == 71 && i < texstate->num_samplers)
+                         key->command_cube_mask |= command_cube_mask(sampler, texstate->samplers[i], i);
+ 
++                const struct pipe_sampler_state *ss =
++                        i < texstate->num_samplers ? texstate->samplers[i] : NULL;
++                if (ss && i < ARRAY_SIZE(key->wrap_emulation) &&
++                    sampler->target != PIPE_BUFFER)
++                        key->wrap_emulation[i] = v3d_wrap_emulation(ss, sampler->target);
++
+                 uint8_t return_size =
+                         v3d_get_tex_return_size(devinfo, sampler->format);
+                 assert(return_size == 16 || return_size == 32);
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 9922df46..15fc9257 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -305,6 +305,10 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->fs_face_is_integer_sysval = true;
+         caps->tgsi_texcoord = true;
+         caps->texture_mirror_clamp_to_edge = true;
++        /* GL_MIRROR_CLAMP_EXT, GL_MIRROR_CLAMP_TO_BORDER_EXT:
++         * v3d_wrap_emulation.
++         */
++        caps->texture_mirror_clamp = true;
+         /* INTEL_blackhole_render, GREMEDY_string_marker, ATI_meminfo and
+          * NVX_gpu_memory_info (v3d_context.c, v3d_query_memory_info).
+          */
+@@ -497,7 +501,8 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->two_sided_color = false;
+         caps->vertex_color_clamped = false;
+         caps->fragment_color_clamped = false;
+-        caps->gl_clamp = false;
++        /* GL_CLAMP and GL_MIRROR_CLAMP_EXT: v3d_wrap_emulation. */
++        caps->gl_clamp = true;
+ 
+         /* Geometry shaders */
+         /* Minimum required by GLES 3.2 */
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index 0fc749b0..6c951b85 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -585,8 +585,10 @@ v3d_set_framebuffer_state(struct pipe_context *pctx,
+ }
+ 
+ static enum V3DX(Wrap_Mode)
+-translate_wrap(enum pipe_tex_wrap pipe_wrap)
++translate_wrap(enum pipe_tex_wrap pipe_wrap, const struct pipe_sampler_state *cso)
+ {
++        const bool linear = cso->min_img_filter == PIPE_TEX_FILTER_LINEAR &&
++                            cso->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
+         switch (pipe_wrap) {
+         case PIPE_TEX_WRAP_REPEAT:
+                 return V3D_WRAP_MODE_REPEAT;
+@@ -596,6 +598,13 @@ translate_wrap(enum pipe_tex_wrap pipe_wrap)
+                 return V3D_WRAP_MODE_MIRROR;
+         case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
+                 return V3D_WRAP_MODE_BORDER;
++        /* The shader clamps or mirrors the coordinate (v3d_wrap_emulation). */
++        case PIPE_TEX_WRAP_CLAMP:
++                return linear ? V3D_WRAP_MODE_BORDER : V3D_WRAP_MODE_CLAMP;
++        case PIPE_TEX_WRAP_MIRROR_CLAMP:
++                return linear ? V3D_WRAP_MODE_BORDER : V3D_WRAP_MODE_MIRROR_ONCE;
++        case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER:
++                return V3D_WRAP_MODE_BORDER;
+         case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE:
+                 return V3D_WRAP_MODE_MIRROR_ONCE;
+         default:
+@@ -611,9 +620,9 @@ v3d_upload_sampler_state_variant(void *map,
+         v3dx_pack(map, SAMPLER_STATE, sampler) {
+                 sampler.wrap_i_border = false;
+ 
+-                sampler.wrap_s = translate_wrap(cso->wrap_s);
+-                sampler.wrap_t = translate_wrap(cso->wrap_t);
+-                sampler.wrap_r = translate_wrap(cso->wrap_r);
++                sampler.wrap_s = translate_wrap(cso->wrap_s, cso);
++                sampler.wrap_t = translate_wrap(cso->wrap_t, cso);
++                sampler.wrap_r = translate_wrap(cso->wrap_r, cso);
+ 
+                 sampler.fixed_bias = cso->lod_bias;
+                 sampler.depth_compare_function = cso->compare_mode ?
+@@ -829,9 +838,9 @@ v3d_create_sampler_state(struct pipe_context *pctx,
+ 
+         memcpy(so, cso, sizeof(*cso));
+ 
+-        enum V3DX(Wrap_Mode) wrap_s = translate_wrap(cso->wrap_s);
+-        enum V3DX(Wrap_Mode) wrap_t = translate_wrap(cso->wrap_t);
+-        enum V3DX(Wrap_Mode) wrap_r = translate_wrap(cso->wrap_r);
++        enum V3DX(Wrap_Mode) wrap_s = translate_wrap(cso->wrap_s, cso);
++        enum V3DX(Wrap_Mode) wrap_t = translate_wrap(cso->wrap_t, cso);
++        enum V3DX(Wrap_Mode) wrap_r = translate_wrap(cso->wrap_r, cso);
+ 
+         bool uses_border_color = (wrap_s == V3D_WRAP_MODE_BORDER ||
+                                   wrap_t == V3D_WRAP_MODE_BORDER ||

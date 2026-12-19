@@ -1,0 +1,545 @@
+diff --git a/src/intel/vulkan_hasvk/anv_descriptor_set.c b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+index bb35c47..0b446cc 100644
+--- a/src/intel/vulkan_hasvk/anv_descriptor_set.c
++++ b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+@@ -93,6 +93,11 @@ anv_descriptor_data_for_type(const struct anv_physical_device *device,
+    /* On gfx8 and above when we have softpin enabled, we also need to push
+     * SSBO address ranges so that we can use A64 messages in the shader.
+     */
++   if (device->info.verx10 == 75 &&
++       (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
++        type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC))
++      data |= ANV_DESCRIPTOR_ADDRESS_RANGE;
++
+    if (device->has_a64_buffer_access &&
+        (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+         type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+@@ -241,10 +246,12 @@ anv_descriptor_data_supports_bindless(const struct anv_physical_device *pdevice,
+                                       enum anv_descriptor_data data,
+                                       bool sampler)
+ {
+-   if (data & ANV_DESCRIPTOR_ADDRESS_RANGE) {
+-      assert(pdevice->has_a64_buffer_access);
+-      return true;
+-   }
++   /* Command HasVK: Haswell SSBOs also carry an arena ADDRESS_RANGE, but
++    * that is only used for arrays past the binding table (see
++    * anv_nir_apply_pipeline_layout); they are not bindless otherwise.
++    */
++   if (data & ANV_DESCRIPTOR_ADDRESS_RANGE)
++      return pdevice->has_a64_buffer_access;
+ 
+    if (data & ANV_DESCRIPTOR_SAMPLED_IMAGE) {
+       assert(pdevice->has_bindless_samplers);
+@@ -329,7 +336,10 @@ void anv_GetDescriptorSetLayoutSupport(
+          varying_stages = binding->stageFlags;
+          varying_in_table = binding->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER &&
+                             binding->descriptorType != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK &&
+-                            !anv_descriptor_data_supports_bindless(pdevice, desc_data, false);
++                            !anv_descriptor_data_supports_bindless(pdevice, desc_data, false) &&
++                            /* Command HasVK: arena storage buffers spill out of the table */
++                            !(device->command_arena &&
++                              (desc_data & ANV_DESCRIPTOR_ADDRESS_RANGE));
+       }
+ 
+       switch (binding->descriptorType) {
+@@ -362,6 +372,12 @@ void anv_GetDescriptorSetLayoutSupport(
+          if (anv_descriptor_data_supports_bindless(pdevice, desc_data, false))
+             break;
+ 
++         /* Command HasVK: with the arena, storage buffers that don't fit
++          * are reached by address (anv_nir_apply_pipeline_layout).
++          */
++         if (device->command_arena && (desc_data & ANV_DESCRIPTOR_ADDRESS_RANGE))
++            break;
++
+          anv_foreach_stage(s, binding->stageFlags)
+             surface_count[s] += binding->descriptorCount;
+          break;
+@@ -391,7 +407,9 @@ void anv_GetDescriptorSetLayoutSupport(
+          }
+          vdcls->maxVariableDescriptorCount = left;
+       } else if (varying_desc_type != VK_DESCRIPTOR_TYPE_MAX_ENUM) {
+-         vdcls->maxVariableDescriptorCount = UINT16_MAX;
++         vdcls->maxVariableDescriptorCount =
++            device->command_arena && varying_desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ?
++            (1u << 20) : UINT16_MAX;
+       } else {
+          vdcls->maxVariableDescriptorCount = 0;
+       }
+@@ -1622,8 +1640,16 @@ anv_descriptor_set_write_buffer(struct anv_device *device,
+       bind_range = align64(bind_range, ANV_UBO_ALIGNMENT);
+ 
+    if (data & ANV_DESCRIPTOR_ADDRESS_RANGE) {
++      /* Command HasVK: arena memory has its arena address (tag 1 in the
++       * high dword, as vkGetBufferDeviceAddress); anything else is not
++       * reachable by address on Haswell.
++       */
++      const bool arena = device->command_arena &&
++                         bind_addr.bo == device->command_arena;
+       struct anv_address_range_descriptor desc_data = {
+-         .address = anv_address_physical(device->info, bind_addr),
++         .address = arena ? (1ull << 32) + bind_addr.offset :
++                    device->info->verx10 == 75 ? 0 :
++                    anv_address_physical(device->info, bind_addr),
+          .range = bind_range,
+       };
+       memcpy(desc_map, &desc_data, sizeof(desc_data));
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 3d238d6..2181dc1 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -916,13 +916,15 @@ get_properties_1_2(const struct anv_physical_device *pdevice,
+       p->maxPerStageDescriptorUpdateAfterBindSamplers       = uab_samplers;
+       p->maxPerStageDescriptorUpdateAfterBindUniformBuffers = 200;
+       p->maxDescriptorSetUpdateAfterBindUniformBuffers      = 9 * 200;
+-      p->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 200;
++      /* Storage buffers past the binding table use their arena address; the
++       * arena exists whenever an update-after-bind feature is enabled.
++       */
++      p->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 1u << 20;
+       p->maxPerStageDescriptorUpdateAfterBindSampledImages  = 200;
+       p->maxPerStageDescriptorUpdateAfterBindStorageImages  = MAX_IMAGES;
+-      p->maxPerStageUpdateAfterBindResources                = MAX_BINDING_TABLE_SIZE - MAX_RTS - 1 -
+-                                                              2 * (pdevice->info.platform == INTEL_PLATFORM_HSW);
++      p->maxPerStageUpdateAfterBindResources                = 1u << 20;
+       p->maxDescriptorSetUpdateAfterBindSamplers            = uab_samplers;
+-      p->maxDescriptorSetUpdateAfterBindStorageBuffers      = 9 * 200;
++      p->maxDescriptorSetUpdateAfterBindStorageBuffers      = 1u << 20;
+       p->maxDescriptorSetUpdateAfterBindSampledImages       = 9 * 200;
+       p->maxDescriptorSetUpdateAfterBindStorageImages       = 6 * MAX_IMAGES;
+    }
+@@ -2865,8 +2867,24 @@ VkResult anv_CreateDevice(
+ 
+    device->command_arena = NULL;
+    device->command_host = NULL;
++   /* Command HasVK: the arena backs buffer device addresses and the
++    * descriptor arrays past the binding table, so it exists when either is
++    * enabled.  Haswell has aliasing PPGTT (I915_PARAM_HAS_ALIASING_PPGTT = 1
++    * on Command OS), so the arena is not created for other devices.
++    */
++   const struct vk_features *ef = &device->vk.enabled_features;
+    if (physical_device->info.platform == INTEL_PLATFORM_HSW &&
+-       device->vk.enabled_features.bufferDeviceAddress) {
++       (ef->bufferDeviceAddress || ef->runtimeDescriptorArray ||
++        ef->descriptorBindingUniformBufferUpdateAfterBind ||
++        ef->descriptorBindingSampledImageUpdateAfterBind ||
++        ef->descriptorBindingStorageImageUpdateAfterBind ||
++        ef->descriptorBindingStorageBufferUpdateAfterBind ||
++        ef->descriptorBindingUniformTexelBufferUpdateAfterBind ||
++        ef->descriptorBindingStorageTexelBufferUpdateAfterBind ||
++        ef->descriptorBindingUpdateUnusedWhilePending ||
++        ef->descriptorBindingVariableDescriptorCount ||
++        ef->descriptorBindingPartiallyBound ||
++        ef->shaderStorageBufferArrayNonUniformIndexing)) {
+       uint64_t heap_size = physical_device->memory.heaps[0].size;
+       result = anv_device_alloc_bo(device, "command-arena", heap_size,
+                                    0, 0, &device->command_arena);
+@@ -3310,9 +3328,17 @@ VkResult anv_AllocateMemory(
+     * create AHardwareBuffer and import memory from it.
+     */
+    bool android_export = false;
++   /* Command HasVK: with the arena, all ordinary memory lives in it, so
++    * every buffer has an arena address (descriptor arrays past the binding
++    * table); imported/exported, Android and WSI memory stay separate BOs.
++    */
++   const bool wsi_mem =
++      vk_find_struct_const(pAllocateInfo->pNext, WSI_MEMORY_ALLOCATE_INFO_MESA) != NULL;
+    if (device->command_arena &&
+-       (vk_flags & (VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
+-                    VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))) {
++       ((vk_flags & (VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
++                     VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT)) ||
++        (!(alloc_flags & ANV_BO_ALLOC_EXTERNAL) && !ahw_import_info &&
++         !wsi_mem && !client_address))) {
+       if ((alloc_flags & ANV_BO_ALLOC_EXTERNAL) || ahw_import_info) {
+          result = VK_ERROR_FEATURE_NOT_PRESENT;
+          goto fail;
+diff --git a/src/intel/vulkan_hasvk/anv_hsw_fp16.cpp b/src/intel/vulkan_hasvk/anv_hsw_fp16.cpp
+index d1abc40..e235383 100644
+--- a/src/intel/vulkan_hasvk/anv_hsw_fp16.cpp
++++ b/src/intel/vulkan_hasvk/anv_hsw_fp16.cpp
+@@ -19,6 +19,7 @@
+ 
+ /* Declared in anv_nir.h (which pulls in C-only HasVK headers). */
+ extern "C" bool anv_hsw_lower_fp16(nir_shader *nir);
++extern "C" bool anv_hsw_widen_16bit_temps(nir_shader *nir);
+ 
+ namespace {
+ 
+@@ -123,6 +124,23 @@ lower_special(nir_builder *b, nir_instr *instr, void *data)
+       r = nir_fadd(b, nir_fmul(b, x, nir_ssa_for_alu_src(b, alu, 1)),
+                    nir_ssa_for_alu_src(b, alu, 2));
+       break;
++   case nir_op_fdot2:
++   case nir_op_fdot3:
++   case nir_op_fdot4:
++   case nir_op_fdot5:
++   case nir_op_fdot8:
++   case nir_op_fdot16: {
++      /* Native fp16 rounds every product and sum (CTS float16 distance and
++       * length check it near the denormal range): split the dot product so
++       * each step is rounded by the bit-size lowering. */
++      if (dst != 16)
++         return false;
++      nir_def *y = nir_ssa_for_alu_src(b, alu, 1);
++      r = nir_fmul(b, nir_channel(b, x, 0), nir_channel(b, y, 0));
++      for (unsigned c = 1; c < x->num_components; c++)
++         r = nir_fadd(b, r, nir_fmul(b, nir_channel(b, x, c), nir_channel(b, y, c)));
++      break;
++   }
+    case nir_op_i2f16:
+    case nir_op_u2f16:
+    case nir_op_b2f16:
+@@ -165,8 +183,95 @@ mark_exact(nir_builder *b, nir_instr *instr, void *data)
+    return true;
+ }
+ 
++/* vec4 stages keep 16-bit values only as 32-bit lanes: an f16/i16 local
++ * variable (and so every phi vars_to_ssa makes of it, including SPIR-V
++ * OpPhi, which vtn turns into locals) is stored as 32-bit with the 16 bits
++ * in the low half.  Loads narrow with u2u16 and stores widen with u2u32,
++ * both bit-preserving, so float values pass through unchanged.
++ */
++const glsl_type *
++widen_type(const glsl_type *t)
++{
++   if (glsl_type_is_array(t)) {
++      const glsl_type *e = widen_type(glsl_get_array_element(t));
++      return e ? glsl_array_type(e, glsl_get_length(t), 0) : nullptr;
++   }
++   if (!glsl_type_is_vector_or_scalar(t) || glsl_get_bit_size(t) != 16)
++      return nullptr;
++   glsl_base_type base;
++   switch (glsl_get_base_type(t)) {
++   case GLSL_TYPE_FLOAT16: base = GLSL_TYPE_FLOAT; break;
++   case GLSL_TYPE_INT16:   base = GLSL_TYPE_INT; break;
++   case GLSL_TYPE_UINT16:  base = GLSL_TYPE_UINT; break;
++   default: return nullptr;
++   }
++   return glsl_vector_type(base, glsl_get_vector_elements(t));
++}
++
++bool
++widen_temp_access(nir_builder *b, nir_intrinsic_instr *in, void *data)
++{
++   if (in->intrinsic != nir_intrinsic_load_deref &&
++       in->intrinsic != nir_intrinsic_store_deref)
++      return false;
++   nir_deref_instr *d = nir_src_as_deref(in->src[0]);
++   if (!nir_deref_mode_is(d, nir_var_function_temp) ||
++       glsl_get_bit_size(d->type) != 32)
++      return false;
++   if (in->intrinsic == nir_intrinsic_load_deref) {
++      if (in->def.bit_size != 16)
++         return false;
++      b->cursor = nir_after_instr(&in->instr);
++      in->def.bit_size = 32;
++      nir_def *narrow = nir_u2u16(b, &in->def);
++      nir_def_rewrite_uses_after(&in->def, narrow);
++      return true;
++   }
++   if (in->src[1].ssa->bit_size != 16)
++      return false;
++   b->cursor = nir_before_instr(&in->instr);
++   nir_src_rewrite(&in->src[1], nir_u2u32(b, in->src[1].ssa));
++   return true;
++}
++
+ } /* namespace */
+ 
++extern "C" bool
++anv_hsw_widen_16bit_temps(nir_shader *nir)
++{
++   bool changed = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_function_temp_variable(var, impl) {
++         if (const glsl_type *w = widen_type(var->type)) {
++            var->type = w;
++            changed = true;
++         }
++      }
++   }
++   if (!changed)
++      return false;
++   /* re-derive the deref types from the widened variables */
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_deref)
++               continue;
++            nir_deref_instr *d = nir_instr_as_deref(instr);
++            if (!nir_deref_mode_is(d, nir_var_function_temp))
++               continue;
++            if (d->deref_type == nir_deref_type_var)
++               d->type = d->var->type;
++            else if (d->deref_type == nir_deref_type_array ||
++                     d->deref_type == nir_deref_type_array_wildcard)
++               d->type = glsl_get_array_element(nir_deref_instr_parent(d)->type);
++         }
++      }
++   }
++   nir_shader_intrinsics_pass(nir, widen_temp_access, nir_metadata_control_flow,
++                              nullptr);
++   return true;
++}
++
+ extern "C" bool
+ anv_hsw_lower_fp16(nir_shader *nir)
+ {
+diff --git a/src/intel/vulkan_hasvk/anv_nir.h b/src/intel/vulkan_hasvk/anv_nir.h
+index 937b958..2ab8c87 100644
+--- a/src/intel/vulkan_hasvk/anv_nir.h
++++ b/src/intel/vulkan_hasvk/anv_nir.h
+@@ -34,15 +34,21 @@ extern "C" {
+ bool anv_nir_lower_multiview(nir_shader *shader, uint32_t view_mask);
+ 
+ bool anv_hsw_lower_fp16(nir_shader *nir);
++bool anv_hsw_widen_16bit_temps(nir_shader *nir);
+ 
+ bool anv_nir_lower_ycbcr_textures(nir_shader *shader,
+                                   const struct anv_pipeline_layout *layout);
+ 
+ static inline nir_address_format
+ anv_nir_ssbo_addr_format(const struct anv_physical_device *pdevice,
++                         bool arena_buffers,
+                          enum elk_robustness_flags robust_flags)
+ {
+-   if (pdevice->has_a64_buffer_access) {
++   /* Command HasVK: on Haswell with the command arena, every SSBO has an
++    * arena address (descriptor ADDRESS_RANGE); accesses that can't use the
++    * binding table go through arena surfaces (anv_command_lower_addresses).
++    */
++   if (pdevice->has_a64_buffer_access || arena_buffers) {
+       if (robust_flags & ELK_ROBUSTNESS_SSBO)
+          return nir_address_format_64bit_bounded_global;
+       else
+@@ -68,8 +74,17 @@ anv_nir_ubo_addr_format(const struct anv_physical_device *pdevice,
+ 
+ bool anv_nir_lower_ubo_loads(nir_shader *shader);
+ 
++bool anv_command_lower_addresses(nir_shader *shader, unsigned slot);
++
++static inline bool
++anv_device_arena_buffers(const struct anv_device *device)
++{
++   return device->command_arena != NULL;
++}
++
+ bool anv_nir_apply_pipeline_layout(nir_shader *shader,
+                                    const struct anv_physical_device *pdevice,
++                                   bool arena_buffers,
+                                    enum elk_robustness_flags robust_flags,
+                                    const struct anv_pipeline_layout *layout,
+                                    struct anv_pipeline_bind_map *map);
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 82f3fee..5c138fb 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -27,7 +27,6 @@
+ #include "util/mesa-blake3.h"
+ #include "util/set.h"
+ 
+-extern bool anv_command_lower_addresses(nir_shader *, unsigned);
+ 
+ /* Sampler tables don't actually have a maximum size but we pick one just so
+  * that we don't end up emitting too much state on-the-fly.
+@@ -39,6 +38,7 @@ extern bool anv_command_lower_addresses(nir_shader *, unsigned);
+ 
+ struct apply_pipeline_layout_state {
+    const struct anv_physical_device *pdevice;
++   bool arena_buffers;
+ 
+    const struct anv_pipeline_layout *layout;
+    nir_address_format ssbo_addr_format;
+@@ -90,7 +90,14 @@ add_binding(struct apply_pipeline_layout_state *state,
+     * this binding.  This lets us be lazy and call this function constantly
+     * without worrying about unnecessarily enabling the buffer.
+     */
+-   if (bind_layout->descriptor_stride)
++   /* Command HasVK: a Haswell SSBO's ADDRESS_RANGE is read only with arena
++    * buffers; without them the set's descriptor buffer isn't needed for it.
++    */
++   const bool unused_range = !state->arena_buffers &&
++      !state->pdevice->has_a64_buffer_access &&
++      (bind_layout->data & ~(ANV_DESCRIPTOR_SURFACE_STATE |
++                             ANV_DESCRIPTOR_BUFFER_VIEW)) == ANV_DESCRIPTOR_ADDRESS_RANGE;
++   if (bind_layout->descriptor_stride && !unused_range)
+       state->set[set].desc_buffer_used = true;
+ }
+ 
+@@ -1236,6 +1243,7 @@ compare_binding_infos(const void *_a, const void *_b)
+ bool
+ anv_nir_apply_pipeline_layout(nir_shader *shader,
+                               const struct anv_physical_device *pdevice,
++                              bool arena_buffers,
+                               enum elk_robustness_flags robust_flags,
+                               const struct anv_pipeline_layout *layout,
+                               struct anv_pipeline_bind_map *map)
+@@ -1244,8 +1252,9 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+ 
+    struct apply_pipeline_layout_state state = {
+       .pdevice = pdevice,
++      .arena_buffers = arena_buffers,
+       .layout = layout,
+-      .ssbo_addr_format = anv_nir_ssbo_addr_format(pdevice, robust_flags),
++      .ssbo_addr_format = anv_nir_ssbo_addr_format(pdevice, arena_buffers, robust_flags),
+       .ubo_addr_format = anv_nir_ubo_addr_format(pdevice, robust_flags),
+       .lowered_instrs = _mesa_pointer_set_create(mem_ctx),
+    };
+@@ -1342,7 +1351,14 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       if (binding->dynamic_offset_index >= 0)
+          state.has_dynamic_buffers = true;
+ 
+-      if (binding->data & ANV_DESCRIPTOR_SURFACE_STATE) {
++      /* Command HasVK: storage buffers that don't fit the binding table
++       * (keeping two entries for the arena surfaces) are reached through
++       * their arena address instead.
++       */
++      if (arena_buffers && (binding->data & ANV_DESCRIPTOR_ADDRESS_RANGE) &&
++          map->surface_count + array_size > MAX_BINDING_TABLE_SIZE - 2) {
++         state.set[set].surface_offsets[b] = BINDLESS_OFFSET;
++      } else if (binding->data & ANV_DESCRIPTOR_SURFACE_STATE) {
+          assert(map->surface_count + array_size <= MAX_BINDING_TABLE_SIZE);
+          assert(!anv_descriptor_requires_bindless(pdevice, binding, false));
+          state.set[set].surface_offsets[b] = map->surface_count;
+@@ -1474,9 +1490,14 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+                                 nir_metadata_control_flow,
+                                 &state);
+ 
++   /* With arena buffers, storage-buffer accesses lowered to global later
++    * (nir_lower_explicit_io in anv_pipeline_lower_nir) need the arena
++    * surfaces too, so keep them whenever the shader uses an SSBO.
++    */
+    if (pdevice->info.platform == INTEL_PLATFORM_HSW &&
+        map->surface_count + 2 <= MAX_BINDING_TABLE_SIZE &&
+-       anv_command_lower_addresses(shader, map->surface_count)) {
++       (anv_command_lower_addresses(shader, map->surface_count) ||
++        (arena_buffers && shader->info.num_ssbos > 0))) {
+       for (unsigned i = 0; i < 2; ++i)
+          map->surface_to_descriptor[map->surface_count++] =
+             (struct anv_pipeline_binding) { .set = ANV_DESCRIPTOR_SET_COMMAND_ARENA,
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index 7841641..411e11a 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -61,7 +61,9 @@ anv_shader_stage_to_nir(struct anv_device *device,
+ 
+    const struct spirv_to_nir_options spirv_options = {
+       .ubo_addr_format = anv_nir_ubo_addr_format(pdevice, robust_flags),
+-      .ssbo_addr_format = anv_nir_ssbo_addr_format(pdevice, robust_flags),
++      .ssbo_addr_format = anv_nir_ssbo_addr_format(pdevice,
++                                                   anv_device_arena_buffers(device),
++                                                   robust_flags),
+       .phys_ssbo_addr_format = nir_address_format_64bit_global,
+       .push_const_addr_format = nir_address_format_logical,
+ 
+@@ -131,6 +133,8 @@ anv_shader_stage_to_nir(struct anv_device *device,
+          .lower_quad_vote = true,
+       };
+       NIR_PASS(_, nir, nir_lower_subgroups, &quad_vote);
++      if (!compiler->scalar_stage[nir->info.stage])
++         NIR_PASS(_, nir, anv_hsw_widen_16bit_temps);
+       NIR_PASS(_, nir, anv_hsw_lower_fp16);
+    }
+    elk_preprocess_nir(compiler, nir, &opts);
+@@ -407,6 +411,9 @@ anv_pipeline_hash_graphics(struct anv_graphics_pipeline *pipeline,
+    if (layout)
+       _mesa_blake3_update(&ctx, layout->blake3, sizeof(layout->blake3));
+ 
++   const bool arena = anv_device_arena_buffers(pipeline->base.device);
++   _mesa_blake3_update(&ctx, &arena, sizeof(arena));
++
+    for (uint32_t s = 0; s < ANV_GRAPHICS_SHADER_STAGE_COUNT; s++) {
+       if (stages[s].info) {
+          _mesa_blake3_update(&ctx, stages[s].shader_blake3,
+@@ -438,6 +445,9 @@ anv_pipeline_hash_compute(struct anv_compute_pipeline *pipeline,
+    const uint8_t afs = device->physical->instance->drirc.performance.assume_full_subgroups;
+    _mesa_blake3_update(&ctx, &afs, sizeof(afs));
+ 
++   const bool arena = anv_device_arena_buffers(device);
++   _mesa_blake3_update(&ctx, &arena, sizeof(arena));
++
+    _mesa_blake3_update(&ctx, stage->shader_blake3,
+                      sizeof(stage->shader_blake3));
+    _mesa_blake3_update(&ctx, &stage->key.cs, sizeof(stage->key.cs));
+@@ -457,9 +467,15 @@ anv_pipeline_stage_get_nir(struct anv_pipeline *pipeline,
+       compiler->nir_options[stage->stage];
+    nir_shader *nir;
+ 
++   /* SPIR-V options (the SSBO address format) differ with arena buffers. */
++   unsigned char nir_key[BLAKE3_KEY_LEN];
++   memcpy(nir_key, stage->shader_blake3, sizeof(nir_key));
++   if (anv_device_arena_buffers(pipeline->device))
++      nir_key[0] ^= 0xa5;
++
+    nir = anv_device_search_for_nir(pipeline->device, cache,
+                                    nir_options,
+-                                   stage->shader_blake3,
++                                   nir_key,
+                                    mem_ctx);
+    if (nir) {
+       assert(nir->info.stage == stage->stage);
+@@ -470,7 +486,7 @@ anv_pipeline_stage_get_nir(struct anv_pipeline *pipeline,
+                                  stage->pipeline_flags, stage->info,
+                                  stage->key.base.robust_flags, mem_ctx);
+    if (nir) {
+-      anv_device_upload_nir(pipeline->device, cache, nir, stage->shader_blake3);
++      anv_device_upload_nir(pipeline->device, cache, nir, nir_key);
+       return nir;
+    }
+ 
+@@ -517,6 +533,23 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+ 
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
++   /* Command HasVK: on Gfx7 the storage-image lowering below turns loads of
++    * formats without typed reads (RGBA32F on Haswell, for one) into raw
++    * untyped loads plus parameter loads, which nir_lower_non_uniform_access
++    * doesn't know.  Put non-uniform image accesses in their loop first,
++    * while they are still image_deref intrinsics.
++    */
++   if (!pdevice->has_a64_buffer_access) {
++      const enum nir_lower_non_uniform_access_type image_types =
++         (enum nir_lower_non_uniform_access_type)(nir_lower_non_uniform_image_access | nir_lower_non_uniform_image_query);
++      if (nir_has_non_uniform_access(nir, image_types)) {
++         NIR_PASS(_, nir, nir_lower_non_uniform_access,
++                  &(nir_lower_non_uniform_access_options) {
++                     .types = image_types,
++                  });
++      }
++   }
++
+    NIR_PASS(_, nir, elk_nir_lower_storage_image,
+             &(struct elk_nir_lower_storage_image_opts) {
+                .devinfo = compiler->devinfo,
+@@ -532,14 +565,27 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+             nir_address_format_32bit_offset);
+ 
+    /* Apply the actual pipeline layout to UBOs, SSBOs, and textures */
++   const bool arena_buffers = anv_device_arena_buffers(pipeline->device);
+    NIR_PASS(_, nir, anv_nir_apply_pipeline_layout,
+-              pdevice, stage->key.base.robust_flags,
++              pdevice, arena_buffers, stage->key.base.robust_flags,
+               layout, &stage->bind_map);
+ 
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
+             anv_nir_ubo_addr_format(pdevice, stage->key.base.robust_flags));
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+-            anv_nir_ssbo_addr_format(pdevice, stage->key.base.robust_flags));
++            anv_nir_ssbo_addr_format(pdevice, arena_buffers,
++                                     stage->key.base.robust_flags));
++
++   /* Command HasVK: storage buffers reached by arena address. */
++   if (arena_buffers) {
++      for (uint32_t i = 0; i < stage->bind_map.surface_count; i++) {
++         if (stage->bind_map.surface_to_descriptor[i].set == ANV_DESCRIPTOR_SET_COMMAND_ARENA &&
++             stage->bind_map.surface_to_descriptor[i].index == 0) {
++            NIR_PASS(_, nir, anv_command_lower_addresses, i);
++            break;
++         }
++      }
++   }
+ 
+    /* First run copy-prop to get rid of all of the vec() that address
+     * calculations often create and then constant-fold so that, when we

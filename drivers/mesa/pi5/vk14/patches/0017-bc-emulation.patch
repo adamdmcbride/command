@@ -1,0 +1,2476 @@
+diff --git a/src/broadcom/vulkan/bc/bc6.comp b/src/broadcom/vulkan/bc/bc6.comp
+new file mode 100644
+index 0000000..bb76ee4
+--- /dev/null
++++ b/src/broadcom/vulkan/bc/bc6.comp
+@@ -0,0 +1,764 @@
++#version 450
++/* Taken from Granite (https://github.com/Themaister/Granite,
++ * assets/shaders/decode/), MIT licence, by Hans-Kristian Arntzen; the
++ * input/output interface was changed for v3dv (v3dv_bc_io.h): 2D array
++ * images, a region offset, and blocks read from a buffer or an image.
++ */
++/* Copyright (c) 2020-2026 Hans-Kristian Arntzen
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ */
++
++
++#extension GL_GOOGLE_include_directive : require
++#define BC_OUT_FORMAT rgba16ui
++#include "v3dv_bc_io.h"
++#include "bitextract.h"
++
++
++layout(constant_id = 0) const bool SIGNED = false;
++
++
++
++const int weight_table3[8] = int[](0, 9, 18, 27, 37, 46, 55, 64);
++const int weight_table4[16] = int[](0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64);
++
++#define P2(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p) \
++    (((a) << 0) | ((b) << 1) | ((c) << 2) | ((d) << 3) | \
++    ((e) << 4) | ((f) << 5) | ((g) << 6) | ((h) << 7) | \
++    ((i) << 8) | ((j) << 9) | ((k) << 10) | ((l) << 11) | \
++    ((m) << 12) | ((n) << 13) | ((o) << 14) | ((p) << 15))
++
++const int partition_table2[32] = int[](
++    P2(0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1),
++    P2(0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1),
++    P2(0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1),
++    P2(0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1),
++    P2(0, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1),
++
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1),
++    P2(0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1),
++    P2(0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1),
++
++    P2(0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1),
++    P2(0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0),
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0),
++    P2(0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0),
++    P2(0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0),
++    P2(0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0),
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0),
++    P2(0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1),
++
++    P2(0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0),
++    P2(0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0),
++    P2(0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0),
++    P2(0, 0, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0),
++    P2(0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0),
++    P2(0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0),
++    P2(0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0),
++    P2(0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0));
++
++const int anchor_table2[32] = int[](
++    15, 15, 15, 15, 15, 15, 15, 15,
++    15, 15, 15, 15, 15, 15, 15, 15,
++    15, 2, 8, 2, 2, 8, 8, 15,
++    2, 8, 2, 2, 8, 8, 2, 2);
++
++struct DecodedInterpolation
++{
++    ivec3 ep0, ep1;
++    int weight;
++};
++
++ivec3 interpolate_endpoint(DecodedInterpolation interp)
++{
++    ivec3 rgb = ((64 - interp.weight) * interp.ep0 + interp.weight * interp.ep1 + 32) >> 6;
++    return rgb;
++}
++
++ivec3 unquantize_endpoint(ivec3 ep, int bits)
++{
++    ivec3 unq;
++    if (SIGNED)
++    {
++        ep = bitfieldExtract(ep, 0, bits);
++        if (bits < 16)
++        {
++            ivec3 sgn = 1 - ((ep >> 30) & 2);
++            ivec3 abs_ep = abs(ep);
++            unq = ((abs_ep << 15) + 0x4000) >> (bits - 1);
++            unq = mix(unq, ivec3(0), equal(ep, ivec3(0)));
++            unq = mix(unq, ivec3(0x7fff), greaterThanEqual(abs_ep, ivec3((1 << (bits - 1)) - 1)));
++            unq *= sgn;
++        }
++        else
++            unq = ep;
++    }
++    else
++    {
++        ep = ivec3(bitfieldExtract(uvec3(ep), 0, bits));
++        if (bits < 15)
++        {
++            unq = ((ep << 15) + 0x4000) >> (bits - 1);
++            unq = mix(unq, ivec3(0), equal(ep, ivec3(0)));
++            unq = mix(unq, ivec3(0xffff), equal(ep, ivec3((1 << bits) - 1)));
++        }
++        else
++            unq = ep;
++    }
++    return unq;
++}
++
++DecodedInterpolation decode_bc6_mode0(uvec4 payload, int linear_pixel, int part, int anchor_pixel)
++{
++    ivec3 ep0, ep1;
++
++    int r0 = extract_bits(payload, 5, 10);
++    int g0 = extract_bits(payload, 15, 10);
++    int b0 = extract_bits(payload, 25, 10);
++    ep0 = ivec3(r0, g0, b0);
++
++    if (part != 0)
++    {
++        int r2 = extract_bits_sign(payload, 65, 5);
++        int g2 = extract_bits(payload, 41, 4) | (extract_bits_sign(payload, 2, 1) << 4);
++        int b2 = extract_bits(payload, 61, 4) | (extract_bits_sign(payload, 3, 1) << 4);
++
++        int r3 = extract_bits_sign(payload, 71, 5);
++        int g3 = extract_bits(payload, 51, 4) | (extract_bits_sign(payload, 40, 1) << 4);
++        int b3 = extract_bits(payload, 50, 1) | (extract_bits(payload, 60, 1) << 1) | (extract_bits(payload, 70, 1) << 2) |
++                (extract_bits(payload, 76, 1) << 3) | (extract_bits_sign(payload, 4, 1) << 4);
++
++        ep1 = ivec3(r3, g3, b3) + ep0;
++        ep0 += ivec3(r2, g2, b2);
++    }
++    else
++    {
++        int r1 = extract_bits_sign(payload, 35, 5);
++        int g1 = extract_bits_sign(payload, 45, 5);
++        int b1 = extract_bits_sign(payload, 55, 5);
++        ep1 = ivec3(r1, g1, b1) + ep0;
++    }
++
++    ep0 = unquantize_endpoint(ep0, 10);
++    ep1 = unquantize_endpoint(ep1, 10);
++
++    int index = extract_bits(
++        payload,
++        max(81 + linear_pixel * 3 - int(linear_pixel > anchor_pixel), 82),
++        (linear_pixel == 0 || linear_pixel == anchor_pixel) ? 2 : 3);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode1(uvec4 payload, int linear_pixel, int part, int anchor_pixel)
++{
++    ivec3 ep0, ep1;
++
++    int r0 = extract_bits(payload, 5, 7);
++    int g0 = extract_bits(payload, 15, 7);
++    int b0 = extract_bits(payload, 25, 7);
++    ep0 = ivec3(r0, g0, b0);
++
++    if (part != 0)
++    {
++        int r2 = extract_bits_sign(payload, 65, 6);
++        int g2 = extract_bits(payload, 41, 4) | (extract_bits(payload, 24, 1) << 4) | (extract_bits_sign(payload, 2, 1) << 5);
++        int b2 = extract_bits(payload, 61, 4) | (extract_bits(payload, 14, 1) << 4) | (extract_bits_sign(payload, 22, 1) << 5);
++
++        int r3 = extract_bits_sign(payload, 71, 6);
++        int g3 = extract_bits(payload, 51, 4) | (extract_bits_sign(payload, 3, 2) << 4);
++        int b3 = extract_bits(payload, 12, 2) | (extract_bits(payload, 23, 1) << 2) | (extract_bits(payload, 32, 1) << 3) |
++                (extract_bits(payload, 34, 1) << 4) | (extract_bits_sign(payload, 33, 1) << 5);
++
++        ep1 = ivec3(r3, g3, b3) + ep0;
++        ep0 += ivec3(r2, g2, b2);
++    }
++    else
++    {
++        int r1 = extract_bits_sign(payload, 35, 6);
++        int g1 = extract_bits_sign(payload, 45, 6);
++        int b1 = extract_bits_sign(payload, 55, 6);
++        ep1 = ivec3(r1, g1, b1) + ep0;
++    }
++
++    ep0 = unquantize_endpoint(ep0, 7);
++    ep1 = unquantize_endpoint(ep1, 7);
++
++    int index = extract_bits(
++        payload,
++        max(81 + linear_pixel * 3 - int(linear_pixel > anchor_pixel), 82),
++        (linear_pixel == 0 || linear_pixel == anchor_pixel) ? 2 : 3);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode2(uvec4 payload, int linear_pixel, int part, int anchor_pixel)
++{
++    ivec3 ep0, ep1;
++
++    int r0 = extract_bits(payload, 5, 10) | (extract_bits(payload, 40, 1) << 10);
++    int g0 = extract_bits(payload, 15, 10) | (extract_bits(payload, 49, 1) << 10);
++    int b0 = extract_bits(payload, 25, 10) | (extract_bits(payload, 59, 1) << 10);
++    ep0 = ivec3(r0, g0, b0);
++
++    if (part != 0)
++    {
++        int r2 = extract_bits_sign(payload, 65, 5);
++        int g2 = extract_bits_sign(payload, 41, 4);
++        int b2 = extract_bits_sign(payload, 61, 4);
++
++        int r3 = extract_bits_sign(payload, 71, 5);
++        int g3 = extract_bits_sign(payload, 51, 4);
++        int b3 = extract_bits(payload, 50, 1) | (extract_bits(payload, 60, 1) << 1) |
++                (extract_bits(payload, 70, 1) << 2) | (extract_bits_sign(payload, 76, 1) << 3);
++
++        ep1 = ivec3(r3, g3, b3) + ep0;
++        ep0 += ivec3(r2, g2, b2);
++    }
++    else
++    {
++        int r1 = extract_bits_sign(payload, 35, 5);
++        int g1 = extract_bits_sign(payload, 45, 4);
++        int b1 = extract_bits_sign(payload, 55, 4);
++        ep1 = ivec3(r1, g1, b1) + ep0;
++    }
++
++    ep0 = unquantize_endpoint(ep0, 11);
++    ep1 = unquantize_endpoint(ep1, 11);
++
++    int index = extract_bits(
++        payload,
++        max(81 + linear_pixel * 3 - int(linear_pixel > anchor_pixel), 82),
++        (linear_pixel == 0 || linear_pixel == anchor_pixel) ? 2 : 3);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode3(uvec4 payload, int linear_pixel)
++{
++    int r0 = extract_bits(payload, 5, 10);
++    int g0 = extract_bits(payload, 15, 10);
++    int b0 = extract_bits(payload, 25, 10);
++    int r1 = extract_bits(payload, 35, 10);
++    int g1 = extract_bits(payload, 45, 10);
++    int b1 = extract_bits(payload, 55, 10);
++
++    ivec3 ep0 = ivec3(r0, g0, b0);
++    ivec3 ep1 = ivec3(r1, g1, b1);
++    ep0 = unquantize_endpoint(ep0, 10);
++    ep1 = unquantize_endpoint(ep1, 10);
++
++    int index = extract_bits(
++        payload,
++        max(64 + linear_pixel * 4, 65),
++        linear_pixel == 0 ? 3 : 4);
++
++    int w = weight_table4[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode6(uvec4 payload, int linear_pixel, int part, int anchor_pixel)
++{
++    ivec3 ep0, ep1;
++
++    int r0 = extract_bits(payload, 5, 10) | (extract_bits(payload, 39, 1) << 10);
++    int g0 = extract_bits(payload, 15, 10) | (extract_bits(payload, 50, 1) << 10);
++    int b0 = extract_bits(payload, 25, 10) | (extract_bits(payload, 59, 1) << 10);
++    ep0 = ivec3(r0, g0, b0);
++
++    if (part != 0)
++    {
++        int r2 = extract_bits_sign(payload, 65, 4);
++        int g2 = extract_bits(payload, 41, 4) | (extract_bits_sign(payload, 75, 1) << 4);
++        int b2 = extract_bits_sign(payload, 61, 4);
++
++        int r3 = extract_bits_sign(payload, 71, 4);
++        int g3 = extract_bits(payload, 51, 4) | (extract_bits_sign(payload, 40, 1) << 4);
++        int b3 = extract_bits(payload, 69, 1) | (extract_bits(payload, 60, 1) << 1) |
++                (extract_bits(payload, 70, 1) << 2) | (extract_bits_sign(payload, 76, 1) << 3);
++
++        ep1 = ivec3(r3, g3, b3) + ep0;
++        ep0 += ivec3(r2, g2, b2);
++    }
++    else
++    {
++        int r1 = extract_bits_sign(payload, 35, 4);
++        int g1 = extract_bits_sign(payload, 45, 5);
++        int b1 = extract_bits_sign(payload, 55, 4);
++        ep1 = ivec3(r1, g1, b1) + ep0;
++    }
++
++    ep0 = unquantize_endpoint(ep0, 11);
++    ep1 = unquantize_endpoint(ep1, 11);
++
++    int index = extract_bits(
++        payload,
++        max(81 + linear_pixel * 3 - int(linear_pixel > anchor_pixel), 82),
++        (linear_pixel == 0 || linear_pixel == anchor_pixel) ? 2 : 3);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode7(uvec4 payload, int linear_pixel)
++{
++    int r0 = extract_bits(payload, 5, 10) | (extract_bits(payload, 44, 1) << 10);
++    int g0 = extract_bits(payload, 15, 10) | (extract_bits(payload, 54, 1) << 10);
++    int b0 = extract_bits(payload, 25, 10) | (extract_bits(payload, 64, 1) << 10);
++
++    int r1 = extract_bits_sign(payload, 35, 9);
++    int g1 = extract_bits_sign(payload, 45, 9);
++    int b1 = extract_bits_sign(payload, 55, 9);
++
++    r1 += r0;
++    g1 += g0;
++    b1 += b0;
++
++    ivec3 ep0 = ivec3(r0, g0, b0);
++    ivec3 ep1 = ivec3(r1, g1, b1);
++    ep0 = unquantize_endpoint(ep0, 11);
++    ep1 = unquantize_endpoint(ep1, 11);
++
++    int index = extract_bits(
++        payload,
++        max(64 + linear_pixel * 4, 65),
++        linear_pixel == 0 ? 3 : 4);
++
++    int w = weight_table4[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode10(uvec4 payload, int linear_pixel, int part, int anchor_pixel)
++{
++    ivec3 ep0, ep1;
++
++    int r0 = extract_bits(payload, 5, 10) | (extract_bits(payload, 39, 1) << 10);
++    int g0 = extract_bits(payload, 15, 10) | (extract_bits(payload, 49, 1) << 10);
++    int b0 = extract_bits(payload, 25, 10) | (extract_bits(payload, 60, 1) << 10);
++    ep0 = ivec3(r0, g0, b0);
++
++    if (part != 0)
++    {
++        int r2 = extract_bits_sign(payload, 65, 4);
++        int g2 = extract_bits_sign(payload, 41, 4);
++        int b2 = extract_bits(payload, 61, 4) | (extract_bits_sign(payload, 40, 1) << 4);
++
++        int r3 = extract_bits_sign(payload, 71, 4);
++        int g3 = extract_bits_sign(payload, 51, 4);
++        int b3 = extract_bits(payload, 50, 1) | (extract_bits(payload, 69, 2) << 1) |
++                (extract_bits(payload, 76, 1) << 3) | (extract_bits_sign(payload, 75, 1) << 4);
++
++        ep1 = ivec3(r3, g3, b3) + ep0;
++        ep0 += ivec3(r2, g2, b2);
++    }
++    else
++    {
++        int r1 = extract_bits_sign(payload, 35, 4);
++        int g1 = extract_bits_sign(payload, 45, 4);
++        int b1 = extract_bits_sign(payload, 55, 5);
++        ep1 = ivec3(r1, g1, b1) + ep0;
++    }
++
++    ep0 = unquantize_endpoint(ep0, 11);
++    ep1 = unquantize_endpoint(ep1, 11);
++
++    int index = extract_bits(
++        payload,
++        max(81 + linear_pixel * 3 - int(linear_pixel > anchor_pixel), 82),
++        (linear_pixel == 0 || linear_pixel == anchor_pixel) ? 2 : 3);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode11(uvec4 payload, int linear_pixel)
++{
++    int r0 = extract_bits(payload, 5, 10) | (extract_bits_reverse(payload, 43, 2) << 10);
++    int g0 = extract_bits(payload, 15, 10) | (extract_bits_reverse(payload, 53, 2) << 10);
++    int b0 = extract_bits(payload, 25, 10) | (extract_bits_reverse(payload, 63, 2) << 10);
++
++    int r1 = extract_bits_sign(payload, 35, 8);
++    int g1 = extract_bits_sign(payload, 45, 8);
++    int b1 = extract_bits_sign(payload, 55, 8);
++
++    r1 += r0;
++    g1 += g0;
++    b1 += b0;
++
++    ivec3 ep0 = ivec3(r0, g0, b0);
++    ivec3 ep1 = ivec3(r1, g1, b1);
++    ep0 = unquantize_endpoint(ep0, 12);
++    ep1 = unquantize_endpoint(ep1, 12);
++
++    int index = extract_bits(
++        payload,
++        max(64 + linear_pixel * 4, 65),
++        linear_pixel == 0 ? 3 : 4);
++
++    int w = weight_table4[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode14(uvec4 payload, int linear_pixel, int part, int anchor_pixel)
++{
++    ivec3 ep0, ep1;
++
++    int r0 = extract_bits(payload, 5, 9);
++    int g0 = extract_bits(payload, 15, 9);
++    int b0 = extract_bits(payload, 25, 9);
++    ep0 = ivec3(r0, g0, b0);
++
++    if (part != 0)
++    {
++        int r2 = extract_bits_sign(payload, 65, 5);
++        int g2 = extract_bits(payload, 41, 4) | (extract_bits_sign(payload, 24, 1) << 4);
++        int b2 = extract_bits(payload, 61, 4) | (extract_bits_sign(payload, 14, 1) << 4);
++
++        int r3 = extract_bits_sign(payload, 71, 5);
++        int g3 = extract_bits(payload, 51, 4) | (extract_bits_sign(payload, 40, 1) << 4);
++        int b3 = extract_bits(payload, 50, 1) | (extract_bits(payload, 60, 1) << 1) |
++                (extract_bits(payload, 70, 1) << 2) |
++                (extract_bits(payload, 76, 1) << 3) | (extract_bits_sign(payload, 34, 1) << 4);
++
++        ep1 = ivec3(r3, g3, b3) + ep0;
++        ep0 += ivec3(r2, g2, b2);
++    }
++    else
++    {
++        int r1 = extract_bits_sign(payload, 35, 5);
++        int g1 = extract_bits_sign(payload, 45, 5);
++        int b1 = extract_bits_sign(payload, 55, 5);
++        ep1 = ivec3(r1, g1, b1) + ep0;
++    }
++
++    ep0 = unquantize_endpoint(ep0, 9);
++    ep1 = unquantize_endpoint(ep1, 9);
++
++    int index = extract_bits(
++        payload,
++        max(81 + linear_pixel * 3 - int(linear_pixel > anchor_pixel), 82),
++        (linear_pixel == 0 || linear_pixel == anchor_pixel) ? 2 : 3);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode15(uvec4 payload, int linear_pixel)
++{
++    int r0 = extract_bits(payload, 5, 10) | (extract_bits_reverse(payload, 39, 6) << 10);
++    int g0 = extract_bits(payload, 15, 10) | (extract_bits_reverse(payload, 49, 6) << 10);
++    int b0 = extract_bits(payload, 25, 10) | (extract_bits_reverse(payload, 59, 6) << 10);
++
++    int r1 = extract_bits_sign(payload, 35, 4);
++    int g1 = extract_bits_sign(payload, 45, 4);
++    int b1 = extract_bits_sign(payload, 55, 4);
++
++    r1 += r0;
++    g1 += g0;
++    b1 += b0;
++
++    ivec3 ep0 = ivec3(r0, g0, b0);
++    ivec3 ep1 = ivec3(r1, g1, b1);
++    ep0 = unquantize_endpoint(ep0, 16);
++    ep1 = unquantize_endpoint(ep1, 16);
++
++    int index = extract_bits(
++        payload,
++        max(64 + linear_pixel * 4, 65),
++        linear_pixel == 0 ? 3 : 4);
++
++    int w = weight_table4[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode18(uvec4 payload, int linear_pixel, int part, int anchor_pixel)
++{
++    ivec3 ep0, ep1;
++
++    int r0 = extract_bits(payload, 5, 8);
++    int g0 = extract_bits(payload, 15, 8);
++    int b0 = extract_bits(payload, 25, 8);
++    ep0 = ivec3(r0, g0, b0);
++
++    if (part != 0)
++    {
++        int r2 = extract_bits_sign(payload, 65, 6);
++        int g2 = extract_bits(payload, 41, 4) | (extract_bits_sign(payload, 24, 1) << 4);
++        int b2 = extract_bits(payload, 61, 4) | (extract_bits_sign(payload, 14, 1) << 4);
++
++        int r3 = extract_bits_sign(payload, 71, 6);
++        int g3 = extract_bits(payload, 51, 4) | (extract_bits_sign(payload, 13, 1) << 4);
++        int b3 = extract_bits(payload, 50, 1) | (extract_bits(payload, 60, 1) << 1) |
++                (extract_bits(payload, 23, 1) << 2) | (extract_bits_sign(payload, 33, 2) << 3);
++
++        ep1 = ivec3(r3, g3, b3) + ep0;
++        ep0 += ivec3(r2, g2, b2);
++    }
++    else
++    {
++        int r1 = extract_bits_sign(payload, 35, 6);
++        int g1 = extract_bits_sign(payload, 45, 5);
++        int b1 = extract_bits_sign(payload, 55, 5);
++        ep1 = ivec3(r1, g1, b1) + ep0;
++    }
++
++    ep0 = unquantize_endpoint(ep0, 8);
++    ep1 = unquantize_endpoint(ep1, 8);
++
++    int index = extract_bits(
++        payload,
++        max(81 + linear_pixel * 3 - int(linear_pixel > anchor_pixel), 82),
++        (linear_pixel == 0 || linear_pixel == anchor_pixel) ? 2 : 3);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode22(uvec4 payload, int linear_pixel, int part, int anchor_pixel)
++{
++    ivec3 ep0, ep1;
++
++    int r0 = extract_bits(payload, 5, 8);
++    int g0 = extract_bits(payload, 15, 8);
++    int b0 = extract_bits(payload, 25, 8);
++    ep0 = ivec3(r0, g0, b0);
++
++    if (part != 0)
++    {
++        int r2 = extract_bits_sign(payload, 65, 5);
++        int g2 = extract_bits(payload, 41, 4) | (extract_bits(payload, 24, 1) << 4) | (extract_bits_sign(payload, 23, 1) << 5);
++        int b2 = extract_bits(payload, 61, 4) | (extract_bits_sign(payload, 14, 1) << 4);
++
++        int r3 = extract_bits_sign(payload, 71, 5);
++        int g3 = extract_bits(payload, 51, 4) | (extract_bits(payload, 40, 1) << 4) | (extract_bits_sign(payload, 33, 1) << 5);
++        int b3 = extract_bits(payload, 13, 1) | (extract_bits(payload, 60, 1) << 1) |
++                (extract_bits(payload, 70, 1) << 2) | (extract_bits(payload, 76, 1) << 3) |
++                (extract_bits_sign(payload, 34, 1) << 4);
++
++        ep1 = ivec3(r3, g3, b3) + ep0;
++        ep0 += ivec3(r2, g2, b2);
++    }
++    else
++    {
++        int r1 = extract_bits_sign(payload, 35, 5);
++        int g1 = extract_bits_sign(payload, 45, 6);
++        int b1 = extract_bits_sign(payload, 55, 5);
++        ep1 = ivec3(r1, g1, b1) + ep0;
++    }
++
++    ep0 = unquantize_endpoint(ep0, 8);
++    ep1 = unquantize_endpoint(ep1, 8);
++
++    int index = extract_bits(
++        payload,
++        max(81 + linear_pixel * 3 - int(linear_pixel > anchor_pixel), 82),
++        (linear_pixel == 0 || linear_pixel == anchor_pixel) ? 2 : 3);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode26(uvec4 payload, int linear_pixel, int part, int anchor_pixel)
++{
++    ivec3 ep0, ep1;
++
++    int r0 = extract_bits(payload, 5, 8);
++    int g0 = extract_bits(payload, 15, 8);
++    int b0 = extract_bits(payload, 25, 8);
++    ep0 = ivec3(r0, g0, b0);
++
++    if (part != 0)
++    {
++        int r2 = extract_bits_sign(payload, 65, 5);
++        int g2 = extract_bits(payload, 41, 4) | (extract_bits_sign(payload, 24, 1) << 4);
++        int b2 = extract_bits(payload, 61, 4) | (extract_bits(payload, 14, 1) << 4) | (extract_bits_sign(payload, 23, 1) << 5);
++
++        int r3 = extract_bits_sign(payload, 71, 5);
++        int g3 = extract_bits(payload, 51, 4) | (extract_bits_sign(payload, 40, 1) << 4);
++        int b3 = extract_bits(payload, 50, 1) | (extract_bits(payload, 13, 1) << 1) |
++                (extract_bits(payload, 70, 1) << 2) | (extract_bits(payload, 76, 1) << 3) |
++                (extract_bits(payload, 34, 1) << 4) | (extract_bits_sign(payload, 33, 1) << 5);
++
++        ep1 = ivec3(r3, g3, b3) + ep0;
++        ep0 += ivec3(r2, g2, b2);
++    }
++    else
++    {
++        int r1 = extract_bits_sign(payload, 35, 5);
++        int g1 = extract_bits_sign(payload, 45, 5);
++        int b1 = extract_bits_sign(payload, 55, 6);
++        ep1 = ivec3(r1, g1, b1) + ep0;
++    }
++
++    ep0 = unquantize_endpoint(ep0, 8);
++    ep1 = unquantize_endpoint(ep1, 8);
++
++    int index = extract_bits(
++        payload,
++        max(81 + linear_pixel * 3 - int(linear_pixel > anchor_pixel), 82),
++        (linear_pixel == 0 || linear_pixel == anchor_pixel) ? 2 : 3);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++DecodedInterpolation decode_bc6_mode30(uvec4 payload, int linear_pixel, int part, int anchor_pixel)
++{
++    ivec3 ep0, ep1;
++
++    if (part != 0)
++    {
++        int r2 = extract_bits(payload, 65, 6);
++        int g2 = extract_bits(payload, 41, 4) | (extract_bits(payload, 24, 1) << 4) | (extract_bits(payload, 21, 1) << 5);
++        int b2 = extract_bits(payload, 61, 4) | (extract_bits(payload, 14, 1) << 4) | (extract_bits(payload, 22, 1) << 5);
++
++        int r3 = extract_bits(payload, 71, 6);
++        int g3 = extract_bits(payload, 51, 4) | (extract_bits(payload, 11, 1) << 4) | (extract_bits(payload, 31, 1) << 5);
++        int b3 = extract_bits(payload, 12, 2) | (extract_bits(payload, 23, 1) << 2) |
++            (extract_bits(payload, 32, 1) << 3) | (extract_bits(payload, 34, 1) << 4) | (extract_bits(payload, 33, 1) << 5);
++
++        ep0 = ivec3(r2, g2, b2);
++        ep1 = ivec3(r3, g3, b3);
++    }
++    else
++    {
++        int r0 = extract_bits(payload, 5, 6);
++        int g0 = extract_bits(payload, 15, 6);
++        int b0 = extract_bits(payload, 25, 6);
++
++        int r1 = extract_bits(payload, 35, 6);
++        int g1 = extract_bits(payload, 45, 6);
++        int b1 = extract_bits(payload, 55, 6);
++
++        ep0 = ivec3(r0, g0, b0);
++        ep1 = ivec3(r1, g1, b1);
++    }
++
++    ep0 = unquantize_endpoint(ep0, 6);
++    ep1 = unquantize_endpoint(ep1, 6);
++
++    int index = extract_bits(
++        payload,
++        max(81 + linear_pixel * 3 - int(linear_pixel > anchor_pixel), 82),
++        (linear_pixel == 0 || linear_pixel == anchor_pixel) ? 2 : 3);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(ep0, ep1, w);
++}
++
++void main()
++{
++    ivec3 coord;
++    uvec4 payload;
++    int linear_pixel;
++    if (!bc_setup(coord, payload, linear_pixel))
++        return;
++
++    DecodedInterpolation interp;
++
++    int mode = extract_bits(payload, 0, 5);
++    int part_index = extract_bits(payload, 77, 5);
++    int part = (partition_table2[part_index] >> linear_pixel) & 1;
++    int anchor_pixel = anchor_table2[part_index];
++
++    if ((mode & 2) == 0)
++    {
++        if ((mode & 1) != 0)
++            interp = decode_bc6_mode1(payload, linear_pixel, part, anchor_pixel);
++        else
++            interp = decode_bc6_mode0(payload, linear_pixel, part, anchor_pixel);
++    }
++    else
++    {
++        switch (mode)
++        {
++        case 2:
++            interp = decode_bc6_mode2(payload, linear_pixel, part, anchor_pixel);
++            break;
++        case 3:
++            interp = decode_bc6_mode3(payload, linear_pixel);
++            break;
++        case 6:
++            interp = decode_bc6_mode6(payload, linear_pixel, part, anchor_pixel);
++            break;
++        case 7:
++            interp = decode_bc6_mode7(payload, linear_pixel);
++            break;
++        case 10:
++            interp = decode_bc6_mode10(payload, linear_pixel, part, anchor_pixel);
++            break;
++        case 11:
++            interp = decode_bc6_mode11(payload, linear_pixel);
++            break;
++        case 14:
++            interp = decode_bc6_mode14(payload, linear_pixel, part, anchor_pixel);
++            break;
++        case 15:
++            interp = decode_bc6_mode15(payload, linear_pixel);
++            break;
++        case 18:
++            interp = decode_bc6_mode18(payload, linear_pixel, part, anchor_pixel);
++            break;
++        case 22:
++            interp = decode_bc6_mode22(payload, linear_pixel, part, anchor_pixel);
++            break;
++        case 26:
++            interp = decode_bc6_mode26(payload, linear_pixel, part, anchor_pixel);
++            break;
++        case 30:
++            interp = decode_bc6_mode30(payload, linear_pixel, part, anchor_pixel);
++            break;
++        default:
++            interp = DecodedInterpolation(ivec3(0), ivec3(0), 0);
++            break;
++        }
++    }
++
++    ivec3 rgba_result = interpolate_endpoint(interp);
++
++    // Squeeze range.
++    if (SIGNED)
++    {
++        ivec3 neg_result = 0x8000 | (((-rgba_result) * 31) >> 5);
++        ivec3 pos_result = (rgba_result * 31) >> 5;
++        rgba_result = mix(pos_result, neg_result, lessThan(rgba_result, ivec3(0)));
++
++        // Fixup for -0.0. Seems to not be emitted by hardware decoder.
++        rgba_result = mix(rgba_result, ivec3(0), equal(rgba_result, ivec3(0x8000)));
++    }
++    else
++    {
++        rgba_result = (rgba_result * 31) >> 6;
++    }
++
++    imageStore(uOutput, coord, uvec4(rgba_result, 0x3c00));
++}
+\ No newline at end of file
+diff --git a/src/broadcom/vulkan/bc/bc7.comp b/src/broadcom/vulkan/bc/bc7.comp
+new file mode 100644
+index 0000000..967ed09
+--- /dev/null
++++ b/src/broadcom/vulkan/bc/bc7.comp
+@@ -0,0 +1,556 @@
++#version 450
++/* Taken from Granite (https://github.com/Themaister/Granite,
++ * assets/shaders/decode/), MIT licence, by Hans-Kristian Arntzen; the
++ * input/output interface was changed for v3dv (v3dv_bc_io.h): 2D array
++ * images, a region offset, and blocks read from a buffer or an image.
++ */
++/* Copyright (c) 2020-2026 Hans-Kristian Arntzen
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ */
++
++
++#extension GL_GOOGLE_include_directive : require
++#define BC_OUT_FORMAT rgba8ui
++#include "v3dv_bc_io.h"
++#include "bitextract.h"
++
++
++
++
++const int weight_table2[4] = int[](0, 21, 43, 64);
++const int weight_table3[8] = int[](0, 9, 18, 27, 37, 46, 55, 64);
++const int weight_table4[16] = int[](0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64);
++
++#define P3(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p) \
++    (((a) << 0) | ((b) << 2) | ((c) << 4) | ((d) << 6) | \
++    ((e) << 8) | ((f) << 10) | ((g) << 12) | ((h) << 14) | \
++    ((i) << 16) | ((j) << 18) | ((k) << 20) | ((l) << 22) | \
++    ((m) << 24) | ((n) << 26) | ((o) << 28) | ((p) << 30))
++
++const int partition_table3[64] = int[](
++    P3(0, 0, 1, 1, 0, 0, 1, 1, 0, 2, 2, 1, 2, 2, 2, 2),
++    P3(0, 0, 0, 1, 0, 0, 1, 1, 2, 2, 1, 1, 2, 2, 2, 1),
++    P3(0, 0, 0, 0, 2, 0, 0, 1, 2, 2, 1, 1, 2, 2, 1, 1),
++    P3(0, 2, 2, 2, 0, 0, 2, 2, 0, 0, 1, 1, 0, 1, 1, 1),
++    P3(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 1, 1, 2, 2),
++    P3(0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 2, 2),
++    P3(0, 0, 2, 2, 0, 0, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1),
++    P3(0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1),
++
++    P3(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2),
++    P3(0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2),
++    P3(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2),
++    P3(0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2),
++    P3(0, 1, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2),
++    P3(0, 1, 2, 2, 0, 1, 2, 2, 0, 1, 2, 2, 0, 1, 2, 2),
++    P3(0, 0, 1, 1, 0, 1, 1, 2, 1, 1, 2, 2, 1, 2, 2, 2),
++    P3(0, 0, 1, 1, 2, 0, 0, 1, 2, 2, 0, 0, 2, 2, 2, 0),
++
++    P3(0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 2, 1, 1, 2, 2),
++    P3(0, 1, 1, 1, 0, 0, 1, 1, 2, 0, 0, 1, 2, 2, 0, 0),
++    P3(0, 0, 0, 0, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2),
++    P3(0, 0, 2, 2, 0, 0, 2, 2, 0, 0, 2, 2, 1, 1, 1, 1),
++    P3(0, 1, 1, 1, 0, 1, 1, 1, 0, 2, 2, 2, 0, 2, 2, 2),
++    P3(0, 0, 0, 1, 0, 0, 0, 1, 2, 2, 2, 1, 2, 2, 2, 1),
++    P3(0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 2, 2, 0, 1, 2, 2),
++    P3(0, 0, 0, 0, 1, 1, 0, 0, 2, 2, 1, 0, 2, 2, 1, 0),
++
++    P3(0, 1, 2, 2, 0, 1, 2, 2, 0, 0, 1, 1, 0, 0, 0, 0),
++    P3(0, 0, 1, 2, 0, 0, 1, 2, 1, 1, 2, 2, 2, 2, 2, 2),
++    P3(0, 1, 1, 0, 1, 2, 2, 1, 1, 2, 2, 1, 0, 1, 1, 0),
++    P3(0, 0, 0, 0, 0, 1, 1, 0, 1, 2, 2, 1, 1, 2, 2, 1),
++    P3(0, 0, 2, 2, 1, 1, 0, 2, 1, 1, 0, 2, 0, 0, 2, 2),
++    P3(0, 1, 1, 0, 0, 1, 1, 0, 2, 0, 0, 2, 2, 2, 2, 2),
++    P3(0, 0, 1, 1, 0, 1, 2, 2, 0, 1, 2, 2, 0, 0, 1, 1),
++    P3(0, 0, 0, 0, 2, 0, 0, 0, 2, 2, 1, 1, 2, 2, 2, 1),
++
++    P3(0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 2, 2, 1, 2, 2, 2),
++    P3(0, 2, 2, 2, 0, 0, 2, 2, 0, 0, 1, 2, 0, 0, 1, 1),
++    P3(0, 0, 1, 1, 0, 0, 1, 2, 0, 0, 2, 2, 0, 2, 2, 2),
++    P3(0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0),
++    P3(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0),
++    P3(0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0),
++    P3(0, 1, 2, 0, 2, 0, 1, 2, 1, 2, 0, 1, 0, 1, 2, 0),
++    P3(0, 0, 1, 1, 2, 2, 0, 0, 1, 1, 2, 2, 0, 0, 1, 1),
++
++    P3(0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 0, 0, 0, 0, 1, 1),
++    P3(0, 1, 0, 1, 0, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2),
++    P3(0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 2, 1, 2, 1, 2, 1),
++    P3(0, 0, 2, 2, 1, 1, 2, 2, 0, 0, 2, 2, 1, 1, 2, 2),
++    P3(0, 0, 2, 2, 0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 1, 1),
++    P3(0, 2, 2, 0, 1, 2, 2, 1, 0, 2, 2, 0, 1, 2, 2, 1),
++    P3(0, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 0, 1, 0, 1),
++    P3(0, 0, 0, 0, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1),
++
++    P3(0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 2, 2, 2, 2),
++    P3(0, 2, 2, 2, 0, 1, 1, 1, 0, 2, 2, 2, 0, 1, 1, 1),
++    P3(0, 0, 0, 2, 1, 1, 1, 2, 0, 0, 0, 2, 1, 1, 1, 2),
++    P3(0, 0, 0, 0, 2, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2),
++    P3(0, 2, 2, 2, 0, 1, 1, 1, 0, 1, 1, 1, 0, 2, 2, 2),
++    P3(0, 0, 0, 2, 1, 1, 1, 2, 1, 1, 1, 2, 0, 0, 0, 2),
++    P3(0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 2, 2, 2, 2),
++    P3(0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 2, 2, 1, 1, 2),
++
++    P3(0, 1, 1, 0, 0, 1, 1, 0, 2, 2, 2, 2, 2, 2, 2, 2),
++    P3(0, 0, 2, 2, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 2, 2),
++    P3(0, 0, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2, 0, 0, 2, 2),
++    P3(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 2),
++    P3(0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1),
++    P3(0, 2, 2, 2, 1, 2, 2, 2, 0, 2, 2, 2, 1, 2, 2, 2),
++    P3(0, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2),
++    P3(0, 1, 1, 1, 2, 0, 1, 1, 2, 2, 0, 1, 2, 2, 2, 0));
++
++#define P2(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p) \
++    (((a) << 0) | ((b) << 1) | ((c) << 2) | ((d) << 3) | \
++    ((e) << 4) | ((f) << 5) | ((g) << 6) | ((h) << 7) | \
++    ((i) << 8) | ((j) << 9) | ((k) << 10) | ((l) << 11) | \
++    ((m) << 12) | ((n) << 13) | ((o) << 14) | ((p) << 15))
++const int partition_table2[64] = int[](
++    P2(0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1),
++    P2(0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1),
++    P2(0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1),
++    P2(0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1),
++    P2(0, 0, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1, 1),
++
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1),
++    P2(0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1),
++    P2(0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1),
++
++    P2(0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1),
++    P2(0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0),
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0),
++    P2(0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0),
++    P2(0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0),
++    P2(0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0),
++    P2(0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0),
++    P2(0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 1),
++
++    P2(0, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0),
++    P2(0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0),
++    P2(0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0),
++    P2(0, 0, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0),
++    P2(0, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0),
++    P2(0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0),
++    P2(0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0),
++    P2(0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0),
++
++    P2(0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1),
++    P2(0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1),
++    P2(0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0),
++    P2(0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0),
++    P2(0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0),
++    P2(0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0),
++    P2(0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1),
++    P2(0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1),
++
++    P2(0, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0),
++    P2(0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 0, 0),
++    P2(0, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0),
++    P2(0, 0, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0),
++    P2(0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0),
++    P2(0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1),
++    P2(0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1),
++    P2(0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0),
++
++    P2(0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0),
++    P2(0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0),
++    P2(0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0),
++    P2(0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0),
++    P2(0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1),
++    P2(0, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1),
++    P2(0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0),
++    P2(0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0),
++
++    P2(0, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 1),
++    P2(0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1),
++    P2(0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1),
++    P2(0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1),
++    P2(0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1),
++    P2(0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0),
++    P2(0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0),
++    P2(0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1));
++
++const int anchor_table2[64] = int[](
++    15, 15, 15, 15, 15, 15, 15, 15,
++    15, 15, 15, 15, 15, 15, 15, 15,
++    15, 2, 8, 2, 2, 8, 8, 15,
++    2, 8, 2, 2, 8, 8, 2, 2,
++    15, 15, 6, 8, 2, 8, 15, 15,
++    2, 8, 2, 2, 2, 15, 15, 6,
++    6, 2, 6, 8, 15, 15, 2, 2,
++    15, 15, 15, 15, 15, 2, 2, 15);
++
++const ivec2 anchor_table3[64] = ivec2[](
++    ivec2(3, 15), ivec2(3, 8), ivec2(15, 8), ivec2(15, 3), ivec2(8, 15), ivec2(3, 15), ivec2(15, 3), ivec2(15, 8),
++    ivec2(8, 15), ivec2(8, 15), ivec2(6, 15), ivec2(6, 15), ivec2(6, 15), ivec2(5, 15), ivec2(3, 15), ivec2(3, 8),
++    ivec2(3, 15), ivec2(3, 8), ivec2(8, 15), ivec2(15, 3), ivec2(3, 15), ivec2(3, 8), ivec2(6, 15), ivec2(10, 8),
++    ivec2(5, 3), ivec2(8, 15), ivec2(8, 6), ivec2(6, 10), ivec2(8, 15), ivec2(5, 15), ivec2(15, 10), ivec2(15, 8),
++    ivec2(8, 15), ivec2(15, 3), ivec2(3, 15), ivec2(5, 10), ivec2(6, 10), ivec2(10, 8), ivec2(8, 9), ivec2(15, 10),
++    ivec2(15, 6), ivec2(3, 15), ivec2(15, 8), ivec2(5, 15), ivec2(15, 3), ivec2(15, 6), ivec2(15, 6), ivec2(15, 8),
++    ivec2(3, 15), ivec2(15, 3), ivec2(5, 15), ivec2(5, 15), ivec2(5, 15), ivec2(8, 15), ivec2(5, 15), ivec2(10, 15),
++    ivec2(5, 15), ivec2(10, 15), ivec2(8, 15), ivec2(13, 15), ivec2(15, 3), ivec2(12, 15), ivec2(3, 15), ivec2(3, 8)
++);
++
++struct DecodedInterpolation
++{
++    uvec4 ep0, ep1;
++    uint color_weight;
++    uint alpha_weight;
++    uint rotation;
++};
++
++DecodedInterpolation decode_bc7_mode0(uvec4 payload, int linear_pixel)
++{
++    int part_index = extract_bits(payload, 1, 4);
++    int part = (partition_table3[part_index] >> (2 * linear_pixel)) & 3;
++    int bit_offset = part * 8;
++
++    int r0 = extract_bits(payload, 5 + bit_offset, 4);
++    int r1 = extract_bits(payload, 9 + bit_offset, 4);
++    int g0 = extract_bits(payload, 29 + bit_offset, 4);
++    int g1 = extract_bits(payload, 33 + bit_offset, 4);
++    int b0 = extract_bits(payload, 53 + bit_offset, 4);
++    int b1 = extract_bits(payload, 57 + bit_offset, 4);
++
++    int sep0 = extract_bits(payload, 77 + part * 2, 1);
++    int sep1 = extract_bits(payload, 78 + part * 2, 1);
++
++    ivec2 anchor_pixels = anchor_table3[part_index];
++    int index = extract_bits(
++            payload,
++            max(82 + linear_pixel * 3 - int(linear_pixel > anchor_pixels.x) - int(linear_pixel > anchor_pixels.y), 83),
++            (linear_pixel == anchor_pixels.y || linear_pixel == anchor_pixels.x || linear_pixel == 0) ? 2 : 3);
++
++    ivec3 rgb0 = ivec3(r0, g0, b0);
++    ivec3 rgb1 = ivec3(r1, g1, b1);
++    rgb0 = (rgb0 << 4) | (sep0 << 3) | (rgb0 >> 1);
++    rgb1 = (rgb1 << 4) | (sep1 << 3) | (rgb1 >> 1);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(uvec4(rgb0, 0xff), uvec4(rgb1, 0xff), w, w, 0);
++}
++
++DecodedInterpolation decode_bc7_mode1(uvec4 payload, int linear_pixel)
++{
++    int part_index = extract_bits(payload, 2, 6);
++    int part = (partition_table2[part_index] >> linear_pixel) & 1;
++    int bit_offset = part * 12;
++
++    int r0 = extract_bits(payload, 8 + bit_offset, 6);
++    int r1 = extract_bits(payload, 14 + bit_offset, 6);
++    int g0 = extract_bits(payload, 32 + bit_offset, 6);
++    int g1 = extract_bits(payload, 38 + bit_offset, 6);
++    int b0 = extract_bits(payload, 56 + bit_offset, 6);
++    int b1 = extract_bits(payload, 62 + bit_offset, 6);
++    int sep = extract_bits(payload, 80 + part, 1) << 1;
++
++    int anchor_pixel = anchor_table2[part_index];
++
++    int index = extract_bits(
++        payload,
++        max(81 + linear_pixel * 3 - int(linear_pixel > anchor_pixel), 82),
++        (linear_pixel == anchor_pixel || linear_pixel == 0) ? 2 : 3);
++
++    ivec3 rgb0 = ivec3(r0, g0, b0);
++    ivec3 rgb1 = ivec3(r1, g1, b1);
++    rgb0 = (rgb0 << 2) | sep | (rgb0 >> 5);
++    rgb1 = (rgb1 << 2) | sep | (rgb1 >> 5);
++
++    int w = weight_table3[index];
++    return DecodedInterpolation(uvec4(rgb0, 0xff), uvec4(rgb1, 0xff), w, w, 0);
++}
++
++DecodedInterpolation decode_bc7_mode2(uvec4 payload, int linear_pixel)
++{
++    int part_index = extract_bits(payload, 3, 6);
++    int part = (partition_table3[part_index] >> (2 * linear_pixel)) & 3;
++    int bit_offset = part * 10;
++
++    int r0 = extract_bits(payload, 9 + bit_offset, 5);
++    int r1 = extract_bits(payload, 14 + bit_offset, 5);
++    int g0 = extract_bits(payload, 39 + bit_offset, 5);
++    int g1 = extract_bits(payload, 44 + bit_offset, 5);
++    int b0 = extract_bits(payload, 69 + bit_offset, 5);
++    int b1 = extract_bits(payload, 74 + bit_offset, 5);
++
++    ivec2 anchor_pixels = anchor_table3[part_index];
++    int index = extract_bits(
++            payload,
++            max(98 + linear_pixel * 2 - int(linear_pixel > anchor_pixels.x) - int(linear_pixel > anchor_pixels.y), 99),
++            (linear_pixel == anchor_pixels.y || linear_pixel == anchor_pixels.x || linear_pixel == 0) ? 1 : 2);
++
++    ivec3 rgb0 = ivec3(r0, g0, b0);
++    ivec3 rgb1 = ivec3(r1, g1, b1);
++    rgb0 = (rgb0 << 3) | (rgb0 >> 2);
++    rgb1 = (rgb1 << 3) | (rgb1 >> 2);
++
++    int w = weight_table2[index];
++    return DecodedInterpolation(uvec4(rgb0, 0xff), uvec4(rgb1, 0xff), w, w, 0);
++}
++
++DecodedInterpolation decode_bc7_mode3(uvec4 payload, int linear_pixel)
++{
++    int part_index = extract_bits(payload, 4, 6);
++    int part = (partition_table2[part_index] >> linear_pixel) & 1;
++    int bit_offset = part * 14;
++
++    int r0 = extract_bits(payload, 10 + bit_offset, 7);
++    int r1 = extract_bits(payload, 17 + bit_offset, 7);
++    int g0 = extract_bits(payload, 38 + bit_offset, 7);
++    int g1 = extract_bits(payload, 45 + bit_offset, 7);
++    int b0 = extract_bits(payload, 66 + bit_offset, 7);
++    int b1 = extract_bits(payload, 73 + bit_offset, 7);
++
++    int sep0 = extract_bits(payload, 94 + part * 2, 1);
++    int sep1 = extract_bits(payload, 95 + part * 2, 1);
++
++    int anchor_pixel = anchor_table2[part_index];
++
++    int index = extract_bits(
++        payload,
++        max(97 + linear_pixel * 2 - int(linear_pixel > anchor_pixel), 98),
++        (linear_pixel == anchor_pixel || linear_pixel == 0) ? 1 : 2);
++
++    ivec3 rgb0 = ivec3(r0, g0, b0);
++    ivec3 rgb1 = ivec3(r1, g1, b1);
++    rgb0 = (rgb0 << 1) | sep0;
++    rgb1 = (rgb1 << 1) | sep1;
++
++    int w = weight_table2[index];
++    return DecodedInterpolation(uvec4(rgb0, 0xff), uvec4(rgb1, 0xff), w, w, 0);
++}
++
++DecodedInterpolation decode_bc7_mode4(uvec4 payload, int linear_pixel)
++{
++    int rot = extract_bits(payload, 5, 2);
++    bool isb = (payload.x & 0x80u) != 0u;
++    int r0 = extract_bits(payload, 8, 5);
++    int r1 = extract_bits(payload, 13, 5);
++    int g0 = extract_bits(payload, 18, 5);
++    int g1 = extract_bits(payload, 23, 5);
++    int b0 = extract_bits(payload, 28, 5);
++    int b1 = extract_bits(payload, 33, 5);
++    int a0 = extract_bits(payload, 38, 6);
++    int a1 = extract_bits(payload, 44, 6);
++
++    int primary_index = extract_bits(
++            payload,
++            max(49 + linear_pixel * 2, 50),
++            linear_pixel == 0 ? 1 : 2);
++    int secondary_index = extract_bits(
++            payload,
++            max(80 + linear_pixel * 3, 81),
++            linear_pixel == 0 ? 2 : 3);
++
++    int color_weight = weight_table2[primary_index];
++    int alpha_weight = weight_table3[secondary_index];
++
++    if (isb)
++    {
++        int tmp = color_weight;
++        color_weight = alpha_weight;
++        alpha_weight = tmp;
++    }
++
++    ivec3 rgb0 = ivec3(r0, g0, b0);
++    ivec3 rgb1 = ivec3(r1, g1, b1);
++    rgb0 = (rgb0 << 3) | (rgb0 >> 2);
++    rgb1 = (rgb1 << 3) | (rgb1 >> 2);
++    a0 = (a0 << 2) | (a0 >> 4);
++    a1 = (a1 << 2) | (a1 >> 4);
++    return DecodedInterpolation(uvec4(rgb0, a0), uvec4(rgb1, a1), color_weight, alpha_weight, rot);
++}
++
++DecodedInterpolation decode_bc7_mode5(uvec4 payload, int linear_pixel)
++{
++    int rot = extract_bits(payload, 6, 2);
++    int r0 = extract_bits(payload, 8, 7);
++    int r1 = extract_bits(payload, 15, 7);
++    int g0 = extract_bits(payload, 22, 7);
++    int g1 = extract_bits(payload, 29, 7);
++    int b0 = extract_bits(payload, 36, 7);
++    int b1 = extract_bits(payload, 43, 7);
++    int a0 = extract_bits(payload, 50, 8);
++    int a1 = extract_bits(payload, 58, 8);
++
++    int primary_index = extract_bits(
++            payload,
++            max(65 + linear_pixel * 2, 66),
++            linear_pixel == 0 ? 1 : 2);
++    int secondary_index = extract_bits(
++            payload,
++            max(96 + linear_pixel * 2, 97),
++            linear_pixel == 0 ? 1 : 2);
++
++    int color_weight = weight_table2[primary_index];
++    int alpha_weight = weight_table2[secondary_index];
++
++    ivec3 rgb0 = ivec3(r0, g0, b0);
++    ivec3 rgb1 = ivec3(r1, g1, b1);
++    rgb0 = (rgb0 << 1) | (rgb0 >> 6);
++    rgb1 = (rgb1 << 1) | (rgb1 >> 6);
++    return DecodedInterpolation(uvec4(rgb0, a0), uvec4(rgb1, a1), color_weight, alpha_weight, rot);
++}
++
++DecodedInterpolation decode_bc7_mode6(uvec4 payload, int linear_pixel)
++{
++    int sep0 = extract_bits(payload, 63, 1);
++    int sep1 = extract_bits(payload, 64, 1);
++    int r0 = extract_bits(payload, 7, 7);
++    int r1 = extract_bits(payload, 14, 7);
++    int g0 = extract_bits(payload, 21, 7);
++    int g1 = extract_bits(payload, 28, 7);
++    int b0 = extract_bits(payload, 35, 7);
++    int b1 = extract_bits(payload, 42, 7);
++    int a0 = extract_bits(payload, 49, 7);
++    int a1 = extract_bits(payload, 56, 7);
++
++    ivec4 ep0 = ivec4(r0, g0, b0, a0) * 2 + sep0;
++    ivec4 ep1 = ivec4(r1, g1, b1, a1) * 2 + sep1;
++
++    int index = extract_bits(
++            payload,
++            max(64 + linear_pixel * 4, 65),
++            linear_pixel == 0 ? 3 : 4);
++
++    int w = weight_table4[index];
++    return DecodedInterpolation(ep0, ep1, w, w, 0);
++}
++
++DecodedInterpolation decode_bc7_mode7(uvec4 payload, int linear_pixel)
++{
++    int part_index = extract_bits(payload, 8, 6);
++    int part = (partition_table2[part_index] >> linear_pixel) & 1;
++    int bit_offset = part * 10;
++
++    int r0 = extract_bits(payload, 14 + bit_offset, 5);
++    int r1 = extract_bits(payload, 19 + bit_offset, 5);
++    int g0 = extract_bits(payload, 34 + bit_offset, 5);
++    int g1 = extract_bits(payload, 39 + bit_offset, 5);
++    int b0 = extract_bits(payload, 54 + bit_offset, 5);
++    int b1 = extract_bits(payload, 59 + bit_offset, 5);
++    int a0 = extract_bits(payload, 74 + bit_offset, 5);
++    int a1 = extract_bits(payload, 79 + bit_offset, 5);
++
++    int sep0 = extract_bits(payload, 94 + part * 2, 1);
++    int sep1 = extract_bits(payload, 95 + part * 2, 1);
++
++    int anchor_pixel = anchor_table2[part_index];
++
++    int index = extract_bits(
++        payload,
++        max(97 + linear_pixel * 2 - int(linear_pixel > anchor_pixel), 98),
++        (linear_pixel == anchor_pixel || linear_pixel == 0) ? 1 : 2);
++
++    ivec4 rgba0 = ivec4(r0, g0, b0, a0);
++    ivec4 rgba1 = ivec4(r1, g1, b1, a1);
++    rgba0 = (rgba0 << 3) | (rgba0 >> 3) | (sep0 << 2);
++    rgba1 = (rgba1 << 3) | (rgba1 >> 3) | (sep1 << 2);
++
++    int w = weight_table2[index];
++    return DecodedInterpolation(rgba0, rgba1, w, w, 0);
++}
++
++uvec4 interpolate_endpoint(DecodedInterpolation interp)
++{
++    uvec3 rgb = (((64u - interp.color_weight) * interp.ep0.rgb + interp.color_weight * interp.ep1.rgb + 32) >> 6);
++    uint a = (((64u - interp.alpha_weight) * interp.ep0.a + interp.alpha_weight * interp.ep1.a + 32) >> 6);
++    uvec4 rgba = uvec4(rgb, a);
++
++    switch (interp.rotation)
++    {
++    default:
++        break;
++    case 1u:
++        rgba = rgba.agbr;
++        break;
++    case 2u:
++        rgba = rgba.rabg;
++        break;
++    case 3u:
++        rgba = rgba.rgab;
++        break;
++    }
++
++    return rgba;
++}
++
++void main()
++{
++    ivec3 coord;
++    uvec4 payload;
++    int linear_pixel;
++    if (!bc_setup(coord, payload, linear_pixel))
++        return;
++
++    DecodedInterpolation interp;
++
++    int mode = findLSB(payload.x);
++    switch (mode)
++    {
++    case 0:
++        interp = decode_bc7_mode0(payload, linear_pixel);
++        break;
++
++    case 1:
++        interp = decode_bc7_mode1(payload, linear_pixel);
++        break;
++
++    case 2:
++        interp = decode_bc7_mode2(payload, linear_pixel);
++        break;
++
++    case 3:
++        interp = decode_bc7_mode3(payload, linear_pixel);
++        break;
++
++    case 4:
++        interp = decode_bc7_mode4(payload, linear_pixel);
++        break;
++
++    case 5:
++        interp = decode_bc7_mode5(payload, linear_pixel);
++        break;
++
++    case 6:
++        interp = decode_bc7_mode6(payload, linear_pixel);
++        break;
++
++    case 7:
++        interp = decode_bc7_mode7(payload, linear_pixel);
++        break;
++
++    default:
++        interp = DecodedInterpolation(uvec4(0), uvec4(0), 0, 0, 0);
++        break;
++    }
++
++    uvec4 rgba_result = interpolate_endpoint(interp);
++    imageStore(uOutput, coord, rgba_result);
++}
+\ No newline at end of file
+diff --git a/src/broadcom/vulkan/bc/bitextract.h b/src/broadcom/vulkan/bc/bitextract.h
+new file mode 100644
+index 0000000..dfb5b52
+--- /dev/null
++++ b/src/broadcom/vulkan/bc/bitextract.h
+@@ -0,0 +1,83 @@
++/* Copyright (c) 2020-2026 Hans-Kristian Arntzen
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be
++ * included in all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++ */
++
++#ifndef BITEXTRACT_H_
++#define BITEXTRACT_H_
++
++int extract_bits(uvec4 payload, int offset, int bits)
++{
++	int last_offset = offset + bits - 1;
++	int result;
++
++	if (bits <= 0)
++		result = 0;
++	else if ((last_offset >> 5) == (offset >> 5))
++		result = int(bitfieldExtract(payload[offset >> 5], offset & 31, bits));
++	else
++	{
++		int first_bits = 32 - (offset & 31);
++		int result_first = int(bitfieldExtract(payload[offset >> 5], offset & 31, first_bits));
++		int result_second = int(bitfieldExtract(payload[(offset >> 5) + 1], 0, bits - first_bits));
++		result = result_first | (result_second << first_bits);
++	}
++	return result;
++}
++
++int extract_bits_sign(uvec4 payload, int offset, int bits)
++{
++	int last_offset = offset + bits - 1;
++	int result;
++
++	if (bits <= 0)
++		result = 0;
++	else if ((last_offset >> 5) == (offset >> 5))
++		result = bitfieldExtract(int(payload[offset >> 5]), offset & 31, bits);
++	else
++	{
++		int first_bits = 32 - (offset & 31);
++		int result_first = int(bitfieldExtract(payload[offset >> 5], offset & 31, first_bits));
++		int result_second = bitfieldExtract(int(payload[(offset >> 5) + 1]), 0, bits - first_bits);
++		result = result_first | (result_second << first_bits);
++	}
++	return result;
++}
++
++int extract_bits_reverse(uvec4 payload, int offset, int bits)
++{
++	int last_offset = offset + bits - 1;
++	int result;
++
++	if (bits <= 0)
++		result = 0;
++	else if ((last_offset >> 5) == (offset >> 5))
++		result = int(bitfieldReverse(bitfieldExtract(payload[offset >> 5], offset & 31, bits)) >> (32 - bits));
++	else
++	{
++		int first_bits = 32 - (offset & 31);
++		uint result_first = bitfieldExtract(payload[offset >> 5], offset & 31, first_bits);
++		uint result_second = bitfieldExtract(payload[(offset >> 5) + 1], 0, bits - first_bits);
++		result = int(bitfieldReverse(result_first | (result_second << first_bits)) >> (32 - bits));
++	}
++	return result;
++}
++
++#endif
+\ No newline at end of file
+diff --git a/src/broadcom/vulkan/bc/rgtc.comp b/src/broadcom/vulkan/bc/rgtc.comp
+new file mode 100644
+index 0000000..67115c9
+--- /dev/null
++++ b/src/broadcom/vulkan/bc/rgtc.comp
+@@ -0,0 +1,73 @@
++#version 450
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * BC4/BC5 (RGTC) decode for v3dv, unsigned and signed. The unsigned path
++ * follows Granite's rgtc.h (MIT, Hans-Kristian Arntzen); the signed path is
++ * the same interpolation on two's-complement endpoints (-127..127).
++ * Output: raw bytes (r8ui/rg8ui view of the R8/R8G8 UNORM or SNORM twin).
++ */
++#extension GL_GOOGLE_include_directive : require
++#ifdef BC_RG
++#define BC_OUT_FORMAT rg8ui
++#else
++#define BC_OUT_FORMAT r8ui
++#endif
++#include "v3dv_bc_io.h"
++
++layout(constant_id = 0) const bool SIGNED = false;
++
++uint rgtc_code(uvec2 payload, int linear_pixel)
++{
++    int bit_offset = 16 + linear_pixel * 3;
++    if (bit_offset <= 29)
++        return bitfieldExtract(payload.x, bit_offset, 3);
++    else if (bit_offset >= 32)
++        return bitfieldExtract(payload.y, bit_offset - 32, 3);
++    return bitfieldExtract(payload.x, 31, 1) | ((payload.y & 3u) << 1);
++}
++
++uint decode_rgtc(uvec2 payload, int linear_pixel)
++{
++    uint bits = rgtc_code(payload, linear_pixel);
++    float res;
++    if (SIGNED) {
++        float ep0 = float(max(bitfieldExtract(int(payload.x), 0, 8), -127)) / 127.0;
++        float ep1 = float(max(bitfieldExtract(int(payload.x), 8, 8), -127)) / 127.0;
++        if (bits < 2u)
++            res = bits != 0u ? ep1 : ep0;
++        else if (ep0 > ep1)
++            res = mix(ep0, ep1, (1.0 / 7.0) * float(bits - 1u));
++        else if (bits > 5u)
++            res = (bits & 1u) != 0u ? 1.0 : -1.0;
++        else
++            res = mix(ep0, ep1, (1.0 / 5.0) * float(bits - 1u));
++        return uint(int(round(clamp(res, -1.0, 1.0) * 127.0))) & 0xffu;
++    }
++    float ep0 = float(payload.x & 0xffu) / 255.0;
++    float ep1 = float((payload.x >> 8) & 0xffu) / 255.0;
++    if (bits < 2u)
++        res = bits != 0u ? ep1 : ep0;
++    else if (ep0 > ep1)
++        res = mix(ep0, ep1, (1.0 / 7.0) * float(bits - 1u));
++    else if (bits > 5u)
++        res = float(bits & 1u);
++    else
++        res = mix(ep0, ep1, (1.0 / 5.0) * float(bits - 1u));
++    return uint(round(clamp(res, 0.0, 1.0) * 255.0));
++}
++
++void main()
++{
++    ivec3 coord;
++    uvec4 payload;
++    int linear_pixel;
++    if (!bc_setup(coord, payload, linear_pixel))
++        return;
++    uvec4 v = uvec4(decode_rgtc(payload.xy, linear_pixel), 0u, 0u, 0u);
++#ifdef BC_RG
++    v.y = decode_rgtc(payload.zw, linear_pixel);
++#endif
++    imageStore(uOutput, coord, v);
++}
+diff --git a/src/broadcom/vulkan/bc/v3dv_bc_io.h b/src/broadcom/vulkan/bc/v3dv_bc_io.h
+new file mode 100644
+index 0000000..fa73c5f
+--- /dev/null
++++ b/src/broadcom/vulkan/bc/v3dv_bc_io.h
+@@ -0,0 +1,67 @@
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Interface of the v3dv BC4-BC7 decode shaders (v3dv_bc.c). V3D 7.1 samples
++ * BC1-3 natively; BC4-7 images keep their blocks for copies and get a
++ * decoded twin image that views of the BC format sample from. A decode
++ * dispatch writes the texels of one copy region of one mip level:
++ * invocation (x, y, z) = texel (offset + (x, y)) of layer base_layer + z.
++ * Blocks come from a buffer (vkCmdCopyBufferToImage) or from an image whose
++ * texels are blocks (vkCmdCopyImage from a size-compatible format).
++ */
++#extension GL_EXT_samplerless_texture_functions : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference_uvec2 : require
++
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 0, BC_OUT_FORMAT) writeonly uniform uimage2DArray uOutput;
++layout(set = 0, binding = 1) uniform utexture2DArray uInput;
++
++layout(constant_id = 1) const bool FROM_BUFFER = true;
++layout(constant_id = 2) const bool BLOCK8 = false; /* 8-byte blocks (BC4) */
++
++layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer BcBlocks8 { uvec2 b[]; };
++layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer BcBlocks16 { uvec4 b[]; };
++
++layout(push_constant) uniform Registers
++{
++    ivec2 offset;      /* first texel written, block aligned */
++    ivec2 extent;      /* texels written, clipped to the mip level */
++    ivec2 src_offset;  /* image source: first block read */
++    uvec2 addr;        /* buffer source: address of the region's first block */
++    uint row_blocks;   /* buffer source: blocks per row */
++    uint layer_blocks; /* buffer source: blocks per layer */
++    int base_layer;    /* first layer written */
++    int src_layer;     /* image source: first layer read */
++} registers;
++
++bool bc_setup(out ivec3 coord, out uvec4 payload, out int linear_pixel)
++{
++    ivec2 rel = ivec2(gl_GlobalInvocationID.xy);
++    coord = ivec3(0);
++    payload = uvec4(0);
++    linear_pixel = 0;
++    if (any(greaterThanEqual(rel, registers.extent)))
++        return false;
++    int layer = int(gl_GlobalInvocationID.z);
++    coord = ivec3(registers.offset + rel, registers.base_layer + layer);
++    ivec2 tile = rel >> 2;
++    ivec2 pix = rel & 3;
++    linear_pixel = 4 * pix.y + pix.x;
++    if (FROM_BUFFER) {
++        uint idx = uint(layer) * registers.layer_blocks +
++                   uint(tile.y) * registers.row_blocks + uint(tile.x);
++        if (BLOCK8)
++            payload = uvec4(BcBlocks8(registers.addr).b[idx], 0u, 0u);
++        else
++            payload = BcBlocks16(registers.addr).b[idx];
++    } else {
++        payload = texelFetch(uInput, ivec3(registers.src_offset + tile,
++                                           registers.src_layer + layer), 0);
++        if (BLOCK8)
++            payload.zw = uvec2(0u);
++    }
++    return true;
++}
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index 67f1ece..7254ea0 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -29,6 +29,7 @@ v3dv_entrypoints = custom_target(
+ )
+ 
+ libv3dv_files = files(
++  'v3dv_bc.c',
+   'v3dv_bo.c',
+   'v3dv_bo.h',
+   'v3dv_cl.c',
+@@ -82,6 +83,24 @@ libv3dv_files += custom_target(
+   depfile : 'float64_spv.h.d',
+ )
+ 
++# textureCompressionBC: BC4-7 decode shaders (v3dv_bc.c)
++foreach bc : [['bc_rgtc1_spv.h', 'rgtc.comp', []],
++              ['bc_rgtc2_spv.h', 'rgtc.comp', ['-DBC_RG']],
++              ['bc6_spv.h', 'bc6.comp', []],
++              ['bc7_spv.h', 'bc7.comp', []]]
++  libv3dv_files += custom_target(
++    bc[0],
++    input : files('bc/' + bc[1]),
++    output : bc[0],
++    command : [
++      prog_glslang, '-V', '-S', 'comp', '-x', '--target-env', 'vulkan1.2',
++      '-I' + meson.current_source_dir() / 'bc', bc[2],
++      '-o', '@OUTPUT@', '@INPUT@', glslang_quiet,
++    ],
++    depend_files : files('bc/v3dv_bc_io.h', 'bc/bitextract.h'),
++  )
++endforeach
++
+ files_per_version = files(
+   'v3dvx_cmd_buffer.c',
+   'v3dvx_descriptor_set.c',
+diff --git a/src/broadcom/vulkan/v3dv_bc.c b/src/broadcom/vulkan/v3dv_bc.c
+new file mode 100644
+index 0000000..76822c9
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_bc.c
+@@ -0,0 +1,483 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/* textureCompressionBC: V3D 7.1 samples BC1-3 natively, BC4-7 are emulated.
++ *
++ * A BC4-7 image keeps its blocks (so copies to buffers and other images see
++ * the original data) and owns a decoded twin image (image->bc_twin) of the same size, levels and layers in an
++ * uncompressed format. Views of the BC format are views of the twin
++ * (create_image_view), so sampling, blits and descriptors use the decoded
++ * texels. Every copy into the BC image also decodes the written region into
++ * the twin with a driver compute job (decode shaders in bc/, BC6H and BC7
++ * from Granite, MIT). Host image copies and linear tiling are not offered for
++ * these formats.
++ */
++
++#include "v3dv_cmd_buffer.h"
++#include "v3dv_device.h"
++#include "v3dv_image.h"
++#include "v3dv_pipeline.h"
++#include "v3dv_entrypoints.h"
++#include "vk_format.h"
++#include "util/u_math.h"
++
++static const uint32_t bc_rgtc1_spv[] = {
++#include "bc_rgtc1_spv.h"
++};
++static const uint32_t bc_rgtc2_spv[] = {
++#include "bc_rgtc2_spv.h"
++};
++static const uint32_t bc6_spv[] = {
++#include "bc6_spv.h"
++};
++static const uint32_t bc7_spv[] = {
++#include "bc7_spv.h"
++};
++
++struct v3dv_bc_push {
++   int32_t offset[2];
++   int32_t extent[2];
++   int32_t src_offset[2];
++   uint32_t addr[2];
++   uint32_t row_blocks;
++   uint32_t layer_blocks;
++   int32_t base_layer;
++   int32_t src_layer;
++};
++
++bool
++v3dv_format_is_bc_emulated(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_BC4_UNORM_BLOCK:
++   case VK_FORMAT_BC4_SNORM_BLOCK:
++   case VK_FORMAT_BC5_UNORM_BLOCK:
++   case VK_FORMAT_BC5_SNORM_BLOCK:
++   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
++   case VK_FORMAT_BC7_UNORM_BLOCK:
++   case VK_FORMAT_BC7_SRGB_BLOCK:
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* Format of the twin image and of views of the BC format */
++VkFormat
++v3dv_bc_decoded_format(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_BC4_UNORM_BLOCK:   return VK_FORMAT_R8_UNORM;
++   case VK_FORMAT_BC4_SNORM_BLOCK:   return VK_FORMAT_R8_SNORM;
++   case VK_FORMAT_BC5_UNORM_BLOCK:   return VK_FORMAT_R8G8_UNORM;
++   case VK_FORMAT_BC5_SNORM_BLOCK:   return VK_FORMAT_R8G8_SNORM;
++   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++   case VK_FORMAT_BC6H_SFLOAT_BLOCK: return VK_FORMAT_R16G16B16A16_SFLOAT;
++   case VK_FORMAT_BC7_UNORM_BLOCK:   return VK_FORMAT_R8G8B8A8_UNORM;
++   case VK_FORMAT_BC7_SRGB_BLOCK:    return VK_FORMAT_R8G8B8A8_SRGB;
++   default:                          return VK_FORMAT_UNDEFINED;
++   }
++}
++
++/* Format the decode shaders store with (raw bits of the decoded format) */
++static VkFormat
++bc_storage_format(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_BC4_UNORM_BLOCK:
++   case VK_FORMAT_BC4_SNORM_BLOCK:   return VK_FORMAT_R8_UINT;
++   case VK_FORMAT_BC5_UNORM_BLOCK:
++   case VK_FORMAT_BC5_SNORM_BLOCK:   return VK_FORMAT_R8G8_UINT;
++   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++   case VK_FORMAT_BC6H_SFLOAT_BLOCK: return VK_FORMAT_R16G16B16A16_UINT;
++   default:                          return VK_FORMAT_R8G8B8A8_UINT;
++   }
++}
++
++enum bc_kind { BC_RGTC1, BC_RGTC2, BC_BC6, BC_BC7, BC_KINDS };
++
++static enum bc_kind
++bc_kind(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_BC4_UNORM_BLOCK:
++   case VK_FORMAT_BC4_SNORM_BLOCK:   return BC_RGTC1;
++   case VK_FORMAT_BC5_UNORM_BLOCK:
++   case VK_FORMAT_BC5_SNORM_BLOCK:   return BC_RGTC2;
++   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++   case VK_FORMAT_BC6H_SFLOAT_BLOCK: return BC_BC6;
++   default:                          return BC_BC7;
++   }
++}
++
++static bool
++bc_signed(VkFormat format)
++{
++   return format == VK_FORMAT_BC4_SNORM_BLOCK ||
++          format == VK_FORMAT_BC5_SNORM_BLOCK ||
++          format == VK_FORMAT_BC6H_SFLOAT_BLOCK;
++}
++
++/* Create the twin image (and its memory) of a BC4-7 image */
++VkResult
++v3dv_bc_create_twin(struct v3dv_device *device, struct v3dv_image *image)
++{
++   VkDevice _device = v3dv_device_to_handle(device);
++   const VkFormat formats[2] = {
++      v3dv_bc_decoded_format(image->vk.format),
++      bc_storage_format(image->vk.format),
++   };
++   const VkImageFormatListCreateInfo list = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++      .viewFormatCount = 2,
++      .pViewFormats = formats,
++   };
++   const VkImageCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++      .pNext = &list,
++      .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
++               (image->vk.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT),
++      .imageType = image->vk.image_type,
++      .format = formats[0],
++      .extent = image->vk.extent,
++      .mipLevels = image->vk.mip_levels,
++      .arrayLayers = image->vk.array_layers,
++      .samples = VK_SAMPLE_COUNT_1_BIT,
++      .tiling = VK_IMAGE_TILING_OPTIMAL,
++      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
++               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++   };
++   VkImage twin;
++   VkResult result = v3dv_CreateImage(_device, &info, &device->vk.alloc, &twin);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkMemoryRequirements2 reqs = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
++   v3dv_GetImageMemoryRequirements2(_device, &(VkImageMemoryRequirementsInfo2) {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
++         .image = twin,
++      }, &reqs);
++   VkDeviceMemory mem;
++   result = v3dv_AllocateMemory(_device, &(VkMemoryAllocateInfo) {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++         .allocationSize = reqs.memoryRequirements.size,
++         .memoryTypeIndex = 0,
++      }, &device->vk.alloc, &mem);
++   if (result != VK_SUCCESS) {
++      v3dv_DestroyImage(_device, twin, &device->vk.alloc);
++      return result;
++   }
++   result = v3dv_BindImageMemory2(_device, 1, &(VkBindImageMemoryInfo) {
++         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
++         .image = twin,
++         .memory = mem,
++      });
++   if (result != VK_SUCCESS) {
++      v3dv_DestroyImage(_device, twin, &device->vk.alloc);
++      v3dv_FreeMemory(_device, mem, &device->vk.alloc);
++      return result;
++   }
++   /* v3dv_DestroyImage frees the twin and its memory with the image */
++   image->bc_twin = v3dv_image_from_handle(twin);
++   return VK_SUCCESS;
++}
++
++void
++v3dv_bc_destroy_twin(struct v3dv_device *device, struct v3dv_image *image)
++{
++   VkDevice _device = v3dv_device_to_handle(device);
++   struct v3dv_device_memory *mem = image->bc_twin->planes[0].mem;
++   v3dv_DestroyImage(_device, v3dv_image_to_handle(image->bc_twin),
++                     &device->vk.alloc);
++   if (mem)
++      v3dv_FreeMemory(_device, v3dv_device_memory_to_handle(mem),
++                      &device->vk.alloc);
++   image->bc_twin = NULL;
++}
++
++static const struct {
++   const uint32_t *code;
++   size_t size;
++} bc_spv[BC_KINDS] = {
++   [BC_RGTC1] = { bc_rgtc1_spv, sizeof(bc_rgtc1_spv) },
++   [BC_RGTC2] = { bc_rgtc2_spv, sizeof(bc_rgtc2_spv) },
++   [BC_BC6]   = { bc6_spv, sizeof(bc6_spv) },
++   [BC_BC7]   = { bc7_spv, sizeof(bc7_spv) },
++};
++
++/* pipeline index: kind * 4 + signed * 2 + from_buffer */
++static struct v3dv_pipeline *
++bc_get_pipeline(struct v3dv_device *device, VkFormat format, bool from_buffer)
++{
++   const enum bc_kind kind = bc_kind(format);
++   const bool is_signed = bc_signed(format);
++   const uint32_t index = kind * 4 + is_signed * 2 + from_buffer;
++   VkDevice _device = v3dv_device_to_handle(device);
++
++   mtx_lock(&device->meta.mtx);
++   if (!device->bc.layout) {
++      VkDescriptorSetLayoutBinding bindings[2] = {
++         { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
++         { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
++      };
++      VkDescriptorSetLayoutCreateInfo dsl_info = {
++         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
++         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
++         .bindingCount = 2,
++         .pBindings = bindings,
++      };
++      if (v3dv_CreateDescriptorSetLayout(_device, &dsl_info, &device->vk.alloc,
++                                         &device->bc.ds_layout) == VK_SUCCESS) {
++         VkPipelineLayoutCreateInfo info = {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++            .setLayoutCount = 1,
++            .pSetLayouts = &device->bc.ds_layout,
++            .pushConstantRangeCount = 1,
++            .pPushConstantRanges = &(VkPushConstantRange) {
++               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct v3dv_bc_push) },
++         };
++         if (v3dv_CreatePipelineLayout(_device, &info, &device->vk.alloc,
++                                       &device->bc.layout) != VK_SUCCESS)
++            device->bc.layout = VK_NULL_HANDLE;
++      }
++   }
++   if (device->bc.layout && !device->bc.pipelines[index]) {
++      const VkBool32 spec_data[3] = { is_signed, from_buffer, kind == BC_RGTC1 };
++      const VkSpecializationMapEntry entries[3] = {
++         { 0, 0, sizeof(VkBool32) },
++         { 1, 4, sizeof(VkBool32) },
++         { 2, 8, sizeof(VkBool32) },
++      };
++      const VkSpecializationInfo spec = {
++         .mapEntryCount = 3,
++         .pMapEntries = entries,
++         .dataSize = sizeof(spec_data),
++         .pData = spec_data,
++      };
++      const VkShaderModuleCreateInfo module = {
++         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++         .codeSize = bc_spv[kind].size,
++         .pCode = bc_spv[kind].code,
++      };
++      const VkComputePipelineCreateInfo info = {
++         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++         .stage = {
++            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++            .pNext = &module,
++            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
++            .pName = "main",
++            .pSpecializationInfo = &spec,
++         },
++         .layout = device->bc.layout,
++      };
++      VkPipeline pipeline;
++      if (v3dv_CreateComputePipelines(_device, VK_NULL_HANDLE, 1, &info,
++                                      &device->vk.alloc, &pipeline) == VK_SUCCESS)
++         device->bc.pipelines[index] = pipeline;
++   }
++   mtx_unlock(&device->meta.mtx);
++   return device->bc.pipelines[index] ?
++          v3dv_pipeline_from_handle(device->bc.pipelines[index]) : NULL;
++}
++
++void
++v3dv_bc_finish(struct v3dv_device *device)
++{
++   VkDevice _device = v3dv_device_to_handle(device);
++   for (uint32_t i = 0; i < ARRAY_SIZE(device->bc.pipelines); i++) {
++      if (device->bc.pipelines[i])
++         v3dv_DestroyPipeline(_device, device->bc.pipelines[i], &device->vk.alloc);
++      device->bc.pipelines[i] = VK_NULL_HANDLE;
++   }
++   if (device->bc.layout)
++      v3dv_DestroyPipelineLayout(_device, device->bc.layout, &device->vk.alloc);
++   if (device->bc.ds_layout)
++      v3dv_DestroyDescriptorSetLayout(_device, device->bc.ds_layout, &device->vk.alloc);
++   device->bc.layout = VK_NULL_HANDLE;
++   device->bc.ds_layout = VK_NULL_HANDLE;
++}
++
++/* A driver-internal view of one mip level and a layer range */
++static VkImageView
++bc_view(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_image *image,
++        VkFormat format, uint32_t level, uint32_t base_layer, uint32_t layers)
++{
++   VkImageViewCreateInfo info = {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++      .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
++      .image = v3dv_image_to_handle(image),
++      .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
++      .format = format,
++      .subresourceRange = {
++         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++         .baseMipLevel = level,
++         .levelCount = 1,
++         .baseArrayLayer = base_layer,
++         .layerCount = layers,
++      },
++   };
++   VkImageView view;
++   if (v3dv_create_image_view(cmd_buffer->device, &info, &view) != VK_SUCCESS) {
++      v3dv_flag_oom(cmd_buffer, NULL);
++      return VK_NULL_HANDLE;
++   }
++   v3dv_cmd_buffer_add_private_obj(cmd_buffer, (uintptr_t) view,
++      (v3dv_cmd_buffer_private_obj_destroy_cb) v3dv_DestroyImageView);
++   return view;
++}
++
++/* Decode one written region of a BC4-7 image into its twin. The blocks come
++ * from src_buffer (with VkBufferImageCopy2 layout) or from src_image (whose
++ * texels are blocks, at src_offset/src_layer in blocks/layers).
++ */
++static void
++bc_decode(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_image *image,
++          const VkImageSubresourceLayers *dst, VkOffset3D offset,
++          VkExtent3D extent, struct v3dv_buffer *src_buffer,
++          VkDeviceSize buffer_offset, uint32_t row_length,
++          uint32_t image_height, struct v3dv_image *src_image,
++          const VkImageSubresourceLayers *src, VkOffset3D src_offset)
++{
++   struct v3dv_device *device = cmd_buffer->device;
++   const bool from_buffer = src_buffer != NULL;
++   cmd_buffer->state.bc_decoded = true;
++   struct v3dv_pipeline *pipeline =
++      bc_get_pipeline(device, image->vk.format, from_buffer);
++   if (!pipeline) {
++      v3dv_flag_oom(cmd_buffer, NULL);
++      return;
++   }
++
++   const uint32_t level_w = u_minify(image->vk.extent.width, dst->mipLevel);
++   const uint32_t level_h = u_minify(image->vk.extent.height, dst->mipLevel);
++   if (offset.x >= level_w || offset.y >= level_h)
++      return;
++   const uint32_t w = MIN2(extent.width, level_w - offset.x);
++   const uint32_t h = MIN2(extent.height, level_h - offset.y);
++   const uint32_t layers = vk_image_subresource_layer_count(&image->vk, dst);
++   if (!w || !h || !layers)
++      return;
++
++   const uint32_t block_size = vk_format_get_blocksize(image->vk.format);
++   struct v3dv_bc_push push = {
++      .offset = { offset.x, offset.y },
++      .extent = { w, h },
++      .base_layer = 0,
++   };
++
++   VkImageView out = bc_view(cmd_buffer, image->bc_twin,
++                             bc_storage_format(image->vk.format),
++                             dst->mipLevel, dst->baseArrayLayer, layers);
++   if (out == VK_NULL_HANDLE)
++      return;
++
++   VkImageView in = VK_NULL_HANDLE;
++   if (from_buffer) {
++      const uint32_t rl = row_length ? row_length : extent.width;
++      const uint32_t ih = image_height ? image_height : extent.height;
++      push.row_blocks = DIV_ROUND_UP(rl, 4);
++      push.layer_blocks = push.row_blocks * DIV_ROUND_UP(ih, 4);
++      push.addr[0] = src_buffer->mem->bo->offset + src_buffer->mem_offset +
++                     buffer_offset;
++      push.addr[1] = 0;
++   } else {
++      /* The source texels are blocks: view it with its own format */
++      const VkFormat in_format = block_size == 8 ? VK_FORMAT_R32G32_UINT :
++                                                   VK_FORMAT_R32G32B32A32_UINT;
++      in = bc_view(cmd_buffer, src_image, in_format, src->mipLevel,
++                   src->baseArrayLayer,
++                   vk_image_subresource_layer_count(&src_image->vk, src));
++      if (in == VK_NULL_HANDLE)
++         return;
++      push.src_offset[0] = src_offset.x;
++      push.src_offset[1] = src_offset.y;
++      push.src_layer = 0;
++   }
++
++   VkDescriptorImageInfo out_info = { .imageView = out, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
++   VkDescriptorImageInfo in_info = { .imageView = in, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
++   VkWriteDescriptorSet writes[2] = {
++      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0,
++        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++        .pImageInfo = &out_info },
++      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1,
++        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++        .pImageInfo = &in_info },
++   };
++
++   struct v3dv_job *job =
++      v3dv_cmd_buffer_create_internal_csd_with_set(cmd_buffer, pipeline,
++                                                   device->bc.layout,
++                                                   from_buffer ? 1 : 2, writes,
++                                                   &push, sizeof(push),
++                                                   DIV_ROUND_UP(w, 8),
++                                                   DIV_ROUND_UP(h, 8), layers);
++   if (job && from_buffer)
++      v3dv_job_add_bo(job, src_buffer->mem->bo);
++}
++
++void
++v3dv_bc_decode_buffer_copy(struct v3dv_cmd_buffer *cmd_buffer,
++                           struct v3dv_image *image,
++                           struct v3dv_buffer *buffer,
++                           const VkBufferImageCopy2 *region)
++{
++   bc_decode(cmd_buffer, image, &region->imageSubresource, region->imageOffset,
++             region->imageExtent, buffer, region->bufferOffset,
++             region->bufferRowLength, region->bufferImageHeight, NULL, NULL,
++             (VkOffset3D) { 0 });
++}
++
++void
++v3dv_bc_decode_image_copy(struct v3dv_cmd_buffer *cmd_buffer,
++                          struct v3dv_image *dst, struct v3dv_image *src,
++                          const VkImageCopy2 *region)
++{
++   if (src->bc_twin) {
++      /* Same block format family: copy the decoded texels too */
++      if (src->bc_twin->vk.format == dst->bc_twin->vk.format) {
++         VkImageCopy2 copy = *region;
++         copy.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++         copy.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++         const uint32_t lw = u_minify(dst->vk.extent.width, region->dstSubresource.mipLevel);
++         const uint32_t lh = u_minify(dst->vk.extent.height, region->dstSubresource.mipLevel);
++         const uint32_t sw = u_minify(src->vk.extent.width, region->srcSubresource.mipLevel);
++         const uint32_t sh = u_minify(src->vk.extent.height, region->srcSubresource.mipLevel);
++         copy.extent.width = MIN3(copy.extent.width, lw - copy.dstOffset.x, sw - copy.srcOffset.x);
++         copy.extent.height = MIN3(copy.extent.height, lh - copy.dstOffset.y, sh - copy.srcOffset.y);
++         VkCopyImageInfo2 info = {
++            .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
++            .srcImage = v3dv_image_to_handle(src->bc_twin),
++            .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .dstImage = v3dv_image_to_handle(dst->bc_twin),
++            .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .regionCount = 1,
++            .pRegions = &copy,
++         };
++         v3dv_CmdCopyImage2(v3dv_cmd_buffer_to_handle(cmd_buffer), &info);
++      } else {
++         mesa_loge("v3dv: copy between BC formats %d -> %d is not decoded\n",
++                   src->vk.format, dst->vk.format);
++      }
++      return;
++   }
++   if (vk_format_is_compressed(src->vk.format)) {
++      mesa_loge("v3dv: copy from compressed format %d to BC format %d is not decoded\n",
++                src->vk.format, dst->vk.format);
++      return;
++   }
++   /* Uncompressed source: one texel per block. Region offsets/extent of the
++    * source are in texels = blocks; the destination's are in BC texels.
++    */
++   VkExtent3D extent = {
++      region->extent.width * 4, region->extent.height * 4, 1,
++   };
++   bc_decode(cmd_buffer, dst, &region->dstSubresource, region->dstOffset,
++             extent, NULL, 0, 0, 0, src, &region->srcSubresource,
++             region->srcOffset);
++}
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 8e1e149..5105fb9 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -4044,6 +4044,16 @@ v3dv_cmd_buffer_emit_pipeline_barrier(struct v3dv_cmd_buffer *cmd_buffer,
+       state.bcl_buffer_access = ~0;
+    }
+ 
++   /* BC4-7 decodes of copies run on the compute queue (v3dv_bc.c) */
++   if (cmd_buffer->state.bc_decoded) {
++      if (state.src_mask_compute & V3DV_BARRIER_TRANSFER_BIT)
++         state.src_mask_compute |= V3DV_BARRIER_COMPUTE_BIT;
++      if (state.src_mask_graphics & V3DV_BARRIER_TRANSFER_BIT)
++         state.src_mask_graphics |= V3DV_BARRIER_COMPUTE_BIT;
++      if (state.src_mask_transfer & V3DV_BARRIER_TRANSFER_BIT)
++         state.src_mask_transfer |= V3DV_BARRIER_COMPUTE_BIT;
++   }
++
+    /* Bail if we don't relevant barriers */
+    if (!state.dst_mask)
+       return;
+@@ -5371,6 +5381,51 @@ v3dv_cmd_buffer_create_internal_csd_groups(struct v3dv_cmd_buffer *cmd_buffer,
+    return job;
+ }
+ 
++/* An internal compute job with descriptor set 0 written from 'writes' (set
++ * layout: layout's set 0, a push descriptor layout). The application's
++ * compute descriptor state is restored afterwards.
++ */
++struct v3dv_job *
++v3dv_cmd_buffer_create_internal_csd_with_set(struct v3dv_cmd_buffer *cmd_buffer,
++                                             struct v3dv_pipeline *pipeline,
++                                             VkPipelineLayout _layout,
++                                             uint32_t write_count,
++                                             const VkWriteDescriptorSet *writes,
++                                             const void *push, uint32_t push_size,
++                                             uint32_t x, uint32_t y, uint32_t z)
++{
++   V3DV_FROM_HANDLE(v3dv_pipeline_layout, layout, _layout);
++   struct v3dv_descriptor_state *ds = &cmd_buffer->state.compute.descriptor_state;
++   struct v3dv_descriptor_set *saved_push = cmd_buffer->push_descriptor.sets[0];
++   struct v3dv_descriptor_state saved = *ds;
++
++   cmd_buffer->push_descriptor.sets[0] = NULL;
++   struct v3dv_descriptor_set *set =
++      cmd_buffer_allocate_push_descriptor_set(cmd_buffer, layout->set[0].layout, 0);
++   cmd_buffer->push_descriptor.sets[0] = saved_push;
++   if (!set)
++      return NULL;
++
++   STACK_ARRAY(VkWriteDescriptorSet, w, write_count);
++   for (uint32_t i = 0; i < write_count; i++) {
++      w[i] = writes[i];
++      w[i].dstSet = v3dv_descriptor_set_to_handle(set);
++   }
++   v3dv_UpdateDescriptorSets(v3dv_device_to_handle(cmd_buffer->device),
++                             write_count, w, 0, NULL);
++   STACK_ARRAY_FINISH(w);
++
++   ds->descriptor_sets[0] = set;
++   ds->valid |= 1;
++   struct v3dv_job *job =
++      v3dv_cmd_buffer_create_internal_csd_groups(cmd_buffer, pipeline,
++                                                 push, push_size, x, y, z);
++   *ds = saved;
++   cmd_buffer->state.dirty |= V3DV_CMD_DIRTY_COMPUTE_DESCRIPTOR_SETS |
++                              V3DV_CMD_DIRTY_COMPUTE_PIPELINE;
++   return job;
++}
++
+ static void
+ cmd_buffer_dispatch_indirect(struct v3dv_cmd_buffer *cmd_buffer,
+                              struct v3dv_buffer *buffer,
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 0178a3e..9d11d19 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -522,6 +522,11 @@ struct v3dv_cmd_buffer_state {
+    /* If we are currently recording job(s) for a transfer operation */
+    bool is_transfer;
+ 
++   /* Copies into emulated BC images were recorded: their decode runs on the
++    * compute queue, so barriers from transfer also wait for compute.
++    */
++   bool bc_decoded;
++
+    /* VK_KHR_dynamic_rendering */
+    bool suspending;
+    bool resuming;
+@@ -666,6 +671,14 @@ v3dv_cmd_buffer_create_internal_csd_groups(struct v3dv_cmd_buffer *cmd_buffer,
+                                            struct v3dv_pipeline *pipeline,
+                                            const void *push, uint32_t push_size,
+                                            uint32_t x, uint32_t y, uint32_t z);
++struct v3dv_job *
++v3dv_cmd_buffer_create_internal_csd_with_set(struct v3dv_cmd_buffer *cmd_buffer,
++                                             struct v3dv_pipeline *pipeline,
++                                             VkPipelineLayout layout,
++                                             uint32_t write_count,
++                                             const VkWriteDescriptorSet *writes,
++                                             const void *push, uint32_t push_size,
++                                             uint32_t x, uint32_t y, uint32_t z);
+ void v3dv_xfb_pre_draw(struct v3dv_cmd_buffer *cmd_buffer);
+ void v3dv_xfb_job_finish(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job);
+ bool v3dv_xfb_has_pending(struct v3dv_cmd_buffer *cmd_buffer);
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index d2da2be..4f65115 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -403,11 +403,10 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .samplerAnisotropy = true,
+       .textureCompressionETC2 = true,
+       .textureCompressionASTC_LDR = true,
+-      /* Note that textureCompressionBC requires that the driver support all
+-       * the BC formats. V3D 4.2 only support the BC1-3, so we can't claim
+-       * that we support it.
++      /* V3D samples BC1-3; BC4-7 are decoded by the driver on copy into a
++       * twin image (v3dv_bc.c).
+        */
+-      .textureCompressionBC = false,
++      .textureCompressionBC = true,
+       .occlusionQueryPrecise = true,
+       .pipelineStatisticsQuery = false,
+       .vertexPipelineStoresAndAtomics = true,
+@@ -2584,6 +2583,7 @@ fail:
+    v3dv_pipeline_cache_finish(&device->default_pipeline_cache);
+    v3dv_event_free_resources(device);
+    v3dv_query_free_resources(device);
++   v3dv_bc_finish(device);
+    v3dv_bo_free(device, device->default_attribute_float, 0);
+    v3dv_bo_free(device, device->null_bo, 0);
+    v3dv_bo_free(device, device->clock_bo, 0);
+@@ -2624,6 +2624,7 @@ v3dv_DestroyDevice(VkDevice _device,
+    mtx_destroy(&device->events.lock);
+ 
+    v3dv_query_free_resources(device);
++   v3dv_bc_finish(device);
+ 
+    destroy_device_meta(device);
+    v3dv_pipeline_cache_finish(&device->default_pipeline_cache);
+diff --git a/src/broadcom/vulkan/v3dv_device.h b/src/broadcom/vulkan/v3dv_device.h
+index 027821d..faf9022 100644
+--- a/src/broadcom/vulkan/v3dv_device.h
++++ b/src/broadcom/vulkan/v3dv_device.h
+@@ -383,6 +383,15 @@ struct v3dv_device {
+       VkPipeline copy_pipeline;
+    } xfb;
+ 
++   /* textureCompressionBC decode pipelines (v3dv_bc.c), made on first use
++    * under meta.mtx. Index: kind * 4 + signed * 2 + from_buffer.
++    */
++   struct {
++      VkDescriptorSetLayout ds_layout;
++      VkPipelineLayout layout;
++      VkPipeline pipelines[16];
++   } bc;
++
+    struct v3dv_pipeline_cache default_pipeline_cache;
+ 
+    /* GL_SHADER_STATE_RECORD needs to specify default attribute values. The
+diff --git a/src/broadcom/vulkan/v3dv_formats.c b/src/broadcom/vulkan/v3dv_formats.c
+index 35e1768..87884c6 100644
+--- a/src/broadcom/vulkan/v3dv_formats.c
++++ b/src/broadcom/vulkan/v3dv_formats.c
+@@ -131,6 +131,10 @@ format_supports_host_transfer(VkFormat vk_format)
+    if (vk_format_get_plane_count(vk_format) != 1)
+       return false;
+ 
++   /* Emulated BC4-7 need a GPU decode after each write (v3dv_bc.c) */
++   if (v3dv_format_is_bc_emulated(vk_format))
++      return false;
++
+    uint32_t bs = vk_format_get_blocksize(vk_format);
+    return bs == 1 || bs == 2 || bs == 4 || bs == 8 || bs == 16;
+ }
+@@ -159,6 +163,17 @@ image_format_plane_features(struct v3dv_physical_device *pdevice,
+       return 0;
+    }
+ 
++   /* Emulated BC4-7 (v3dv_bc.c): sampled through a decoded twin image,
++    * optimal tiling only.
++    */
++   if (v3dv_format_is_bc_emulated(vk_format)) {
++      return tiling == VK_IMAGE_TILING_OPTIMAL ?
++             (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
++              VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
++              VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
++              VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT) : 0;
++   }
++
+    VkFormatFeatureFlags2 flags = 0;
+ 
+    /* Raster format is only supported for 1D textures, so let's just
+@@ -476,6 +491,11 @@ get_image_format_properties(
+    if (info->flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)
+       goto unsupported;
+ 
++   /* Emulated BC4-7: 2D images only (the decode writes 2D array views) */
++   if (v3dv_format_is_bc_emulated(info->format) &&
++       info->type != VK_IMAGE_TYPE_2D)
++      goto unsupported;
++
+    const VkImageStencilUsageCreateInfo *stencil_usage_info =
+       vk_find_struct_const(info->pNext, IMAGE_STENCIL_USAGE_CREATE_INFO);
+ 
+diff --git a/src/broadcom/vulkan/v3dv_image.c b/src/broadcom/vulkan/v3dv_image.c
+index 62565eb..4ae73c5 100644
+--- a/src/broadcom/vulkan/v3dv_image.c
++++ b/src/broadcom/vulkan/v3dv_image.c
+@@ -560,6 +560,12 @@ create_image(struct v3dv_device *device,
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
++   if (v3dv_format_is_bc_emulated(image->vk.format)) {
++      result = v3dv_bc_create_twin(device, image);
++      if (result != VK_SUCCESS)
++         goto fail;
++   }
++
+    /* This section is removed by the optimizer for non-ANDROID builds */
+    if (vk_image_is_android_native_buffer(&image->vk)) {
+       result = vk_android_import_anb(&device->vk, pCreateInfo, pAllocator,
+@@ -573,6 +579,8 @@ create_image(struct v3dv_device *device,
+    return VK_SUCCESS;
+ 
+ fail:
++   if (image->bc_twin)
++      v3dv_bc_destroy_twin(device, image);
+    vk_image_destroy(&device->vk, pAllocator, &image->vk);
+    return result;
+ }
+@@ -685,6 +693,9 @@ v3dv_DestroyImage(VkDevice _device,
+    if (image == NULL)
+       return;
+ 
++   if (image->bc_twin)
++      v3dv_bc_destroy_twin(device, image);
++
+    /* If we have created a shadow tiled image for this image we must also free
+     * it (along with its memory allocation).
+     */
+@@ -726,6 +737,14 @@ create_image_view(struct v3dv_device *device,
+    V3DV_FROM_HANDLE(v3dv_image, image, pCreateInfo->image);
+    struct v3dv_image_view *iview;
+ 
++   /* Views of an emulated BC format view the decoded twin (v3dv_bc.c) */
++   if (image->bc_twin && v3dv_format_is_bc_emulated(pCreateInfo->format)) {
++      VkImageViewCreateInfo info = *pCreateInfo;
++      info.image = v3dv_image_to_handle(image->bc_twin);
++      info.format = v3dv_bc_decoded_format(pCreateInfo->format);
++      return create_image_view(device, &info, pAllocator, pView);
++   }
++
+    iview = vk_image_view_create(&device->vk, pCreateInfo,
+                                 pAllocator, sizeof(*iview));
+    if (iview == NULL)
+diff --git a/src/broadcom/vulkan/v3dv_image.h b/src/broadcom/vulkan/v3dv_image.h
+index 2960683..220c03e 100644
+--- a/src/broadcom/vulkan/v3dv_image.h
++++ b/src/broadcom/vulkan/v3dv_image.h
+@@ -138,6 +138,11 @@ struct v3dv_image {
+     */
+    struct v3dv_image *shadow;
+ 
++   /* BC4-7 (emulated, v3dv_bc.c): the decoded image that views of the BC
++    * format sample from. Copies into this image also decode into it.
++    */
++   struct v3dv_image *bc_twin;
++
+    /* Image is a WSI image.
+     */
+    bool from_wsi;
+@@ -212,6 +217,13 @@ VkResult v3dv_create_image_view(struct v3dv_device *device,
+ uint32_t v3dv_layer_offset(const struct v3dv_image *image, uint32_t level, uint32_t layer,
+                            uint8_t plane);
+ 
++struct v3dv_cmd_buffer;
++bool v3dv_format_is_bc_emulated(VkFormat format);
++VkFormat v3dv_bc_decoded_format(VkFormat format);
++VkResult v3dv_bc_create_twin(struct v3dv_device *device, struct v3dv_image *image);
++void v3dv_bc_destroy_twin(struct v3dv_device *device, struct v3dv_image *image);
++void v3dv_bc_finish(struct v3dv_device *device);
++
+ struct v3dv_buffer {
+    struct vk_object_base base;
+ 
+@@ -223,6 +235,14 @@ struct v3dv_buffer {
+    VkDeviceSize mem_offset;
+ };
+ 
++void v3dv_bc_decode_buffer_copy(struct v3dv_cmd_buffer *cmd_buffer,
++                                struct v3dv_image *image,
++                                struct v3dv_buffer *buffer,
++                                const VkBufferImageCopy2 *region);
++void v3dv_bc_decode_image_copy(struct v3dv_cmd_buffer *cmd_buffer,
++                               struct v3dv_image *dst, struct v3dv_image *src,
++                               const VkImageCopy2 *region);
++
+ void
+ v3dv_buffer_init(struct v3dv_device *device,
+                  const VkBufferCreateInfo *pCreateInfo,
+diff --git a/src/broadcom/vulkan/v3dv_meta_copy.c b/src/broadcom/vulkan/v3dv_meta_copy.c
+index 744529f..0abc883 100644
+--- a/src/broadcom/vulkan/v3dv_meta_copy.c
++++ b/src/broadcom/vulkan/v3dv_meta_copy.c
+@@ -332,6 +332,12 @@ get_compatible_tlb_format(VkFormat format)
+    case VK_FORMAT_BC2_SRGB_BLOCK:
+    case VK_FORMAT_BC3_SRGB_BLOCK:
+    case VK_FORMAT_BC3_UNORM_BLOCK:
++   case VK_FORMAT_BC5_UNORM_BLOCK:
++   case VK_FORMAT_BC5_SNORM_BLOCK:
++   case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++   case VK_FORMAT_BC6H_SFLOAT_BLOCK:
++   case VK_FORMAT_BC7_UNORM_BLOCK:
++   case VK_FORMAT_BC7_SRGB_BLOCK:
+    case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+    case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+    case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
+@@ -372,6 +378,8 @@ get_compatible_tlb_format(VkFormat format)
+    case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
++   case VK_FORMAT_BC4_UNORM_BLOCK:
++   case VK_FORMAT_BC4_SNORM_BLOCK:
+       return VK_FORMAT_R16G16B16A16_UINT;
+ 
+    default:
+@@ -2119,6 +2127,11 @@ v3dv_CmdCopyImage2(VkCommandBuffer commandBuffer,
+    }
+ 
+    cmd_buffer->state.is_transfer = false;
++
++   if (dst->bc_twin) {
++      for (uint32_t i = 0; i < info->regionCount && !cmd_buffer->state.oom; i++)
++         v3dv_bc_decode_image_copy(cmd_buffer, dst, src, &info->pRegions[i]);
++   }
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -3787,6 +3800,11 @@ handled:
+    }
+ 
+    cmd_buffer->state.is_transfer = false;
++
++   if (image->bc_twin) {
++      for (uint32_t i = 0; i < info->regionCount && !cmd_buffer->state.oom; i++)
++         v3dv_bc_decode_buffer_copy(cmd_buffer, image, buffer, &info->pRegions[i]);
++   }
+ }
+ 
+ static void
+diff --git a/src/broadcom/vulkan/v3dvx_formats.c b/src/broadcom/vulkan/v3dvx_formats.c
+index 7559fd4..854eb17 100644
+--- a/src/broadcom/vulkan/v3dvx_formats.c
++++ b/src/broadcom/vulkan/v3dvx_formats.c
+@@ -230,6 +230,19 @@ static const struct v3dv_format format_table[] = {
+    FORMAT(BC3_UNORM_BLOCK,            NO,  BC3,                      SWIZ_XYZW, 16, true),
+    FORMAT(BC3_SRGB_BLOCK,             NO,  BC3,                      SWIZ_XYZW, 16, true),
+ 
++   /* Compressed: BC4-7, emulated (v3dv_bc.c). The texture format is only a
++    * placeholder of the block size: views of these formats are views of the
++    * decoded twin image, and copies reinterpret the blocks as uint texels.
++    */
++   FORMAT(BC4_UNORM_BLOCK,            NO,  RG32UI,                   SWIZ_X001, 16, true),
++   FORMAT(BC4_SNORM_BLOCK,            NO,  RG32UI,                   SWIZ_X001, 16, true),
++   FORMAT(BC5_UNORM_BLOCK,            NO,  RGBA32UI,                 SWIZ_XY01, 16, true),
++   FORMAT(BC5_SNORM_BLOCK,            NO,  RGBA32UI,                 SWIZ_XY01, 16, true),
++   FORMAT(BC6H_UFLOAT_BLOCK,          NO,  RGBA32UI,                 SWIZ_XYZ1, 16, true),
++   FORMAT(BC6H_SFLOAT_BLOCK,          NO,  RGBA32UI,                 SWIZ_XYZ1, 16, true),
++   FORMAT(BC7_UNORM_BLOCK,            NO,  RGBA32UI,                 SWIZ_XYZW, 16, true),
++   FORMAT(BC7_SRGB_BLOCK,             NO,  RGBA32UI,                 SWIZ_XYZW, 16, true),
++
+    /* Compressed: ASTC */
+    FORMAT(ASTC_4x4_UNORM_BLOCK,       NO,  ASTC_4X4,                 SWIZ_XYZW, 16, true),
+    FORMAT(ASTC_4x4_SRGB_BLOCK,        NO,  ASTC_4X4,                 SWIZ_XYZW, 16, true),

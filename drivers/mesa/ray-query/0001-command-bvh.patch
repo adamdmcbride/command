@@ -1,0 +1,133 @@
+--- a/src/gallium/frontends/lavapipe/meson.build
++++ b/src/gallium/frontends/lavapipe/meson.build
+@@ -25,6 +25,7 @@
+ )
+ 
+ liblvp_files = files(
++    'command_ray.cpp',
+     'nir/lvp_nir_lower_cooperative_matrix.c',
+     'nir/lvp_nir_lower_descriptor_heaps.c',
+     'nir/lvp_nir_lower_exec_graph.c',
+--- a/src/gallium/frontends/lavapipe/nir/lvp_nir_ray_tracing.c
++++ b/src/gallium/frontends/lavapipe/nir/lvp_nir_ray_tracing.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "lvp_nir.h"
++#include "command_ray.h"
+ #include "lvp_acceleration_structure.h"
+ #include "lvp_private.h"
+ 
+@@ -65,17 +66,7 @@
+ lvp_build_intersect_ray_box(nir_builder *b, nir_def **node_data, nir_def *ray_tmax,
+                             nir_def *origin, nir_def *dir, nir_def *inv_dir)
+ {
+-   const struct glsl_type *vec2_type = glsl_vector_type(GLSL_TYPE_FLOAT, 2);
+-   const struct glsl_type *uvec2_type = glsl_vector_type(GLSL_TYPE_UINT, 2);
+-
+-   nir_variable *distances =
+-      nir_variable_create(b->shader, nir_var_shader_temp, vec2_type, "distances");
+-   nir_store_var(b, distances, nir_imm_vec2(b, INFINITY, INFINITY), 0xf);
+-
+-   nir_variable *child_indices =
+-      nir_variable_create(b->shader, nir_var_shader_temp, uvec2_type, "child_indices");
+-   nir_store_var(b, child_indices, nir_imm_ivec2(b, 0xffffffffu, 0xffffffffu), 0xf);
+-
++   struct command_children children;
+    inv_dir = nir_bcsel(b, nir_feq_imm(b, dir, 0), nir_imm_float(b, FLT_MAX), inv_dir);
+ 
+    for (int i = 0; i < 2; i++) {
+@@ -123,31 +114,9 @@
+                            nir_fmax(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
+                   nir_fmax(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
+ 
+-      nir_push_if(b,
+-                  nir_iand(b, min_x_is_not_nan,
+-                           nir_iand(b, nir_fge(b, tmax, nir_fmax(b, nir_imm_float(b, 0.0f), tmin)),
+-                                    nir_flt(b, tmin, ray_tmax))));
+-      {
+-         nir_def *new_child_indices[2] = {child_index, child_index};
+-         nir_store_var(b, child_indices, nir_vec(b, new_child_indices, 2), 1u << i);
+-
+-         nir_def *new_distances[2] = {tmin, tmin};
+-         nir_store_var(b, distances, nir_vec(b, new_distances, 2), 1u << i);
+-      }
+-      nir_pop_if(b, NULL);
++      command_keep_child(b, &children, i, child_index, min_x_is_not_nan, tmin, tmax, ray_tmax);
+    }
+-
+-   nir_def *ssa_distances = nir_load_var(b, distances);
+-   nir_def *ssa_indices = nir_load_var(b, child_indices);
+-   nir_push_if(b, nir_flt(b, nir_channel(b, ssa_distances, 1), nir_channel(b, ssa_distances, 0)));
+-   {
+-      nir_store_var(b, child_indices,
+-                    nir_vec2(b, nir_channel(b, ssa_indices, 1), nir_channel(b, ssa_indices, 0)),
+-                    0b11);
+-   }
+-   nir_pop_if(b, NULL);
+-
+-   return nir_load_var(b, child_indices);
++   return command_order_children(b, &children);
+ }
+ 
+ static nir_def *
+--- a/src/gallium/frontends/lavapipe/lvp_private.h
++++ b/src/gallium/frontends/lavapipe/lvp_private.h
+@@ -492,6 +492,7 @@
+    struct blob blob; //preserved for GetShaderBinaryDataEXT
+    uint32_t push_constant_size;
+    bool heaps;
++   bool command_ray_queries;
+ };
+ 
+ enum lvp_pipeline_type {
+--- a/src/gallium/frontends/lavapipe/lvp_pipeline.c
++++ b/src/gallium/frontends/lavapipe/lvp_pipeline.c
+@@ -589,7 +589,9 @@
+       NIR_PASS(_, nir, lvp_nir_lower_push_constants, &shader->push_constant_size);
+    }
+ 
+-   NIR_PASS(_, nir, lvp_nir_lower_ray_queries);
++   bool lowered_queries = false;
++   NIR_PASS(lowered_queries, nir, lvp_nir_lower_ray_queries);
++   shader->command_ray_queries = lowered_queries;
+ 
+    if (nir->info.stage == MESA_SHADER_COMPUTE ||
+        nir->info.stage == MESA_SHADER_TASK ||
+--- a/src/gallium/frontends/lavapipe/lvp_execute.c
++++ b/src/gallium/frontends/lavapipe/lvp_execute.c
+@@ -24,6 +24,7 @@
+ /* use a gallium context to execute a command buffer */
+ 
+ #include "lvp_private.h"
++#include "command_ray.h"
+ #include "lvp_acceleration_structure.h"
+ 
+ #include "pipe/p_context.h"
+@@ -3309,6 +3310,9 @@
+    state->dispatch_info.grid_base[1] = 0;
+    state->dispatch_info.grid_base[2] = 0;
+    state->dispatch_info.indirect = NULL;
++   if (state->shaders[MESA_SHADER_COMPUTE] && state->shaders[MESA_SHADER_COMPUTE]->command_ray_queries)
++      command_rt_record(COMMAND_QUERY_DISPATCH, state->dispatch_info.grid[0],
++                        state->dispatch_info.grid[1], state->dispatch_info.grid[2]);
+    state->pctx->launch_grid(state->pctx, &state->dispatch_info);
+ }
+ 
+@@ -5434,6 +5438,7 @@
+    state->trace_rays_info.grid[2] = DIV_ROUND_UP(command->depth, state->trace_rays_info.block[2]);
+ 
+    lvp_suspend_cond_render(state);
++   command_rt_record(COMMAND_TRACE_RAYS, command->width, command->height, command->depth);
+    state->pctx->launch_grid(state->pctx, &state->trace_rays_info);
+    lvp_resume_cond_render(state);
+ }
+@@ -5586,6 +5591,8 @@
+    lvp_encode_as(encode->dst, encode->intermediate_as_addr,
+                  encode->intermediate_header_addr, encode->leaf_count,
+                  encode->geometry_type);
++   command_rt_record(encode->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? COMMAND_TLAS : COMMAND_BLAS,
++                     encode->leaf_count, 1, 1);
+ }
+ 
+ static void

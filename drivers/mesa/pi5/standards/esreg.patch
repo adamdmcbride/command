@@ -1,0 +1,163 @@
+diff --git a/src/compiler/glsl/ast_to_hir.cpp b/src/compiler/glsl/ast_to_hir.cpp
+index 4bd8349..e5a3844 100644
+--- a/src/compiler/glsl/ast_to_hir.cpp
++++ b/src/compiler/glsl/ast_to_hir.cpp
+@@ -4814,9 +4814,13 @@ process_initializer(ir_variable *var, ast_declaration *decl,
+     *
+     * The same section of the GLSL ES 3.00.4 spec has similar language.
+     */
++   /* EXT_shader_non_constant_global_initializers lifts the ES rule for
++    * plain globals; const and uniform initializers stay constant.
++    */
+    if (type->qualifier.flags.q.constant
+        || type->qualifier.flags.q.uniform
+-       || (state->es_shader && state->current_function == NULL)) {
++       || (state->es_shader && state->current_function == NULL &&
++           !state->EXT_shader_non_constant_global_initializers_enable)) {
+       ir_rvalue *new_rhs = validate_assignment(state, initializer_loc,
+                                                lhs, rhs, true);
+       if (new_rhs != NULL) {
+diff --git a/src/compiler/glsl/builtin_functions.cpp b/src/compiler/glsl/builtin_functions.cpp
+index 0f503b0..e9cb25a 100644
+--- a/src/compiler/glsl/builtin_functions.cpp
++++ b/src/compiler/glsl/builtin_functions.cpp
+@@ -290,6 +290,13 @@ shader_texture_lod(const _mesa_glsl_parse_state *state)
+    return state->ARB_shader_texture_lod_enable;
+ }
+ 
++/* EXT_shader_texture_lod: explicit LOD and gradients in GLSL ES 1.00. */
++static bool
++es_shader_texture_lod(const _mesa_glsl_parse_state *state)
++{
++   return state->es_shader && state->EXT_shader_texture_lod_enable;
++}
++
+ static bool
+ shader_texture_lod_and_rect(const _mesa_glsl_parse_state *state)
+ {
+@@ -4300,6 +4307,32 @@ builtin_builder::create_builtins()
+                 _texture(ir_txd, shader_texture_lod, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler1D, &glsl_type_builtin_vec4, TEX_PROJECT),
+                 NULL);
+ 
++   add_function("texture2DLodEXT",
++                _texture(ir_txl, es_shader_texture_lod, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2D, &glsl_type_builtin_vec2),
++                NULL);
++
++   add_function("texture2DProjLodEXT",
++                _texture(ir_txl, es_shader_texture_lod, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2D, &glsl_type_builtin_vec3, TEX_PROJECT),
++                _texture(ir_txl, es_shader_texture_lod, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2D, &glsl_type_builtin_vec4, TEX_PROJECT),
++                NULL);
++
++   add_function("textureCubeLodEXT",
++                _texture(ir_txl, es_shader_texture_lod, &glsl_type_builtin_vec4, &glsl_type_builtin_samplerCube, &glsl_type_builtin_vec3),
++                NULL);
++
++   add_function("texture2DGradEXT",
++                _texture(ir_txd, es_shader_texture_lod, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2D, &glsl_type_builtin_vec2),
++                NULL);
++
++   add_function("texture2DProjGradEXT",
++                _texture(ir_txd, es_shader_texture_lod, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2D, &glsl_type_builtin_vec3, TEX_PROJECT),
++                _texture(ir_txd, es_shader_texture_lod, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2D, &glsl_type_builtin_vec4, TEX_PROJECT),
++                NULL);
++
++   add_function("textureCubeGradEXT",
++                _texture(ir_txd, es_shader_texture_lod, &glsl_type_builtin_vec4, &glsl_type_builtin_samplerCube, &glsl_type_builtin_vec3),
++                NULL);
++
+    add_function("texture2DGradARB",
+                 _texture(ir_txd, shader_texture_lod, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler2D, &glsl_type_builtin_vec2),
+                 NULL);
+diff --git a/src/compiler/glsl/glsl_parser_extras.cpp b/src/compiler/glsl/glsl_parser_extras.cpp
+index 92e876c..6baccda 100644
+--- a/src/compiler/glsl/glsl_parser_extras.cpp
++++ b/src/compiler/glsl/glsl_parser_extras.cpp
+@@ -836,6 +836,8 @@ static const _mesa_glsl_extension _mesa_glsl_supported_extensions[] = {
+    EXT(EXT_shader_image_load_formatted),
+    EXT(EXT_shader_image_load_store),
+    EXT(EXT_shader_implicit_conversions),
++   EXT(EXT_shader_non_constant_global_initializers),
++   EXT(EXT_shader_texture_lod),
+    EXT(EXT_shader_integer_mix),
+    EXT_AEP(EXT_shader_io_blocks),
+    EXT(EXT_shader_pixel_local_storage),
+diff --git a/src/compiler/glsl/glsl_parser_extras.h b/src/compiler/glsl/glsl_parser_extras.h
+index 9b527cd..1f8ce8d 100644
+--- a/src/compiler/glsl/glsl_parser_extras.h
++++ b/src/compiler/glsl/glsl_parser_extras.h
+@@ -907,6 +907,10 @@ struct _mesa_glsl_parse_state {
+    bool EXT_shader_image_load_store_warn;
+    bool EXT_shader_implicit_conversions_enable;
+    bool EXT_shader_implicit_conversions_warn;
++   bool EXT_shader_non_constant_global_initializers_enable;
++   bool EXT_shader_non_constant_global_initializers_warn;
++   bool EXT_shader_texture_lod_enable;
++   bool EXT_shader_texture_lod_warn;
+    bool EXT_shader_integer_mix_enable;
+    bool EXT_shader_integer_mix_warn;
+    bool EXT_shader_io_blocks_enable;
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index 5af3a33..4f2ae93 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -275,6 +275,7 @@ EXT(EXT_multi_draw_arrays                   , dummy_true
+ EXT(EXT_multi_draw_indirect                 , ARB_draw_indirect                      ,  x ,  x,  x ,   31, 2014)
+ EXT(EXT_multisampled_render_to_texture      , EXT_multisampled_render_to_texture     ,  x ,  x ,  x , ES2, 2016)
+ EXT(EXT_multisampled_render_to_texture2     , EXT_multisampled_render_to_texture     ,  x ,  x ,  x , ES2, 2016)
++EXT(EXT_multiview_timer_query                 , OVR_multiview                          ,   x,   x,   x,  30, 2017)
+ EXT(EXT_occlusion_query_boolean             , ARB_occlusion_query2                   ,  x ,  x ,  x , ES2, 2011)
+ EXT(EXT_packed_depth_stencil                , dummy_true                             , GLL, GLC,  x ,  x , 2005)
+ EXT(EXT_packed_float                        , EXT_packed_float                       , GLL, GLC,  x ,  x , 2004)
+@@ -306,9 +307,11 @@ EXT(EXT_shader_image_load_store             , EXT_shader_image_load_store
+ EXT(EXT_shader_implicit_conversions         , dummy_true                             ,  x ,  x ,  x ,  31, 2013)
+ EXT(EXT_shader_integer_mix                  , EXT_shader_integer_mix                 , GLL, GLC,  x ,  30, 2013)
+ EXT(EXT_shader_io_blocks                    , dummy_true                             ,  x ,  x ,  x ,  31, 2014)
++EXT(EXT_shader_non_constant_global_initializers, dummy_true                             ,   x,   x,   x, ES2, 2016)
+ EXT(EXT_shader_pixel_local_storage          , EXT_shader_pixel_local_storage         ,  x ,  x ,  x ,  30, 2014)
+ EXT(EXT_shader_realtime_clock               , EXT_shader_realtime_clock              , GLL, GLC,  x ,  31, 2018)
+ EXT(EXT_shader_samples_identical            , EXT_shader_samples_identical           , GLL, GLC,  x ,  31, 2015)
++EXT(EXT_shader_texture_lod                    , ARB_shader_texture_lod                 ,   x,   x,   x, ES2, 2014)
+ EXT(EXT_shadow_funcs                        , ARB_shadow                             , GLL,  x ,  x ,  x , 2002)
+ EXT(EXT_shadow_samplers                     , ARB_shadow                             ,  x ,  x ,  x , ES2, 2012)
+ EXT(EXT_stencil_two_side                    , EXT_stencil_two_side                   , GLL,  x ,  x ,  x , 2001)
+@@ -470,6 +473,7 @@ EXT(OES_draw_texture                        , OES_draw_texture
+ EXT(OES_element_index_uint                  , dummy_true                             ,  x ,  x , ES1, ES2, 2005)
+ EXT(OES_fbo_render_mipmap                   , dummy_true                             ,  x ,  x , ES1, ES2, 2005)
+ EXT(OES_fixed_point                         , dummy_true                             ,  x ,  x , ES1,  x , 2002)
++EXT(OES_fragment_precision_high               , dummy_true                             ,   x,   x,   x, ES2, 2007)
+ EXT(OES_framebuffer_object                  , dummy_true                             ,  x ,  x , ES1,  x , 2005)
+ EXT(OES_geometry_point_size                 , OES_geometry_shader                    ,  x ,  x ,  x ,  31, 2015)
+ EXT(OES_geometry_shader                     , OES_geometry_shader                    ,  x ,  x ,  x ,  31, 2015)
+@@ -491,6 +495,8 @@ EXT(OES_shader_io_blocks                    , dummy_true
+ EXT(OES_shader_multisample_interpolation    , OES_sample_variables                   ,  x ,  x ,  x ,  30, 2014)
+ EXT(OES_single_precision                    , dummy_true                             ,  x ,  x , ES1,  x , 2003)
+ EXT(OES_standard_derivatives                , OES_standard_derivatives               ,  x ,  x ,  x , ES2, 2005)
++EXT(OES_stencil1                              , dummy_true                             ,   x,   x, ES1, ES2, 2005)
++EXT(OES_stencil4                              , dummy_true                             ,   x,   x, ES1, ES2, 2005)
+ EXT(OES_stencil8                            , dummy_true                             ,  x ,  x , ES1, ES2, 2005)
+ EXT(OES_stencil_wrap                        , dummy_true                             ,  x ,  x , ES1,  x , 2002)
+ EXT(OES_surfaceless_context                 , dummy_true                             ,  x ,  x , ES1, ES2, 2012)
+diff --git a/src/mesa/main/fbobject.c b/src/mesa/main/fbobject.c
+index b894a09..7ecdcad 100644
+--- a/src/mesa/main/fbobject.c
++++ b/src/mesa/main/fbobject.c
+@@ -2469,13 +2469,15 @@ _mesa_base_fbo_format(const struct gl_context *ctx, GLenum internalFormat)
+       return _mesa_is_desktop_gl(ctx) || _mesa_is_gles3(ctx) ? GL_RGBA : 0;
+    case GL_SRGB8_ALPHA8_EXT:
+       return ctx->Extensions.EXT_sRGB ? GL_RGBA : 0;
+-   case GL_STENCIL_INDEX:
+    case GL_STENCIL_INDEX1_EXT:
++      /* OES_stencil1: the GL may allocate more bits than asked for. */
++      return _mesa_is_desktop_gl(ctx) || _mesa_has_OES_stencil1(ctx)
++         ? GL_STENCIL_INDEX : 0;
+    case GL_STENCIL_INDEX4_EXT:
++      return _mesa_is_desktop_gl(ctx) || _mesa_has_OES_stencil4(ctx)
++         ? GL_STENCIL_INDEX : 0;
++   case GL_STENCIL_INDEX:
+    case GL_STENCIL_INDEX16_EXT:
+-      /* There are extensions for GL_STENCIL_INDEX1 and GL_STENCIL_INDEX4 in
+-       * OpenGL ES, but Mesa does not currently support them.
+-       */
+       return _mesa_is_desktop_gl(ctx) ? GL_STENCIL_INDEX : 0;
+    case GL_STENCIL_INDEX8_EXT:
+       return GL_STENCIL_INDEX;

@@ -1,0 +1,174 @@
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index 28ab8f3..f27009f 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -584,7 +584,7 @@ v3d_get_dimension_mpad(uint32_t dimension, uint32_t level, uint32_t block_dimens
+         return u_minify(padded_dim, level - 1);
+ }
+ 
+-static void
++static bool
+ v3d_setup_slices(struct v3d_screen *screen, struct v3d_resource *rsc,
+                  uint32_t winsys_stride, bool uif_top)
+ {
+@@ -592,7 +592,18 @@ v3d_setup_slices(struct v3d_screen *screen, struct v3d_resource *rsc,
+         uint32_t width = prsc->width0;
+         uint32_t height = prsc->height0;
+         uint32_t depth = prsc->depth0;
+-        uint32_t offset = 0;
++        /* Check before indexing or multiplying, including in release builds.
++         * Buffer widths are byte counts and do not have the TMU 2D limit.
++         */
++        if (prsc->last_level >= ARRAY_SIZE(rsc->slices) ||
++            !width || !height || !depth || !prsc->array_size ||
++            (prsc->target != PIPE_BUFFER &&
++             (width > 16384 || height > 16384 || depth > 16384)) ||
++            (prsc->nr_samples > 1 && (width > 8192 || height > 8192)))
++                return false;
++
++        const uint32_t max_size = UINT32_MAX - V3D_TFU_READAHEAD_SIZE - 4095;
++        uint64_t offset = 0;
+         uint32_t utile_w = v3d_utile_width(rsc->cpp);
+         uint32_t utile_h = v3d_utile_height(rsc->cpp);
+         uint32_t uif_block_w = utile_w * 2;
+@@ -705,8 +716,12 @@ v3d_setup_slices(struct v3d_screen *screen, struct v3d_resource *rsc,
+                 slice->offset = offset;
+                 if (winsys_stride)
+                         slice->stride = winsys_stride;
+-                else
+-                        slice->stride = level_width * rsc->cpp;
++                else {
++                        uint64_t stride = (uint64_t)level_width * rsc->cpp;
++                        if (stride > max_size)
++                                return false;
++                        slice->stride = stride;
++                }
+ 
+ #if USE_V3D_SIMULATOR
+                 /* Ensure stride alignment matches the one required by the GPU
+@@ -722,9 +737,12 @@ v3d_setup_slices(struct v3d_screen *screen, struct v3d_resource *rsc,
+ #endif
+ 
+                 slice->padded_height = level_height;
+-                slice->size = level_height * slice->stride;
++                uint64_t pane = (uint64_t)level_height * slice->stride;
++                if (pane > max_size)
++                        return false;
++                slice->size = pane;
+ 
+-                uint32_t slice_total_size = slice->size * level_depth;
++                uint64_t slice_total_size = pane * level_depth;
+ 
+                 /* The HW aligns level 1's base to a page if any of level 1 or
+                  * below could be UIF XOR.  The lower levels then inherit the
+@@ -734,11 +752,13 @@ v3d_setup_slices(struct v3d_screen *screen, struct v3d_resource *rsc,
+                 if (i == 1 &&
+                     level_width > 4 * uif_block_w &&
+                     level_height > PAGE_CACHE_MINUS_1_5_UB_ROWS * uif_block_h) {
+-                        slice_total_size = align(slice_total_size,
++                        slice_total_size = align64(slice_total_size,
+                                                  V3D_UIFCFG_PAGE_SIZE);
+                 }
+ 
+                 offset += slice_total_size;
++                if (offset > max_size)
++                        return false;
+ 
+         }
+         rsc->size = offset;
+@@ -754,6 +774,8 @@ v3d_setup_slices(struct v3d_screen *screen, struct v3d_resource *rsc,
+         uint32_t page_align_offset = (align(rsc->slices[0].offset, 4096) -
+                                       rsc->slices[0].offset);
+         if (page_align_offset) {
++                if (page_align_offset > max_size - rsc->size)
++                        return false;
+                 rsc->size += page_align_offset;
+                 for (int i = 0; i <= prsc->last_level; i++)
+                         rsc->slices[i].offset += page_align_offset;
+@@ -766,10 +788,23 @@ v3d_setup_slices(struct v3d_screen *screen, struct v3d_resource *rsc,
+         if (prsc->target != PIPE_TEXTURE_3D) {
+                 rsc->cube_map_stride = align(rsc->slices[0].offset +
+                                              rsc->slices[0].size, 64);
+-                rsc->size += rsc->cube_map_stride * (prsc->array_size - 1);
++                uint64_t layers = (uint64_t)rsc->cube_map_stride *
++                                  (prsc->array_size - 1);
++                if (layers > max_size - rsc->size)
++                        return false;
++                rsc->size += layers;
+         } else {
+                 rsc->cube_map_stride = rsc->slices[0].size;
+         }
++
++        /* On V3D 7.1 the texture descriptor stores only 24 bits
++         * of 64-byte array stride. Never truncate a stride to zero.
++         */
++        if (screen->devinfo.ver == 71 && prsc->target != PIPE_BUFFER &&
++            rsc->cube_map_stride >= (1u << 30))
++                return false;
++
++        return true;
+ }
+ 
+ uint32_t
+@@ -816,6 +851,9 @@ v3d_resource_create_with_modifiers(struct pipe_screen *pscreen,
+         struct v3d_screen *screen = v3d_screen(pscreen);
+ 
+         struct v3d_resource *rsc = v3d_resource_setup(pscreen, tmpl);
++        if (!rsc)
++                return NULL;
++
+         struct pipe_resource *prsc = &rsc->base;
+         /* Use a tiled layout if we can, for better 3D performance. */
+         bool should_tile = true;
+@@ -868,7 +906,8 @@ v3d_resource_create_with_modifiers(struct pipe_screen *pscreen,
+ 
+         rsc->internal_format = prsc->format;
+ 
+-        v3d_setup_slices(screen, rsc, 0, tmpl->bind & PIPE_BIND_SHARED);
++        if (!v3d_setup_slices(screen, rsc, 0, tmpl->bind & PIPE_BIND_SHARED))
++                goto fail;
+ 
+         if (screen->ro && (tmpl->bind & PIPE_BIND_SCANOUT)) {
+                 assert(!rsc->tiled);
+@@ -930,12 +969,12 @@ v3d_resource_from_handle(struct pipe_screen *pscreen,
+ {
+         struct v3d_screen *screen = v3d_screen(pscreen);
+         struct v3d_resource *rsc = v3d_resource_setup(pscreen, tmpl);
+-        struct pipe_resource *prsc = &rsc->base;
+-        struct v3d_resource_slice *slice = &rsc->slices[0];
+-
+         if (!rsc)
+                 return NULL;
+ 
++        struct pipe_resource *prsc = &rsc->base;
++        struct v3d_resource_slice *slice = &rsc->slices[0];
++
+         switch (whandle->modifier) {
+         case DRM_FORMAT_MOD_LINEAR:
+                 rsc->tiled = false;
+@@ -982,7 +1021,8 @@ v3d_resource_from_handle(struct pipe_screen *pscreen,
+ 
+         rsc->internal_format = prsc->format;
+ 
+-        v3d_setup_slices(screen, rsc, whandle->stride, true);
++        if (!v3d_setup_slices(screen, rsc, whandle->stride, true))
++                goto fail;
+         v3d_debug_resource_layout(rsc, "import");
+ 
+         if (whandle->offset != 0) {
+diff --git a/src/gallium/drivers/v3d/v3d_resource.h b/src/gallium/drivers/v3d/v3d_resource.h
+index d698ae7..7071264 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.h
++++ b/src/gallium/drivers/v3d/v3d_resource.h
+@@ -52,7 +52,10 @@ struct v3d_resource {
+         struct pipe_resource base;
+         struct v3d_bo *bo;
+         struct renderonly_scanout *scanout;
+-        struct v3d_resource_slice slices[V3D_MAX_MIP_LEVELS];
++        /* Keep the complete 14-bit TMU mip tree addressable independently
++         * of the maximum image dimension advertised by the screen.
++         */
++        struct v3d_resource_slice slices[15];
+         uint32_t cube_map_stride;
+         uint32_t sand_col128_stride;
+         uint32_t size;

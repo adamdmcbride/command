@@ -1,0 +1,231 @@
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index fee2736..599bb92 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ // SPDX-License-Identifier: MIT
+ #include "route.hpp"
+ #include "indexed.hpp"
+@@ -229,12 +230,12 @@ nir_shader *normalize(nir_shader *s) {
+ static Program passthrough(const patch_state &state,const nir_shader &source) {
+     auto mask=source.info.outputs_written;
+     if(!(mask&VARYING_BIT_POS)||(mask&~(VARYING_BIT_POS|control::Grid::generic)))
+-        return {};
++        {fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+     unsigned slots[MAX_VARYING+1],n=0;
+     while(mask)slots[n++]=u_bit_scan64(&mask);
+     Program s(nir_create_passthrough_tcs_impl(v3d_patch_control_options(source.options),
+                                                slots,n,state.width));
+-    if(!s)return {};
++    if(!s){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+     auto impl=nir_shader_get_entrypoint(s.get());
+     nir_variable *outer=nullptr,*inner=nullptr;
+     nir_foreach_block(block,impl) nir_foreach_instr_safe(ins,block) {
+@@ -242,13 +243,13 @@ static Program passthrough(const patch_state &state,const nir_shader &source) {
+         auto op=nir_instr_as_intrinsic(ins);
+         if(op->intrinsic!=nir_intrinsic_store_deref)continue;
+         auto var=nir_intrinsic_get_var(op,0);
+-        if(!var)return {};
++        if(!var){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+         if(var->data.location==VARYING_SLOT_TESS_LEVEL_OUTER)outer=var;
+         else if(var->data.location==VARYING_SLOT_TESS_LEVEL_INNER)inner=var;
+         else continue;
+         nir_instr_remove(ins);
+     }
+-    if(!outer||!inner)return {};
++    if(!outer||!inner){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+     auto b=nir_builder_at(nir_after_impl(impl));
+     auto first=nir_push_if(&b,nir_ieq_imm(&b,nir_load_invocation_id(&b),0));
+     const auto &v=state.outer;
+@@ -337,7 +338,7 @@ struct Batch {
+         ctx=c;g=grid;input_count=fetch.slots;
+         auto dev=c->screen;
+         auto pre=fetch.lower(orig,g);
+-        if(!pre) return PATCH_BAD_STAGE;
++        if(!pre) {fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return PATCH_BAD_STAGE;}
+         auto status=scratch.acquire(dev,g,private_data);
+         if(status!=PATCH_OK)return status;
+         for(unsigned i=0;i<input_count;++i)
+@@ -345,7 +346,7 @@ struct Batch {
+         input[1]=private_data[0];
+         if(index) input[2]={index,0,index->width0};
+         auto program=Stages::prepare(dev,g,private_data,st.control,st.evaluation,saved.generated!=nullptr);
+-        if(!program) return PATCH_BAD_STAGE;
++        if(!program) {fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return PATCH_BAD_STAGE;}
+         if(!supports_textures(dev,saved.tex[MESA_SHADER_VERTEX],pre.get(),0)||
+            !supports_textures(dev,saved.tex[MESA_SHADER_TESS_CTRL],program->controls.get(),0)||
+            !supports_textures(dev,saved.tex[MESA_SHADER_TESS_EVAL],program->vertices.get(),internal_views))
+@@ -382,7 +383,7 @@ struct Batch {
+         if(g.id_slot){
+             const unsigned width=points?1:domain==Domain::Isoline?2:3;
+             auto kernel=mesh::ids::prefix(dev->nir_options[MESA_SHADER_COMPUTE],g,width);
+-            if(!kernel||!ids.carry)return PATCH_BAD_STAGE;
++            if(!kernel||!ids.carry){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return PATCH_BAD_STAGE;}
+             cs[3]=compile(kernel);
+             if(!cs[3])return PATCH_COMPILE;
+             carry=ids.carry;
+@@ -511,7 +512,7 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+     feedback::Scatter scatter;
+     ids::Numbering ids;
+     if(b.geometry){
+-        if(!state.evaluation)return PATCH_BAD_STAGE;
++        if(!state.evaluation){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return PATCH_BAD_STAGE;}
+         if(!scatter.select(b,*b.geometry))return PATCH_BAD_BINDING;
+         auto result=ids.prepare(ctx,b,*state.evaluation,scatter.bound_count!=0);
+         if(result!=PATCH_OK)return result;
+@@ -599,18 +600,18 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+         if(status!=PATCH_OK)return status;
+     }
+     Program source(normalize(nir_shader_clone(nullptr,b.source)));
+-    if(!source) return PATCH_BAD_STAGE;
++    if(!source) {fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return PATCH_BAD_STAGE;}
+     // Specialize the implicit stage once per draw. Never install it on the
+     // context, so a change to widths, levels or explicit stages takes effect.
+     patch_state draw=state;
+     Program implicit;
+     if(!draw.control) {
+         implicit=passthrough(state,*source);
+-        if(!implicit)return PATCH_BAD_STAGE;
++        if(!implicit){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return PATCH_BAD_STAGE;}
+         draw.control=implicit.get();
+     }
+     auto width=draw.control->info.tess.tcs_vertices_out;
+-    if(!width||width>32) return PATCH_BAD_STAGE;
++    if(!width||width>32) {fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return PATCH_BAD_STAGE;}
+     auto count=patches>per_batch ? ((patches+per_batch-1)/per_batch)*draws :
+                                  (draws+per_batch/patches-1)/(per_batch/patches);
+     if(count>1&&!b.submit_readers&&!ctx->flush)return PATCH_BAD_BINDING;
+@@ -622,7 +623,7 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+     // Size through the last occupied location, including any explicit
+     // holes. The generator, control and evaluation stages share this grid.
+     const unsigned slots=std::max(1u,unsigned(util_last_bit(draw.control->info.patch_outputs_written)));
+-    if(slots>MAX_VARYING)return PATCH_BAD_STAGE;
++    if(slots>MAX_VARYING){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return PATCH_BAD_STAGE;}
+     Constants used;
+     unsigned pos=0;
+     for(unsigned instance=0;instance<draws;) {
+diff --git a/src/gallium/drivers/v3d/patches/patch_program.cpp b/src/gallium/drivers/v3d/patches/patch_program.cpp
+index 31417b8..4f81cf7 100644
+--- a/src/gallium/drivers/v3d/patches/patch_program.cpp
++++ b/src/gallium/drivers/v3d/patches/patch_program.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ // SPDX-License-Identifier: MIT
+ #include "stages.hpp"
+ #include "evaluation/evaluation.hpp"
+@@ -8,10 +9,10 @@ std::unique_ptr<Stages> Stages::prepare(pipe_screen *dev,control::Grid g,const V
+         if(!dev||!tcs||!tes||tcs->info.stage!=MESA_SHADER_TESS_CTRL||
+            tes->info.stage!=MESA_SHADER_TESS_EVAL||tcs->info.tess.tcs_vertices_out!=g.out||
+            tcs->xfb_info||
+-           !g.fits(v[0].buffer_size,v[1].buffer_size))return {};
++           !g.fits(v[0].buffer_size,v[1].buffer_size)){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+         if((tcs->info.inputs_read&~g.inputs)||
+            (tes->info.inputs_read&~tcs->info.outputs_written)||
+-           (tes->info.patch_inputs_read&~tcs->info.patch_outputs_written))return {};
++           (tes->info.patch_inputs_read&~tcs->info.patch_outputs_written)){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+         const auto &limits=dev->compute_caps;
+         if(limits.max_threads_per_block<64||limits.max_block_size[0]<64||
+            limits.max_grid_size[0]<g.patches||limits.max_grid_size[1]<g.instances||
+@@ -19,7 +20,7 @@ std::unique_ptr<Stages> Stages::prepare(pipe_screen *dev,control::Grid g,const V
+            dev->shader_caps[MESA_SHADER_VERTEX].max_sampler_views<2||
+            dev->shader_caps[MESA_SHADER_VERTEX].max_texture_samplers<2||
+            !dev->caps.texture_buffer_objects||
+-           !dev->is_format_supported(dev,PIPE_FORMAT_R32G32B32A32_UINT,PIPE_BUFFER,0,0,PIPE_BIND_SAMPLER_VIEW))return {};
++           !dev->is_format_supported(dev,PIPE_FORMAT_R32G32B32A32_UINT,PIPE_BUFFER,0,0,PIPE_BIND_SAMPLER_VIEW)){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+         uint64_t count=uint64_t(g.patches)*g.instances;
+         const uint64_t size[]={count*g.in*g.input_stride(),count*g.stride(),count*coord_stride*8,
+                                count*index_stride*4,count*20};
+@@ -28,39 +29,39 @@ std::unique_ptr<Stages> Stages::prepare(pipe_screen *dev,control::Grid g,const V
+             if(!r||r->target!=PIPE_BUFFER||r->screen!=dev||!(r->bind&PIPE_BIND_SHADER_BUFFER)||
+                (r->bind&PIPE_BIND_SHARED)||v[i].buffer_offset||v[i].buffer_size<size[i]||
+                r->width0<v[i].buffer_size||v[i].buffer_size>dev->caps.max_shader_buffer_size)
+-                return {};
++                {fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+             if((i==1||i==2)&&(!(r->bind&PIPE_BIND_SAMPLER_VIEW)||
+-               v[i].buffer_size%16||v[i].buffer_size/16>dev->caps.max_texel_buffer_elements))return {};
+-            for(unsigned j=0;j<i;++j)if(r==v[j].buffer)return {};
++               v[i].buffer_size%16||v[i].buffer_size/16>dev->caps.max_texel_buffer_elements)){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
++            for(unsigned j=0;j<i;++j)if(r==v[j].buffer){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+         }
+-        if(!(v[3].buffer->bind&PIPE_BIND_INDEX_BUFFER)||!(v[4].buffer->bind&PIPE_BIND_COMMAND_ARGS_BUFFER))return {};
++        if(!(v[3].buffer->bind&PIPE_BIND_INDEX_BUFFER)||!(v[4].buffer->bind&PIPE_BIND_COMMAND_ARGS_BUFFER)){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+         auto result=std::make_unique<Stages>();
+         switch(tes->info.tess._primitive_mode){
+             case TESS_PRIMITIVE_TRIANGLES:result->domain=Domain::Triangle;break;
+             case TESS_PRIMITIVE_QUADS:result->domain=Domain::Quad;break;
+             case TESS_PRIMITIVE_ISOLINES:result->domain=Domain::Isoline;break;
+-            default:return {};
++            default:{fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+         }
+         switch(tes->info.tess.spacing){
+             case TESS_SPACING_EQUAL:result->spacing=Spacing::Equal;break;
+             case TESS_SPACING_FRACTIONAL_ODD:result->spacing=Spacing::Odd;break;
+             case TESS_SPACING_FRACTIONAL_EVEN:result->spacing=Spacing::Even;break;
+-            default:return {};
++            default:{fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+         }
+         result->clockwise=!tes->info.tess.ccw;
+         // Complete all three transformations before handing any shader to the driver.
+         result->controls.reset(control::lower(tcs,g,v[0].buffer_size,v[1].buffer_size));
+-        if(!result->controls)return {};
++        if(!result->controls){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+         result->vertices.reset(evaluation::lower(tes,g,v[1].buffer_size,v[2].buffer_size));
+         if(!result->vertices||result->vertices->info.num_ssbos!=0||
+            // Fixed-function position is separate from the fragment payload.
+            util_bitcount64(result->vertices->info.outputs_written &
+                            ~dev->caps.ignored_output_varyings[MESA_SHADER_TESS_EVAL])>
+               dev->shader_caps[MESA_SHADER_VERTEX].max_outputs||
+-           result->vertices->info.num_textures>internal_views+PATCH_SAMPLERS)return {};
++           result->vertices->info.num_textures>internal_views+PATCH_SAMPLERS){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+         Generator gen(dev->nir_options[MESA_SHADER_COMPUTE],result->spacing,result->clockwise,tes->info.tess.point_mode);
+         result->generate.reset(gen.make(g,result->domain,counted));
+-        if(!result->generate)return {};
++        if(!result->generate){fprintf(stderr,"STAGETRACE %s:%d\n",__FILE__,__LINE__);return {};}
+         return result;
+     }
+ }
+diff --git a/src/gallium/drivers/v3d/patches/route.hpp b/src/gallium/drivers/v3d/patches/route.hpp
+index 5083be4..a255fbd 100644
+--- a/src/gallium/drivers/v3d/patches/route.hpp
++++ b/src/gallium/drivers/v3d/patches/route.hpp
+@@ -4,6 +4,8 @@
+ #include "stages.hpp"
+ #include "feedback.hpp"
+ #include <new>
++#include <cstdio>
++#include <cstdlib>
+ #include "interleave.hpp"
+ 
+ namespace mesh {
+@@ -69,6 +71,7 @@ struct Route {
+         }
+         Capture scope(state);
+         state.calls++;
++        if(getenv("V3D_PATCH_TRACE"))fprintf(stderr,"PATCHTRACE draw n=%u inst=%u\n",n,info->instance_count);
+         if (!n || (!args && !info->instance_count)) {state.last=PATCH_EMPTY;return;}
+         if (n!=1 || !range || info->has_user_indices ||
+             (info->index_size && info->index_size!=1 && info->index_size!=2 && info->index_size!=4)) {
+@@ -97,6 +100,7 @@ struct Route {
+         patch_bindings input{};
+         lookup(c,&input);
+         state.last=execute(c,state,input,*info,*range,args,id);
++        if(getenv("V3D_PATCH_TRACE"))fprintf(stderr,"PATCHTRACE last=%d generated=%d buffer=%d unsupported=%d targets=%u width=%u count=%u\n",int(state.last),input.generated!=nullptr,input.generated&&input.generated->buffer,int(input.unsupported),input.target_count,state.width,range->count);
+     }
+     static bool install(pipe_context *c) {
+         if (!ready(c) || c->create_tcs_state || c->create_tes_state || c->bind_tcs_state ||
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index a04a17e..c564cba 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -586,6 +586,10 @@ emit_shader_state_record(struct v3d_context *v3d,
+ 
+                 shader.enable_sample_rate_shading =
+                         job->msaa && v3d->prog.fs->prog_data.fs->force_per_sample_msaa;
++                if (getenv("V3D_PATCH_TRACE"))
++                        fprintf(stderr, "FSTRACE msaa=%d per_sample=%d rate=%d\n", job->msaa,
++                                v3d->prog.fs->prog_data.fs->force_per_sample_msaa,
++                                (int)shader.enable_sample_rate_shading);
+ 
+                 /* Set if the EZ test must be disabled (due to shader side
+                  * effects and the early_z flag not being present in the

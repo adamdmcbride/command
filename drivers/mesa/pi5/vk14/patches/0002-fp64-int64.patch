@@ -1,0 +1,438 @@
+diff --git a/meson.build b/meson.build
+index 7b656ca..e02af0e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -762,7 +762,7 @@ _glslang_preamble_version = '12.2'
+ prog_glslang = find_program(
+   'glslangValidator',
+   native : true,
+-  required : with_vulkan_overlay_layer or with_aco_tests or with_bvh
++  required : with_vulkan_overlay_layer or with_aco_tests or with_bvh or with_broadcom_vk
+ )
+ 
+ if prog_glslang.found()
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 95714da..70e71c9 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -1114,7 +1114,7 @@ v3d_nir_lower_vs_early(struct v3d_compile *c)
+ 
+         NIR_PASS(_, c->s, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+                  type_size_vec4,
+-                 (nir_lower_io_options)0);
++                 nir_lower_io_lower_64bit_to_32);
+         c->s->info.disable_output_offset_src_constant_folding = true;
+ 
+         /* For geometry stages using the same segment for inputs and outputs
+@@ -1159,7 +1159,7 @@ v3d_nir_lower_gs_early(struct v3d_compile *c)
+ 
+         NIR_PASS(_, c->s, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+                  type_size_vec4,
+-                 (nir_lower_io_options)0);
++                 nir_lower_io_lower_64bit_to_32);
+         c->s->info.disable_output_offset_src_constant_folding = true;
+ 
+         /* clean up nir_lower_io's deref_var remains and do a constant folding pass
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index e7479f5..a68276d 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -41,6 +41,8 @@ libv3dv_files = files(
+   'v3dv_device.c',
+   'v3dv_device.h',
+   'v3dv_event.c',
++  'v3dv_fp64.cpp',
++  'v3dv_fp64.h',
+   'v3dv_format_table.h',
+   'v3dv_formats.c',
+   'v3dv_host_copy.c',
+@@ -63,6 +65,22 @@ libv3dv_files = files(
+   'v3dv_wsi.c',
+ ) + [v3d_xml_pack]
+ 
++# shaderFloat64: Mesa's soft-fp64 library as SPIR-V (as turnip builds it).
++libv3dv_files += custom_target(
++  'float64_spv.h',
++  input : [glsl2spirv, float64_glsl_file],
++  output : 'float64_spv.h',
++  command : [
++    prog_python, '@INPUT@', '@OUTPUT@',
++    prog_glslang,
++    '--vn', 'float64_spv_source',
++    '--glsl-version', '450',
++    '-Olib',
++    glslang_depfile,
++  ],
++  depfile : 'float64_spv.h.d',
++)
++
+ files_per_version = files(
+   'v3dvx_cmd_buffer.c',
+   'v3dvx_descriptor_set.c',
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 64347f0..82726ec 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -382,8 +382,8 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .shaderClipDistance = true,
+       .shaderCullDistance = false,
+       .shaderFloat16 = physical_device->devinfo.ver >= 71,
+-      .shaderFloat64 = false,
+-      .shaderInt64 = false,
++      .shaderFloat64 = true,
++      .shaderInt64 = true,
+       .shaderInt16 = physical_device->devinfo.ver >= 71,
+       .shaderResourceResidency = false,
+       .shaderResourceMinLod = false,
+@@ -853,6 +853,8 @@ physical_device_finish(struct v3dv_physical_device *device)
+    v3d_simulator_destroy(device->sim_file);
+ #endif
+ 
++   ralloc_free(device->fp64_library);
++   mtx_destroy(&device->fp64_mutex);
+    vk_physical_device_finish(&device->vk);
+    mtx_destroy(&device->mutex);
+ }
+@@ -1722,6 +1724,7 @@ create_physical_device(struct v3dv_instance *instance,
+    }
+ 
+    mtx_init(&device->mutex, mtx_plain);
++   mtx_init(&device->fp64_mutex, mtx_plain);
+ 
+    list_addtail(&device->vk.link, &instance->vk.physical_devices.list);
+ 
+diff --git a/src/broadcom/vulkan/v3dv_device.h b/src/broadcom/vulkan/v3dv_device.h
+index 5092e01..0ff987b 100644
+--- a/src/broadcom/vulkan/v3dv_device.h
++++ b/src/broadcom/vulkan/v3dv_device.h
+@@ -53,6 +53,10 @@ struct v3d_simulator_file;
+ struct v3dv_physical_device {
+    struct vk_physical_device vk;
+ 
++   /* Soft-fp64 library for shaderFloat64, built on first use. */
++   mtx_t fp64_mutex;
++   struct nir_shader *fp64_library;
++
+    char *name;
+ 
+    /* primary node (cardN) of the render device */
+diff --git a/src/broadcom/vulkan/v3dv_fp64.cpp b/src/broadcom/vulkan/v3dv_fp64.cpp
+new file mode 100644
+index 0000000..09fa392
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_fp64.cpp
+@@ -0,0 +1,186 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * shaderFloat64 and shaderInt64 on V3D, which has neither 64-bit integer nor
++ * 64-bit float ALUs. Doubles are lowered to calls into Mesa's soft-fp64
++ * library (src/compiler/glsl/float64.glsl, built to SPIR-V the way turnip
++ * does), division and reciprocal use the exactly rounded integer quotient that
++ * the GL driver of this tree uses (mesa/state_tracker/quotient_nir.hpp), and
++ * the remaining 64-bit integer operations are split into 32-bit ones by
++ * nir_lower_int64 inside v3d_optimize_nir.
++ */
++#include "v3dv_fp64.h"
++#include "broadcom/common/v3d_limits.h"
++#include "compiler/nir/nir_builder.h"
++#include "compiler/spirv/nir_spirv.h"
++#include "mesa/state_tracker/quotient_nir.hpp"
++
++#include "float64_spv.h"
++
++static bool
++filter_double_subgroup(const nir_intrinsic_instr *intr, const void *)
++{
++   switch (intr->intrinsic) {
++   case nir_intrinsic_vote_feq:
++      return intr->src[0].ssa->bit_size == 64;
++   case nir_intrinsic_reduce:
++   case nir_intrinsic_exclusive_scan:
++   case nir_intrinsic_inclusive_scan: {
++      if (intr->src[0].ssa->bit_size != 64)
++         return false;
++      nir_op op = (nir_op)nir_intrinsic_reduction_op(intr);
++      return nir_alu_type_get_base_type(nir_op_infos[op].output_type) == nir_type_float;
++   }
++   default:
++      return false;
++   }
++}
++
++static bool
++filter_64bit_alu(const nir_instr *instr, const void *)
++{
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   const nir_alu_instr *alu = nir_instr_as_alu(instr);
++   if (alu->def.bit_size == 64)
++      return true;
++   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++      if (alu->src[i].src.ssa->bit_size == 64)
++         return true;
++   }
++   return false;
++}
++
++static nir_shader *
++build_library(const nir_shader_compiler_options *nir_options)
++{
++   struct spirv_to_nir_options spirv_options = {};
++   spirv_options.create_library = true;
++   nir_shader *nir = spirv_to_nir(float64_spv_source, ARRAY_SIZE(float64_spv_source),
++                                  NULL, MESA_SHADER_COMPUTE, "main",
++                                  &spirv_options, nir_options);
++   if (!nir)
++      return NULL;
++
++   /* Same preparation as tu_spirv_to_nir_library(): inline the helpers into
++    * the exported functions once, so every lowered double op inlines one
++    * already optimized body.
++    */
++   NIR_PASS(_, nir, nir_lower_system_values);
++   NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
++   NIR_PASS(_, nir, nir_lower_returns);
++   NIR_PASS(_, nir, nir_inline_functions);
++   nir_remove_non_exported(nir);
++   NIR_PASS(_, nir, nir_opt_copy_prop);
++   NIR_PASS(_, nir, nir_opt_deref);
++   nir_lower_constant_to_temp(nir);
++   NIR_PASS(_, nir, nir_lower_variable_initializers, (nir_variable_mode)~0);
++   NIR_PASS(_, nir, nir_opt_find_array_copies);
++   NIR_PASS(_, nir, nir_opt_copy_prop_vars);
++   NIR_PASS(_, nir, nir_opt_dce);
++   NIR_PASS(_, nir, nir_lower_var_copies);
++   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
++   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
++   NIR_PASS(_, nir, nir_opt_copy_prop);
++   NIR_PASS(_, nir, nir_opt_dce);
++   NIR_PASS(_, nir, nir_opt_cse);
++   NIR_PASS(_, nir, nir_opt_gcm, true);
++   nir_opt_peephole_select_options peephole = {};
++   peephole.limit = 1;
++   NIR_PASS(_, nir, nir_opt_peephole_select, &peephole);
++   NIR_PASS(_, nir, nir_opt_dce);
++   return nir;
++}
++
++extern "C" nir_shader *
++v3dv_fp64_build_library(const nir_shader_compiler_options *nir_options)
++{
++   return build_library(nir_options);
++}
++
++/* Run on every shader after spirv_to_nir. Returns false only if the library
++ * could not be built.
++ */
++static bool
++def_is_64bit(nir_def *def, void *state)
++{
++   if (def->bit_size == 64) {
++      *(bool *)state = true;
++      return false;
++   }
++   return true;
++}
++
++/* Any 64-bit value: ALU, intrinsic (loads, subgroup ops), phi or constant.
++ * nir_shader_info::bit_sizes_* only count ALU instructions.
++ */
++static bool
++shader_has_64bit(nir_shader *nir)
++{
++   bool found = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            nir_foreach_def(instr, def_is_64bit, &found);
++            if (found)
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
++extern "C" int
++v3dv_nir_lower_64bit(nir_shader *nir, v3dv_fp64_library_cb get_library, void *data)
++{
++   if (!shader_has_64bit(nir))
++      return 0;
++
++   bool progress = false;
++   {
++      /* 64-bit float subgroup reductions and votes are float ALU in
++       * disguise: expose the ALU first (as st_glsl_to_nir does).
++       */
++      nir_lower_subgroups_options subgroup_opts = {};
++      subgroup_opts.filter = filter_double_subgroup;
++      subgroup_opts.subgroup_size = V3D_CHANNELS;
++      subgroup_opts.ballot_bit_size = 32;
++      subgroup_opts.ballot_components = 1;
++      subgroup_opts.lower_vote_feq = true;
++      subgroup_opts.lower_reduce = true;
++      subgroup_opts.lower_shuffle_to_32bit = true;
++      NIR_PASS(progress, nir, nir_lower_subgroups, &subgroup_opts);
++      NIR_PASS(progress, nir, nir_lower_alu_to_scalar, filter_64bit_alu, NULL);
++      NIR_PASS(progress, nir, nir_lower_phis_to_scalar, NULL, NULL);
++      NIR_PASS(progress, nir, nir_lower_flrp, 64, false);
++      NIR_PASS(progress, nir, nir_lower_frexp);
++   }
++
++   /* int64 <-> float conversions in either direction, before the double
++    * library so the double halves of them are lowered too.
++    */
++   NIR_PASS(progress, nir, nir_lower_int64_float_conversions);
++
++   {
++      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++      if (nir->info.bit_sizes_float & 64) {
++         const nir_shader *lib = get_library(data, nir->options);
++         if (!lib)
++            return -1;
++         NIR_PASS(_, nir, binary64::lower);
++         NIR_PASS(_, nir, binary64::prepare_rsqrt_seeds);
++         NIR_PASS(_, nir, nir_lower_doubles, lib, nir->options->lower_doubles_options);
++         NIR_PASS(_, nir, nir_lower_int64_float_conversions);
++         NIR_PASS(_, nir, nir_lower_doubles, lib, nir->options->lower_doubles_options);
++      }
++   }
++
++   NIR_PASS(_, nir, nir_lower_int64);
++   NIR_PASS(_, nir, nir_lower_64bit_phis);
++   NIR_PASS(_, nir, nir_opt_constant_folding);
++   NIR_PASS(_, nir, nir_opt_copy_prop);
++   NIR_PASS(_, nir, nir_opt_dce);
++   return 1;
++}
+diff --git a/src/broadcom/vulkan/v3dv_fp64.h b/src/broadcom/vulkan/v3dv_fp64.h
+new file mode 100644
+index 0000000..b78effd
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_fp64.h
+@@ -0,0 +1,31 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef V3DV_FP64_H
++#define V3DV_FP64_H
++
++#include "compiler/nir/nir.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef const nir_shader *(*v3dv_fp64_library_cb)(void *data,
++                                                   const nir_shader_compiler_options *options);
++
++/* Builds the soft-fp64 library (float64.glsl as SPIR-V). */
++nir_shader *v3dv_fp64_build_library(const nir_shader_compiler_options *options);
++
++/* Lowers every 64-bit float and integer operation of the shader to 32-bit
++ * code. get_library is only called if the shader uses doubles. Returns 0 if
++ * the shader has no 64-bit value, 1 if it was lowered, -1 if the library is
++ * needed and could not be built.
++ */
++int v3dv_nir_lower_64bit(nir_shader *nir, v3dv_fp64_library_cb get_library, void *data);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 6ac58cf..e18007e 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -24,6 +24,7 @@
+ #include "vk_util.h"
+ 
+ #include "v3dv_device.h"
++#include "v3dv_fp64.h"
+ #include "v3dv_cmd_buffer.h"
+ #include "v3dv_image.h"
+ #include "v3dv_entrypoints.h"
+@@ -219,6 +220,14 @@ v3dv_pipeline_get_nir_options(const struct v3d_device_info *devinfo)
+       .discard_is_demote = true,
+       .scalarize_ddx = true,
+       .lower_int64_options = (nir_lower_int64_options)~0,
++      /* shaderFloat64: same software doubles as the GL driver
++       * (gallium/drivers/v3d/screen_opts.c). The full_software bit also makes
++       * v3d_optimize_nir run nir_lower_int64.
++       */
++      .lower_flrp64 = true,
++      .lower_doubles_options =
++         nir_lower_fp64_full_software | nir_lower_ddiv | nir_lower_dsub |
++         nir_lower_dceil | nir_lower_dsqrt | nir_lower_drcp | nir_lower_drsq,
+    };
+ 
+    if (!initialized) {
+@@ -442,6 +451,18 @@ preprocess_nir(nir_shader *nir)
+    v3d_optimize_nir(NULL, nir);
+ }
+ 
++static const nir_shader *
++get_fp64_library(void *data, const nir_shader_compiler_options *options)
++{
++   struct v3dv_physical_device *pdevice = data;
++   mtx_lock(&pdevice->fp64_mutex);
++   if (!pdevice->fp64_library)
++      pdevice->fp64_library = v3dv_fp64_build_library(options);
++   const nir_shader *lib = pdevice->fp64_library;
++   mtx_unlock(&pdevice->fp64_mutex);
++   return lib;
++}
++
+ /* Returns the stage's NIR in nir_out on success. Otherwise it returns
+  * VK_ERROR_OUT_OF_HOST_MEMORY for allocation failures or VK_ERROR_UNKNOWN for
+  * compile errors.
+@@ -497,6 +518,15 @@ shader_module_compile_to_nir(struct v3dv_device *device,
+ 
+    preprocess_nir(nir);
+ 
++   const int lowered_64bit =
++      v3dv_nir_lower_64bit(nir, get_fp64_library, device->pdevice);
++   if (lowered_64bit < 0) {
++      ralloc_free(nir);
++      return VK_ERROR_UNKNOWN;
++   }
++   if (lowered_64bit)
++      v3d_optimize_nir(NULL, nir);
++
+    *nir_out = nir;
+ 
+    return VK_SUCCESS;
+@@ -795,12 +825,16 @@ lower_load_push_constant(nir_builder *b, nir_intrinsic_instr *instr,
+    assert(instr->intrinsic == nir_intrinsic_load_push_constant);
+    nir_def *old = &instr->def;
+ 
++   /* The uniform stream is 32-bit: load 64-bit values as pairs. */
++   const bool split = old->bit_size == 64;
+    nir_def *load =
+-      nir_load_uniform(b, old->num_components,
+-                       old->bit_size, instr->src->ssa,
++      nir_load_uniform(b, old->num_components * (split ? 2 : 1),
++                       split ? 32 : old->bit_size, instr->src->ssa,
+                        .base = nir_intrinsic_base(instr),
+                        .range = nir_intrinsic_range(instr),
+-                       .dest_type = nir_type_uint | old->bit_size);
++                       .dest_type = nir_type_uint | (split ? 32 : old->bit_size));
++   if (split)
++      load = nir_extract_bits(b, &load, 1, 0, old->num_components, 64);
+ 
+    nir_def_replace(old, load);
+ }
+@@ -1405,7 +1439,7 @@ lower_fs_io(nir_shader *nir, const uint8_t *color_output_to_rt)
+    nir_assign_io_var_locations(nir, nir_var_shader_out);
+ 
+    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out,
+-            type_size_vec4, 0);
++            type_size_vec4, nir_lower_io_lower_64bit_to_32);
+ }
+ 
+ static void

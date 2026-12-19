@@ -1,0 +1,402 @@
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index e12ff76..0ac1ccb 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -79,7 +79,9 @@ struct Restore {
+     pipe_context *ctx;
+     patch_bindings &b;
+     const Constants &used;
+-    Restore(pipe_context *c,patch_bindings &saved,const Constants &constants):ctx(c),b(saved),used(constants) {
++    TextureBindings vertex,compute;
++    Restore(pipe_context *c,patch_bindings &saved,const Constants &constants):ctx(c),b(saved),used(constants),
++        vertex(c,b.tex[MESA_SHADER_VERTEX]),compute(c,b.tex[MESA_SHADER_COMPUTE]) {
+         for(auto stage:{MESA_SHADER_VERTEX,MESA_SHADER_COMPUTE})
+             for(auto &cb:b.cb[stage])hold(cb.buffer);
+         for (unsigned i=0;i<b.vb_count;i++) {
+@@ -87,9 +89,12 @@ struct Restore {
+             if (!vb.is_user_buffer) hold(vb.buffer.resource);
+         }
+         for (auto &buffer:b.ssbo) hold(buffer.buffer);
+-        for (unsigned i=0;i<b.nviews;i++) {
+-            pipe_sampler_view *ref=nullptr;
+-            pipe_sampler_view_reference(&ref,b.views[i]);
++        for(auto stage:{MESA_SHADER_VERTEX,MESA_SHADER_COMPUTE}){
++            auto &src=b.tex[stage];
++            for(unsigned i=0;i<src.nviews;i++){
++                pipe_sampler_view *ref=nullptr;
++                pipe_sampler_view_reference(&ref,src.views[i]);
++            }
+         }
+     }
+     static void hold(pipe_resource *r) {
+@@ -106,12 +111,15 @@ struct Restore {
+         ctx->set_vertex_buffers(ctx,b.vb_count,b.vb);
+         ctx->bind_compute_state(ctx,b.cs);
+         ctx->set_shader_buffers(ctx,MESA_SHADER_COMPUTE,0,4,b.ssbo,15);
+-        ctx->set_sampler_views(ctx,MESA_SHADER_VERTEX,0,b.nviews,b.nviews<2?2-b.nviews:0,b.views);
+-        ctx->bind_sampler_states(ctx,MESA_SHADER_VERTEX,0,std::max(2u,b.nsamplers),b.samplers);
++        vertex.bind(MESA_SHADER_VERTEX,b.tex[MESA_SHADER_VERTEX]);
++        compute.bind(MESA_SHADER_COMPUTE,b.tex[MESA_SHADER_COMPUTE]);
+         for (unsigned i=0;i<b.vb_count;i++)
+             if (!b.vb[i].is_user_buffer) pipe_resource_reference(&b.vb[i].buffer.resource,nullptr);
+         for (auto &buffer:b.ssbo) pipe_resource_reference(&buffer.buffer,nullptr);
+-        for (unsigned i=0;i<b.nviews;i++) pipe_sampler_view_reference(&b.views[i],nullptr);
++        for(auto stage:{MESA_SHADER_VERTEX,MESA_SHADER_COMPUTE}){
++            auto &src=b.tex[stage];
++            for(unsigned i=0;i<src.nviews;++i)pipe_sampler_view_reference(&src.views[i],nullptr);
++        }
+     }
+ };
+ 
+@@ -153,6 +161,10 @@ struct Batch {
+         if(index) input[2]={index,0,index->width0};
+         auto program=Stages::prepare(dev,g,private_data,st.control,st.evaluation);
+         if(!program) return PATCH_BAD_STAGE;
++        if(!supports_textures(dev,saved.tex[MESA_SHADER_VERTEX],pre.get(),0)||
++           !supports_textures(dev,saved.tex[MESA_SHADER_TESS_CTRL],program->controls.get(),0)||
++           !supports_textures(dev,saved.tex[MESA_SHADER_TESS_EVAL],program->vertices.get(),internal_views))
++            return PATCH_BAD_BINDING;
+         if(!used.prepare(pre.get(),MESA_SHADER_VERTEX,saved,dev)||
+            !used.prepare(program->controls.get(),MESA_SHADER_TESS_CTRL,saved,dev)||
+            !used.prepare(program->vertices.get(),MESA_SHADER_TESS_EVAL,saved,dev)) return PATCH_BAD_BINDING;
+@@ -190,7 +202,7 @@ struct Batch {
+         if (!cs[0] || !cs[1] || !cs[2] || !vs || !ve) return PATCH_COMPILE;
+         return PATCH_OK;
+     }
+-    void launch(patch_state &st,const patch_bindings &saved,const Constants &used) {
++    void launch(patch_state &st,const patch_bindings &saved,const Constants &used,Restore &restore) {
+         auto dispatch=[&](unsigned stage,unsigned lanes,pipe_shader_buffer *buffers,unsigned count,unsigned mask) {
+             pipe_grid_info info{};
+             info.block[0]=lanes;info.block[1]=info.block[2]=1;
+@@ -205,18 +217,19 @@ struct Batch {
+         };
+         auto &v=private_data;
+         Constants::bind(ctx,saved,MESA_SHADER_VERTEX,MESA_SHADER_COMPUTE,used.mask[MESA_SHADER_VERTEX]);
++        restore.compute.bind(MESA_SHADER_COMPUTE,saved.tex[MESA_SHADER_VERTEX]);
+         dispatch(0,g.in,input,indexed?3:2,2);
+         Constants::bind(ctx,saved,MESA_SHADER_TESS_CTRL,MESA_SHADER_COMPUTE,used.mask[MESA_SHADER_TESS_CTRL]);
++        restore.compute.bind(MESA_SHADER_COMPUTE,saved.tex[MESA_SHADER_TESS_CTRL]);
+         dispatch(1,g.out,v.data(),2,2);
+         pipe_shader_buffer mesh[]={v[2],v[1],v[3],v[4]};
++        restore.compute.bind(MESA_SHADER_COMPUTE,{});
+         dispatch(2,64,mesh,4,13);
+         Constants::bind(ctx,saved,MESA_SHADER_TESS_EVAL,MESA_SHADER_VERTEX,used.mask[MESA_SHADER_TESS_EVAL]);
+         ctx->bind_vs_state(ctx,vs);
+         ctx->bind_vertex_elements_state(ctx,ve);
+         ctx->set_vertex_buffers(ctx,0,nullptr);
+-        void *samplers[]={sampler,sampler};
+-        ctx->bind_sampler_states(ctx,MESA_SHADER_VERTEX,0,2,samplers);
+-        ctx->set_sampler_views(ctx,MESA_SHADER_VERTEX,0,2,0,read);
++        restore.vertex.bind(MESA_SHADER_VERTEX,saved.tex[MESA_SHADER_TESS_EVAL],read,sampler);
+         pipe_draw_info info{};
+         info.mode=points?MESA_PRIM_POINTS:domain==Domain::Isoline?MESA_PRIM_LINES:MESA_PRIM_TRIANGLES;
+         info.index_size=4; info.index.resource=v[3].buffer;
+@@ -235,9 +248,11 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+     auto &a=b.input;
+     if (b.unsupported || !b.source || !b.vs || !b.ve || b.elements!=1 ||
+         a.src_format!=PIPE_FORMAT_R32G32B32A32_FLOAT || a.dual_slot ||
+-        a.vertex_buffer_index>=b.vb_count || b.vb_count>PIPE_MAX_ATTRIBS ||
+-        b.nviews>PIPE_MAX_SHADER_SAMPLER_VIEWS || b.nsamplers>PIPE_MAX_SAMPLERS)
++        a.vertex_buffer_index>=b.vb_count || b.vb_count>PIPE_MAX_ATTRIBS)
+         return PATCH_BAD_BINDING;
++    for(const auto &t:b.tex)
++        if(t.nviews>PIPE_MAX_SHADER_SAMPLER_VIEWS||t.nsamplers>PIPE_MAX_SAMPLERS)
++            return PATCH_BAD_BINDING;
+     auto vb=b.vb[a.vertex_buffer_index];
+     if (vb.is_user_buffer) return PATCH_BAD_BINDING;
+     auto attr=vb.buffer.resource;
+@@ -293,7 +308,7 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+     }
+     if(pos!=count) return PATCH_CAPACITY;
+     Restore restore(ctx,b,used);
+-    for(unsigned i=0;i<count;i++) batches[i].launch(state,b,used);
++    for(unsigned i=0;i<count;i++) batches[i].launch(state,b,used,restore);
+     return PATCH_OK;
+ }
+ }
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.h b/src/gallium/drivers/v3d/patches/dispatch.h
+index b2fb122..ccdce2b 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -5,18 +5,22 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+-enum { PATCH_CONSTANT_SLOTS = 16 };
++enum { PATCH_CONSTANT_SLOTS = 16, PATCH_SAMPLERS = 16 };
++struct patch_textures {
++    unsigned nviews, nsamplers;
++    struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
++    void *samplers[PIPE_MAX_SAMPLERS];
++};
+ struct patch_bindings {
+     void *vs, *cs, *ve;
+     struct nir_shader *source;
+     struct pipe_vertex_element input;
+-    unsigned elements, vb_count, nviews, nsamplers;
++    unsigned elements, vb_count;
+     bool unsupported, vertex_uniform_bytes;
+     struct pipe_constant_buffer cb[MESA_SHADER_COMPUTE + 1][PATCH_CONSTANT_SLOTS];
+     struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];
+     struct pipe_shader_buffer ssbo[4];
+-    struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+-    void *samplers[PIPE_MAX_SAMPLERS];
++    struct patch_textures tex[MESA_SHADER_COMPUTE + 1];
+ };
+ enum patch_result {
+     PATCH_IDLE, PATCH_OK, PATCH_EMPTY, PATCH_BAD_DRAW, PATCH_BAD_STAGE,
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index 78910bc..195b1c2 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -79,6 +79,9 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+         nir_foreach_block(block,fn) nir_foreach_instr(ins,block){
+             if(ins->type==nir_instr_type_intrinsic){
+                 if(!evaluation::supported(nir_instr_as_intrinsic(ins),g))return reject();
++            }else if(ins->type==nir_instr_type_tex){
++                if(!mesh::map_texture(nir_instr_as_tex(ins),mesh::internal_views,PATCH_SAMPLERS))
++                    return reject();
+             }else if(ins->type!=nir_instr_type_load_const&&ins->type!=nir_instr_type_alu&&
+                       ins->type!=nir_instr_type_phi&&ins->type!=nir_instr_type_jump)return reject();
+         }
+@@ -162,9 +165,7 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+     }
+     nir_progress(true,impl,nir_metadata_control_flow);
+     nir_shader_gather_info(s,impl);
+-    BITSET_SET_RANGE(s->info.textures_used,0,1);
+-    BITSET_SET_RANGE(s->info.samplers_used,0,1);
+-    s->info.num_textures=2;
++    mesh::collect_textures(s);
+     return s;
+ }
+ }
+diff --git a/src/gallium/drivers/v3d/patches/patch_program.cpp b/src/gallium/drivers/v3d/patches/patch_program.cpp
+index 74d4744..9740a2c 100644
+--- a/src/gallium/drivers/v3d/patches/patch_program.cpp
++++ b/src/gallium/drivers/v3d/patches/patch_program.cpp
+@@ -52,7 +52,7 @@ std::unique_ptr<Stages> Stages::prepare(pipe_screen *dev,control::Grid g,const V
+         if(!result->controls)return {};
+         result->vertices.reset(evaluation::lower(tes,g,v[1].buffer_size,v[2].buffer_size));
+         if(!result->vertices||result->vertices->info.num_ssbos!=0||
+-           result->vertices->info.num_textures!=2)return {};
++           result->vertices->info.num_textures>internal_views+PATCH_SAMPLERS)return {};
+         Generator gen(dev->nir_options[MESA_SHADER_COMPUTE],result->spacing,result->clockwise,tes->info.tess.point_mode);
+         result->generate.reset(gen.make(g,result->domain));
+         if(!result->generate)return {};
+diff --git a/src/gallium/drivers/v3d/patches/tess/control.hpp b/src/gallium/drivers/v3d/patches/tess/control.hpp
+index 03c6b2f..70f92b5 100644
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -4,6 +4,7 @@
+ #pragma once
+ #include "compiler/nir/nir_builder.h"
+ #include "poly_layout.hpp"
++#include "../textures.hpp"
+ #include <cstdint>
+ #include <vector>
+ 
+@@ -115,6 +116,9 @@ static inline nir_shader *lower(nir_shader *original,const Grid &g,uint64_t src,
+         nir_foreach_block(block,impl) nir_foreach_instr(ins,block){
+             if(ins->type==nir_instr_type_intrinsic){
+                 if(!supported(nir_instr_as_intrinsic(ins),g))return nullptr;
++            }else if(ins->type==nir_instr_type_tex){
++                // Validation only. Do not edit the shared control shader.
++                if(!mesh::map_texture(nir_instr_as_tex(ins),0,PATCH_SAMPLERS))return nullptr;
+             }else if(ins->type!=nir_instr_type_load_const && ins->type!=nir_instr_type_alu &&
+                      ins->type!=nir_instr_type_phi && ins->type!=nir_instr_type_jump)
+                 return nullptr;
+@@ -194,6 +198,7 @@ static inline nir_shader *lower(nir_shader *original,const Grid &g,uint64_t src,
+     }
+     nir_progress(true,impl,nir_metadata_none);
+     nir_shader_gather_info(s,impl);
++    mesh::collect_textures(s);
+     return s;
+ }
+ }
+diff --git a/src/gallium/drivers/v3d/patches/textures.hpp b/src/gallium/drivers/v3d/patches/textures.hpp
+new file mode 100644
+index 0000000..a9e5f8a
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/textures.hpp
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "dispatch.h"
++#include "compiler/nir/nir_builder.h"
++#include "pipe/p_screen.h"
++#include <algorithm>
++
++namespace mesh {
++// This path consumes Gallium's fixed, lowered bindings. Keep the first two
++// vertex units for coordinates and patch data, exactly as before.
++constexpr unsigned internal_views=2;
++
++inline bool map_texture(nir_tex_instr *t, unsigned shift, unsigned limit) {
++    switch(t->op) {
++    case nir_texop_tex: case nir_texop_txl: case nir_texop_txd:
++    case nir_texop_txf: case nir_texop_txf_ms: case nir_texop_txs:
++    case nir_texop_query_levels: case nir_texop_tg4: case nir_texop_texture_samples:
++        break;
++    default:return false;
++    }
++    if(t->is_sparse || t->texture_index>=limit ||
++       (nir_tex_instr_need_sampler(t)&&t->sampler_index>=limit))return false;
++    for(unsigned i=0;i<t->num_srcs;++i){
++        switch(t->src[i].src_type){
++        case nir_tex_src_coord: case nir_tex_src_projector:
++        case nir_tex_src_comparator: case nir_tex_src_offset:
++        case nir_tex_src_lod: case nir_tex_src_ms_index:
++        case nir_tex_src_ddx: case nir_tex_src_ddy:break;
++        default:return false;
++        }
++    }
++    if(!shift)return true;
++    t->texture_index+=shift;
++    if(nir_tex_instr_need_sampler(t)) t->sampler_index+=shift;
++    return true;
++}
++
++// Gather after stage conversion. The old masks described a different set
++// of units. V3D uses these bits to synchronize with earlier writes.
++inline void collect_textures(nir_shader *s) {
++    auto &info=s->info;
++    BITSET_ZERO(info.textures_used);
++    BITSET_ZERO(info.textures_used_by_txf);
++    BITSET_ZERO(info.samplers_used);
++    info.num_textures=0;
++    nir_foreach_block(block,nir_shader_get_entrypoint(s)) nir_foreach_instr(ins,block) {
++        if(ins->type!=nir_instr_type_tex)continue;
++        auto t=nir_instr_as_tex(ins);
++        BITSET_SET(info.textures_used,t->texture_index);
++        info.num_textures=std::max(unsigned(info.num_textures),t->texture_index+1);
++        if(nir_tex_instr_need_sampler(t))BITSET_SET(info.samplers_used,t->sampler_index);
++        else {
++            // No filter state is consumed by TXF/TXS. TGSI still addresses
++            // their view through the combined GL unit in sampler_index.
++            t->sampler_index=t->texture_index;
++        }
++        if(t->op==nir_texop_txf||t->op==nir_texop_txf_ms)
++            BITSET_SET(info.textures_used_by_txf,t->texture_index);
++    }
++}
++
++inline bool supports_textures(pipe_screen *dev,const patch_textures &source,
++                              nir_shader *program,unsigned shift){
++    const auto &cap=dev->shader_caps[program->info.stage];
++    if(source.nviews>PIPE_MAX_SHADER_SAMPLER_VIEWS-shift ||
++       source.nsamplers>PIPE_MAX_SAMPLERS-shift ||
++       source.nviews+shift>cap.max_sampler_views ||
++       source.nsamplers+shift>cap.max_texture_samplers)return false;
++    auto fn=nir_shader_get_entrypoint(program);
++    nir_foreach_block(block,fn) nir_foreach_instr(ins,block) {
++        if(ins->type!=nir_instr_type_tex)continue;
++        auto t=nir_instr_as_tex(ins);
++        const unsigned i=t->texture_index;
++        if(i<shift)continue;
++        if(i-shift>=source.nviews)return false;
++        auto view=source.views[i-shift];
++        if(!view||!view->texture||view->texture->screen!=dev)return false;
++        if(nir_tex_instr_need_sampler(t)){
++            auto index=t->sampler_index-shift;
++            if(index>=source.nsamplers||!source.samplers[index])return false;
++        }
++    }
++    return true;
++}
++
++// The driver and Softpipe both accept a full range from unit zero.
++// Track the previous high-water marks so trailing views and samplers
++// are explicitly unbound even when the next shader has no textures.
++struct TextureBindings {
++    pipe_context *ctx;
++    unsigned views,states;
++    TextureBindings(pipe_context *c,const patch_textures &before):
++        ctx(c),views(before.nviews),states(before.nsamplers){}
++    void bind(mesa_shader_stage to,const patch_textures &source,
++              pipe_sampler_view **private_reads=nullptr,void *point=nullptr) {
++        const unsigned shift=private_reads?internal_views:0;
++        patch_textures units{};
++        for(unsigned i=0;i<shift;++i){
++            units.views[i]=private_reads[i];
++            units.samplers[i]=point;
++        }
++        std::copy_n(source.views,source.nviews,units.views+shift);
++        std::copy_n(source.samplers,source.nsamplers,units.samplers+shift);
++        unsigned n=shift+source.nviews,m=shift+source.nsamplers;
++        if(states||m)ctx->bind_sampler_states(ctx,to,0,std::max(states,m),units.samplers);
++        if(views||n)ctx->set_sampler_views(ctx,to,0,n,views>n?views-n:0,units.views);
++        views=n;states=m;
++    }
++};
++}
+diff --git a/src/gallium/drivers/v3d/patches/vertex.hpp b/src/gallium/drivers/v3d/patches/vertex.hpp
+index 26c5178..b0cd5b4 100644
+--- a/src/gallium/drivers/v3d/patches/vertex.hpp
++++ b/src/gallium/drivers/v3d/patches/vertex.hpp
+@@ -42,6 +42,8 @@ struct Fetch {
+                     auto op=nir_instr_as_intrinsic(ins);
+                     if (!accepts(op)) return {};
+                     if (op->intrinsic==nir_intrinsic_store_output) writes++;
++                } else if(ins->type==nir_instr_type_tex){
++                    if(!map_texture(nir_instr_as_tex(ins),0,PIPE_MAX_SAMPLERS))return {};
+                 } else if(ins->type!=nir_instr_type_alu && ins->type!=nir_instr_type_load_const &&
+                           ins->type!=nir_instr_type_phi && ins->type!=nir_instr_type_jump) return {};
+             }
+@@ -104,6 +106,7 @@ struct Fetch {
+         }
+         nir_progress(true,fn,nir_metadata_control_flow);
+         nir_shader_gather_info(s.get(),fn);
++        collect_textures(s.get());
+         return s;
+     }
+ };
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index a2980d5..db085a6 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -251,6 +251,12 @@ v3d_flag_dirty_sampler_state(struct v3d_context *v3d,
+         case MESA_SHADER_FRAGMENT:
+                 v3d->dirty |= V3D_DIRTY_FRAGTEX;
+                 break;
++        case MESA_SHADER_TESS_CTRL:
++        case MESA_SHADER_TESS_EVAL:
++                /* Deferred bindings. Rebinding at draw time dirties the
++                 * compute and vertex stages that consume these views.
++                 */
++                break;
+         case MESA_SHADER_COMPUTE:
+                 v3d->dirty |= V3D_DIRTY_COMPTEX;
+                 break;
+@@ -528,11 +534,14 @@ v3d_patch_access(struct pipe_context *ctx, struct patch_bindings *b)
+                 b->vb_count = v->vertexbuf.count;
+                 memcpy(b->vb, v->vertexbuf.vb, sizeof(b->vb));
+                 memcpy(b->ssbo, v->ssbo[MESA_SHADER_COMPUTE].sb, sizeof(b->ssbo));
+-                struct v3d_texture_stateobj *tex = &v->tex[MESA_SHADER_VERTEX];
+-                b->nviews = tex->num_textures;
+-                b->nsamplers = tex->num_samplers;
+-                memcpy(b->views, tex->textures, sizeof(tex->textures));
+-                memcpy(b->samplers, tex->samplers, sizeof(tex->samplers));
++                for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; ++i) {
++                        const struct v3d_texture_stateobj *tex = &v->tex[i];
++                        struct patch_textures *dst = &b->tex[i];
++                        dst->nviews = tex->num_textures;
++                        dst->nsamplers = tex->num_samplers;
++                        memcpy(dst->views, tex->textures, sizeof(tex->textures));
++                        memcpy(dst->samplers, tex->samplers, sizeof(tex->samplers));
++                }
+         }
+         return &v->patches;
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index 28ab8f3..2d79813 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -173,7 +173,7 @@ rebind_sampler_views(struct v3d_context *v3d,
+                 for (unsigned i = 0; i < tex->num_textures; i++) {
+                         struct pipe_sampler_view *psview = tex->textures[i];
+ 
+-                        if (psview->texture != &rsc->base)
++                        if (!psview || psview->texture != &rsc->base)
+                                 continue;
+ 
+                         struct v3d_sampler_view *sview =

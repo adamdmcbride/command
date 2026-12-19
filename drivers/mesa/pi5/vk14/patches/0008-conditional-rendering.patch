@@ -1,0 +1,376 @@
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 487f096..5505270 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -684,9 +684,13 @@ v3dv_cmd_buffer_finish_job(struct v3dv_cmd_buffer *cmd_buffer)
+       cmd_buffer->state.barrier.bcl_image_access = 0;
+    }
+ 
+-   /* VK_EXT_transform_feedback: close the capture of this job. */
+-   if (job->type == V3DV_JOB_TYPE_GPU_CL && cmd_buffer->state.pass)
++   /* VK_EXT_conditional_rendering, VK_EXT_transform_feedback: close the
++    * conditional region and the capture of this job.
++    */
++   if (job->type == V3DV_JOB_TYPE_GPU_CL && cmd_buffer->state.pass) {
++      v3dv_cond_job_finish(cmd_buffer, job);
+       v3dv_xfb_job_finish(cmd_buffer, job);
++   }
+ 
+    /* If we are finishing a job inside a render pass we have two scenarios:
+     *
+@@ -2523,6 +2527,7 @@ void
+ v3dv_cmd_buffer_meta_state_push(struct v3dv_cmd_buffer *cmd_buffer,
+                                 bool push_descriptor_state)
+ {
++   cmd_buffer->state.cond.meta_depth++;
+    struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
+ 
+    /* Attachment state.
+@@ -2605,6 +2610,8 @@ void
+ v3dv_cmd_buffer_meta_state_pop(struct v3dv_cmd_buffer *cmd_buffer,
+                                bool needs_subpass_resume)
+ {
++   assert(cmd_buffer->state.cond.meta_depth > 0);
++   cmd_buffer->state.cond.meta_depth--;
+    struct v3dv_cmd_buffer_state *state = &cmd_buffer->state;
+ 
+    /* Attachment state */
+@@ -2976,6 +2983,13 @@ v3dv_cmd_buffer_emit_pre_draw(struct v3dv_cmd_buffer *cmd_buffer,
+    if (cmd_buffer->state.xfb.active || job->xfb_specs)
+       v3dv_xfb_pre_draw(cmd_buffer);
+ 
++   /* VK_EXT_conditional_rendering: vkCmdClearAttachments is conditional,
++    * transfers are not.
++    */
++   if (cmd_buffer->state.cond.active && !job->cond_open &&
++       !cmd_buffer->state.is_transfer)
++      v3dv_cond_pre_draw(cmd_buffer);
++
+    /* Track VK_KHR_buffer_device_address usage in the job */
+    struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
+    job->uses_buffer_device_address |= pipeline->uses_buffer_device_address;
+@@ -5185,6 +5199,11 @@ v3dv_cmd_buffer_create_internal_csd(struct v3dv_cmd_buffer *cmd_buffer,
+    return job;
+ }
+ 
++static void
++cmd_buffer_dispatch_indirect(struct v3dv_cmd_buffer *cmd_buffer,
++                             struct v3dv_buffer *buffer,
++                             uint32_t offset);
++
+ VKAPI_ATTR void VKAPI_CALL
+ v3dv_CmdDispatchBase(VkCommandBuffer commandBuffer,
+                      uint32_t baseGroupX,
+@@ -5196,6 +5215,22 @@ v3dv_CmdDispatchBase(VkCommandBuffer commandBuffer,
+ {
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+ 
++   /* VK_EXT_conditional_rendering: dispatch the counts a compute job
++    * writes, or nothing.
++    */
++   if (cmd_buffer->state.cond.active && !cmd_buffer->state.cond.meta_depth &&
++       groupCountX && groupCountY &&
++       groupCountZ && !baseGroupX && !baseGroupY && !baseGroupZ) {
++      struct v3dv_buffer *counts =
++         v3dv_cond_dispatch_counts(cmd_buffer, groupCountX, groupCountY,
++                                   groupCountZ);
++      if (counts) {
++         cmd_buffer_emit_pre_dispatch(cmd_buffer);
++         cmd_buffer_dispatch_indirect(cmd_buffer, counts, 0);
++         return;
++      }
++   }
++
+    cmd_buffer_emit_pre_dispatch(cmd_buffer);
+    cmd_buffer_dispatch(cmd_buffer,
+                        baseGroupX, baseGroupY, baseGroupZ,
+@@ -5237,6 +5272,9 @@ cmd_buffer_dispatch_indirect(struct v3dv_cmd_buffer *cmd_buffer,
+    job->cpu.csd_indirect.buffer = buffer;
+    job->cpu.csd_indirect.offset = offset;
+    job->cpu.csd_indirect.csd_job = csd_job;
++   /* Driver-written counts (conditional rendering) come from compute */
++   if (cmd_buffer->state.cond.active && !cmd_buffer->state.cond.meta_depth)
++      job->serialize |= V3DV_BARRIER_COMPUTE_BIT;
+ 
+    /* If the compute shader reads the workgroup sizes we will also need to
+     * rewrite the corresponding uniforms.
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index df99638..7267b9b 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -180,6 +180,14 @@ struct v3dv_job {
+    const void *xfb_specs;
+    uint32_t xfb_draws;
+ 
++   /* VK_EXT_conditional_rendering (v3dv_xfb.c): an open conditional region
++    * starts with a BRANCH whose target a compute job writes: the next
++    * packet, or the end of the region.
++    */
++   bool cond_open;
++   struct v3dv_bo *cond_patch_bo;
++   uint32_t cond_patch_addr;
++
+    /* True if we have not identified anything that would be incompatible
+     * with double-buffer (like MSAA) or that would make double-buffer mode
+     * not efficient (like tile loads or not having any stores).
+@@ -521,6 +529,16 @@ struct v3dv_cmd_buffer_state {
+    /* Barrier state tracking */
+    struct v3dv_barrier_state barrier;
+ 
++   /* VK_EXT_conditional_rendering (v3dv_xfb.c) */
++   struct {
++      bool active;
++      bool inverted;
++      struct v3dv_bo *bo;
++      uint32_t addr;
++      /* Driver operations (meta) are not conditional */
++      uint32_t meta_depth;
++   } cond;
++
+    /* VK_EXT_transform_feedback (v3dv_xfb.c) */
+    struct v3dv_xfb_state {
+       /* Bound buffers */
+@@ -647,6 +665,11 @@ void v3dv_xfb_pre_draw(struct v3dv_cmd_buffer *cmd_buffer);
+ void v3dv_xfb_job_finish(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job);
+ bool v3dv_xfb_has_pending(struct v3dv_cmd_buffer *cmd_buffer);
+ void v3dv_xfb_flush_pending(struct v3dv_cmd_buffer *cmd_buffer);
++void v3dv_cond_pre_draw(struct v3dv_cmd_buffer *cmd_buffer);
++void v3dv_cond_job_finish(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job);
++struct v3dv_buffer *
++v3dv_cond_dispatch_counts(struct v3dv_cmd_buffer *cmd_buffer,
++                          uint32_t x, uint32_t y, uint32_t z);
+ void v3dv_cmd_buffer_get_hw_viewport(struct v3dv_cmd_buffer *cmd_buffer,
+                                      float scale[3], float translate[3]);
+ uint32_t v3dv_cmd_buffer_write_view_table(struct v3dv_cmd_buffer *cmd_buffer);
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 797db15..d6726e2 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -313,6 +313,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .EXT_texel_buffer_alignment           = true,
+       .EXT_tooling_info                     = true,
+       .EXT_transform_feedback               = true,
++      .EXT_conditional_rendering            = true,
+       .EXT_vertex_attribute_divisor         = true,
+ #ifdef V3DV_USE_WSI_PLATFORM
+       .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(device->vk.instance, &v3dv_instance->drirc.options),
+@@ -554,6 +555,10 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* The binner captures primitives in their vertex order. */
+       .transformFeedbackPreservesProvokingVertex = true,
+ 
++      /* VK_EXT_conditional_rendering (v3dv_xfb.c) */
++      .conditionalRendering = true,
++      .inheritedConditionalRendering = false,
++
+       /* VK_EXT_transform_feedback (v3dv_xfb.c) */
+       .transformFeedback = true,
+       .geometryStreams = false,
+diff --git a/src/broadcom/vulkan/v3dv_xfb.c b/src/broadcom/vulkan/v3dv_xfb.c
+index bd3ba68..512da9b 100644
+--- a/src/broadcom/vulkan/v3dv_xfb.c
++++ b/src/broadcom/vulkan/v3dv_xfb.c
+@@ -57,6 +57,7 @@
+ #define XFB_EMIT  (1u << 2)
+ #define XFB_STORE (1u << 3)
+ #define XFB_DRAW  (1u << 4)
++#define XFB_COND  (1u << 5)
+ 
+ #define XFB_SCRATCH_SIZE 16384
+ 
+@@ -105,6 +106,24 @@ get_xfb_cs(const nir_shader_compiler_options *options)
+    nir_def *sub_addr = push_word(&b, offsetof(struct v3dv_xfb_op, sub_addr));
+    nir_def *mask = push_word(&b, offsetof(struct v3dv_xfb_op, mask));
+ 
++   nir_push_if(&b, flag(&b, flags, XFB_COND));
++   {
++      /* Conditional rendering: mask words at sub_addr become base[1 + i] if
++       * the predicate passes, else size[1 + i].
++       */
++      nir_def *pred = load_word(&b, push_word(&b, offsetof(struct v3dv_xfb_op, cnt[0])));
++      nir_def *inv = push_word(&b, offsetof(struct v3dv_xfb_op, base[0]));
++      nir_def *pass = nir_ine(&b, nir_ine_imm(&b, pred, 0), nir_ine_imm(&b, inv, 0));
++      for (unsigned i = 0; i < 3; i++) {
++         nir_push_if(&b, nir_ult(&b, nir_imm_int(&b, i), mask));
++         store_word(&b, nir_iadd_imm(&b, sub_addr, 4 * i),
++                    nir_bcsel(&b, pass,
++                              push_word(&b, offsetof(struct v3dv_xfb_op, base[1 + i])),
++                              push_word(&b, offsetof(struct v3dv_xfb_op, size[1 + i]))));
++         nir_pop_if(&b, NULL);
++      }
++   }
++   nir_push_else(&b, NULL);
+    nir_push_if(&b, flag(&b, flags, XFB_DRAW));
+    {
+       /* VkDrawIndirectCommand for vkCmdDrawIndirectByteCountEXT */
+@@ -173,6 +192,7 @@ get_xfb_cs(const nir_shader_compiler_options *options)
+       }
+    }
+    nir_pop_if(&b, NULL);
++   nir_pop_if(&b, NULL);
+ 
+    return b.shader;
+ }
+@@ -646,3 +666,163 @@ v3dv_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
+       cmd_buffer->state.job->needs_bcl_sync = true;
+    }
+ }
++
++/* VK_EXT_conditional_rendering.
++ *
++ * Draws: the first draw of a job while conditional rendering is active
++ * opens a region with a BRANCH packet. When the region closes (End, or the
++ * end of the job) a compute job that runs before the job writes the branch
++ * target: the packet after the BRANCH if the predicate passes, else the end
++ * of the region. State emitted inside a skipped region is lost, so every
++ * state is emitted again after it. Dispatches: a compute job writes the
++ * workgroup counts or zeroes, and the dispatch becomes an indirect one.
++ * Secondary command buffers are not covered (inheritedConditionalRendering
++ * is not exposed).
++ */
++
++static void
++cond_open(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job)
++{
++   struct v3dv_cl *cl = &job->bcl;
++   /* NOPs so that the BRANCH address is 4-byte aligned, then BRANCH */
++   v3dv_cl_ensure_space_with_branch(cl, 3 + 5);
++   v3dv_return_if_oom(cmd_buffer, NULL);
++   uint8_t *p = (uint8_t *) cl->next;
++   while ((cl->bo->offset + v3dv_cl_offset(cl) + 1) % 4) {
++      *p++ = 1; /* NOP */
++      cl->next = (struct v3dv_cl_out *) p;
++   }
++   *p++ = 16; /* BRANCH */
++   const uint32_t patch = cl->bo->offset + v3dv_cl_offset(cl) + 1;
++   memset(p, 0, 4);
++   p += 4;
++   cl->next = (struct v3dv_cl_out *) p;
++   job->cond_open = true;
++   job->cond_patch_bo = cl->bo;
++   job->cond_patch_addr = patch;
++   /* Fallback before the compute job runs: never used by the GPU */
++   memcpy(p - 4, &(uint32_t) { patch + 4 }, 4);
++}
++
++static void
++cond_mark_all_dirty(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job)
++{
++   cmd_buffer->state.dirty = ~0u;
++   cmd_buffer->state.dirty_descriptor_stages |= VK_SHADER_STAGE_ALL_GRAPHICS;
++   cmd_buffer->state.dirty_push_constants_stages |= VK_SHADER_STAGE_ALL_GRAPHICS;
++   BITSET_OR(cmd_buffer->vk.dynamic_graphics_state.dirty,
++             cmd_buffer->vk.dynamic_graphics_state.dirty,
++             cmd_buffer->vk.dynamic_graphics_state.set);
++   job->emitted_default_point_size = false;
++   /* Make the next draw emit the specs again */
++   if (job->xfb_specs || cmd_buffer->state.xfb.active)
++      job->xfb_specs = (const void *) (uintptr_t) 1;
++}
++
++static void
++cond_close(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job)
++{
++   struct v3dv_cl *cl = &job->bcl;
++   const uint32_t end = cl->bo->offset + v3dv_cl_offset(cl);
++   struct v3dv_xfb_op op = { 0 };
++   op.flags = XFB_COND;
++   op.cnt[0] = cmd_buffer->state.cond.addr;
++   op.base[0] = cmd_buffer->state.cond.inverted;
++   op.mask = 1;
++   op.sub_addr = job->cond_patch_addr;
++   op.base[1] = job->cond_patch_addr + 4;
++   op.size[1] = end;
++   struct v3dv_bo *bos[2] = { cmd_buffer->state.cond.bo, job->cond_patch_bo };
++   xfb_run_op(cmd_buffer, &op, bos, 2);
++   job->serialize |= V3DV_BARRIER_COMPUTE_BIT;
++   job->needs_bcl_sync = true;
++   job->cond_open = false;
++   cond_mark_all_dirty(cmd_buffer, job);
++}
++
++void
++v3dv_cond_pre_draw(struct v3dv_cmd_buffer *cmd_buffer)
++{
++   struct v3dv_job *job = cmd_buffer->state.job;
++   if (job->type == V3DV_JOB_TYPE_GPU_CL)
++      cond_open(cmd_buffer, job);
++}
++
++void
++v3dv_cond_job_finish(struct v3dv_cmd_buffer *cmd_buffer, struct v3dv_job *job)
++{
++   if (job->cond_open)
++      cond_close(cmd_buffer, job);
++}
++
++static void
++cond_free_cb(VkDevice _device, uint64_t pobj, VkAllocationCallbacks *alloc)
++{
++   V3DV_FROM_HANDLE(v3dv_device, device, _device);
++   vk_free(&device->vk.alloc, (void *)(uintptr_t) pobj);
++}
++
++struct v3dv_buffer *
++v3dv_cond_dispatch_counts(struct v3dv_cmd_buffer *cmd_buffer,
++                          uint32_t x, uint32_t y, uint32_t z)
++{
++   struct {
++      struct v3dv_device_memory mem;
++      struct v3dv_buffer buffer;
++   } *c = vk_zalloc(&cmd_buffer->device->vk.alloc, sizeof(*c), 8,
++                    VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (!c) {
++      v3dv_flag_oom(cmd_buffer, NULL);
++      return NULL;
++   }
++   v3dv_cmd_buffer_add_private_obj(cmd_buffer, (uintptr_t) c, cond_free_cb);
++
++   struct v3dv_bo *bo;
++   uint32_t addr = xfb_alloc(cmd_buffer, 12, 16, &bo, NULL);
++   if (!addr)
++      return NULL;
++
++   struct v3dv_xfb_op op = { 0 };
++   op.flags = XFB_COND;
++   op.cnt[0] = cmd_buffer->state.cond.addr;
++   op.base[0] = cmd_buffer->state.cond.inverted;
++   op.mask = 3;
++   op.sub_addr = addr;
++   op.base[1] = x;
++   op.base[2] = y;
++   op.base[3] = z;
++   struct v3dv_bo *bos[2] = { cmd_buffer->state.cond.bo, bo };
++   xfb_run_op(cmd_buffer, &op, bos, 2);
++
++   c->mem.bo = bo;
++   c->buffer.base.type = VK_OBJECT_TYPE_BUFFER;
++   c->buffer.size = 12;
++   c->buffer.mem = &c->mem;
++   c->buffer.mem_offset = addr - bo->offset;
++   return &c->buffer;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdBeginConditionalRenderingEXT(VkCommandBuffer commandBuffer,
++                                     const VkConditionalRenderingBeginInfoEXT *info)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   V3DV_FROM_HANDLE(v3dv_buffer, buffer, info->buffer);
++
++   cmd_buffer->state.cond.active = true;
++   cmd_buffer->state.cond.inverted =
++      info->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
++   cmd_buffer->state.cond.bo = buffer->mem->bo;
++   cmd_buffer->state.cond.addr =
++      buffer->mem->bo->offset + buffer->mem_offset + info->offset;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   struct v3dv_job *job = cmd_buffer->state.job;
++   if (job && job->cond_open)
++      cond_close(cmd_buffer, job);
++   cmd_buffer->state.cond.active = false;
++}

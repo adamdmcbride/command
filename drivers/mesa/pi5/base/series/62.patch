@@ -1,0 +1,575 @@
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -532,28 +532,38 @@
+ }
+ 
+ 
+-static void
++static bool
+ compressed_tex_fallback_allocate(struct st_context *st,
+                                  struct gl_texture_image *texImage)
+ {
+    if (!st_compressed_format_fallback(st, texImage->TexFormat))
+-      return;
++      return true;
+ 
+-   if (texImage->compressed_data &&
+-       pipe_reference(&texImage->compressed_data->reference, NULL)) {
+-      free(texImage->compressed_data->ptr);
+-      FREE(texImage->compressed_data);
++   const size_t size = _mesa_format_image_size(texImage->TexFormat,
++                                               texImage->Width2,
++                                               texImage->Height2,
++                                               texImage->Depth2);
++   const unsigned faces = _mesa_num_tex_faces(texImage->TexObject->Target);
++   if (!faces || size > SIZE_MAX / faces)
++      return false;
++
++   struct st_compressed_data *next = CALLOC_STRUCT(st_compressed_data);
++   if (!next)
++      return false;
++   next->ptr = malloc(size * faces);
++   if (!next->ptr) {
++      FREE(next);
++      return false;
+    }
++   pipe_reference_init(&next->reference, 1);
+ 
+-   size_t data_size = _mesa_format_image_size(texImage->TexFormat,
+-                                                texImage->Width2,
+-                                                texImage->Height2,
+-                                                texImage->Depth2);
+-
+-   texImage->compressed_data = CALLOC_STRUCT(st_compressed_data);
+-   texImage->compressed_data->ptr =
+-      malloc(data_size * _mesa_num_tex_faces(texImage->TexObject->Target));
+-   pipe_reference_init(&texImage->compressed_data->reference, 1);
++   struct st_compressed_data *prev = texImage->compressed_data;
++   texImage->compressed_data = next;
++   if (prev && pipe_reference(&prev->reference, NULL)) {
++      free(prev->ptr);
++      FREE(prev);
++   }
++   return true;
+ }
+ 
+ 
+@@ -586,6 +596,20 @@
+                    texImage->TexObject->Attrib.MinLayer;
+ 
+       /* Enlarge the transfer array if it's not large enough. */
++      if (_mesa_is_format_bptc(texImage->TexFormat) && command_bc_active(st) &&
++          z >= texImage->num_transfers) {
++         struct st_texture_image_transfer *tmp =
++            realloc(texImage->transfer, (size_t)(z + 1) * sizeof(*tmp));
++         if (!tmp) {
++            *mapOut = NULL;
++            *rowStrideOut = 0;
++            return;
++         }
++         memset(tmp + texImage->num_transfers, 0,
++                (z + 1 - texImage->num_transfers) * sizeof(*tmp));
++         texImage->transfer = tmp;
++         texImage->num_transfers = z + 1;
++      }
+       st_texture_image_insert_transfer(texImage, z, NULL);
+ 
+       struct st_texture_image_transfer *itransfer = &texImage->transfer[z];
+@@ -605,8 +629,23 @@
+       assert(texImage->compressed_data);
+       *mapOut = itransfer->temp_data =
+          texImage->compressed_data->ptr +
+-         (z * y_blocks + (y / blk_h)) * stride +
++         ((size_t)z * y_blocks + (y / blk_h)) * stride +
+          (x / blk_w) * block_size;
++
++      if ((transfer_flags & PIPE_MAP_WRITE) &&
++          _mesa_is_format_bptc(texImage->TexFormat) && command_bc_active(st)) {
++         /* No byte-swapped transfer exists on this CPU-shadow path. Keep
++          * the original pointer in temp_data until the update is ready. */
++         const unsigned row = DIV_ROUND_UP(w, 4) * 16;
++         itransfer->transfer_map = command_bc_stage(itransfer->temp_data,
++                                                    stride, row, DIV_ROUND_UP(h, 4));
++         *mapOut = itransfer->transfer_map;
++         *rowStrideOut = row;
++         if (!*mapOut) {
++            memset(itransfer, 0, sizeof(*itransfer));
++            *rowStrideOut = 0;
++         }
++      }
+    } else {
+       struct pipe_transfer *transfer;
+       *mapOut = st_texture_image_map(st, texImage, transfer_flags,
+@@ -697,7 +736,8 @@
+       /* Decompress the compressed image on upload if the driver doesn't
+        * support the compressed format. */
+       unsigned z = slice + texImage->Face +
+-                   (command_bc_active(st) && _mesa_is_format_bptc(texImage->TexFormat) ? texImage->TexObject->Attrib.MinLayer : 0);
++                   (_mesa_is_format_bptc(texImage->TexFormat) ?
++                    texImage->TexObject->Attrib.MinLayer : 0);
+       struct st_texture_image_transfer *itransfer = &texImage->transfer[z];
+ 
+       if (itransfer->box.depth != 0) {
+@@ -707,12 +747,17 @@
+             const unsigned kind =
+                texImage->TexFormat == MESA_FORMAT_BPTC_RGB_SIGNED_FLOAT ? 2 :
+                texImage->TexFormat == MESA_FORMAT_BPTC_RGB_UNSIGNED_FLOAT ? 1 : 0;
+-            if (!command_bc_upload(st, texImage->pt,
+-                                   st_texture_image_resource_level(texImage),
+-                                   &itransfer->box, kind, itransfer->temp_data,
+-                                   itransfer->temp_stride)) {
++            const size_t row = DIV_ROUND_UP(itransfer->box.width, 4) * 16;
++            const size_t rows = DIV_ROUND_UP(itransfer->box.height, 4);
++            if (!command_bc_batch(st, texImage->pt,
++                                  st_texture_image_resource_level(texImage),
++                                  &itransfer->box, kind, itransfer->transfer_map,
++                                  row, rows * row, rows * row,
++                                  itransfer->temp_data, itransfer->temp_stride,
++                                  rows * itransfer->temp_stride)) {
+                _mesa_error(ctx, GL_OUT_OF_MEMORY, "BPTC compute upload");
+             }
++            free(itransfer->transfer_map);
+             memset(itransfer, 0, sizeof(*itransfer));
+             return;
+          }
+@@ -1221,7 +1266,8 @@
+ 
+    stObj->needs_validation = true;
+ 
+-   compressed_tex_fallback_allocate(st, stImage);
++   if (!compressed_tex_fallback_allocate(st, stImage))
++      return GL_FALSE;
+    const bool allowAllocateToStObj = !stObj->pt ||
+                                      stObj->pt->last_level == 0 ||
+                                      texImage->Level == 0;
+@@ -2523,7 +2569,52 @@
+    int layer;
+    intptr_t buf_offset;
+    bool success = false;
++
++   if (_mesa_is_format_bptc(texImage->TexFormat) && command_bc_active(st)) {
++      /* Keep Mesa's normal pixel store and PBO validation. Stage all
++       * strips and slices before writing the retained compressed data. */
++      _mesa_compute_compressed_pixelstore(dims, texImage->TexFormat, w, h, d,
++                                          &ctx->Unpack, &store);
++      const GLubyte *source =
++         _mesa_validate_pbo_compressed_teximage(ctx, dims, imageSize, data,
++                                                 &ctx->Unpack,
++                                                 "glCompressedTexSubImage");
++      if (!source)
++         return;
+ 
++      struct pipe_box box;
++      const unsigned first = z + texImage->Face + texImage->TexObject->Attrib.MinLayer;
++      u_box_3d(x, y, first, w, h, d, &box);
++      const unsigned kind =
++         texImage->TexFormat == MESA_FORMAT_BPTC_RGB_SIGNED_FLOAT ? 2 :
++         texImage->TexFormat == MESA_FORMAT_BPTC_RGB_UNSIGNED_FLOAT ? 1 : 0;
++      const size_t out_stride =
++         _mesa_format_row_stride(texImage->TexFormat, texImage->Width2);
++      const size_t out_slice = out_stride * DIV_ROUND_UP(texImage->Height2, 4);
++      const size_t offset = first * out_slice + (y / 4) * out_stride + (x / 4) * 16;
++
++      size_t available = SIZE_MAX;
++      if (ctx->Unpack.BufferObj) {
++         const size_t capacity = ctx->Unpack.BufferObj->Size;
++         const size_t start = (uintptr_t)data;
++         available = start <= capacity ? capacity - start : 0;
++      }
++      if (!command_bc_input_fits(&box, &store, available)) {
++         _mesa_error(ctx, GL_INVALID_OPERATION, "compressed block layout");
++      } else if (!texImage->compressed_data ||
++                 !command_bc_batch(st, dst, st_texture_image_resource_level(texImage),
++                                   &box, kind, source + store.SkipBytes,
++                                   store.TotalBytesPerRow,
++                                   (size_t)store.TotalBytesPerRow * store.TotalRowsPerSlice,
++                                   available - store.SkipBytes,
++                                   texImage->compressed_data->ptr + offset,
++                                   out_stride, out_slice)) {
++         _mesa_error(ctx, GL_OUT_OF_MEMORY, "BPTC compute staging");
++      }
++      _mesa_unmap_teximage_pbo(ctx, &ctx->Unpack);
++      return;
++   }
++
+    /* Check basic pre-conditions for PBO upload */
+    if (!st->prefer_blit_based_texture_transfer) {
+       goto fallback;
+@@ -3621,8 +3712,9 @@
+              command_bc_active(st)) {
+             stImage->compressed_data = texObj->Image[0][level]->compressed_data;
+             pipe_reference(NULL, &stImage->compressed_data->reference);
+-         } else {
+-            compressed_tex_fallback_allocate(st, stImage);
++         } else if (!compressed_tex_fallback_allocate(st, stImage)) {
++            _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", func);
++            return GL_FALSE;
+          }
+       }
+    }
+--- a/src/mesa/state_tracker/st_cb_copyimage.c
++++ b/src/mesa/state_tracker/st_cb_copyimage.c
+@@ -22,6 +22,7 @@
+  *
+  */
+ 
++#include "main/errors.h"
+ #include "state_tracker/st_context.h"
+ #include "state_tracker/st_cb_bitmap.h"
+ #include "state_tracker/st_cb_copyimage.h"
+@@ -610,6 +611,10 @@
+             st->ctx, dst_image, dst_z,
+             min_x, min_y, max_x - min_x, max_y - min_y,
+             GL_MAP_READ_BIT | GL_MAP_WRITE_BIT, &dst, &dst_stride);
++      if (!dst) {
++         _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "copy image mapping");
++         return;
++      }
+       src = dst;
+       src_stride = dst_stride;
+ 
+@@ -631,8 +636,13 @@
+                                  PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
+                                  dst_x, dst_y, dst_w, dst_h,
+                                  &dst_transfer);
+-         dst_stride = dst_transfer->stride;
++         if (dst)
++            dst_stride = dst_transfer->stride;
+       }
++      if (!dst) {
++         _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "copy destination mapping");
++         return;
++      }
+ 
+       if (src_image) {
+          st_MapTextureImage(
+@@ -644,8 +654,17 @@
+                                  PIPE_MAP_READ,
+                                  src_x, src_y, src_w, src_h,
+                                  &src_transfer);
+-         src_stride = src_transfer->stride;
++         if (src)
++            src_stride = src_transfer->stride;
+       }
++      if (!src) {
++         if (dst_image)
++            st_UnmapTextureImage(st->ctx, dst_image, dst_z);
++         else
++            pipe_texture_unmap(st->pipe, dst_transfer);
++         _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "copy source mapping");
++         return;
++      }
+    }
+ 
+    for (int y = 0; y < lines; y++) {
+--- a/src/mesa/state_tracker/st_command_bc.cpp
++++ b/src/mesa/state_tracker/st_command_bc.cpp
+@@ -2,11 +2,14 @@
+ // Private V3D 7.1.10.2 uploader. Preserve the state tracker's compressed
+ // backing for readback. Only copy compressed rows, never unpack on the CPU.
+ #include "st_command_bc.h"
++#include "command_bc_batch.hpp"
+ #include "command_bc_shaders.h"
+ #include "main/mtypes.h"
++#include "main/texstore.h"
+ #include "st_context.h"
+ #include "util/u_inlines.h"
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ bool command_bc_supported(pipe_screen *screen) {
+   if (!screen || !screen->get_name || !screen->load_fp64_library ||
+@@ -44,14 +47,74 @@
+          st->ctx->Extensions.ARB_ES3_1_compatibility &&
+          command_bc_supported(st->screen);
+ }
+-bool command_bc_upload(struct st_context *st, pipe_resource *dst, unsigned level,
+-                       const pipe_box *box, unsigned kind, const void *data,
+-                       unsigned stride) {
+-  if (!dst || kind >= 3 || !box || !data || level > dst->last_level ||
++
++namespace {
++struct Transfer {
++  struct st_context *st;
++  gl_program *program;
++  pipe_image_view image;
++  struct Packet {
++    pipe_resource *buffer = nullptr;
++    unsigned layer = 0, size = 0, groups = 0;
++    ~Packet() {
++      if (buffer)
++        pipe_resource_reference(&buffer, nullptr);
++    }
++    Packet() = default;
++    Packet(const Packet &) = delete;
++    Packet &operator=(const Packet &) = delete;
++  };
++  bool prepare(Packet &packet, command_bc::Box part, const uint8_t *data,
++               size_t stride, unsigned rows, unsigned row_bytes) {
++    static_assert(command_bc::header == sizeof(command_parts) + 16);
++    packet.layer = part.layer;
++    packet.groups = (rows * (row_bytes / 16) + 3) / 4;
++    packet.size = command_bc::header + row_bytes * rows;
++    auto *pipe = st->pipe;
++    packet.buffer = pipe_buffer_create(st->screen, PIPE_BIND_SHADER_BUFFER,
++                                       PIPE_USAGE_STREAM, packet.size);
++    if (!packet.buffer)
++      return false;
++    pipe_transfer *transfer = nullptr;
++    auto *ptr = static_cast<uint8_t *>(pipe_buffer_map(
++        pipe, packet.buffer, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE,
++        &transfer));
++    if (!ptr)
++      return false;
++    const uint32_t region[4] = {part.x, part.y, part.width, part.height};
++    std::memcpy(ptr, region, 16);
++    std::memcpy(ptr + 16, command_parts, sizeof(command_parts));
++    for (unsigned j = 0; j < rows; j++)
++      std::memcpy(ptr + command_bc::header + j * row_bytes, data + j * stride,
++                  row_bytes);
++    pipe_buffer_unmap(pipe, transfer);
++    return true;
++  }
++  void dispatch(const Packet &packet) {
++    image.u.tex.first_layer = image.u.tex.last_layer = packet.layer;
++    pipe_shader_buffer ssbo{};
++    ssbo.buffer = packet.buffer;
++    ssbo.buffer_size = packet.size;
++    command_bc_launch(st, program, &ssbo, &image, packet.groups);
++  }
++  void finish() {
++    st->pipe->memory_barrier(st->pipe, PIPE_BARRIER_IMAGE |
++                                           PIPE_BARRIER_TEXTURE |
++                                           PIPE_BARRIER_UPDATE_TEXTURE);
++  }
++};
++} // namespace
++
++bool command_bc_batch(struct st_context *st, pipe_resource *dst, unsigned level,
++                      const pipe_box *box, unsigned kind, const void *data,
++                      size_t stride, size_t slice, size_t available,
++                      void *shadow, size_t out_stride, size_t out_slice) {
++  if (!dst || !box || kind >= 3 || !data || level > dst->last_level ||
+       level >= 31 || box->x < 0 || box->y < 0 || box->z < 0 ||
+-      box->z >= dst->array_size || box->depth != 1 || (box->x & 3) ||
+-      (box->y & 3) || box->width <= 0 || box->height <= 0 ||
+-      !(dst->bind & PIPE_BIND_SHADER_IMAGE) || !st->pipe->memory_barrier)
++      box->depth <= 0 || box->z >= dst->array_size ||
++      box->depth > dst->array_size - box->z || box->width <= 0 ||
++      box->height <= 0 || !(dst->bind & PIPE_BIND_SHADER_IMAGE) ||
++      !st->pipe->memory_barrier)
+     return false;
+   if (kind ? dst->format != PIPE_FORMAT_R16G16B16A16_FLOAT
+            : (dst->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
+@@ -63,56 +126,48 @@
+   if (tw > 16384 || th > 16384 || x >= tw || y >= th || w > tw - x ||
+       h > th - y)
+     return false;
+-  const unsigned pitch = (w + 3) / 4, rows = (h + 3) / 4;
+-  constexpr unsigned header = 16 + sizeof(command_parts);
+-  constexpr unsigned maxblocks = ((1u << 22) - header) / 16;
+-  const unsigned step = maxblocks / pitch;
+-  if (stride < pitch * 16 || !step)
++  auto *shader = command_bc_program(st, kind, command_bptc_src[kind]);
++  if (!shader)
+     return false;
+-  auto *prog = command_bc_program(st, kind, command_bptc_src[kind]);
+-  if (!prog)
+-    return false;
+-  pipe_image_view image{};
+-  image.resource = dst;
+-  image.format =
++  Transfer tx{st, shader, {}};
++  tx.image.resource = dst;
++  tx.image.format =
+       kind ? PIPE_FORMAT_R16G16B16A16_UINT : PIPE_FORMAT_R8G8B8A8_UINT;
+-  image.access = PIPE_IMAGE_ACCESS_WRITE;
+-  image.shader_access = PIPE_IMAGE_ACCESS_WRITE;
+-  image.u.tex.level = level;
+-  image.u.tex.first_layer = image.u.tex.last_layer = box->z;
+-  image.u.tex.single_layer_view = true;
+-  auto *pipe = st->pipe;
+-  for (unsigned row = 0; row < rows; row += step) {
+-    const unsigned lines = std::min(step, rows - row), n = pitch * lines;
+-    const unsigned size = header + n * 16;
+-    auto *buf = pipe_buffer_create(st->screen, PIPE_BIND_SHADER_BUFFER,
+-                                   PIPE_USAGE_STREAM, size);
+-    if (!buf)
+-      return false;
+-    pipe_transfer *transfer = nullptr;
+-    auto *ptr = static_cast<uint8_t *>(pipe_buffer_map(
+-        pipe, buf, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE,
+-        &transfer));
+-    if (!ptr) {
+-      pipe_resource_reference(&buf, nullptr);
+-      return false;
+-    }
+-    const uint32_t region[4] = {x, y + 4 * row, w,
+-                                std::min(h - 4 * row, 4 * lines)};
+-    std::memcpy(ptr, region, 16);
+-    std::memcpy(ptr + 16, command_parts, sizeof(command_parts));
+-    for (unsigned j = 0; j < lines; j++)
+-      std::memcpy(ptr + header + j * pitch * 16,
+-                  static_cast<const uint8_t *>(data) + size_t(row + j) * stride,
+-                  pitch * 16);
+-    pipe_buffer_unmap(pipe, transfer);
+-    pipe_shader_buffer ssbo{};
+-    ssbo.buffer = buf;
+-    ssbo.buffer_size = size;
+-    command_bc_launch(st, prog, &ssbo, &image, (n + 3) / 4);
+-    pipe->memory_barrier(pipe, PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE |
+-                                   PIPE_BARRIER_UPDATE_TEXTURE);
+-    pipe_resource_reference(&buf, nullptr);
+-  }
+-  return true;
++  tx.image.access = tx.image.shader_access = PIPE_IMAGE_ACCESS_WRITE;
++  tx.image.u.tex.level = level;
++  tx.image.u.tex.single_layer_view = true;
++  return command_bc::submit(
++      tx, {{x, y, w, h, unsigned(box->z), unsigned(box->depth)},
++           static_cast<const uint8_t *>(data),
++           {stride, slice},
++           available,
++           static_cast<uint8_t *>(shadow),
++           {out_stride, out_slice}});
+ }
++uint8_t *command_bc_stage(const uint8_t *source, unsigned stride,
++                          unsigned bytes, unsigned rows) {
++  if (!source || !bytes || !rows || bytes > stride || bytes > SIZE_MAX / rows)
++    return nullptr;
++  auto *tmp = static_cast<uint8_t *>(std::malloc(size_t(bytes) * rows));
++  if (tmp)
++    for (unsigned j = 0; j < rows; j++)
++      std::memcpy(tmp + size_t(j) * bytes, source + size_t(j) * stride, bytes);
++  return tmp;
++}
++bool command_bc_input_fits(const pipe_box *b,
++                           const compressed_pixelstore *store,
++                           size_t available) {
++  if (!b || !store || b->width <= 0 || b->height <= 0 || b->depth <= 0 ||
++      b->width > 16384 || b->height > 16384 || store->TotalBytesPerRow <= 0 ||
++      store->TotalRowsPerSlice <= 0 ||
++      store->CopyBytesPerRow != ((b->width + 3) / 4) * 16 ||
++      store->CopyRowsPerSlice != (b->height + 3) / 4 ||
++      store->CopySlices != b->depth || store->SkipBytes > available)
++    return false;
++  const size_t stride = store->TotalBytesPerRow;
++  if (size_t(store->TotalRowsPerSlice) > SIZE_MAX / stride)
++    return false;
++  return command_bc::fits(
++      available - store->SkipBytes, {stride, stride * store->TotalRowsPerSlice},
++      store->CopyBytesPerRow, store->CopyRowsPerSlice, store->CopySlices);
++}
+--- a/src/mesa/state_tracker/st_command_bc.h
++++ b/src/mesa/state_tracker/st_command_bc.h
+@@ -11,9 +11,13 @@
+ struct pipe_shader_buffer;
+ bool command_bc_supported(struct pipe_screen *);
+ bool command_bc_active(const struct st_context *);
+-bool command_bc_upload(struct st_context *, struct pipe_resource *, unsigned,
+-                       const struct pipe_box *, unsigned, const void *,
+-                       unsigned);
++struct compressed_pixelstore;
++bool command_bc_input_fits(const struct pipe_box *,
++                           const struct compressed_pixelstore *, size_t);
++bool command_bc_batch(struct st_context *, struct pipe_resource *, unsigned,
++                      const struct pipe_box *, unsigned, const void *, size_t,
++                      size_t, size_t, void *, size_t, size_t);
++uint8_t *command_bc_stage(const uint8_t *, unsigned, unsigned, unsigned);
+ struct gl_program *command_bc_program(struct st_context *, unsigned,
+                                       const char *);
+ void command_bc_launch(struct st_context *, struct gl_program *,
+--- /dev/null
++++ b/src/mesa/state_tracker/command_bc_batch.hpp
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <memory>
++#include <new>
++namespace command_bc {
++constexpr unsigned header = 16 + 64 * 16;
++constexpr unsigned max_bytes = 4u << 20;
++constexpr unsigned max_blocks = (max_bytes - header) / 16;
++static_assert((max_blocks + 3) / 4 <= 65535);
++struct Box {
++  unsigned x, y, width, height, layer, depth;
++};
++struct Layout {
++  size_t stride, layer_stride;
++};
++// Strides come from Mesa's compressed pixel store. Overlapping source rows
++// are legal. Only the actual addressed region has to fit.
++inline bool fits(size_t available, Layout l, unsigned bytes, unsigned rows,
++                 unsigned depth) {
++  if (!rows || !depth || !bytes || !l.stride || !l.layer_stride ||
++      available < bytes)
++    return false;
++  available -= bytes;
++  if (rows - 1 > available / l.stride)
++    return false;
++  available -= (rows - 1) * l.stride;
++  return depth - 1 <= available / l.layer_stride;
++}
++struct Upload {
++  Box region;
++  const uint8_t *src;
++  Layout input;
++  size_t available;
++  // Points to the first updated block in Mesa's compressed shadow, if any.
++  uint8_t *shadow;
++  Layout output;
++};
++// The backend owns one reference per prepared buffer. No dispatch and no
++// update to the shadow until every strip of every slice has been staged.
++// Gallium launch_grid is void. Its return is submission, not GPU completion.
++template <class Backend> bool submit(Backend &backend, const Upload &u) {
++  const Box r = u.region;
++  if (!u.src || !r.depth || r.depth > 65535 || r.layer > 65535 - r.depth ||
++      !r.width || r.width > 16384 || !r.height || r.height > 16384 ||
++      r.x > 16384 - r.width || r.y > 16384 - r.height || (r.x & 3) || (r.y & 3))
++    return false;
++  const unsigned pitch = (r.width + 3) / 4, rows = (r.height + 3) / 4;
++  const unsigned row_bytes = 16 * pitch, step = max_blocks / pitch;
++  if (!fits(u.available, u.input, row_bytes, rows, r.depth))
++    return false;
++  if (u.shadow && (u.output.stride < row_bytes ||
++                   u.output.stride > u.output.layer_stride / rows ||
++                   !fits(std::numeric_limits<size_t>::max(), u.output,
++                         row_bytes, rows, r.depth)))
++    return false;
++  const size_t count = size_t((rows + step - 1) / step) * r.depth;
++  using Packet = typename Backend::Packet;
++  std::unique_ptr<Packet[]> packets(new (std::nothrow) Packet[count]);
++  if (!packets)
++    return false;
++  size_t i = 0;
++  for (unsigned f = 0; f < r.depth; f++) {
++    for (unsigned j = 0; j < rows; j += step) {
++      const unsigned lines = std::min(step, rows - j);
++      const Box part{r.x,         r.y + j * 4,
++                     r.width,     std::min(4 * lines, r.height - j * 4),
++                     r.layer + f, 1};
++      if (!backend.prepare(packets[i++], part,
++                           u.src + f * u.input.layer_stride +
++                               j * u.input.stride,
++                           u.input.stride, lines, row_bytes))
++        return false;
++    }
++  }
++  for (i = 0; i < count; i++)
++    backend.dispatch(packets[i]);
++  backend.finish();
++  if (u.shadow)
++    for (unsigned f = 0; f < r.depth; f++)
++      for (unsigned j = 0; j < rows; j++)
++        std::memcpy(u.shadow + f * u.output.layer_stride + j * u.output.stride,
++                    u.src + f * u.input.layer_stride + j * u.input.stride,
++                    row_bytes);
++  return true;
++}
++} // namespace command_bc

@@ -1,0 +1,456 @@
+From bc4ac8b8d3dfe597f6dafe6cdf09d862b4f61812 Mon Sep 17 00:00:00 2001
+From: claude <claude@local>
+Date: Sat, 19 Dec 2026 10:42:11 -0500
+Subject: [PATCH] QCOM_texture_lod_bias,
+ QCOM_shader_framebuffer_fetch_noncoherent, NV_internalformat_sample_query,
+ ARM_rgba8, IMG_read_format, NV_texture_border_clamp
+
+---
+ src/mesa/glapi/glapi/gen/gl_API.xml     | 24 +++++++
+ src/mesa/glapi/glapi/gen/static_data.py |  2 +
+ src/mesa/main/enable.c                  |  4 +-
+ src/mesa/main/enable.h                  |  2 +
+ src/mesa/main/es_queries.cpp            | 93 +++++++++++++++++++++++++
+ src/mesa/main/extensions_table.h        |  6 ++
+ src/mesa/main/get.c                     |  1 +
+ src/mesa/main/get_hash_params.py        |  2 +
+ src/mesa/main/mtypes.h                  |  1 +
+ src/mesa/main/samplerobj.c              | 11 +++
+ src/mesa/main/texparam.c                | 14 ++--
+ src/mesa/meson.build                    |  1 +
+ 12 files changed, 155 insertions(+), 6 deletions(-)
+ create mode 100644 src/mesa/main/es_queries.cpp
+
+diff --git a/src/mesa/glapi/glapi/gen/gl_API.xml b/src/mesa/glapi/glapi/gen/gl_API.xml
+index 3adb2b4..57f0d8e 100644
+--- a/src/mesa/glapi/glapi/gen/gl_API.xml
++++ b/src/mesa/glapi/glapi/gen/gl_API.xml
+@@ -10863,6 +10863,30 @@
+   </function>
+ </category>
+ 
++<category name="GL_NV_internalformat_sample_query">
++  <enum name="MULTISAMPLES_NV" value="0x9371"/>
++  <enum name="SUPERSAMPLE_SCALE_X_NV" value="0x9372"/>
++  <enum name="SUPERSAMPLE_SCALE_Y_NV" value="0x9373"/>
++  <enum name="CONFORMANT_NV" value="0x9374"/>
++  <function name="GetInternalformatSampleivNV" es2="3.0">
++    <param name="target" type="GLenum"/>
++    <param name="internalformat" type="GLenum"/>
++    <param name="samples" type="GLsizei"/>
++    <param name="pname" type="GLenum"/>
++    <param name="bufSize" type="GLsizei"/>
++    <param name="params" type="GLint *" output="true"/>
++  </function>
++</category>
++
++<category name="GL_QCOM_shader_framebuffer_fetch_noncoherent">
++  <enum name="FRAMEBUFFER_FETCH_NONCOHERENT_QCOM" value="0x96A2"/>
++  <function name="FramebufferFetchBarrierQCOM" es2="2.0"/>
++</category>
++
++<category name="GL_QCOM_texture_lod_bias">
++  <enum name="TEXTURE_LOD_BIAS_QCOM" value="0x8C96"/>
++</category>
++
+ <category name="GL_QCOM_binning_control">
+   <enum name="BINNING_CONTROL_HINT_QCOM" value="0x8FB0">
+     <size name="Get" mode="get"/>
+diff --git a/src/mesa/glapi/glapi/gen/static_data.py b/src/mesa/glapi/glapi/gen/static_data.py
+index 299d5fb..872dbb2 100644
+--- a/src/mesa/glapi/glapi/gen/static_data.py
++++ b/src/mesa/glapi/glapi/gen/static_data.py
+@@ -1676,6 +1676,8 @@ all_functions = [
+     "BlitFramebufferLayerEXT",
+     "StartTilingQCOM",
+     "EndTilingQCOM",
++    "GetInternalformatSampleivNV",
++    "FramebufferFetchBarrierQCOM",
+ ]
+ 
+ offsets = {}
+diff --git a/src/mesa/main/enable.c b/src/mesa/main/enable.c
+index 473f88b..a89b3d6 100644
+--- a/src/mesa/main/enable.c
++++ b/src/mesa/main/enable.c
+@@ -1440,7 +1440,7 @@ _mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
+          break;
+ 
+       default:
+-         if (_mesa_qcom_enable(ctx, cap, state))
++         if (_mesa_qcom_enable(ctx, cap, state) || _mesa_qcom_fetch_enable(ctx, cap, state))
+             return;
+          goto invalid_enum_error;
+    }
+@@ -2136,7 +2136,7 @@ _mesa_IsEnabled( GLenum cap )
+ 
+       default: {
+          GLboolean on;
+-         if (_mesa_qcom_is_enabled(ctx, cap, &on))
++         if (_mesa_qcom_is_enabled(ctx, cap, &on) || _mesa_qcom_fetch_is_enabled(ctx, cap, &on))
+             return on;
+          goto invalid_enum_error;
+       }
+diff --git a/src/mesa/main/enable.h b/src/mesa/main/enable.h
+index 9b56a1e..aea37d0 100644
+--- a/src/mesa/main/enable.h
++++ b/src/mesa/main/enable.h
+@@ -54,5 +54,7 @@ _mesa_set_framebuffer_srgb(struct gl_context *ctx, GLboolean state);
+ 
+ bool _mesa_qcom_enable(struct gl_context *ctx, GLenum cap, GLboolean state);
+ bool _mesa_qcom_is_enabled(struct gl_context *ctx, GLenum cap, GLboolean *out);
++bool _mesa_qcom_fetch_enable(struct gl_context *ctx, GLenum cap, GLboolean state);
++bool _mesa_qcom_fetch_is_enabled(struct gl_context *ctx, GLenum cap, GLboolean *out);
+ 
+ #endif
+diff --git a/src/mesa/main/es_queries.cpp b/src/mesa/main/es_queries.cpp
+new file mode 100644
+index 0000000..fe82125
+--- /dev/null
++++ b/src/mesa/main/es_queries.cpp
+@@ -0,0 +1,93 @@
++/*
++ * NV_internalformat_sample_query and QCOM_shader_framebuffer_fetch_noncoherent.
++ * Copyright 2026 Command OS contributors. SPDX-License-Identifier: MIT
++ *
++ *  - GetInternalformatSampleivNV: answers from the driver's sample-count list (the one GetInternalformativ
++ *    uses). V3D has no supersampling, so the scale factors are 1 and every supported count is conformant.
++ *  - FRAMEBUFFER_FETCH_NONCOHERENT_QCOM: V3D's framebuffer fetch is always coherent, and coherent results are
++ *    valid wherever non-coherent ones are, so the enable is stored and the barrier does nothing.
++ */
++
++#include "context.h"
++#include "mtypes.h"
++#include "api_exec_decl.h"
++extern "C" {
++#include "fbobject.h"
++#include "state_tracker/st_format.h"
++}
++
++#define GL_MULTISAMPLES_NV 0x9371
++#define GL_SUPERSAMPLE_SCALE_X_NV 0x9372
++#define GL_SUPERSAMPLE_SCALE_Y_NV 0x9373
++#define GL_CONFORMANT_NV 0x9374
++#define GL_FRAMEBUFFER_FETCH_NONCOHERENT_QCOM 0x96A2
++
++extern "C" void GLAPIENTRY
++_mesa_GetInternalformatSampleivNV(GLenum target, GLenum internalformat, GLsizei samples, GLenum pname,
++                                  GLsizei bufSize, GLint *params)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   const char *func = "glGetInternalformatSampleivNV";
++   const bool target_ok = target == GL_RENDERBUFFER ||
++      (target == GL_TEXTURE_2D_MULTISAMPLE && _mesa_has_texture_multisample(ctx)) ||
++      (target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY && _mesa_has_texture_multisample_array(ctx));
++   if (!target_ok) {
++      _mesa_error(ctx, GL_INVALID_ENUM, "%s(target)", func);
++      return;
++   }
++   if (_mesa_base_fbo_format(ctx, internalformat) == 0) {
++      _mesa_error(ctx, GL_INVALID_ENUM, "%s(internalformat is not renderable)", func);
++      return;
++   }
++   if (pname != GL_MULTISAMPLES_NV && pname != GL_SUPERSAMPLE_SCALE_X_NV && pname != GL_SUPERSAMPLE_SCALE_Y_NV &&
++       pname != GL_CONFORMANT_NV) {
++      _mesa_error(ctx, GL_INVALID_ENUM, "%s(pname)", func);
++      return;
++   }
++   if (bufSize < 0) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(bufSize < 0)", func);
++      return;
++   }
++   GLint counts[16] = {0}, n = 0;
++   st_QueryInternalFormat(ctx, target, internalformat, GL_NUM_SAMPLE_COUNTS, &n);
++   st_QueryInternalFormat(ctx, target, internalformat, GL_SAMPLES, counts);
++   bool supported = target == GL_RENDERBUFFER && samples <= 1; /* single-sample renderbuffers always exist */
++   for (GLint i = 0; i < n && i < 16; i++)
++      supported |= counts[i] == samples;
++   if (!supported) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(%d samples not supported)", func, samples);
++      return;
++   }
++   if (bufSize == 0)
++      return;
++   switch (pname) {
++   case GL_MULTISAMPLES_NV: params[0] = samples; break;
++   case GL_SUPERSAMPLE_SCALE_X_NV:
++   case GL_SUPERSAMPLE_SCALE_Y_NV: params[0] = 1; break;
++   default: params[0] = GL_TRUE; break;
++   }
++}
++
++extern "C" bool
++_mesa_qcom_fetch_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
++{
++   if (cap != GL_FRAMEBUFFER_FETCH_NONCOHERENT_QCOM || !_mesa_has_QCOM_shader_framebuffer_fetch_noncoherent(ctx))
++      return false;
++   ctx->Qcom.FetchNoncoherent = state;
++   return true;
++}
++
++extern "C" bool
++_mesa_qcom_fetch_is_enabled(struct gl_context *ctx, GLenum cap, GLboolean *out)
++{
++   if (cap != GL_FRAMEBUFFER_FETCH_NONCOHERENT_QCOM || !_mesa_has_QCOM_shader_framebuffer_fetch_noncoherent(ctx))
++      return false;
++   *out = ctx->Qcom.FetchNoncoherent;
++   return true;
++}
++
++extern "C" void GLAPIENTRY
++_mesa_FramebufferFetchBarrierQCOM(void)
++{
++   /* Coherent fetch: nothing to order. */
++}
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index ef14540..5a3cd31 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -200,6 +200,7 @@ EXT(ARB_vertex_type_10f_11f_11f_rev         , ARB_vertex_type_10f_11f_11f_rev
+ EXT(ARB_vertex_type_2_10_10_10_rev          , ARB_vertex_type_2_10_10_10_rev         , GLL, GLC,  x ,  x , 2009)
+ EXT(ARB_viewport_array                      , ARB_viewport_array                     , GLL, GLC,  x ,  x , 2010)
+ EXT(ARB_window_pos                          , dummy_true                             , GLL,  x ,  x ,  x , 2001)
++EXT(ARM_rgba8                               , dummy_true                             ,  x ,  x , ES1, ES2, 2009)
+ 
+ EXT(ARM_shader_framebuffer_fetch_depth_stencil, ARM_shader_framebuffer_fetch_depth_stencil, GLL, GLC,  x , ES2, 2014)
+ 
+@@ -379,6 +380,7 @@ EXT(GREMEDY_string_marker                   , GREMEDY_string_marker
+ EXT(IBM_multimode_draw_arrays               , dummy_true                             , GLL, GLC,  x ,  x , 1998)
+ EXT(IBM_rasterpos_clip                      , dummy_true                             , GLL,  x ,  x ,  x , 1996)
+ EXT(IBM_texture_mirrored_repeat             , dummy_true                             , GLL,  x ,  x ,  x , 1998)
++EXT(IMG_read_format                         , dummy_true                             ,  x ,  x , ES1, ES2, 2005)
+ 
+ EXT(INGR_blend_func_separate                , dummy_true                             , GLL,  x ,  x ,  x , 1999)
+ 
+@@ -441,6 +443,7 @@ EXT(NV_generate_mipmap_sRGB                 , EXT_framebuffer_sRGB
+ EXT(NV_half_float                           , ARB_half_float_vertex                  , GLL,  x ,  x ,  x , 2001)
+ EXT(NV_image_formats                        , dummy_true                             ,  x ,  x ,  x ,  31, 2014)
+ EXT(NV_instanced_arrays                     , ARB_instanced_arrays                   ,  x ,  x ,  x , ES2, 2012)
++EXT(NV_internalformat_sample_query          , dummy_true                             ,  x ,  x ,  x ,  30, 2014)
+ EXT(NV_light_max_exponent                   , dummy_true                             , GLL,  x ,  x ,  x , 1999)
+ EXT(NV_non_square_matrices                  , dummy_true                             ,  x ,  x ,  x , ES2, 2012)
+ EXT(NV_pack_subimage                        , dummy_true                             ,  x ,  x ,  x , ES2, 2009)
+@@ -461,6 +464,7 @@ EXT(NV_shadow_samplers_array                , EXT_texture_array
+ EXT(NV_texgen_reflection                    , dummy_true                             , GLL,  x ,  x ,  x , 1999)
+ EXT(NV_texture_array                        , EXT_texture_array                      ,  x ,  x ,  x , ES2, 2012)
+ EXT(NV_texture_barrier                      , NV_texture_barrier                     , GLL, GLC,  x , ES2, 2009)
++EXT(NV_texture_border_clamp                 , dummy_true                             ,  x ,  x ,  x , ES2, 2012)
+ EXT(NV_texture_env_combine4                 , NV_texture_env_combine4                , GLL,  x ,  x ,  x , 1999)
+ EXT(NV_texture_npot_2D_mipmap               , ARB_texture_non_power_of_two           ,  x ,  x ,  x , ES2, 2011)
+ EXT(NV_texture_rectangle                    , NV_texture_rectangle                   , GLL,  x ,  x ,  x , 2000)
+@@ -542,6 +546,8 @@ EXT(OVR_multiview2                          , OVR_multiview2
+ EXT(OVR_multiview_multisampled_render_to_texture, OVR_multiview_multisampled_render_to_texture, GLL, GLC,  x ,  30, 2018)
+ EXT(QCOM_alpha_test                         , dummy_true                             ,  x ,  x ,  x , ES2, 2013)
+ EXT(QCOM_binning_control                  , dummy_true                             ,  x ,  x ,  x , ES2, 2012)
++EXT(QCOM_shader_framebuffer_fetch_noncoherent, EXT_shader_framebuffer_fetch          ,  x ,  x ,  x , ES2, 2018)
++EXT(QCOM_texture_lod_bias                   , dummy_true                             ,  x ,  x ,  x , ES2, 2022)
+ EXT(QCOM_tiled_rendering                  , dummy_true                             ,  x ,  x , ES1, ES2, 2012)
+ EXT(QCOM_writeonly_rendering              , dummy_true                             ,  x ,  x , ES1, ES2, 2012)
+ EXT(S3_s3tc                                 , ANGLE_texture_compression_dxt          , GLL, GLC,  x ,  x , 1999)
+diff --git a/src/mesa/main/get.c b/src/mesa/main/get.c
+index b4ae075..11184b8 100644
+--- a/src/mesa/main/get.c
++++ b/src/mesa/main/get.c
+@@ -552,6 +552,7 @@ EXTRA_EXT(EXT_texture_array);
+ /* Always on where the get_hash block lists them (dummy_true, ES2 / ES 3.0). */
+ static const int extra_QCOM_alpha_test[] = { EXTRA_API_ES2, EXTRA_END };
+ static const int extra_QCOM_binning_control[] = { EXTRA_API_ES2, EXTRA_END };
++static const int extra_QCOM_shader_framebuffer_fetch_noncoherent[] = { EXT(EXT_shader_framebuffer_fetch), EXTRA_END };
+ static const int extra_EXT_multisampled_compatibility[] = { EXTRA_API_ES3, EXTRA_END };
+ EXTRA_EXT(NV_fog_distance);
+ EXTRA_EXT(EXT_texture_filter_anisotropic);
+diff --git a/src/mesa/main/get_hash_params.py b/src/mesa/main/get_hash_params.py
+index cff7333..88efdca 100644
+--- a/src/mesa/main/get_hash_params.py
++++ b/src/mesa/main/get_hash_params.py
+@@ -275,6 +275,8 @@ descriptor=[
+ ]},
+ 
+ { "apis": ["GLES2"], "params": [
++# QCOM_shader_framebuffer_fetch_noncoherent
++  [ "FRAMEBUFFER_FETCH_NONCOHERENT_QCOM", "CONTEXT_BOOL(Qcom.FetchNoncoherent), extra_QCOM_shader_framebuffer_fetch_noncoherent" ],
+ # QCOM_binning_control
+   [ "BINNING_CONTROL_HINT_QCOM", "CONTEXT_ENUM16(Qcom.BinningHint), extra_QCOM_binning_control" ],
+ # QCOM_alpha_test
+diff --git a/src/mesa/main/mtypes.h b/src/mesa/main/mtypes.h
+index f4d88da..ff452fe 100644
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -3446,6 +3446,7 @@ struct gl_context
+       GLboolean Tiling;
+       const struct gl_framebuffer *TileFb;
+       GLuint TileRect[4];
++      GLboolean FetchNoncoherent;
+    } Qcom;
+    struct gl_light_attrib	Light;		/**< Light attributes */
+    struct gl_line_attrib	Line;		/**< Line attributes */
+diff --git a/src/mesa/main/samplerobj.c b/src/mesa/main/samplerobj.c
+index e69416a..d00d4b6 100644
+--- a/src/mesa/main/samplerobj.c
++++ b/src/mesa/main/samplerobj.c
+@@ -30,6 +30,7 @@
+  */
+ 
+ 
++#define GL_TEXTURE_LOD_BIAS_QCOM 0x8C96
+ #include "util/glheader.h"
+ #include "main/context.h"
+ #include "main/enums.h"
+@@ -936,6 +937,7 @@ _mesa_SamplerParameteri(GLuint sampler, GLenum pname, GLint param)
+    case GL_TEXTURE_MAX_LOD:
+       res = set_sampler_max_lod(ctx, sampObj, (GLfloat) param);
+       break;
++   case GL_TEXTURE_LOD_BIAS_QCOM: /* QCOM_texture_lod_bias; Mesa already takes LOD_BIAS on ES samplers */
+    case GL_TEXTURE_LOD_BIAS:
+       res = set_sampler_lod_bias(ctx, sampObj, (GLfloat) param);
+       break;
+@@ -1022,6 +1024,7 @@ _mesa_SamplerParameterf(GLuint sampler, GLenum pname, GLfloat param)
+    case GL_TEXTURE_MAX_LOD:
+       res = set_sampler_max_lod(ctx, sampObj, param);
+       break;
++   case GL_TEXTURE_LOD_BIAS_QCOM: /* QCOM_texture_lod_bias; Mesa already takes LOD_BIAS on ES samplers */
+    case GL_TEXTURE_LOD_BIAS:
+       res = set_sampler_lod_bias(ctx, sampObj, param);
+       break;
+@@ -1107,6 +1110,7 @@ _mesa_SamplerParameteriv(GLuint sampler, GLenum pname, const GLint *params)
+    case GL_TEXTURE_MAX_LOD:
+       res = set_sampler_max_lod(ctx, sampObj, (GLfloat) params[0]);
+       break;
++   case GL_TEXTURE_LOD_BIAS_QCOM: /* QCOM_texture_lod_bias; Mesa already takes LOD_BIAS on ES samplers */
+    case GL_TEXTURE_LOD_BIAS:
+       res = set_sampler_lod_bias(ctx, sampObj, (GLfloat) params[0]);
+       break;
+@@ -1200,6 +1204,7 @@ _mesa_SamplerParameterfv(GLuint sampler, GLenum pname, const GLfloat *params)
+    case GL_TEXTURE_MAX_LOD:
+       res = set_sampler_max_lod(ctx, sampObj, params[0]);
+       break;
++   case GL_TEXTURE_LOD_BIAS_QCOM: /* QCOM_texture_lod_bias; Mesa already takes LOD_BIAS on ES samplers */
+    case GL_TEXTURE_LOD_BIAS:
+       res = set_sampler_lod_bias(ctx, sampObj, params[0]);
+       break;
+@@ -1286,6 +1291,7 @@ _mesa_SamplerParameterIiv(GLuint sampler, GLenum pname, const GLint *params)
+    case GL_TEXTURE_MAX_LOD:
+       res = set_sampler_max_lod(ctx, sampObj, (GLfloat) params[0]);
+       break;
++   case GL_TEXTURE_LOD_BIAS_QCOM: /* QCOM_texture_lod_bias; Mesa already takes LOD_BIAS on ES samplers */
+    case GL_TEXTURE_LOD_BIAS:
+       res = set_sampler_lod_bias(ctx, sampObj, (GLfloat) params[0]);
+       break;
+@@ -1373,6 +1379,7 @@ _mesa_SamplerParameterIuiv(GLuint sampler, GLenum pname, const GLuint *params)
+    case GL_TEXTURE_MAX_LOD:
+       res = set_sampler_max_lod(ctx, sampObj, (GLfloat) params[0]);
+       break;
++   case GL_TEXTURE_LOD_BIAS_QCOM: /* QCOM_texture_lod_bias; Mesa already takes LOD_BIAS on ES samplers */
+    case GL_TEXTURE_LOD_BIAS:
+       res = set_sampler_lod_bias(ctx, sampObj, (GLfloat) params[0]);
+       break;
+@@ -1465,6 +1472,7 @@ _mesa_GetSamplerParameteriv(GLuint sampler, GLenum pname, GLint *params)
+        */
+       *params = lroundf(sampObj->Attrib.MaxLod);
+       break;
++   case GL_TEXTURE_LOD_BIAS_QCOM: /* QCOM_texture_lod_bias; Mesa already takes LOD_BIAS on ES samplers */
+    case GL_TEXTURE_LOD_BIAS:
+       /* GL spec 'Data Conversions' section specifies that floating-point
+        * value in integer Get function is rounded to nearest integer
+@@ -1555,6 +1563,7 @@ _mesa_GetSamplerParameterfv(GLuint sampler, GLenum pname, GLfloat *params)
+    case GL_TEXTURE_MAX_LOD:
+       *params = sampObj->Attrib.MaxLod;
+       break;
++   case GL_TEXTURE_LOD_BIAS_QCOM: /* QCOM_texture_lod_bias; Mesa already takes LOD_BIAS on ES samplers */
+    case GL_TEXTURE_LOD_BIAS:
+       *params = sampObj->Attrib.LodBias;
+       break;
+@@ -1633,6 +1642,7 @@ _mesa_GetSamplerParameterIiv(GLuint sampler, GLenum pname, GLint *params)
+    case GL_TEXTURE_MAX_LOD:
+       *params = (GLint) sampObj->Attrib.MaxLod;
+       break;
++   case GL_TEXTURE_LOD_BIAS_QCOM: /* QCOM_texture_lod_bias; Mesa already takes LOD_BIAS on ES samplers */
+    case GL_TEXTURE_LOD_BIAS:
+       *params = (GLint) sampObj->Attrib.LodBias;
+       break;
+@@ -1711,6 +1721,7 @@ _mesa_GetSamplerParameterIuiv(GLuint sampler, GLenum pname, GLuint *params)
+    case GL_TEXTURE_MAX_LOD:
+       *params = (GLuint) sampObj->Attrib.MaxLod;
+       break;
++   case GL_TEXTURE_LOD_BIAS_QCOM: /* QCOM_texture_lod_bias; Mesa already takes LOD_BIAS on ES samplers */
+    case GL_TEXTURE_LOD_BIAS:
+       *params = (GLuint) sampObj->Attrib.LodBias;
+       break;
+diff --git a/src/mesa/main/texparam.c b/src/mesa/main/texparam.c
+index b41724b..864ec5f 100644
+--- a/src/mesa/main/texparam.c
++++ b/src/mesa/main/texparam.c
+@@ -29,6 +29,7 @@
+  * glTexParameter-related functions
+  */
+ 
++#define GL_TEXTURE_LOD_BIAS_QCOM 0x8C96 /* QCOM_texture_lod_bias */
+ #include <stdbool.h>
+ #include "util/glheader.h"
+ 
+@@ -876,9 +877,10 @@ set_tex_parameterf(struct gl_context *ctx,
+          goto invalid_pname;
+       return GL_FALSE;
+ 
++   case GL_TEXTURE_LOD_BIAS_QCOM:
+    case GL_TEXTURE_LOD_BIAS:
+-      /* NOTE: this is really part of OpenGL 1.4, not EXT_texture_lod_bias. */
+-      if (_mesa_is_gles(ctx))
++      /* NOTE: this is really part of OpenGL 1.4, not EXT_texture_lod_bias. ES has it as QCOM_texture_lod_bias. */
++      if (pname == GL_TEXTURE_LOD_BIAS_QCOM ? !_mesa_has_QCOM_texture_lod_bias(ctx) : _mesa_is_gles(ctx))
+          goto invalid_pname;
+ 
+       if (!_mesa_target_allows_setting_sampler_parameters(texObj->Target))
+@@ -1148,6 +1150,7 @@ _mesa_texture_parameteri(struct gl_context *ctx,
+    case GL_TEXTURE_PRIORITY:
+    case GL_TEXTURE_MAX_ANISOTROPY_EXT:
+    case GL_TEXTURE_LOD_BIAS:
++   case GL_TEXTURE_LOD_BIAS_QCOM:
+       {
+          GLfloat fparam[4];
+          fparam[0] = (GLfloat) param;
+@@ -1204,6 +1207,7 @@ _mesa_texture_parameteriv(struct gl_context *ctx,
+    case GL_TEXTURE_PRIORITY:
+    case GL_TEXTURE_MAX_ANISOTROPY_EXT:
+    case GL_TEXTURE_LOD_BIAS:
++   case GL_TEXTURE_LOD_BIAS_QCOM:
+       {
+          /* convert int param to float */
+          GLfloat fparams[4];
+@@ -2481,8 +2485,9 @@ get_tex_parameterfv(struct gl_context *ctx,
+          *params = (GLfloat)
+             (obj->StencilSampling ? GL_STENCIL_INDEX : GL_DEPTH_COMPONENT);
+          break;
++      case GL_TEXTURE_LOD_BIAS_QCOM:
+       case GL_TEXTURE_LOD_BIAS:
+-         if (_mesa_is_gles(ctx))
++         if (pname == GL_TEXTURE_LOD_BIAS_QCOM ? !_mesa_has_QCOM_texture_lod_bias(ctx) : _mesa_is_gles(ctx))
+             goto invalid_pname;
+ 
+          *params = obj->Sampler.Attrib.LodBias;
+@@ -2774,8 +2779,9 @@ get_tex_parameteriv(struct gl_context *ctx,
+          *params = (GLint)
+             (obj->StencilSampling ? GL_STENCIL_INDEX : GL_DEPTH_COMPONENT);
+          break;
++      case GL_TEXTURE_LOD_BIAS_QCOM:
+       case GL_TEXTURE_LOD_BIAS:
+-         if (_mesa_is_gles(ctx))
++         if (pname == GL_TEXTURE_LOD_BIAS_QCOM ? !_mesa_has_QCOM_texture_lod_bias(ctx) : _mesa_is_gles(ctx))
+             goto invalid_pname;
+ 
+          /* GL spec 'Data Conversions' section specifies that floating-point
+diff --git a/src/mesa/meson.build b/src/mesa/meson.build
+index 9c2fd18..6ec3360 100644
+--- a/src/mesa/meson.build
++++ b/src/mesa/meson.build
+@@ -137,6 +137,7 @@ files_libmesa = files(
+   'main/debug_marker.cpp',
+   'main/blit_layers.cpp',
+   'main/qcom_tiler.cpp',
++  'main/es_queries.cpp',
+   'main/pack.c',
+   'main/pack.h',
+   'main/pbo.c',
+-- 
+2.54.0 (Apple Git-157)
+

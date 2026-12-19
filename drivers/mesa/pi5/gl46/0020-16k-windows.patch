@@ -1,0 +1,839 @@
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 8febe88..01b1dbd 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -1103,6 +1103,12 @@ emit_fragcoord_input(struct v3d_compile *c, int attr)
+ {
+         c->inputs[attr * 4 + 0] = vir_FXCD(c);
+         c->inputs[attr * 4 + 1] = vir_FYCD(c);
++        if (c->fs_key->window_origin[0])
++                c->inputs[attr * 4 + 0] = vir_FADD(c, c->inputs[attr * 4 + 0],
++                        vir_uniform_f(c, c->fs_key->window_origin[0]));
++        if (c->fs_key->window_origin[1])
++                c->inputs[attr * 4 + 1] = vir_FADD(c, c->inputs[attr * 4 + 1],
++                        vir_uniform_f(c, c->fs_key->window_origin[1]));
+         c->inputs[attr * 4 + 2] = c->payload_z;
+         c->inputs[attr * 4 + 3] = vir_RECIP(c, c->payload_w);
+ }
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 8552203..43a6fc7 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -394,6 +394,10 @@ struct v3d_fs_key {
+         bool window_include;
+         uint8_t window_count;
+         uint16_t window_rects[8][4];
++        /* Origin of the render window this variant draws, added back to
++         * gl_FragCoord (framebuffers larger than the render limit).
++         */
++        uint16_t window_origin[2];
+         bool command_views;
+         bool is_points;
+         bool is_lines;
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 22ae865..4efe545 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -45,6 +45,7 @@ files_libv3d = files(
+   'v3d_query_perfcnt.c',
+   'v3d_query_pipe.c',
+   'v3d_vs_layer.c',
++  'v3d_fb_window.c',
+   'v3d_resource.c',
+   'v3d_resource.h',
+   'v3d_screen.c',
+diff --git a/src/gallium/drivers/v3d/v3d_blit.c b/src/gallium/drivers/v3d/v3d_blit.c
+index 84caabd..6eb614c 100644
+--- a/src/gallium/drivers/v3d/v3d_blit.c
++++ b/src/gallium/drivers/v3d/v3d_blit.c
+@@ -265,6 +265,13 @@ v3d_generate_mipmap(struct pipe_context *pctx,
+         struct v3d_screen *screen = v3d->screen;
+         struct v3d_device_info *devinfo = &screen->devinfo;
+ 
++        /* Levels above the render limit: the TFU is not known to handle
++         * them, so they are drawn (in render windows) by the fallback.
++         */
++        if (u_minify(prsc->width0, base_level) > V3D_MAX_FRAMEBUFFER_SIZE(71) ||
++            u_minify(prsc->height0, base_level) > V3D_MAX_FRAMEBUFFER_SIZE(71))
++                goto fallback;
++
+         /* Loop over the array layers to generate the mipmaps. If it is works
+          * for the first layer, it must work for the rest, hence the
+          * assertion.
+@@ -1289,11 +1296,23 @@ v3d_blit_inner(struct pipe_context *pctx, const struct pipe_blit_info *blit_info
+ 
+         v3d_sand8_blit(pctx, &info);
+ 
+-        v3d_tlb_blit_fast(pctx, &info);
+-
+-        v3d_tfu_blit(pctx, &info);
+-
+-        v3d_tlb_blit(pctx, &info);
++        /* The TLB renders at most 7680 pixels per axis, and the TFU is not
++         * known to go further. Larger levels are blitted by drawing, which
++         * v3d_draw_vbo splits into render windows.
++         */
++        const unsigned limit = V3D_MAX_FRAMEBUFFER_SIZE(71);
++        const bool large =
++                u_minify(info.dst.resource->width0, info.dst.level) > limit ||
++                u_minify(info.dst.resource->height0, info.dst.level) > limit ||
++                u_minify(info.src.resource->width0, info.src.level) > limit ||
++                u_minify(info.src.resource->height0, info.src.level) > limit;
++        if (!large) {
++                v3d_tlb_blit_fast(pctx, &info);
++
++                v3d_tfu_blit(pctx, &info);
++
++                v3d_tlb_blit(pctx, &info);
++        }
+ 
+         v3d_stencil_blit(pctx, &info);
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index bbbd596..0987bab 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -417,6 +417,22 @@ struct v3d_perfmon_state {
+  * target (which would mean reading back from the old render target when
+  * starting to render to it again).
+  */
++/* A render window of a framebuffer larger than the 7680-pixel render limit
++ * (v3d_fb_window.c). Each window is drawn by its own job whose surfaces
++ * start at these slice-relative byte offsets, with the same layout and
++ * pitch as the full image.
++ */
++#define V3D_FB_WINDOW_STEP 7168
++#define V3D_FB_MAX_WINDOWS 9
++struct v3d_fb_window {
++        uint16_t x, y, width, height;
++        uint32_t cbuf[V3D_MAX_DRAW_BUFFERS];
++        uint32_t zs, stencil;
++};
++struct pipe_framebuffer_state;
++unsigned v3d_fb_window_plan(const struct pipe_framebuffer_state *fb,
++                            struct v3d_fb_window *out);
++
+ struct v3d_job {
+         struct v3d_context *v3d;
+         struct v3d_cl bcl;
+@@ -497,6 +513,9 @@ struct v3d_job {
+          */
+         /* Slice-relative offset for an isolated color clear window. */
+         uint32_t clear_window_offset;
++        /* Set when this job renders one window of a larger framebuffer. */
++        bool windowed;
++        struct v3d_fb_window window;
+         uint32_t draw_width;
+         uint32_t draw_height;
+         uint32_t num_layers;
+@@ -656,6 +675,12 @@ struct v3d_context {
+          * replaced during setup or submitted before the draw returns.
+          */
+         const struct v3d_clear_region *clear_region;
++        /* The window being drawn while the framebuffer is larger than the
++         * render limit, and whether this window repeats the geometry of an
++         * earlier one (feedback, primitive and GS counters stay off).
++         */
++        const struct v3d_fb_window *fb_window;
++        bool fb_window_repeat;
+         bool clear_region_drawn;
+         bool small_vertex_ids;
+         bool bounded_divisor;
+diff --git a/src/gallium/drivers/v3d/v3d_fb_window.c b/src/gallium/drivers/v3d/v3d_fb_window.c
+new file mode 100644
+index 0000000..cf724a4
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_fb_window.c
+@@ -0,0 +1,117 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Render windows for framebuffers larger than the V3D 7.1 render limit
++ * (7680 pixels per axis). The framebuffer is cut on a 7168-pixel grid. A
++ * window's surfaces start at the byte offset of the window origin inside
++ * each attachment's slice and keep the slice's layout parameters, so the
++ * TLB loads and stores the window as if it were a small image.
++ *
++ * The UIF arithmetic is Codex's (v3d_clear_plan.cpp), generalised to every
++ * attachment and format: a UIF column is 4 macroblocks (8 utiles) wide and
++ * spans the padded height; XOR flips macroblock-row bit 4 in odd columns. A
++ * 7168-pixel step is an even number of columns and a whole number of
++ * 32-macroblock XOR periods for every cpp (macroblocks are at most 16x16).
++ */
++
++#include "v3d_context.h"
++#include "v3d_resource.h"
++#include "broadcom/common/v3d_tiling.h"
++#include "broadcom/common/v3d_limits.h"
++#include "util/u_math.h"
++#include <string.h>
++
++static_assert(V3D_FB_WINDOW_STEP <= V3D_MAX_FRAMEBUFFER_SIZE(71) &&
++              V3D_FB_WINDOW_STEP % 512 == 0, "window grid");
++
++/* Byte offset of pixel (x, y) of this surface's slice, or false when the
++ * layout cannot start a window there.
++ */
++static bool
++window_offset(const struct pipe_surface *psurf, bool stencil,
++              unsigned x, unsigned y, uint32_t *offset)
++{
++        const struct v3d_resource *rsc = v3d_resource(psurf->texture);
++        if (stencil) {
++                if (!rsc->separate_stencil)
++                        return true;
++                rsc = rsc->separate_stencil;
++        }
++        if (rsc->base.nr_samples > 1 || psurf->level > rsc->base.last_level)
++                return false;
++        const struct v3d_resource_slice *s = &rsc->slices[psurf->level];
++        const unsigned uw = v3d_utile_width(rsc->cpp);
++        const unsigned uh = v3d_utile_height(rsc->cpp);
++        uint64_t off;
++        switch (s->tiling) {
++        case V3D_TILING_UIF_XOR:
++        case V3D_TILING_UIF_NO_XOR: {
++                const unsigned col = 8 * uw, mbh = 2 * uh;
++                if (x % (2 * col) || y % (32 * mbh) || s->padded_height % mbh)
++                        return false;
++                const uint64_t rows = s->padded_height / mbh;
++                off = (uint64_t)(x / col) * rows * 1024 + (uint64_t)(y / mbh) * 1024;
++                break;
++        }
++        case V3D_TILING_RASTER:
++                off = (uint64_t)y * s->stride + (uint64_t)x * rsc->cpp;
++                if (off % 64)
++                        return false;
++                break;
++        case V3D_TILING_LINEARTILE:
++                /* Only one utile wide or one utile high: utiles in a line. */
++                if (x % uw || y % uh)
++                        return false;
++                off = (uint64_t)(x / uw + y / uh) * 64;
++                break;
++        case V3D_TILING_UBLINEAR_1_COLUMN:
++        case V3D_TILING_UBLINEAR_2_COLUMN:
++                /* At most two UIF blocks wide, so x is always 0 here. */
++                if (x || y % (2 * uh))
++                        return false;
++                off = (uint64_t)(y / (2 * uh)) *
++                      (s->tiling == V3D_TILING_UBLINEAR_1_COLUMN ? 1 : 2) * 256;
++                break;
++        default:
++                return x == 0 && y == 0 ? (*offset = 0, true) : false;
++        }
++        if (x || y) {
++                if (off >= s->size)
++                        return false;
++        }
++        *offset = (uint32_t)off;
++        return true;
++}
++
++unsigned
++v3d_fb_window_plan(const struct pipe_framebuffer_state *fb,
++                   struct v3d_fb_window *out)
++{
++        if (!fb->width || !fb->height || fb->width > 16384 || fb->height > 16384 ||
++            fb->samples > 1 || fb->viewmask)
++                return 0;
++        unsigned n = 0;
++        for (unsigned y = 0; y < fb->height; y += V3D_FB_WINDOW_STEP) {
++                for (unsigned x = 0; x < fb->width; x += V3D_FB_WINDOW_STEP) {
++                        if (n == V3D_FB_MAX_WINDOWS)
++                                return 0;
++                        struct v3d_fb_window *w = &out[n++];
++                        memset(w, 0, sizeof(*w));
++                        w->x = x;
++                        w->y = y;
++                        w->width = MIN2(V3D_FB_WINDOW_STEP, fb->width - x);
++                        w->height = MIN2(V3D_FB_WINDOW_STEP, fb->height - y);
++                        for (unsigned i = 0; i < fb->nr_cbufs; i++) {
++                                if (fb->cbufs[i].texture &&
++                                    !window_offset(&fb->cbufs[i], false, x, y, &w->cbuf[i]))
++                                        return 0;
++                        }
++                        if (fb->zsbuf.texture &&
++                            (!window_offset(&fb->zsbuf, false, x, y, &w->zs) ||
++                             !window_offset(&fb->zsbuf, true, x, y, &w->stencil)))
++                                return 0;
++                }
++        }
++        return n;
++}
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index c95cbcb..c1c8944 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -637,6 +637,19 @@ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+         if (!job->needs_flush)
+                 goto done;
+ 
++        /* Rendering wider or taller than 7680 pixels hangs V3D 7.1. Larger
++         * framebuffers are drawn in windows (v3d_fb_window.c); anything that
++         * still reaches this point is dropped rather than submitted.
++         */
++        if (devinfo->ver >= 71 &&
++            (job->draw_width > V3D_MAX_FRAMEBUFFER_SIZE(71) ||
++             job->draw_height > V3D_MAX_FRAMEBUFFER_SIZE(71))) {
++                ++v3d->cl_failures;
++                mesa_loge("V3D job of %ux%u dropped: larger than the render limit",
++                          job->draw_width, job->draw_height);
++                goto done;
++        }
++
+         /* The draw selected the counter source, independently of state
+          * at submit time. */
+         if (job->needs_primitives_generated || job->tf_enabled) {
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 878e664..732e253 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -975,16 +975,24 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_FRAGMENT]);
+         key->ucp_enables = v3d->rasterizer->base.clip_plane_enable;
+         key->count_invocations = v3d->stats_queries && v3d->active_queries;
++        /* A render window of a large framebuffer starts at fb_window->x/y. */
++        const unsigned ox = v3d->fb_window ? v3d->fb_window->x : 0;
++        const unsigned oy = v3d->fb_window ? v3d->fb_window->y : 0;
++        if (v3d->prog.bind_fs &&
++            (v3d->prog.bind_fs->base.ir.nir->info.inputs_read & VARYING_BIT_POS)) {
++                key->window_origin[0] = ox;
++                key->window_origin[1] = oy;
++        }
+         if (!v3d->window_rects_off &&
+             (v3d->window_rects.include || v3d->window_rects.num)) {
+                 key->window_include = v3d->window_rects.include;
+                 key->window_count = v3d->window_rects.num;
+                 for (unsigned i = 0; i < v3d->window_rects.num; i++) {
+                         const struct pipe_scissor_state *r = &v3d->window_rects.rects[i];
+-                        key->window_rects[i][0] = r->minx;
+-                        key->window_rects[i][1] = r->miny;
+-                        key->window_rects[i][2] = r->maxx;
+-                        key->window_rects[i][3] = r->maxy;
++                        key->window_rects[i][0] = MAX2((int)r->minx - (int)ox, 0);
++                        key->window_rects[i][1] = MAX2((int)r->miny - (int)oy, 0);
++                        key->window_rects[i][2] = MAX2((int)r->maxx - (int)ox, 0);
++                        key->window_rects[i][3] = MAX2((int)r->maxy - (int)oy, 0);
+                 }
+         }
+         {
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index 180173c..ddb51d0 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -616,7 +616,11 @@ v3d_setup_slices(struct v3d_screen *screen, struct v3d_resource *rsc,
+             !width || !height || !depth || !prsc->array_size ||
+             (prsc->target != PIPE_BUFFER &&
+              (width > 16384 || height > 16384 || depth > 16384)) ||
+-            (prsc->nr_samples > 1 && (width > 8192 || height > 8192)))
++            /* Multisampled images are always renderable and render windows
++             * do not split them: keep them within the render limit.
++             */
++            (prsc->nr_samples > 1 &&
++             (width > V3D_MAX_FRAMEBUFFER_SIZE(71) || height > V3D_MAX_FRAMEBUFFER_SIZE(71))))
+                 return false;
+ 
+         const uint32_t max_size = UINT32_MAX - V3D_TFU_READAHEAD_SIZE - 4095;
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 9f4c390..de694e2 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -431,9 +431,16 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->max_varyings = V3D_MAX_FS_INPUTS / 4;
+ 
+         /* Texturing. */
++        /* V3D 7.1 samples 16384 texels per axis. Rendering above 7680 is
++         * split into render windows (v3d_fb_window.c), blits above it are
++         * drawn, and multisampled images stay at most 8192 (v3d_resource.c).
++         */
+         caps->max_texture_2d_size =
+-                screen->nonmsaa_texture_size_limit ? 7680 : V3D_MAX_IMAGE_DIMENSION;
++                screen->nonmsaa_texture_size_limit ? 7680 :
++                screen->devinfo.ver >= 71 ? 16384 : V3D_MAX_IMAGE_DIMENSION;
+         caps->max_texture_cube_levels =
++                screen->devinfo.ver >= 71 && !screen->nonmsaa_texture_size_limit ?
++                15 : V3D_MAX_MIP_LEVELS;
+         caps->max_texture_3d_levels = V3D_MAX_MIP_LEVELS;
+         caps->max_texture_array_layers = V3D_MAX_ARRAY_LAYERS;
+ 
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index f17948e..d6ff259 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -132,6 +132,10 @@ v3d_start_draw(struct v3d_context *v3d)
+         job->needs_flush = true;
+         job->draw_width = v3d->framebuffer.width;
+         job->draw_height = v3d->framebuffer.height;
++        if (v3d->fb_window) {
++                job->windowed = true;
++                job->window = *v3d->fb_window;
++        }
+         job->num_layers = util_framebuffer_get_num_layers(&v3d->framebuffer);
+ 
+         v3dX(start_binning)(v3d, job);
+@@ -1156,8 +1160,15 @@ v3d_update_job_tlb_load_store(struct v3d_job *job) {
+ 
+ #if V3D_VERSION == 71
+ static bool
+-v3d_window_draw(struct v3d_context *, const struct pipe_draw_info *, unsigned,
+-                const struct pipe_draw_start_count_bias *);
++v3d_draw_windows(struct v3d_context *, void (*)(struct v3d_context *, void *), void *);
++struct v3d_window_draw_args {
++        const struct pipe_draw_info *info;
++        unsigned drawid_offset;
++        const struct pipe_draw_indirect_info *indirect;
++        const struct pipe_draw_start_count_bias *draws;
++        unsigned num_draws;
++};
++static void v3d_window_draw(struct v3d_context *v3d, void *data);
+ static void
+ v3d_draw_prepared(struct pipe_context *, const struct pipe_draw_info *, unsigned,
+                   const struct pipe_draw_indirect_info *,
+@@ -1258,13 +1269,13 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ #if V3D_VERSION == 71
+         if (v3d->framebuffer.width > V3D_MAX_FRAMEBUFFER_SIZE(71) ||
+             v3d->framebuffer.height > V3D_MAX_FRAMEBUFFER_SIZE(71)) {
+-                const uint64_t failures = v3d->cl_failures;
+-                if (indirect || !v3d_window_draw(v3d, info, drawid_offset, draws)) {
++                struct v3d_window_draw_args a = {
++                        info, drawid_offset, indirect, draws, num_draws,
++                };
++                if (!v3d_draw_windows(v3d, v3d_window_draw, &a)) {
+                         v3d_reject_capture(v3d);
+-                        if (v3d->cl_failures != failures)
+-                                mesa_loge("V3D oversized draw stopped after submit failure");
+-                        else
+-                                mesa_loge("Unsupported V3D oversized window draw");
++                        mesa_loge("V3D: a %ux%u framebuffer cannot be drawn in windows",
++                                  v3d->framebuffer.width, v3d->framebuffer.height);
+                 }
+                 return;
+         }
+@@ -1493,7 +1504,7 @@ v3d_draw_prepared(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                 v3d_flush_pending_feedback(v3d);
+         struct v3d_job *job = v3d_get_job_for_fbo(v3d);
+         const bool stats_gs = gpu_generated && v3d->stats_queries &&
+-                              v3d->prog.bind_gs;
++                              v3d->prog.bind_gs && !v3d->fb_window_repeat;
+         if (job->draw_calls_queued &&
+             (job->needs_primitives_generated != gpu_generated ||
+              job->stats_gs != stats_gs ||
+@@ -2325,204 +2336,121 @@ v3d_tlb_clear(struct v3d_job *job, unsigned buffers,
+ }
+ 
+ #if V3D_VERSION == 71
+-/* Only duplicate pure geometry. A local viewport can move the origin
+- * seen by gl_FragCoord, so reject such shaders before issuing any work. */
++static void
++shift_scissor(struct pipe_scissor_state *s, const struct v3d_fb_window *w)
++{
++        const int minx = (int)s->minx - w->x, maxx = (int)s->maxx - w->x;
++        const int miny = (int)s->miny - w->y, maxy = (int)s->maxy - w->y;
++        s->minx = CLAMP(minx, 0, w->width);
++        s->maxx = CLAMP(maxx, 0, w->width);
++        s->miny = CLAMP(miny, 0, w->height);
++        s->maxy = CLAMP(maxy, 0, w->height);
++}
++
++/* Runs fn once per render window of a framebuffer larger than the render
++ * limit. Each window gets its own job (v3d_start_draw copies the window),
++ * with the framebuffer, viewports and scissors moved to the window origin.
++ * The fragment shader key moves gl_FragCoord and window rectangles back.
++ * Repeated windows keep transform feedback, primitives-generated and GS
++ * statistics counters off, so captured data and counts are not multiplied;
++ * occlusion samples and fragment invocations happen once per pixel anyway.
++ */
+ static bool
+-v3d_window_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
+-                unsigned drawid_offset, const struct pipe_draw_start_count_bias *draw)
++v3d_draw_windows(struct v3d_context *v3d, void (*fn)(struct v3d_context *, void *),
++                 void *data)
+ {
++        struct v3d_fb_window w[V3D_FB_MAX_WINDOWS];
+         struct pipe_framebuffer_state *fb = &v3d->framebuffer;
+-        const struct v3d_device_info *dev = &v3d->screen->devinfo;
+-        if (dev->ver != 71 || dev->rev != 10 || dev->compat_rev != 2 ||
+-            fb->nr_cbufs != 1 || !fb->cbufs[0].texture ||
+-            fb->cbufs[0].format != PIPE_FORMAT_R8G8B8A8_UNORM ||
+-            util_framebuffer_get_num_layers(fb) != 1 ||
+-            info->mode != MESA_PRIM_TRIANGLES || info->index_size ||
+-            info->instance_count != 1 || info->primitive_restart ||
+-            v3d->clear_region || v3d->cond_query ||
+-            v3d->current_oq || v3d->active_perfmon || v3d->pending_tf ||
+-            v3d->streamout.num_targets || v3d->n_primitives_generated_queries_in_flight ||
+-            v3d->patches.in_capture || v3d->patches.generated ||
+-            v3d->patches.evaluation || v3d->patches.control ||
+-            v3d->prog.bind_gs || !v3d->prog.bind_fs || !v3d->prog.bind_vs ||
+-            v3d->prog.bind_vs->num_tf_specs || !v3d->rasterizer ||
+-            v3d->rasterizer->base.rasterizer_discard ||
+-            v3d->rasterizer->base.fill_front != PIPE_POLYGON_MODE_FILL ||
+-            v3d->rasterizer->base.fill_back != PIPE_POLYGON_MODE_FILL ||
+-            v3d->rasterizer->base.poly_stipple_enable ||
+-            !v3d->blend || v3d->blend->base.rt[0].colormask != PIPE_MASK_RGBA ||
+-            v3d->blend->use_software || v3d->framebuffer_soft_blend)
++        const unsigned n = v3d->fb_window ? 0 : v3d_fb_window_plan(fb, w);
++        if (!n)
+                 return false;
+ 
+-        const struct shader_info *vs = &v3d->prog.bind_vs->base.ir.nir->info;
+-        const struct shader_info *fs = &v3d->prog.bind_fs->base.ir.nir->info;
+-        unsigned value;
+-        BITSET_FOREACH_SET(value, vs->system_values_read, SYSTEM_VALUE_MAX) {
+-                if (value != SYSTEM_VALUE_VERTEX_ID && value != SYSTEM_VALUE_VERTEX_ID_ZERO_BASE)
+-                        return false;
+-        }
+-        if (vs->vs.window_space_position || vs->writes_memory || fs->writes_memory ||
+-            vs->num_abos || fs->num_abos ||
+-            vs->num_ssbos || fs->num_ssbos || vs->num_images || fs->num_images ||
+-            vs->num_textures || fs->num_textures ||
+-            (vs->outputs_written & (VARYING_BIT_VIEWPORT | VARYING_BIT_VIEWPORT_MASK |
+-                                    VARYING_BIT_LAYER)) ||
+-            (fs->inputs_read & (VARYING_BIT_POS | VARYING_BIT_VIEWPORT)) ||
+-            !BITSET_IS_EMPTY(fs->system_values_read) || fs->fs.uses_fbfetch_output ||
+-            fs->outputs_written != BITFIELD64_BIT(FRAG_RESULT_DATA0))
+-                return false;
+-        for (unsigned s = 0; s < MESA_SHADER_COMPUTE; ++s) {
+-                if (v3d->tex[s].num_textures || !BITSET_IS_EMPTY(v3d->ssbo[s].enabled_mask) ||
+-                    !BITSET_IS_EMPTY(v3d->shaderimg[s].enabled_mask))
+-                        return false;
+-        }
+-
+-        struct pipe_resource *image = fb->cbufs[0].texture;
+-        struct v3d_bo *bo = v3d_resource(image)->bo;
+-        struct v3d_draw_window parts[V3D_CLEAR_MAX_WINDOWS];
+-        const struct pipe_viewport_state vp = v3d->views.viewport[0];
+-        const struct pipe_scissor_state rect = v3d->views.scissor[0];
+-        const struct pipe_viewport_state effective = v3d->viewport;
+-        const struct pipe_scissor_state clip = v3d->scissor;
+-        const bool clipped = v3d->rasterizer->base.scissor;
+-        unsigned n;
+-        if (!bo || !bo->private ||
+-            !v3d_plan_color_draw(fb, bo->offset, bo->size, &vp, clipped ? &rect : NULL,
+-                                 parts, ARRAY_SIZE(parts), &n))
+-                return false;
+-        struct pipe_draw_start_count_bias trimmed = *draw;
+-        if (!n || !u_trim_pipe_prim(info->mode, &trimmed.count))
+-                return true;
+-
+-        const uint64_t failures = v3d->cl_failures;
+         if (v3d->job)
+                 v3d_job_submit(v3d, v3d->job);
+-        if (v3d->cl_failures != failures)
+-                return false;
+-        v3d_flush_jobs_reading_resource(v3d, image, V3D_FLUSH_ALWAYS, false);
+-        if (v3d->cl_failures != failures)
+-                return false;
+ 
+         const unsigned width = fb->width, height = fb->height;
+-        const uint32_t before = v3d->prims_generated;
+-        const uint64_t dirty = V3D_DIRTY_VIEWPORT | V3D_DIRTY_SCISSOR | V3D_DIRTY_FRAMEBUFFER;
+-        bool ok = true;
+-        for (unsigned i = 0; i < n && ok; ++i) {
+-                const struct v3d_clear_region *piece = &parts[i].region;
+-                fb->width = piece->window.width;
+-                fb->height = piece->window.height;
+-                /* Shader preparation reloads both canonical slots. */
++        const struct v3d_views views = v3d->views;
++        const struct pipe_viewport_state vp = v3d->viewport;
++        const struct pipe_scissor_state sc = v3d->scissor;
++        const unsigned targets = v3d->streamout.num_targets;
++        const unsigned prim_queries = v3d->n_primitives_generated_queries_in_flight;
++        uint32_t prims = v3d->prims_generated;
++        const uint64_t dirty = V3D_DIRTY_VIEWPORT | V3D_DIRTY_SCISSOR |
++                               V3D_DIRTY_FRAMEBUFFER | V3D_DIRTY_UNCOMPILED_FS |
++                               V3D_DIRTY_STREAMOUT;
++        for (unsigned i = 0; i < n; i++) {
++                fb->width = w[i].width;
++                fb->height = w[i].height;
++                v3d->views = views;
++                for (unsigned v = 0; v < V3D_VIEW_COUNT; v++) {
++                        v3d->views.viewport[v].translate[0] -= w[i].x;
++                        v3d->views.viewport[v].translate[1] -= w[i].y;
++                        shift_scissor(&v3d->views.scissor[v], &w[i]);
++                }
+                 v3d->viewport = vp;
+-                v3d->viewport.translate[0] = parts[i].tx;
+-                v3d->viewport.translate[1] = parts[i].ty;
+-                v3d->views.viewport[0] = v3d->viewport;
+-                v3d->scissor = (struct pipe_scissor_state) {
+-                        .minx = piece->left, .miny = piece->bottom,
+-                        .maxx = piece->right, .maxy = piece->top,
+-                };
+-                v3d->views.scissor[0] = v3d->scissor;
++                v3d->viewport.translate[0] -= w[i].x;
++                v3d->viewport.translate[1] -= w[i].y;
++                v3d->scissor = sc;
++                shift_scissor(&v3d->scissor, &w[i]);
++                v3d->fb_window = &w[i];
++                v3d->fb_window_repeat = i > 0;
++                if (i > 0) {
++                        v3d->streamout.num_targets = 0;
++                        v3d->n_primitives_generated_queries_in_flight = 0;
++                }
+                 v3d->dirty |= dirty;
+-                v3d->clear_region = piece;
+-                v3d->clear_region_drawn = false;
+-                v3d->prims_generated = before;
+-                struct pipe_draw_start_count_bias local = trimmed;
+-                v3d_draw_vbo(&v3d->base, info, drawid_offset, NULL, &local, 1);
+-                ok = v3d->clear_region_drawn;
+-                v3d->clear_region = NULL;
+-                v3d->clear_region_drawn = false;
++                fn(v3d, data);
+                 if (v3d->job)
+                         v3d_job_submit(v3d, v3d->job);
+-                /* Referencing a large BO can flush inside draw_vbo. */
+-                ok = ok && v3d->cl_failures == failures;
+-        }
+-        if (!ok)
+-                v3d->prims_generated = before;
++                if (i == 0)
++                        prims = v3d->prims_generated;
++        }
++        v3d->fb_window = NULL;
++        v3d->fb_window_repeat = false;
++        v3d->streamout.num_targets = targets;
++        v3d->n_primitives_generated_queries_in_flight = prim_queries;
++        v3d->prims_generated = prims;
+         fb->width = width;
+         fb->height = height;
+-        v3d->views.viewport[0] = vp;
+-        v3d->views.scissor[0] = rect;
+-        v3d->viewport = effective;
+-        v3d->scissor = clip;
++        v3d->views = views;
++        v3d->viewport = vp;
++        v3d->scissor = sc;
+         v3d->dirty |= dirty;
+-        return ok;
++        return true;
+ }
+-#endif
+ 
+-#if V3D_VERSION == 71
+-/* Color-only prototype. Keep public limits and scissored_clear unchanged. */
+-static bool
+-v3d_clear_large_color(struct v3d_context *v3d, unsigned buffers, unsigned mask,
+-                    const struct pipe_scissor_state *scissor,
+-                    const union pipe_color_union *color)
++static void
++v3d_window_draw(struct v3d_context *v3d, void *data)
+ {
+-        struct pipe_framebuffer_state *fb = &v3d->framebuffer;
+-        const struct v3d_device_info *devinfo = &v3d->screen->devinfo;
+-        if (devinfo->ver != 71 || devinfo->rev != 10 || devinfo->compat_rev != 2 ||
+-            (fb->width <= V3D_MAX_FRAMEBUFFER_SIZE(71) &&
+-             fb->height <= V3D_MAX_FRAMEBUFFER_SIZE(71)) ||
+-            !color || buffers != PIPE_CLEAR_COLOR0 || (mask & 15) != 15 ||
+-            v3d->clear_region || v3d->cond_query || fb->nr_cbufs != 1 || fb->samples ||
+-            fb->zsbuf.texture || util_framebuffer_get_num_layers(fb) != 1)
+-                return false;
++        const struct v3d_window_draw_args *a = data;
++        v3d_draw_vbo(&v3d->base, a->info, a->drawid_offset, a->indirect,
++                     a->draws, a->num_draws);
++}
+ 
+-        struct pipe_resource *image = fb->cbufs[0].texture;
+-        if (!image)
+-                return false;
++#endif
+ 
+-        struct v3d_bo *bo = v3d_resource(image)->bo;
+-        if (!bo || !bo->private)
+-                return false;
++#if V3D_VERSION == 71
++struct v3d_window_clear_args {
++        unsigned buffers;
++        uint32_t color_clear_mask;
++        uint8_t stencil_clear_mask;
++        const union pipe_color_union *color;
++        double depth;
++        unsigned stencil;
++};
+ 
+-        struct v3d_clear_region pieces[V3D_CLEAR_MAX_WINDOWS];
+-        const unsigned w = fb->width, h = fb->height;
+-        unsigned count;
+-        if (!v3d_plan_color_region(fb, bo->offset, bo->size, scissor,
+-                                   pieces, ARRAY_SIZE(pieces), &count))
+-                return false;
+-        if (!count)
+-                return true;
++static void
++v3d_clear(struct pipe_context *pctx, unsigned buffers,
++          uint32_t color_clear_mask, uint8_t stencil_clear_mask,
++          const struct pipe_scissor_state *scissor_state,
++          const union pipe_color_union *color, double depth, unsigned stencil);
+ 
+-        const uint64_t failures = v3d->cl_failures;
+-        /* The cache keys identify the surface, not an offset within it.
+-         * Finish prior work before giving each window its own job.
+-         */
+-        if (v3d->job)
+-                v3d_job_submit(v3d, v3d->job);
+-        if (v3d->cl_failures != failures)
+-                return false;
+-        v3d_flush_jobs_reading_resource(v3d, image, V3D_FLUSH_ALWAYS, false);
+-        if (v3d->cl_failures != failures)
+-                return false;
+-        for (unsigned i = 0; i < count; ++i) {
+-                const struct v3d_clear_region *r = &pieces[i];
+-                fb->width = r->window.width;
+-                fb->height = r->window.height;
+-                struct v3d_job *job = v3d_get_job_for_fbo(v3d);
+-                bool ok;
+-                if (!r->left && !r->bottom &&
+-                    r->right == fb->width && r->top == fb->height) {
+-                        job->does_rasterization = true;
+-                        job->clear_window_offset = r->window.relative_offset;
+-                        ok = v3d_tlb_clear(job, buffers, color, 0, 0) == buffers;
+-                        assert(ok && !job->load);
+-                        v3d_job_submit(v3d, job);
+-                } else {
+-                        v3d->clear_region = r;
+-                        v3d->clear_region_drawn = false;
+-                        v3d_draw_clear(v3d, job, buffers, color, 0, 0);
+-                        v3d->clear_region = NULL;
+-                        ok = v3d->clear_region_drawn;
+-                        v3d->clear_region_drawn = false;
+-                        /* Large BOs can cause immediate submission. */
+-                        if (v3d->job)
+-                                v3d_job_submit(v3d, v3d->job);
+-                }
+-                fb->width = w;
+-                fb->height = h;
+-                if (!ok || v3d->cl_failures != failures)
+-                        return false;
+-        }
+-        return true;
++static void
++v3d_window_clear(struct v3d_context *v3d, void *data)
++{
++        const struct v3d_window_clear_args *a = data;
++        v3d_clear(&v3d->base, a->buffers, a->color_clear_mask, a->stencil_clear_mask,
++                  NULL, a->color, a->depth, a->stencil);
+ }
+ #endif
+ 
+@@ -2538,14 +2466,13 @@ v3d_clear(struct pipe_context *pctx, unsigned buffers,
+ #if V3D_VERSION == 71
+         if (v3d->framebuffer.width > V3D_MAX_FRAMEBUFFER_SIZE(71) ||
+             v3d->framebuffer.height > V3D_MAX_FRAMEBUFFER_SIZE(71)) {
+-                const uint64_t failures = v3d->cl_failures;
+-                if (!v3d_clear_large_color(v3d, buffers, color_clear_mask,
+-                                         scissor_state, color)) {
+-                        if (v3d->cl_failures != failures)
+-                                mesa_loge("V3D oversized clear stopped after submit failure");
+-                        else
+-                                mesa_loge("Unsupported oversized V3D clear");
+-                }
++                struct v3d_window_clear_args a = {
++                        buffers, color_clear_mask, stencil_clear_mask, color,
++                        depth, stencil,
++                };
++                if (!v3d_draw_windows(v3d, v3d_window_clear, &a))
++                        mesa_loge("V3D: a %ux%u framebuffer cannot be cleared in windows",
++                                  v3d->framebuffer.width, v3d->framebuffer.height);
+                 return;
+         }
+ #endif
+diff --git a/src/gallium/drivers/v3d/v3dx_rcl.c b/src/gallium/drivers/v3d/v3dx_rcl.c
+index 64aeb45..378d220 100644
+--- a/src/gallium/drivers/v3d/v3dx_rcl.c
++++ b/src/gallium/drivers/v3d/v3dx_rcl.c
+@@ -69,6 +69,17 @@ v3d_surface_get_height_in_ub_or_stride(struct pipe_surface *psurf,
+         return 0;
+ }
+ 
++/* The slice-relative start of this job's render window, if it has one. */
++static uint32_t
++window_offset(const struct v3d_job *job, int buffer, bool separate_stencil)
++{
++        if (!job->windowed)
++                return 0;
++        if (buffer >= RENDER_TARGET_0 && buffer < RENDER_TARGET_0 + V3D_MAX_DRAW_BUFFERS)
++                return job->window.cbuf[buffer - RENDER_TARGET_0];
++        return separate_stencil ? job->window.stencil : job->window.zs;
++}
++
+ static void
+ load_general(struct v3d_cl *cl, struct pipe_surface *psurf, int buffer,
+              int layer, uint32_t pipe_bit, uint32_t *loads_pending)
+@@ -89,7 +100,9 @@ load_general(struct v3d_cl *cl, struct pipe_surface *psurf, int buffer,
+                        (buffer == RENDER_TARGET_0 && !layer &&
+                         cl->job->load == PIPE_CLEAR_COLOR0));
+                 load.address = cl_address(rsc->bo, layer_offset +
+-                                          cl->job->clear_window_offset);
++                                          cl->job->clear_window_offset +
++                                          window_offset(cl->job, buffer,
++                                                        separate_stencil));
+ 
+                 load.memory_format = v3d_surface_get_tiling(psurf,
+                                                             separate_stencil);
+@@ -145,7 +158,9 @@ store_general(struct v3d_job *job,
+                        (buffer == RENDER_TARGET_0 && !layer &&
+                         (!job->load || job->load == PIPE_CLEAR_COLOR0)));
+                 store.address = cl_address(rsc->bo, layer_offset +
+-                                          job->clear_window_offset);
++                                          job->clear_window_offset +
++                                          window_offset(job, buffer,
++                                                        separate_stencil));
+ 
+                 store.clear_buffer_being_stored = false;
+ 
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index fe21ad6..71d7c6f 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -28,6 +28,7 @@
+ #include "util/u_framebuffer.h"
+ #include "util/u_inlines.h"
+ #include "util/u_math.h"
++#include "util/u_debug.h"
+ #include "util/u_memory.h"
+ #include "util/half_float.h"
+ #include "util/format/format_utils.h"
+@@ -973,15 +974,21 @@ v3d_setup_texture_shader_state(const struct v3d_device_info *devinfo,
+         struct v3d_resource *rsc = v3d_resource(prsc);
+         int msaa_scale = prsc->nr_samples > 1 ? 2 : 1;
+ 
+-        tex->image_width = prsc->width0 * msaa_scale;
+-        tex->image_height = prsc->height0 * msaa_scale;
++        /* The 14-bit size fields hold 16384 as 0; the TMU samples 16384
++         * texels per axis at one sample (v3dv's limits note says the same).
++         * Mask explicitly: the packer does not mask in release builds.
++         */
++        const uint32_t width = prsc->width0 * msaa_scale;
++        const uint32_t height = prsc->height0 * msaa_scale;
++        tex->image_width = width & 0x3fff;
++        tex->image_height = height & 0x3fff;
+ 
+        /* On 4.x, the height of a 1D texture is redefined to be the
+          * upper 14 bits of the width (which is only usable with txf).
+          */
+         if (prsc->target == PIPE_TEXTURE_1D ||
+             prsc->target == PIPE_TEXTURE_1D_ARRAY) {
+-                tex->image_height = tex->image_width >> 14;
++                tex->image_height = width >> 14;
+         }
+ 
+         tex->image_width &= (1 << 14) - 1;
+@@ -1062,10 +1069,15 @@ v3dX(create_texture_shader_state_bo)(struct v3d_context *v3d,
+         struct v3d_point_shape shape = {0};
+         const struct v3d_device_info *dev = &screen->devinfo;
+         so->point_mode = POINT_NORMAL;
++        /* Codex's split layouts for sampling above 8192 (v3d_point.cpp) are
++         * kept behind V3D_16K_POINT=1; by default the TMU reads the image
++         * natively.
++         */
+         if (V3D_VERSION == 71 && dev->rev == 10 && dev->compat_rev == 2 &&
+             (prsc->target == PIPE_TEXTURE_2D ||
+              prsc->target == PIPE_TEXTURE_CUBE) &&
+-            (prsc->width0 > 8192 || prsc->height0 > 8192)) {
++            (prsc->width0 > 8192 || prsc->height0 > 8192) &&
++            debug_get_bool_option("V3D_16K_POINT", false)) {
+                 so->point_mode = v3d_point_layout(rsc, cso, rsc->bo->offset,
+                                                   rsc->bo->size, &shape);
+                 if (so->point_mode != POINT_NORMAL && !rsc->bo->private)

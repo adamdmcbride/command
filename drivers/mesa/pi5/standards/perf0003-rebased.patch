@@ -1,0 +1,183 @@
+From 461d641043e6b5c0f69adf88bfbbce1d02de2ac2 Mon Sep 17 00:00:00 2001
+From: s <s@l>
+Date: Sat, 19 Dec 2026 05:08:38 -0500
+Subject: [PATCH] perf 0003 (rebased on sem.patch)
+
+---
+ src/gallium/drivers/v3d/external_shadow.cpp | 48 +++++++++++++++++++++
+ src/gallium/drivers/v3d/meson.build         |  1 +
+ src/gallium/drivers/v3d/v3d_context.c       |  1 +
+ src/gallium/drivers/v3d/v3d_fence.c         |  7 ++-
+ src/gallium/drivers/v3d/v3d_resource.c      |  5 ++-
+ src/gallium/drivers/v3d/v3d_resource.h      | 10 +++++
+ src/gallium/drivers/v3d/v3d_screen.h        |  5 +++
+ 7 files changed, 75 insertions(+), 2 deletions(-)
+ create mode 100644 src/gallium/drivers/v3d/external_shadow.cpp
+
+diff --git a/src/gallium/drivers/v3d/external_shadow.cpp b/src/gallium/drivers/v3d/external_shadow.cpp
+new file mode 100644
+index 0000000..63aa17d
+--- /dev/null
++++ b/src/gallium/drivers/v3d/external_shadow.cpp
+@@ -0,0 +1,48 @@
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * When the tiled shadow of an imported (dma-buf) texture must be rebuilt.
++ *
++ * V3D can't sample raster or SAND buffers, so a sampler view of one gets a
++ * tiled shadow that is filled by a blit or a TFU job. For buffers that only
++ * this driver writes, the shadow is current while the write counters match.
++ * An imported buffer can also be written by another device or process (a
++ * video decoder, a Wayland client), so v3d used to rebuild the shadow on
++ * every sampler-view update, i.e. every draw. A 4K P030 frame then costs a
++ * TFU conversion (about 7 ms on the Pi 5) plus a split render job for every
++ * draw that samples it.
++ *
++ * An outside writer's new content can only become visible to GL work at a
++ * synchronisation point: a flush (glFlush, eglSwapBuffers, fence creation),
++ * a CPU wait on a fence, or a server-side wait (eglWaitSync, explicit-sync
++ * acquire points). The screen counts those points; a shadow made after the
++ * last one is still current. Every draw between two synchronisation points
++ * sees the same content as before, so the pixels are unchanged.
++ */
++#include <cstdint>
++
++extern "C" void
++v3d_external_epoch_bump(uint64_t *epoch)
++{
++        __atomic_fetch_add(epoch, 1, __ATOMIC_ACQ_REL); /* C++17: no atomic_ref */
++}
++
++extern "C" bool
++v3d_shadow_is_current(bool orig_private, uint64_t shadow_writes,
++                      uint64_t orig_writes, uint64_t shadow_epoch,
++                      uint64_t *screen_epoch)
++{
++        if (shadow_writes != orig_writes)
++                return false;
++        if (orig_private)
++                return true;
++        return shadow_epoch ==
++               __atomic_load_n(screen_epoch, __ATOMIC_ACQUIRE);
++}
++
++extern "C" uint64_t
++v3d_external_epoch_read(uint64_t *epoch)
++{
++        return __atomic_load_n(epoch, __ATOMIC_ACQUIRE);
++}
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index e2cd9b0..e9ce669 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -4,6 +4,7 @@
+ files_libv3d = files(
+   'screen_opts.c',
+   'soft64.cpp',
++  'external_shadow.cpp',
+   'patches/patch_program.cpp',
+   'patches/dispatch.cpp',
+   'patch_caps.cpp',
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index a911319..632500d 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -59,6 +59,7 @@ v3d_pipe_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
+         struct v3d_context *v3d = v3d_context(pctx);
+ 
+         v3d_flush(pctx);
++        v3d_external_epoch_bump(&v3d->screen->ext_epoch);
+ 
+         if (fence) {
+                 int fd = -1;
+diff --git a/src/gallium/drivers/v3d/v3d_fence.c b/src/gallium/drivers/v3d/v3d_fence.c
+index 684b85d..bcd2adc 100644
+--- a/src/gallium/drivers/v3d/v3d_fence.c
++++ b/src/gallium/drivers/v3d/v3d_fence.c
+@@ -135,7 +135,10 @@ v3d_fence_finish(struct pipe_screen *pscreen,
+         struct v3d_screen *screen = v3d_screen(pscreen);
+         struct v3d_fence *fence = (struct v3d_fence *)pf;
+ 
+-        return v3d_fence_wait(screen, fence, timeout_ns);
++        bool done = v3d_fence_wait(screen, fence, timeout_ns);
++        if (done)
++                v3d_external_epoch_bump(&screen->ext_epoch);
++        return done;
+ }
+ 
+ struct v3d_fence *
+@@ -232,6 +235,8 @@ v3d_fence_server_sync(struct pipe_context *pctx,
+ 
+         MESA_TRACE_FUNC();
+ 
++        /* A server-side wait is a synchronisation point (perf 0003). */
++        v3d_external_epoch_bump(&v3d->screen->ext_epoch);
+         if (fence->syncobj) {
+                 int fd = -1;
+                 /* A binary semaphore with no submitted signal has nothing
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index be16b97..19700ba 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -1110,8 +1110,11 @@ v3d_update_shadow_texture(struct pipe_context *pctx,
+ 
+         assert(view->texture != pview->texture);
+ 
+-        if (shadow->writes == orig->writes && orig->bo->private)
++        if (v3d_shadow_is_current(orig->bo->private, shadow->writes,
++                                  orig->writes, shadow->ext_epoch,
++                                  &v3d->screen->ext_epoch))
+                 return;
++        shadow->ext_epoch = v3d_external_epoch_read(&v3d->screen->ext_epoch);
+ 
+         perf_debug("Updating %dx%d@%d shadow for linear texture\n",
+                    orig->base.width0, orig->base.height0,
+diff --git a/src/gallium/drivers/v3d/v3d_resource.h b/src/gallium/drivers/v3d/v3d_resource.h
+index 1a06e82..7d23aed 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.h
++++ b/src/gallium/drivers/v3d/v3d_resource.h
+@@ -84,6 +84,11 @@ struct v3d_resource {
+          */
+         uint64_t writes;
+ 
++        /** For a shadow of an imported buffer: the screen's ext_epoch when it
++         * was last filled (external_shadow.cpp).
++         */
++        uint64_t ext_epoch;
++
+         /**
+          * Bitmask of PIPE_CLEAR_COLOR0, PIPE_CLEAR_DEPTH, PIPE_CLEAR_STENCIL
+          * for which parts of the resource are defined.
+@@ -131,6 +136,11 @@ void v3d_resource_screen_init(struct pipe_screen *pscreen);
+ void v3d_resource_context_init(struct pipe_context *pctx);
+ struct pipe_resource *v3d_resource_create(struct pipe_screen *pscreen,
+                                           const struct pipe_resource *tmpl);
++void v3d_external_epoch_bump(uint64_t *epoch);
++uint64_t v3d_external_epoch_read(uint64_t *epoch);
++bool v3d_shadow_is_current(bool orig_private, uint64_t shadow_writes,
++                           uint64_t orig_writes, uint64_t shadow_epoch,
++                           uint64_t *screen_epoch);
+ void v3d_update_shadow_texture(struct pipe_context *pctx,
+                                struct pipe_sampler_view *view);
+ uint32_t v3d_layer_offset(struct pipe_resource *prsc, uint32_t level,
+diff --git a/src/gallium/drivers/v3d/v3d_screen.h b/src/gallium/drivers/v3d/v3d_screen.h
+index dbe9a70..2caa2f9 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.h
++++ b/src/gallium/drivers/v3d/v3d_screen.h
+@@ -57,6 +57,11 @@ struct v3d_screen {
+ 
+         struct v3d_device_info devinfo;
+ 
++        /** Count of synchronisation points after which an imported buffer
++         * may hold new content (external_shadow.cpp).
++         */
++        uint64_t ext_epoch;
++
+         const char *name;
+ 
+         struct v3d_perfcntrs *perfcnt;
+-- 
+2.54.0 (Apple Git-157)
+

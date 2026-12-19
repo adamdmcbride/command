@@ -1,0 +1,252 @@
+diff --git a/src/intel/compiler/elk/elk_eu.h b/src/intel/compiler/elk/elk_eu.h
+index 0ec9306..7bfc1ee 100644
+--- a/src/intel/compiler/elk/elk_eu.h
++++ b/src/intel/compiler/elk/elk_eu.h
+@@ -1734,6 +1734,9 @@ elk_program_may_continue(const struct elk_codegen *p, unsigned start_offset)
+    return (p->next_insn_offset - start_offset) / sizeof(elk_inst) < max_insn;
+ }
+ 
++/* Gfx7: landing pads for loops longer than a 16-bit WHILE jump (elk_eu_emit.c). */
++void elk_gfx7_loop_pads(struct elk_codegen *p, unsigned exec_size);
++
+ void elk_barrier(struct elk_codegen *p, struct elk_reg src);
+ 
+ /* If/else/endif.  Works by manipulating the execution flags on each
+diff --git a/src/intel/compiler/elk/elk_eu_emit.c b/src/intel/compiler/elk/elk_eu_emit.c
+index aa63f1d..14369e6 100644
+--- a/src/intel/compiler/elk/elk_eu_emit.c
++++ b/src/intel/compiler/elk/elk_eu_emit.c
+@@ -2489,14 +2489,126 @@ elk_send_indirect_surface_message(struct elk_codegen *p,
+    elk_send_indirect_message(p, sfid, dst, payload, surface, desc_imm, false);
+ }
+ 
++
++/* Haswell/Ivybridge far loops.
++ *
++ * Before Broadwell the WHILE back-jump is a 16-bit count of 64-bit chunks, so
++ * a loop body may span at most 16K uncompacted instructions.  A longer loop
++ * (the ray-tracing dispatcher) gets landing pads: once a body has grown
++ * ELK_GFX7_LOOP_PAD_DISTANCE instructions past the loop start (or past its
++ * last pad), the generator emits
++ *
++ *       else   JIP = +2          (all enabled channels skip the pad)
++ *    t: while  JIP = previous landing   (unpredicated)
++ *
++ * and the loop's WHILE then jumps to t instead of the loop start.  Channels
++ * reach t only through that back-jump, all of them looping, and the
++ * unpredicated WHILE sends exactly those on; nothing else ever has its
++ * per-channel IP at t, because the ELSE moves every enabled channel past it
++ * and no other jump targets it.  Both are ordinary structured jumps, so the
++ * per-channel IP rules hold (no JMPI, which moves the whole thread).  The
++ * pads are skipped when BREAK/CONTINUE/ENDIF/HALT targets are resolved, and
++ * a WHILE's loop start is found by following its pads.  Programs whose loops
++ * stay under the pad distance are emitted exactly as before.
++ */
++#define ELK_GFX7_LOOP_PAD_DISTANCE (16384 - 512)
++
++static bool
++elk_is_loop_pad_else(struct elk_codegen *p, int offset)
++{
++   const struct intel_device_info *devinfo = p->devinfo;
++   if (devinfo->ver != 7 || offset < 0 ||
++       offset + 2 * (int)sizeof(elk_inst) > (int)p->next_insn_offset)
++      return false;
++   elk_inst *insn = (elk_inst *)((char *)p->store + offset);
++   elk_inst *next = insn + 1;
++   return !elk_inst_cmpt_control(devinfo, insn) &&
++          elk_inst_opcode(p->isa, insn) == ELK_OPCODE_ELSE &&
++          elk_inst_jip(devinfo, insn) == 2 * (int)elk_jump_scale(devinfo) &&
++          elk_inst_opcode(p->isa, next) == ELK_OPCODE_WHILE &&
++          elk_inst_pred_control(devinfo, next) == ELK_PREDICATE_NONE;
++}
++
++static bool
++elk_is_loop_pad_while(struct elk_codegen *p, int offset)
++{
++   return elk_is_loop_pad_else(p, offset - (int)sizeof(elk_inst));
++}
++
++void
++elk_gfx7_loop_pads(struct elk_codegen *p, unsigned exec_size)
++{
++   const struct intel_device_info *devinfo = p->devinfo;
++   if (devinfo->ver != 7 || exec_size > ELK_EXECUTE_32)
++      return;
++
++   const int br = elk_jump_scale(devinfo);
++   for (int i = 0; i < p->loop_stack_depth; i++) {
++      if ((int)p->nr_insn - p->loop_stack[i] < ELK_GFX7_LOOP_PAD_DISTANCE)
++         continue;
++
++      /* The pad matches the loop's WHILE: the program's exec size (SIMD32 flow
++       * control is one 32-wide instruction on gfx7), quarter 1Q, and the
++       * generator's access mode (align1 FS, align16 vec4), which push/pop keep.
++       */
++      elk_push_insn_state(p);
++      elk_set_default_predicate_control(p, ELK_PREDICATE_NONE);
++      elk_set_default_mask_control(p, ELK_MASK_ENABLE);
++      elk_set_default_exec_size(p, exec_size);
++
++      elk_inst *skip = next_insn(p, ELK_OPCODE_ELSE);
++      elk_set_dest(p, skip, retype(elk_null_reg(), ELK_REGISTER_TYPE_D));
++      elk_set_src0(p, skip, retype(elk_null_reg(), ELK_REGISTER_TYPE_D));
++      elk_set_src1(p, skip, elk_imm_w(0));
++      elk_inst_set_qtr_control(devinfo, skip, ELK_COMPRESSION_NONE);
++      elk_inst_set_exec_size(devinfo, skip, exec_size);
++      elk_inst_set_jip(devinfo, skip, 2 * br);
++      elk_inst_set_uip(devinfo, skip, 2 * br);
++
++      elk_inst *tramp = next_insn(p, ELK_OPCODE_WHILE);
++      const int tramp_idx = tramp - p->store;
++      elk_set_dest(p, tramp, retype(elk_null_reg(), ELK_REGISTER_TYPE_D));
++      elk_set_src0(p, tramp, retype(elk_null_reg(), ELK_REGISTER_TYPE_D));
++      elk_set_src1(p, tramp, elk_imm_w(0));
++      elk_inst_set_qtr_control(devinfo, tramp, ELK_COMPRESSION_NONE);
++      elk_inst_set_exec_size(devinfo, tramp, exec_size);
++      elk_inst_set_pred_control(devinfo, tramp, ELK_PREDICATE_NONE);
++      elk_inst_set_jip(devinfo, tramp, br * (p->loop_stack[i] - tramp_idx));
++
++      elk_pop_insn_state(p);
++
++      /* the loop's WHILE (and the next pad) jump here from now on */
++      p->loop_stack[i] = tramp_idx;
++   }
++}
++
++/* The start of the loop a WHILE closes, following its landing pads. */
++static int
++elk_while_loop_start(struct elk_codegen *p, int while_offset)
++{
++   const struct intel_device_info *devinfo = p->devinfo;
++   int scale = 16 / elk_jump_scale(devinfo);
++   int offset = while_offset;
++   do {
++      elk_inst *insn = (elk_inst *)((char *)p->store + offset);
++      int jip = devinfo->ver == 6 ? elk_inst_gfx6_jump_count(devinfo, insn)
++                                  : elk_inst_jip(devinfo, insn);
++      offset += jip * scale;
++   } while (elk_is_loop_pad_while(p, offset));
++   return offset;
++}
++
+ static bool
+-while_jumps_before_offset(const struct intel_device_info *devinfo,
++while_jumps_before_offset(struct elk_codegen *p,
+                           elk_inst *insn, int while_offset, int start_offset)
+ {
++   const struct intel_device_info *devinfo = p->devinfo;
+    int scale = 16 / elk_jump_scale(devinfo);
+    int jip = devinfo->ver == 6 ? elk_inst_gfx6_jump_count(devinfo, insn)
+                                : elk_inst_jip(devinfo, insn);
+    assert(jip < 0);
++   if (devinfo->ver == 7)
++      return elk_while_loop_start(p, while_offset) <= start_offset;
+    return while_offset + jip * scale <= start_offset;
+ }
+ 
+@@ -2515,6 +2627,10 @@ elk_find_next_block_end(struct elk_codegen *p, int start_offset)
+         offset = next_offset(p, store, offset)) {
+       elk_inst *insn = store + offset;
+ 
++      /* landing pads of far loops are not block ends */
++      if (elk_is_loop_pad_else(p, offset) || elk_is_loop_pad_while(p, offset))
++         continue;
++
+       switch (elk_inst_opcode(p->isa, insn)) {
+       case ELK_OPCODE_IF:
+          depth++;
+@@ -2528,7 +2644,7 @@ elk_find_next_block_end(struct elk_codegen *p, int start_offset)
+          /* If the while doesn't jump before our instruction, it's the end
+           * of a sibling do...while loop.  Ignore it.
+           */
+-         if (!while_jumps_before_offset(devinfo, insn, offset, start_offset))
++         if (!while_jumps_before_offset(p, insn, offset, start_offset))
+             continue;
+          FALLTHROUGH;
+       case ELK_OPCODE_ELSE:
+@@ -2565,8 +2681,9 @@ elk_find_loop_end(struct elk_codegen *p, int start_offset)
+         offset = next_offset(p, store, offset)) {
+       elk_inst *insn = store + offset;
+ 
+-      if (elk_inst_opcode(p->isa, insn) == ELK_OPCODE_WHILE) {
+-	 if (while_jumps_before_offset(devinfo, insn, offset, start_offset))
++      if (elk_inst_opcode(p->isa, insn) == ELK_OPCODE_WHILE &&
++          !elk_is_loop_pad_while(p, offset)) {
++	 if (while_jumps_before_offset(p, insn, offset, start_offset))
+ 	    return offset;
+       }
+    }
+diff --git a/src/intel/compiler/elk/elk_fs_generator.cpp b/src/intel/compiler/elk/elk_fs_generator.cpp
+index 9c0fddf..2b85b5f 100644
+--- a/src/intel/compiler/elk/elk_fs_generator.cpp
++++ b/src/intel/compiler/elk/elk_fs_generator.cpp
+@@ -1548,6 +1548,14 @@ elk_fs_generator::generate_code(const elk_cfg_t *cfg, int dispatch_width,
+       if (!elk_program_may_continue(p, start_offset))
+          continue;
+ 
++      /* Gfx7: far loops get landing pads (no-op for shorter loops).  Here, at an
++       * IR-instruction boundary, a pad never splits the halves of a SIMD32
++       * instruction.
++       */
++      if (p->loop_stack_depth)
++         elk_gfx7_loop_pads(p, dispatch_width == 32 ? ELK_EXECUTE_32 :
++                               dispatch_width == 16 ? ELK_EXECUTE_16 : ELK_EXECUTE_8);
++
+       struct elk_reg src[4], dst;
+       unsigned int last_insn_offset = p->next_insn_offset;
+       bool multiple_instructions_emitted = false;
+diff --git a/src/intel/compiler/elk/elk_vec4_generator.cpp b/src/intel/compiler/elk/elk_vec4_generator.cpp
+index e485317..fa49ade 100644
+--- a/src/intel/compiler/elk/elk_vec4_generator.cpp
++++ b/src/intel/compiler/elk/elk_vec4_generator.cpp
+@@ -1548,14 +1548,21 @@ generate_code(struct elk_codegen *p,
+     */
+    int spill_count = 0, fill_count = 0;
+    int loop_count = 0, send_count = 0;
++   elk_take_jump_overflow(); /* this program's jumps only */
+ 
+    foreach_block_and_inst (block, vec4_instruction, inst, cfg) {
+       struct elk_reg src[3], dst;
+ 
+-      /* Emit nothing more once a jump might not fit. */
+-      if (!elk_program_jumps_fit(p, 0))
++      /* Emit nothing more once the program runs away; each jump is checked
++       * when its distance is set, as in the FS generator.
++       */
++      if (!elk_program_may_continue(p, 0))
+          continue;
+ 
++      /* Gfx7: far loops get landing pads (no-op for shorter loops). */
++      if (p->loop_stack_depth)
++         elk_gfx7_loop_pads(p, ELK_EXECUTE_8);
++
+       if (unlikely(debug_enabled))
+          elk_disasm_annotate(elk_disasm_info, inst, p->next_insn_offset);
+ 
+@@ -2296,7 +2303,16 @@ generate_code(struct elk_codegen *p,
+       }
+    }
+ 
+-   if (!elk_program_jumps_fit(p, 0)) {
++   /* IF, ELSE and WHILE jumps are set during emission; BREAK, CONTINUE, HALT
++    * and ENDIF are resolved now, which reads the WHILE jumps, so only when
++    * those fit.
++    */
++   bool fits = elk_program_may_continue(p, 0) && !elk_take_jump_overflow();
++   if (fits) {
++      elk_set_uip_jip(p, 0);
++      fits = !elk_take_jump_overflow();
++   }
++   if (!fits) {
+       ralloc_free(elk_disasm_info);
+       params->error_str = ralloc_strdup(params->mem_ctx,
+                                         "Shader too large to encode its "
+@@ -2304,8 +2320,6 @@ generate_code(struct elk_codegen *p,
+       return false;
+    }
+ 
+-   elk_set_uip_jip(p, 0);
+-
+    /* end of program sentinel */
+    elk_disasm_new_inst_group(elk_disasm_info, p->next_insn_offset);
+ 

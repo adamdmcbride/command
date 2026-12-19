@@ -1,0 +1,29 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+/* Storage texel buffers past the binding table: 2 x 300 descriptors over 5 buffer views.
+ * mode 0: T (rgba8) imageLoad + imageSize; mode 1: A (r32ui) imageAtomicAdd; mode 2: R (rg16i) imageStore. */
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, rgba8) uniform readonly imageBuffer T[300];
+layout(set = 0, binding = 1, r32ui) uniform uimageBuffer A[300];
+layout(set = 0, binding = 2, rg16i) uniform writeonly iimageBuffer R[300];
+layout(set = 0, binding = 3) buffer O { uvec4 o[]; };
+layout(push_constant) uniform P { uint mode; uint n; };
+uint hash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+void main() {
+   uint j = gl_GlobalInvocationID.x;
+   if (j >= n) return;
+   uint h = hash(j), k = h % 300u, v = k % 5u;
+   int len = 100 + 37 * int(v);
+   int x = int((h >> 9) % uint(len));
+   if (mode == 0u) {
+      o[j] = uvec4(packUnorm4x8(imageLoad(T[nonuniformEXT(k)], x)), uint(imageSize(T[nonuniformEXT(k)])), k, x);
+   } else if (mode == 1u) {
+      imageAtomicAdd(A[nonuniformEXT(k)], x, 1u + (j & 3u));
+   } else {
+      /* j enumerates every element of every view once */
+      uint t = j; v = 0u;
+      while (v < 5u && t >= uint(100 + 37 * int(v))) { t -= uint(100 + 37 * int(v)); v++; }
+      k = v + 5u * (h % 60u);
+      imageStore(R[nonuniformEXT(k)], int(t), ivec4(int(t) - 300, int(v) * -7, 0, 0));
+   }
+}

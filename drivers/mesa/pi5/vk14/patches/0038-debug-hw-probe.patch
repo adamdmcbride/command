@@ -1,0 +1,446 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index 423530a..bf7f2b9 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -32,7 +32,7 @@ libbroadcom_compiler_files = files(
+   'v3d_nir_lower_scratch.c',
+   'v3d_nir_lower_txf_buffer_rgb32.c',
+   'v3d_nir_lower_texel_buffer_offset.c',
+-  'v3d_nir_lower_sampler_reduction.c',
++  'v3d_nir_lower_sampler_reduction.cpp',
+   'v3d_nir_lower_pipeline_stats.c',
+   'v3d_nir_lower_txf_ms.c',
+   'v3d_nir_lower_load_output.c',
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index b4490cc..3235515 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -450,7 +450,7 @@ struct v3d_key {
+          */
+         bool texel_buffer_offset;
+         /* samplerFilterMinmax: samplers may reduce with min or max
+-         * (v3d_nir_lower_sampler_reduction.c).
++         * (v3d_nir_lower_sampler_reduction.cpp).
+          */
+         bool sampler_reduction;
+         /* pipelineStatisticsQuery: count invocations and geometry shader
+diff --git a/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.c b/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.cpp
+similarity index 71%
+rename from src/broadcom/compiler/v3d_nir_lower_sampler_reduction.c
+rename to src/broadcom/compiler/v3d_nir_lower_sampler_reduction.cpp
+index a233099..90f3304 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.c
++++ b/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.cpp
+@@ -18,21 +18,32 @@
+  * Otherwise the original lookup runs. Cube maps pick the face per corner
+  * from the direction of its texel centre, as seamless filtering does.
+  *
++ * 2D and 2D-array lookups take each level's footprint from one gather at
++ * that level (the TMU gathers at an explicit LOD); other dimensions fetch
++ * each corner.
++ *
+  * Runs before nir_lower_tex packs results, with txd and projectors already
+  * lowered, and before bindless size queries are lowered.
+  */
+ 
+-#include "v3d_compiler.h"
++#include <vector>
++
+ #include "compiler/nir/nir_builder.h"
+-#include "util/u_dynarray.h"
++#include "common/v3d_limits.h"
++#include "util/u_debug.h"
++
++/* C++ (R-0663); v3d_compiler.h declares it for the C callers */
++extern "C" bool v3d_nir_lower_sampler_reduction(nir_shader *s);
++
++namespace {
+ 
+-static nir_def *
++nir_def *
+ load_slot(nir_builder *b, nir_def *slot, unsigned offset)
+ {
+         return nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, slot, offset),
+-                                        .align_mul = 4,
+-                                        .access = ACCESS_CAN_REORDER |
+-                                                  ACCESS_NON_WRITEABLE);
++                                        .access = (gl_access_qualifier)(ACCESS_CAN_REORDER |
++                                                                        ACCESS_NON_WRITEABLE),
++                                        .align_mul = 4);
+ }
+ 
+ struct red {
+@@ -40,20 +51,22 @@ struct red {
+         nir_def *near;       /* sampler handle of the nearest-filter state */
+         bool cube;
+         unsigned n;          /* filtered axes (2 for cubes: the face) */
+-        unsigned reduce_max; /* nir_op: min or max chosen at run time */
+         nir_def *is_max;
+         nir_def *unnorm;
+         nir_def *offset;     /* texel offset or NULL */
++        bool gather;         /* 2D: one gather per level (level_gather) */
++        nir_def *size0;      /* gather: level 0 width, height (float) */
++        nir_def *base;       /* gather: the original lookup (other channels) */
+ };
+ 
+-static nir_def *
++nir_def *
+ reduce2(nir_builder *b, struct red *r, nir_def *a, nir_def *c)
+ {
+         return nir_bcsel(b, r->is_max, nir_fmax(b, a, c), nir_fmin(b, a, c));
+ }
+ 
+ /* A single texel through the nearest-filter state at coordinate c, level l */
+-static nir_def *
++nir_def *
+ fetch(nir_builder *b, struct red *r, nir_def *c, nir_def *l)
+ {
+         nir_tex_instr *t = r->tex;
+@@ -87,7 +100,7 @@ fetch(nir_builder *b, struct red *r, nir_def *c, nir_def *l)
+ }
+ 
+ /* Size of level l (texture_handle / texture_offset as the lookup) */
+-static nir_def *
++nir_def *
+ level_query(nir_builder *b, struct red *r, nir_texop op, nir_def *l)
+ {
+         nir_tex_instr *t = r->tex;
+@@ -123,7 +136,7 @@ struct cube {
+         nir_def *x, *y, *pos, *s, *t;
+ };
+ 
+-static struct cube
++cube
+ cube_face(nir_builder *b, nir_def *coord)
+ {
+         nir_def *rx = nir_channel(b, coord, 0), *ry = nir_channel(b, coord, 1),
+@@ -146,7 +159,7 @@ cube_face(nir_builder *b, nir_def *coord)
+         return f;
+ }
+ 
+-static nir_def *
++nir_def *
+ cube_dir(nir_builder *b, const struct cube *f, nir_def *s, nir_def *t)
+ {
+         nir_def *sc = nir_fadd_imm(b, nir_fmul_imm(b, s, 2.0), -1.0);
+@@ -160,12 +173,103 @@ cube_dir(nir_builder *b, const struct cube *f, nir_def *s, nir_def *t)
+         return nir_vec3(b, x, y, z);
+ }
+ 
++/* One gather of component 0 at level l with the lookup's own sampler (its
++ * wrap modes and border), in gather order (i0,j1) (i1,j1) (i1,j0) (i0,j0).
++ */
++nir_def *
++gather(nir_builder *b, struct red *r, nir_def *coord, nir_def *l)
++{
++        nir_tex_instr *t = r->tex;
++        unsigned keep = 0;
++        for (unsigned i = 0; i < t->num_srcs; i++) {
++                switch (t->src[i].src_type) {
++                case nir_tex_src_coord: case nir_tex_src_offset:
++                case nir_tex_src_texture_handle: case nir_tex_src_sampler_handle:
++                case nir_tex_src_texture_offset: case nir_tex_src_sampler_offset:
++                        keep++;
++                        break;
++                default:
++                        break;
++                }
++        }
++        nir_tex_instr *g = nir_tex_instr_create(b->shader, keep + 1);
++        g->op = nir_texop_tg4;
++        g->component = 0;
++        g->sampler_dim = t->sampler_dim;
++        g->is_array = t->is_array;
++        g->coord_components = t->coord_components;
++        g->dest_type = t->dest_type;
++        g->texture_index = t->texture_index;
++        g->sampler_index = t->sampler_index;
++        g->texture_non_uniform = t->texture_non_uniform;
++        g->sampler_non_uniform = t->sampler_non_uniform;
++        g->can_speculate = t->can_speculate;
++        unsigned s = 0;
++        for (unsigned i = 0; i < t->num_srcs; i++) {
++                switch (t->src[i].src_type) {
++                case nir_tex_src_coord:
++                        g->src[s++] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
++                        break;
++                case nir_tex_src_offset:
++                case nir_tex_src_texture_handle: case nir_tex_src_sampler_handle:
++                case nir_tex_src_texture_offset: case nir_tex_src_sampler_offset:
++                        g->src[s++] = nir_tex_src_for_ssa(t->src[i].src_type, t->src[i].src.ssa);
++                        break;
++                default:
++                        break;
++                }
++        }
++        g->src[s++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_f2fN(b, l, 32));
++        nir_def_init(&g->instr, &g->def, 4, t->def.bit_size);
++        nir_builder_instr_insert(b, &g->instr);
++        return &g->def;
++}
++
++/* Reduced footprint of one 2D level from one gather: the corners of non-zero
++ * weight (linear) or the nearest corner, chosen by the fractions of
++ * u = coord * size - 0.5. Channels 1-3 come from the original lookup.
++ */
++nir_def *
++level_gather(nir_builder *b, struct red *r, nir_def *coord, nir_def *l, nir_def *linear)
++{
++        nir_tex_instr *t = r->tex;
++        nir_def *scale = nir_fexp2(b, nir_fneg(b, nir_f2f32(b, l)));
++        nir_def *f[2];
++        for (unsigned j = 0; j < 2; j++) {
++                nir_def *sz = nir_fmax(b, nir_ffloor(b, nir_fmul(b, nir_channel(b, r->size0, j), scale)),
++                                       nir_imm_float(b, 1.0));
++                sz = nir_bcsel(b, r->unnorm, nir_imm_float(b, 1.0), sz);
++                nir_def *u = nir_fadd_imm(b, nir_fmul(b, nir_f2f32(b, nir_channel(b, coord, j)), sz), -0.5);
++                if (r->offset)
++                        u = nir_fadd(b, u, nir_i2f32(b, nir_channel(b, r->offset, j)));
++                f[j] = nir_ffract(b, u);
++        }
++        nir_def *g = gather(b, r, coord, l);
++        nir_def *x0y1 = nir_channel(b, g, 0), *x1y1 = nir_channel(b, g, 1),
++                *x1y0 = nir_channel(b, g, 2), *x0y0 = nir_channel(b, g, 3);
++        nir_def *fx = nir_fgt_imm(b, f[0], 0.0), *fy = nir_fgt_imm(b, f[1], 0.0);
++        nir_def *lin = x0y0;
++        lin = nir_bcsel(b, fx, reduce2(b, r, lin, x1y0), lin);
++        lin = nir_bcsel(b, fy, reduce2(b, r, lin, x0y1), lin);
++        lin = nir_bcsel(b, nir_iand(b, fx, fy), reduce2(b, r, lin, x1y1), lin);
++        nir_def *hx = nir_fge_imm(b, f[0], 0.5), *hy = nir_fge_imm(b, f[1], 0.5);
++        nir_def *near = nir_bcsel(b, hy, nir_bcsel(b, hx, x1y1, x0y1),
++                                  nir_bcsel(b, hx, x1y0, x0y0));
++        nir_def *v = nir_bcsel(b, linear, lin, near);
++        nir_def *comp[4] = { v };
++        for (unsigned i = 1; i < t->def.num_components; i++)
++                comp[i] = nir_channel(b, r->base, i);
++        return nir_vec(b, comp, t->def.num_components);
++}
++
+ /* Reduced footprint of one level: linear is a run-time boolean */
+-static nir_def *
++nir_def *
+ level(nir_builder *b, struct red *r, nir_def *coord, nir_def *l, nir_def *linear)
+ {
+         nir_tex_instr *t = r->tex;
+         nir_def *res;
++        if (r->gather)
++                return level_gather(b, r, coord, l, linear);
+         nir_push_if(b, linear);
+         {
+                 nir_def *size = nir_i2f32(b, level_query(b, r, nir_texop_txs, nir_f2i32(b, l)));
+@@ -246,7 +350,7 @@ level(nir_builder *b, struct red *r, nir_def *coord, nir_def *l, nir_def *linear
+         return nir_if_phi(b, res, near);
+ }
+ 
+-static bool
++bool
+ wants(const nir_tex_instr *t)
+ {
+         switch (t->op) {
+@@ -275,20 +379,37 @@ wants(const nir_tex_instr *t)
+         return true;
+ }
+ 
+-static void
++void
+ lower(nir_builder *b, nir_tex_instr *t)
+ {
+         b->cursor = nir_before_instr(&t->instr);
+         int sh = nir_tex_instr_src_index(t, nir_tex_src_sampler_handle);
+         nir_def *slot = sh >= 0 ?
+                 nir_iand_imm(b, t->src[sh].src.ssa, ~31u) :
+-                nir_load_sampler_state_addr_v3d(b, 32, .base = t->sampler_index);
++                nir_load_sampler_state_addr_v3d(b, 32, .base = (int)t->sampler_index);
+         nir_def *word = load_slot(b, slot, V3D_SAMPLER_REDUCTION_OFFSET);
++        /* V3DV_MINMAX_DEBUG bisect bits (patch 0038): 8 = the slot load only,
++         * 16 = the branch with the original lookup in both arms, 4 = no
++         * implicit LOD query.
++         */
++        const unsigned dbg = debug_get_num_option("V3DV_MINMAX_DEBUG", 0);
++        if (dbg & 8) {
++                nir_tex_instr *o = nir_instr_as_tex(nir_instr_clone(b->shader, &t->instr));
++                nir_builder_instr_insert(b, &o->instr);
++                nir_def *z = nir_u2f32(b, nir_iand_imm(b, word, 0x10000000));
++                nir_def_replace(&t->def, nir_fadd(b, &o->def, nir_f2fN(b, z, t->def.bit_size)));
++                return;
++        }
+ 
+         nir_push_if(b, nir_i2b(b, nir_iand_imm(b, word, 3)));
+         nir_def *red_res;
+-        {
+-                struct red r = { .tex = t };
++        if (dbg & 16) {
++                nir_tex_instr *o = nir_instr_as_tex(nir_instr_clone(b->shader, &t->instr));
++                nir_builder_instr_insert(b, &o->instr);
++                red_res = &o->def;
++        } else {
++                red r{};
++                r.tex = t;
+                 nir_def *p1 = load_slot(b, slot, V3D_BINDLESS_SAMPLER_P1_OFFSET);
+                 r.near = nir_ior(b, nir_iadd_imm(b, slot, V3D_SAMPLER_NEAREST_OFFSET), p1);
+                 r.unnorm = nir_i2b(b, nir_iand_imm(b, p1, 2));
+@@ -298,6 +419,17 @@ lower(nir_builder *b, nir_tex_instr *t)
+                 int oi = nir_tex_instr_src_index(t, nir_tex_src_offset);
+                 r.offset = oi >= 0 ? t->src[oi].src.ssa : NULL;
+                 nir_def *coord = t->src[nir_tex_instr_src_index(t, nir_tex_src_coord)].src.ssa;
++                /* 2D and 2D arrays: one gather per level (V3DV_MINMAX_DEBUG
++                 * bit 32: the per-corner fetches instead)
++                 */
++                r.gather = t->sampler_dim == GLSL_SAMPLER_DIM_2D && !(dbg & 32);
++                if (r.gather) {
++                        r.size0 = nir_i2f32(b, nir_trim_vector(b, level_query(b, &r, nir_texop_txs,
++                                                                               nir_imm_int(b, 0)), 2));
++                        nir_tex_instr *o = nir_instr_as_tex(nir_instr_clone(b->shader, &t->instr));
++                        nir_builder_instr_insert(b, &o->instr);
++                        r.base = &o->def;
++                }
+ 
+                 /* LOD as the sampler sees it: base + biases, clamped */
+                 nir_def *bias = load_slot(b, slot, V3D_SAMPLER_LOD_BIAS_OFFSET); /* float bits */
+@@ -309,8 +441,9 @@ lower(nir_builder *b, nir_tex_instr *t)
+                 nir_def *lod;
+                 if (t->op == nir_texop_txl) {
+                         lod = t->src[nir_tex_instr_src_index(t, nir_tex_src_lod)].src.ssa;
+-                } else if (b->shader->info.stage == MESA_SHADER_FRAGMENT ||
+-                           b->shader->info.derivative_group != DERIVATIVE_GROUP_NONE) {
++                } else if (!(dbg & 4) &&
++                           (b->shader->info.stage == MESA_SHADER_FRAGMENT ||
++                            b->shader->info.derivative_group != DERIVATIVE_GROUP_NONE)) {
+                         /* the base LOD the hardware computes */
+                         nir_tex_instr *q = nir_instr_as_tex(nir_instr_clone(b->shader, &t->instr));
+                         q->op = nir_texop_lod;
+@@ -379,26 +512,25 @@ lower(nir_builder *b, nir_tex_instr *t)
+         nir_def_replace(&t->def, nir_if_phi(b, red_res, &orig->def));
+ }
+ 
++} /* namespace */
++
+ bool
+ v3d_nir_lower_sampler_reduction(nir_shader *s)
+ {
+         bool progress = false;
+         nir_foreach_function_impl(impl, s) {
+-                struct util_dynarray texs;
+-                util_dynarray_init(&texs, NULL);
++                std::vector<nir_tex_instr *> texs;
+                 nir_foreach_block(block, impl) {
+                         nir_foreach_instr(instr, block) {
+                                 if (instr->type == nir_instr_type_tex &&
+                                     wants(nir_instr_as_tex(instr)))
+-                                        util_dynarray_append(&texs, nir_instr_as_tex(instr));
++                                        texs.push_back(nir_instr_as_tex(instr));
+                         }
+                 }
+                 nir_builder b = nir_builder_create(impl);
+-                util_dynarray_foreach(&texs, nir_tex_instr *, t)
+-                        lower(&b, *t);
+-                const bool any = texs.size > 0;
+-                util_dynarray_fini(&texs);
+-                progress |= nir_progress(any, impl, nir_metadata_none);
++                for (nir_tex_instr *t : texs)
++                        lower(&b, t);
++                progress |= nir_progress(!texs.empty(), impl, nir_metadata_none);
+         }
+         return progress;
+ }
+diff --git a/src/broadcom/compiler/v3d_tex.c b/src/broadcom/compiler/v3d_tex.c
+index adc3226..7b54048 100644
+--- a/src/broadcom/compiler/v3d_tex.c
++++ b/src/broadcom/compiler/v3d_tex.c
+@@ -361,6 +361,9 @@ v3d_vir_emit_tex(struct v3d_compile *c, nir_tex_instr *instr)
+         struct V3D42_TMU_CONFIG_PARAMETER_2 p2_unpacked;
+         memset(&p2_unpacked, 0, sizeof(p2_unpacked));
+         p2_unpacked.op = V3D_TMU_OP_REGULAR;
++        /* Hardware probe (tools/hwprobe.c): another op for regular lookups */
++        if (getenv("V3D_HWPROBE_TMUOP"))
++                p2_unpacked.op = atoi(getenv("V3D_HWPROBE_TMUOP")) & 0xf;
+         p2_unpacked.gather_mode = instr->op == nir_texop_tg4;
+         p2_unpacked.gather_component = instr->component;
+         p2_unpacked.coefficient_mode = instr->op == nir_texop_txd;
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 992834d..b30a020 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -963,6 +963,14 @@ expand_dynamic_deref_src(nir_builder *b, nir_instr *instr, int src_idx,
+    if (!dyn)
+       return false;
+ 
++   /* On 7.x a lookup with a run-time index reads its descriptor bindless
++    * (one lookup per distinct descriptor) instead of an if-ladder with one
++    * lookup per array element.
++    */
++   if (instr->type == nir_instr_type_tex && state->device->devinfo.ver >= 71 &&
++       !debug_get_bool_option("V3DV_DYN_EXPAND", false))
++      return false;
++
+    /* Bindless bindings index their descriptors at run time */
+    nir_variable *var = nir_deref_instr_get_variable(deref);
+    if (var && state->layout->set[var->data.descriptor_set].layout) {
+@@ -1366,8 +1374,10 @@ lower_tex_src(nir_builder *b,
+        (binding_wants_bindless(device, binding_layout) ||
+         (index && instr->sampler_dim == GLSL_SAMPLER_DIM_BUF) ||
+         /* min/max reduction reads the sampler's slot at run time */
++        (index && !debug_get_bool_option("V3DV_DYN_EXPAND", false)) ||
+         (index && nir_tex_instr_need_sampler(instr) &&
+-         device->vk.enabled_features.samplerFilterMinmax) ||
++         device->vk.enabled_features.samplerFilterMinmax &&
++         !(debug_get_num_option("V3DV_MINMAX_DEBUG", 0) & 2)) ||
+         !descriptor_map_has_room(map, state->pipeline, set, binding,
+                                  base_index, plane))) {
+       /* Bindless: pass the address of the state record to the TMU */
+@@ -2312,7 +2322,8 @@ pipeline_populate_v3d_key(struct v3d_key *key,
+       p_stage->robustness.images == robust_image_enabled;
+    key->texel_buffer_offset = true;
+    key->sampler_reduction = p_stage->pipeline->device->devinfo.ver >= 71 &&
+-      p_stage->pipeline->device->vk.enabled_features.samplerFilterMinmax;
++      p_stage->pipeline->device->vk.enabled_features.samplerFilterMinmax &&
++      !(debug_get_num_option("V3DV_MINMAX_DEBUG", 0) & 1);
+    key->pipeline_stats =
+       p_stage->pipeline->device->vk.enabled_features.pipelineStatisticsQuery;
+    key->robust_image_access_2 =
+diff --git a/src/broadcom/vulkan/v3dvx_device.c b/src/broadcom/vulkan/v3dvx_device.c
+index 2f43629..8e5252b 100644
+--- a/src/broadcom/vulkan/v3dvx_device.c
++++ b/src/broadcom/vulkan/v3dvx_device.c
+@@ -271,6 +271,11 @@ v3dX(pack_sampler_state)(const struct v3dv_device *device,
+       s.min_filter_nearest = nearest || pCreateInfo->minFilter == VK_FILTER_NEAREST;
+       s.mag_filter_nearest = nearest || pCreateInfo->magFilter == VK_FILTER_NEAREST;
+    }
++   /* Hardware probe (tools/hwprobe.c): set one unassigned state bit */
++   if (getenv("V3D_HWPROBE_SAMPBIT")) {
++      const unsigned bit = atoi(getenv("V3D_HWPROBE_SAMPBIT"));
++      state[bit / 8] |= 1 << (bit % 8);
++   }
+    }
+ 
+    const VkSamplerReductionModeCreateInfo *red =
+diff --git a/src/broadcom/vulkan/v3dvx_image.c b/src/broadcom/vulkan/v3dvx_image.c
+index 0ca64c4..84054b0 100644
+--- a/src/broadcom/vulkan/v3dvx_image.c
++++ b/src/broadcom/vulkan/v3dvx_image.c
+@@ -187,8 +187,25 @@ pack_texture_shader_state_helper(struct v3dv_device *device,
+          /* See comment in XML field definition for rationale of the shifts */
+          tex.texture_base_pointer_cb = base_offset >> 6;
+          tex.texture_base_pointer_cr = base_offset >> 6;
++
++         /* Hardware probe (tools/hwprobe.c): read an RGBA32UI view as
++          * another texture type, each texel one 4x4 block.
++          */
++         if (getenv("V3D_HWPROBE_TEXTYPE") &&
++             image_view->vk.format == VK_FORMAT_R32G32B32A32_UINT) {
++            tex.texture_type = atoi(getenv("V3D_HWPROBE_TEXTYPE"));
++            tex.image_width *= 4;
++            tex.image_height *= 4;
++         }
+ #endif
+       }
++#if V3D_VERSION >= 71
++      /* Hardware probe: set one unassigned state bit */
++      if (getenv("V3D_HWPROBE_TEXBIT")) {
++         const unsigned bit = atoi(getenv("V3D_HWPROBE_TEXBIT"));
++         image_view->planes[plane].texture_shader_state[index][bit / 8] |= 1 << (bit % 8);
++      }
++#endif
+    }
+ }
+ 

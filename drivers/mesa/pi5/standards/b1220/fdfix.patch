@@ -1,0 +1,59 @@
+From fb3486b8f33ac3fd6576d4951f96ac51046bce7b Mon Sep 17 00:00:00 2001
+From: claude <claude@local>
+Date: Sat, 19 Dec 2026 10:32:48 -0500
+Subject: [PATCH] v3d: fd ownership (screen-cache dup leak, kmsro double close)
+
+---
+ src/gallium/drivers/v3d/v3d_screen.c        |  6 +++++-
+ src/gallium/winsys/v3d/drm/v3d_drm_winsys.c | 11 +++++++++--
+ 2 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 93dd0f8..5f6f244 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -85,6 +85,9 @@ v3d_screen_destroy(struct pipe_screen *pscreen)
+         _mesa_hash_table_destroy(screen->bo_handles, NULL);
+         v3d_bufmgr_destroy(pscreen);
+         slab_destroy_parent(&screen->transfer_pool);
++        /* With kmsro the screen fd is ro->gpu_fd, which ro->destroy closes; closing it again below could
++         * close an unrelated fd another thread opened with the same number in between. */
++        const bool fd_owned_by_ro = screen->ro && screen->ro->gpu_fd == screen->fd;
+         if (screen->ro)
+                 screen->ro->destroy(screen->ro);
+ 
+@@ -101,7 +104,8 @@ v3d_screen_destroy(struct pipe_screen *pscreen)
+ 
+         u_transfer_helper_destroy(pscreen->transfer_helper);
+ 
+-        close(screen->fd);
++        if (!fd_owned_by_ro)
++                close(screen->fd);
+         ralloc_free(pscreen);
+ }
+ 
+diff --git a/src/gallium/winsys/v3d/drm/v3d_drm_winsys.c b/src/gallium/winsys/v3d/drm/v3d_drm_winsys.c
+index 0386cde..95120ce 100644
+--- a/src/gallium/winsys/v3d/drm/v3d_drm_winsys.c
++++ b/src/gallium/winsys/v3d/drm/v3d_drm_winsys.c
+@@ -34,8 +34,15 @@
+ struct pipe_screen *
+ v3d_drm_screen_create(int fd, const struct pipe_screen_config *config)
+ {
+-   return u_pipe_screen_lookup_or_create(os_dupfd_cloexec(fd), config,
+-                                         NULL, v3d_screen_create);
++   /* The screen cache is keyed by file description. On a hit the cached screen keeps its own fd, so the
++    * dup made here would leak (one fd per GBM device / EGL display on an already-open description).
++    * On a create failure v3d_screen_create has closed it already. */
++   int dupfd = os_dupfd_cloexec(fd);
++   struct pipe_screen *pscreen =
++      u_pipe_screen_lookup_or_create(dupfd, config, NULL, v3d_screen_create);
++   if (pscreen && pscreen->get_screen_fd(pscreen) != dupfd)
++      close(dupfd);
++   return pscreen;
+ }
+ 
+ struct pipe_screen *
+-- 
+2.54.0 (Apple Git-157)
+

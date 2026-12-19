@@ -1,0 +1,48 @@
+DRAFT ONLY - not sent (lane rule: nothing goes upstream).
+
+Title: render-test: unchecked texture creation dereferences null after a failed createTexture (SIGSEGV in Release)
+
+Project: shader-slang/slang 7e77f5d (2026-12-19), external/slang-rhi 3cee449.
+
+What happens
+  In Release builds SLANG_ASSERT is compiled out, so render-test uses texture handles from createTexture()
+  without checking them. When a texture cannot be created (here: the Vulkan device was lost by an earlier
+  submit in the same cached device, or the device can't create the requested multisampled storage texture),
+  render-test crashes instead of reporting the failure:
+
+  1. tools/render-test/render-test-main.cpp, RenderTestApp::_initializeRenderPass():
+       m_depthBuffer = m_device->createTexture(depthBufferDesc, nullptr);
+       SLANG_ASSERT(m_depthBuffer);
+       m_depthBufferView = m_device->createTextureView(m_depthBuffer, {});   // null texture
+     -> SIGSEGV in rhi::TextureView::TextureView(rhi::Texture*, ...) via vk::DeviceImpl::createTextureView.
+     Same for m_colorBuffer / m_colorBufferView.
+  2. tools/render-test/shader-renderer-util.cpp, ShaderRendererUtil::generateTexture()/createTexture():
+       textureOut = device->createTexture(textureDesc);
+       clearTexture(textureOut.get(), inputDesc.content, device);           // null texture
+     -> SIGSEGV in ShaderRendererUtil::clearTexture.
+
+Reproduce (Linux, Vulkan, Intel Haswell HasVK, Mesa 27.0.0-devel):
+  slang-test -api vk -skip-api-detection -compile-test false tests/glsl-intrinsic/atomic/atomicStorageBuffer.slang
+  slang-test -api vk -skip-api-detection -compile-test false tests/compute/texture-subscript-multisample.slang
+  slang-test -api vk -skip-api-detection -compile-test false tests/compute/spirv-multisampled-array-texel-pointer-atomic.slang
+  With -use-test-server each crash kills test-server and the retry crashes again (209 crashes in one run here).
+
+Expected
+  createTexture/createTextureView failures are returned (SLANG_RETURN_ON_FAIL / SLANG_E_NOT_AVAILABLE) so the
+  test fails or is ignored cleanly, as the other RHI calls in _initializeRenderPass's callers already do.
+
+Suggested fix
+  Make _initializeRenderPass() return Result and check each createTexture/createTextureView; in
+  generateTexture() return SLANG_FAIL before clearTexture() when textureOut is null.
+
+Second issue (separate report, DRAFT ONLY, not sent)
+Title: render-test passes a pipeline layout without the descriptor set the shader declares (__slang_resource_heap)
+
+  Tests that use the bindless resource heap (e.g. tests/neural/*, tests/autodiff/diff-ptr-type-custom.slang,
+  tests/spirv/byte-address-buffer-with-branch-as-bindless.slang) compile to SPIR-V that declares
+  `__slang_resource_heap` at set 1, binding 2 (RuntimeDescriptorArray), but the VkPipelineLayout render-test /
+  slang-rhi passes to vkCreateComputePipelines has no such set. That is invalid Vulkan usage
+  (VUID-VkComputePipelineCreateInfo-layout-07988: every resource the shader uses must be in the layout).
+  On Intel HasVK this crashed the driver in anv_nir_apply_pipeline_layout (driver now fixed to fail cleanly);
+  other drivers may crash or misbehave too. Expected: slang-rhi builds the layout including the heap set, or
+  the test is skipped on devices without descriptor indexing / the bindless heap feature.

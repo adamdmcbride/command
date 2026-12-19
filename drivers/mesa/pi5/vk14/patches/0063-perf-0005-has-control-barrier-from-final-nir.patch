@@ -1,0 +1,86 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index f3580c1..43ea252 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -22,6 +22,7 @@ libbroadcom_compiler_files = files(
+   'v3d_nir_lower_blend.c',
+   'v3d_nir_lower_io.c',
+   'v3d_viewport.cpp',
++  'v3d_barrier_scan.cpp',
+   'v3d_packed.cpp',
+   'v3d_half.cpp',
+   'v3d_nir_lower_image_load_store.c',
+diff --git a/src/broadcom/compiler/v3d_barrier_scan.cpp b/src/broadcom/compiler/v3d_barrier_scan.cpp
+new file mode 100644
+index 0000000..ceae6f6
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_barrier_scan.cpp
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: MIT
++// Whether a compiled shader really executes a workgroup control barrier.
++//
++// nir_shader_info::uses_control_barrier is gathered before the v3d compiler's
++// own lowering, and some of that lowering adds barriers afterwards (for example
++// nir_zero_initialize_shared_memory for zeroInitializeWorkgroupMemory). The CSD
++// dispatch relies on this flag to cap supergroup packing so a whole supergroup
++// can be resident at a TSY barrier; a stale "false" lets a supergroup outgrow
++// the QPU threads and hang at the barrier. Scan the final NIR instead.
++#include "v3d_barrier_scan.h"
++
++extern "C" bool v3d_nir_has_control_barrier(const nir_shader *s)
++{
++    if (s->info.uses_control_barrier)
++        return true;
++    nir_foreach_function_impl(impl, s) {
++        nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++                if (instr->type != nir_instr_type_intrinsic)
++                    continue;
++                const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                if (intr->intrinsic == nir_intrinsic_barrier &&
++                    nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP)
++                    return true;
++            }
++        }
++    }
++    return false;
++}
+diff --git a/src/broadcom/compiler/v3d_barrier_scan.h b/src/broadcom/compiler/v3d_barrier_scan.h
+new file mode 100644
+index 0000000..09c02cb
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_barrier_scan.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef V3D_BARRIER_SCAN_H
++#define V3D_BARRIER_SCAN_H
++#include "compiler/nir/nir.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++bool v3d_nir_has_control_barrier(const nir_shader *s);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 9f25960..062d08f 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -24,6 +24,7 @@
+ #include "broadcom/common/v3d_device_info.h"
+ #include "v3d_compiler.h"
+ #include "v3d_half.h"
++#include "v3d_barrier_scan.h"
+ #include "compiler/nir/nir_schedule.h"
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/nir/nir_builtin_builder.h"
+@@ -1066,7 +1067,7 @@ v3d_set_prog_data(struct v3d_compile *c,
+         prog_data->qpu_read_stalls = c->qpu_inst_stalled_count;
+         prog_data->compile_strategy_idx = c->compile_strategy_idx;
+         prog_data->tmu_dirty_rcl = c->tmu_dirty_rcl;
+-        prog_data->has_control_barrier = c->s->info.uses_control_barrier;
++        prog_data->has_control_barrier = v3d_nir_has_control_barrier(c->s);
+         prog_data->has_global_address = c->has_global_address;
+ 
+         v3d_set_prog_data_uniforms(c, prog_data);

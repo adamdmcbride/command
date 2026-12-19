@@ -1,0 +1,139 @@
+diff --git a/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.cpp b/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.cpp
+index 65ddc96..c335c17 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.cpp
++++ b/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.cpp
+@@ -391,26 +391,9 @@ lower(nir_builder *b, nir_tex_instr *t)
+                 nir_iand_imm(b, t->src[sh].src.ssa, ~31u) :
+                 nir_load_sampler_state_addr_v3d(b, 32, .base = (int)t->sampler_index);
+         nir_def *word = load_slot(b, slot, V3D_SAMPLER_REDUCTION_OFFSET);
+-        /* V3DV_MINMAX_DEBUG bisect bits (patch 0038): 8 = the slot load only,
+-         * 16 = the branch with the original lookup in both arms, 4 = no
+-         * implicit LOD query.
+-         */
+-        const unsigned dbg = debug_get_num_option("V3DV_MINMAX_DEBUG", 0);
+-        if (dbg & 8) {
+-                nir_tex_instr *o = nir_instr_as_tex(nir_instr_clone(b->shader, &t->instr));
+-                nir_builder_instr_insert(b, &o->instr);
+-                nir_def *z = nir_u2f32(b, nir_iand_imm(b, word, 0x10000000));
+-                nir_def_replace(&t->def, nir_fadd(b, &o->def, nir_f2fN(b, z, t->def.bit_size)));
+-                return;
+-        }
+-
+         nir_push_if(b, nir_i2b(b, nir_iand_imm(b, word, 3)));
+         nir_def *red_res;
+-        if (dbg & 16) {
+-                nir_tex_instr *o = nir_instr_as_tex(nir_instr_clone(b->shader, &t->instr));
+-                nir_builder_instr_insert(b, &o->instr);
+-                red_res = &o->def;
+-        } else {
++        {
+                 red r{};
+                 r.tex = t;
+                 nir_def *p1 = load_slot(b, slot, V3D_BINDLESS_SAMPLER_P1_OFFSET);
+@@ -422,10 +405,8 @@ lower(nir_builder *b, nir_tex_instr *t)
+                 int oi = nir_tex_instr_src_index(t, nir_tex_src_offset);
+                 r.offset = oi >= 0 ? t->src[oi].src.ssa : NULL;
+                 nir_def *coord = t->src[nir_tex_instr_src_index(t, nir_tex_src_coord)].src.ssa;
+-                /* 2D and 2D arrays: one gather per level (V3DV_MINMAX_DEBUG
+-                 * bit 32: the per-corner fetches instead)
+-                 */
+-                r.gather = t->sampler_dim == GLSL_SAMPLER_DIM_2D && !(dbg & 32);
++                /* 2D and 2D arrays: one gather per level */
++                r.gather = t->sampler_dim == GLSL_SAMPLER_DIM_2D;
+                 if (r.gather) {
+                         r.size0 = nir_i2f32(b, nir_trim_vector(b, level_query(b, &r, nir_texop_txs,
+                                                                                nir_imm_int(b, 0)), 2));
+@@ -444,8 +425,7 @@ lower(nir_builder *b, nir_tex_instr *t)
+                 nir_def *lod;
+                 if (t->op == nir_texop_txl) {
+                         lod = t->src[nir_tex_instr_src_index(t, nir_tex_src_lod)].src.ssa;
+-                } else if (!(dbg & 4) &&
+-                           (b->shader->info.stage == MESA_SHADER_FRAGMENT ||
++                } else if ((b->shader->info.stage == MESA_SHADER_FRAGMENT ||
+                             b->shader->info.derivative_group != DERIVATIVE_GROUP_NONE)) {
+                         /* the base LOD the hardware computes */
+                         nir_tex_instr *q = nir_instr_as_tex(nir_instr_clone(b->shader, &t->instr));
+diff --git a/src/broadcom/compiler/v3d_tex.c b/src/broadcom/compiler/v3d_tex.c
+index 7b54048..adc3226 100644
+--- a/src/broadcom/compiler/v3d_tex.c
++++ b/src/broadcom/compiler/v3d_tex.c
+@@ -361,9 +361,6 @@ v3d_vir_emit_tex(struct v3d_compile *c, nir_tex_instr *instr)
+         struct V3D42_TMU_CONFIG_PARAMETER_2 p2_unpacked;
+         memset(&p2_unpacked, 0, sizeof(p2_unpacked));
+         p2_unpacked.op = V3D_TMU_OP_REGULAR;
+-        /* Hardware probe (tools/hwprobe.c): another op for regular lookups */
+-        if (getenv("V3D_HWPROBE_TMUOP"))
+-                p2_unpacked.op = atoi(getenv("V3D_HWPROBE_TMUOP")) & 0xf;
+         p2_unpacked.gather_mode = instr->op == nir_texop_tg4;
+         p2_unpacked.gather_component = instr->component;
+         p2_unpacked.coefficient_mode = instr->op == nir_texop_txd;
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index b294ac8..2a83f7b 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -1385,8 +1385,7 @@ lower_tex_src(nir_builder *b,
+         /* min/max reduction reads the sampler's slot at run time */
+         (index && !debug_get_bool_option("V3DV_DYN_EXPAND", false)) ||
+         (index && nir_tex_instr_need_sampler(instr) &&
+-         device->vk.enabled_features.samplerFilterMinmax &&
+-         !(debug_get_num_option("V3DV_MINMAX_DEBUG", 0) & 2)) ||
++         device->vk.enabled_features.samplerFilterMinmax) ||
+         !descriptor_map_has_room(map, state->pipeline, set, binding,
+                                  base_index, plane))) {
+       /* Bindless: pass the address of the state record to the TMU */
+@@ -2361,8 +2360,7 @@ pipeline_populate_v3d_key(struct v3d_key *key,
+       p_stage->robustness.images == robust_image_enabled;
+    key->texel_buffer_offset = true;
+    key->sampler_reduction = p_stage->pipeline->device->devinfo.ver >= 71 &&
+-      p_stage->pipeline->device->vk.enabled_features.samplerFilterMinmax &&
+-      !(debug_get_num_option("V3DV_MINMAX_DEBUG", 0) & 1);
++      p_stage->pipeline->device->vk.enabled_features.samplerFilterMinmax;
+    key->pipeline_stats =
+       p_stage->pipeline->device->vk.enabled_features.pipelineStatisticsQuery;
+    key->robust_image_access_2 =
+diff --git a/src/broadcom/vulkan/v3dvx_device.c b/src/broadcom/vulkan/v3dvx_device.c
+index 8e5252b..2f43629 100644
+--- a/src/broadcom/vulkan/v3dvx_device.c
++++ b/src/broadcom/vulkan/v3dvx_device.c
+@@ -271,11 +271,6 @@ v3dX(pack_sampler_state)(const struct v3dv_device *device,
+       s.min_filter_nearest = nearest || pCreateInfo->minFilter == VK_FILTER_NEAREST;
+       s.mag_filter_nearest = nearest || pCreateInfo->magFilter == VK_FILTER_NEAREST;
+    }
+-   /* Hardware probe (tools/hwprobe.c): set one unassigned state bit */
+-   if (getenv("V3D_HWPROBE_SAMPBIT")) {
+-      const unsigned bit = atoi(getenv("V3D_HWPROBE_SAMPBIT"));
+-      state[bit / 8] |= 1 << (bit % 8);
+-   }
+    }
+ 
+    const VkSamplerReductionModeCreateInfo *red =
+diff --git a/src/broadcom/vulkan/v3dvx_image.c b/src/broadcom/vulkan/v3dvx_image.c
+index 84054b0..0ca64c4 100644
+--- a/src/broadcom/vulkan/v3dvx_image.c
++++ b/src/broadcom/vulkan/v3dvx_image.c
+@@ -187,25 +187,8 @@ pack_texture_shader_state_helper(struct v3dv_device *device,
+          /* See comment in XML field definition for rationale of the shifts */
+          tex.texture_base_pointer_cb = base_offset >> 6;
+          tex.texture_base_pointer_cr = base_offset >> 6;
+-
+-         /* Hardware probe (tools/hwprobe.c): read an RGBA32UI view as
+-          * another texture type, each texel one 4x4 block.
+-          */
+-         if (getenv("V3D_HWPROBE_TEXTYPE") &&
+-             image_view->vk.format == VK_FORMAT_R32G32B32A32_UINT) {
+-            tex.texture_type = atoi(getenv("V3D_HWPROBE_TEXTYPE"));
+-            tex.image_width *= 4;
+-            tex.image_height *= 4;
+-         }
+ #endif
+       }
+-#if V3D_VERSION >= 71
+-      /* Hardware probe: set one unassigned state bit */
+-      if (getenv("V3D_HWPROBE_TEXBIT")) {
+-         const unsigned bit = atoi(getenv("V3D_HWPROBE_TEXBIT"));
+-         image_view->planes[plane].texture_shader_state[index][bit / 8] |= 1 << (bit % 8);
+-      }
+-#endif
+    }
+ }
+ 

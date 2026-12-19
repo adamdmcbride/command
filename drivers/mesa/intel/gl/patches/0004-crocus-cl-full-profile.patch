@@ -1,0 +1,451 @@
+From a6289f69d6efadde19af6374d4a1754c27c58539 Mon Sep 17 00:00:00 2001
+From: intel-gl <lane@local>
+Date: Sat, 19 Dec 2026 02:30:36 -0500
+Subject: [PATCH] crocus: 128 sampler views and 64 images for Haswell compute
+ (OpenCL full profile); 128-entry surface groups
+
+---
+ src/gallium/drivers/crocus/crocus_context.h | 31 ++++++++------
+ src/gallium/drivers/crocus/crocus_draw.c    |  2 +-
+ src/gallium/drivers/crocus/crocus_program.c | 47 ++++++++++++---------
+ src/gallium/drivers/crocus/crocus_resolve.c | 13 +++---
+ src/gallium/drivers/crocus/crocus_screen.c  | 10 ++++-
+ src/gallium/drivers/crocus/crocus_state.c   | 39 +++++++++++------
+ 6 files changed, 88 insertions(+), 54 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_context.h b/src/gallium/drivers/crocus/crocus_context.h
+index 183b30e..7cdba12 100644
+--- a/src/gallium/drivers/crocus/crocus_context.h
++++ b/src/gallium/drivers/crocus/crocus_context.h
+@@ -354,6 +354,11 @@ enum {
+    CROCUS_SURFACE_NOT_USED = 0xa0a0a0a0,
+ };
+ 
++/* Largest surface group, and the most binding table entries a shader may use
++ * (BTIs 240-255 are reserved for SLM and stateless access on Gfx7). */
++#define CROCUS_SURFACE_GROUP_MAX 128
++#define CROCUS_MAX_BINDING_TABLE_SIZE 240
++
+ struct crocus_binding_table {
+    uint32_t size_bytes;
+ 
+@@ -363,8 +368,9 @@ struct crocus_binding_table {
+    /** Initial offset of each group. */
+    uint32_t offsets[CROCUS_SURFACE_GROUP_COUNT];
+ 
+-   /** Mask of surfaces used in each group. */
+-   uint64_t used_mask[CROCUS_SURFACE_GROUP_COUNT];
++   /** Mask of surfaces used in each group (up to CROCUS_SURFACE_GROUP_MAX:
++    * OpenCL's full profile needs 128 read images in one compute group). */
++   BITSET_DECLARE(used_mask[CROCUS_SURFACE_GROUP_COUNT], CROCUS_SURFACE_GROUP_MAX);
+ };
+ 
+ /**
+@@ -401,7 +407,7 @@ struct crocus_compiled_shader {
+    struct crocus_binding_table bt;
+ 
+    uint32_t bind_bo_offset;
+-   uint32_t surf_offset[128];//TODO
++   uint32_t surf_offset[CROCUS_MAX_BINDING_TABLE_SIZE];
+ };
+ 
+ /**
+@@ -420,16 +426,16 @@ struct crocus_shader_state {
+    struct crocus_image_view image[PIPE_MAX_SHADER_IMAGES];
+ 
+    struct crocus_sampler_state *samplers[CROCUS_MAX_TEXTURE_SAMPLERS];
+-   struct crocus_sampler_view *textures[CROCUS_MAX_TEXTURE_SAMPLERS];
++   struct crocus_sampler_view *textures[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+ 
+    /** Bitfield of which constant buffers are bound (non-null). */
+    uint32_t bound_cbufs;
+ 
+    /** Bitfield of which image views are bound (non-null). */
+-   uint32_t bound_image_views;
++   uint64_t bound_image_views;
+ 
+-   /** Bitfield of which sampler views are bound (non-null). */
+-   uint32_t bound_sampler_views;
++   /** Which sampler views are bound (non-null). */
++   BITSET_DECLARE(bound_sampler_views, PIPE_MAX_SHADER_SAMPLER_VIEWS);
+ 
+    /** Bitfield of which shader storage buffers are bound (non-null). */
+    uint32_t bound_ssbos;
+@@ -896,10 +902,8 @@ static inline uint32_t crocus_group_index_to_bti(const struct crocus_binding_tab
+                                                  uint32_t index)
+ {
+    assert(index < bt->sizes[group]);
+-   uint64_t mask = bt->used_mask[group];
+-   uint64_t bit = 1ull << index;
+-   if (bit & mask) {
+-      return bt->offsets[group] + util_bitcount64((bit - 1) & mask);
++   if (BITSET_TEST(bt->used_mask[group], index)) {
++      return bt->offsets[group] + BITSET_PREFIX_SUM(bt->used_mask[group], index);
+    } else {
+       return CROCUS_SURFACE_NOT_USED;
+    }
+@@ -914,12 +918,11 @@ static inline uint32_t
+ crocus_bti_to_group_index(const struct crocus_binding_table *bt,
+                           enum crocus_surface_group group, uint32_t bti)
+ {
+-   uint64_t used_mask = bt->used_mask[group];
+    assert(bti >= bt->offsets[group]);
+ 
+    uint32_t c = bti - bt->offsets[group];
+-   while (used_mask) {
+-      int i = u_bit_scan64(&used_mask);
++   unsigned i;
++   BITSET_FOREACH_SET(i, bt->used_mask[group], CROCUS_SURFACE_GROUP_MAX) {
+       if (c == 0)
+          return i;
+       c--;
+diff --git a/src/gallium/drivers/crocus/crocus_draw.c b/src/gallium/drivers/crocus/crocus_draw.c
+index 3b3d73d..a2cbdb6 100644
+--- a/src/gallium/drivers/crocus/crocus_draw.c
++++ b/src/gallium/drivers/crocus/crocus_draw.c
+@@ -451,7 +451,7 @@ crocus_update_grid_size_resource(struct crocus_context *ice,
+ {
+    struct crocus_state_ref *grid_ref = &ice->state.grid_size;
+    const struct crocus_compiled_shader *shader = ice->shaders.prog[MESA_SHADER_COMPUTE];
+-   bool grid_needs_surface = shader->bt.used_mask[CROCUS_SURFACE_GROUP_CS_WORK_GROUPS];
++   bool grid_needs_surface = BITSET_TEST(shader->bt.used_mask[CROCUS_SURFACE_GROUP_CS_WORK_GROUPS], 0);
+ 
+    if (grid->indirect) {
+       pipe_resource_reference(&grid_ref->res, grid->indirect);
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index 6c84b2d..4938cd1 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -729,7 +729,7 @@ crocus_print_binding_table(FILE *fp, const char *name,
+       uint32_t size = bt->sizes[i];
+       total += size;
+       if (size)
+-         compacted += util_bitcount64(bt->used_mask[i]);
++         compacted += BITSET_COUNT(bt->used_mask[i]);
+    }
+ 
+    if (total == 0) {
+@@ -747,9 +747,8 @@ crocus_print_binding_table(FILE *fp, const char *name,
+ 
+    uint32_t entry = 0;
+    for (int i = 0; i < CROCUS_SURFACE_GROUP_COUNT; i++) {
+-      uint64_t mask = bt->used_mask[i];
+-      while (mask) {
+-         int index = u_bit_scan64(&mask);
++      unsigned index;
++      BITSET_FOREACH_SET(index, bt->used_mask[i], CROCUS_SURFACE_GROUP_MAX) {
+          fprintf(fp, "  [%u] %s #%d\n", entry++, surface_group_names[i], index);
+       }
+    }
+@@ -758,7 +757,7 @@ crocus_print_binding_table(FILE *fp, const char *name,
+ 
+ enum {
+    /* Max elements in a surface group. */
+-   SURFACE_GROUP_MAX_ELEMENTS = 64,
++   SURFACE_GROUP_MAX_ELEMENTS = CROCUS_SURFACE_GROUP_MAX,
+ };
+ 
+ static void
+@@ -778,12 +777,21 @@ rewrite_src_with_bti(nir_builder *b, struct crocus_binding_table *bt,
+       /* Indirect usage makes all the surfaces of the group to be available,
+        * so we can just add the base.
+        */
+-      assert(bt->used_mask[group] == BITFIELD64_MASK(bt->sizes[group]));
++      assert(BITSET_COUNT(bt->used_mask[group]) == bt->sizes[group]);
+       bti = nir_iadd_imm(b, src->ssa, bt->offsets[group]);
+    }
+    nir_src_rewrite(src, bti);
+ }
+ 
++/* Mark the first sizes[group] surfaces of a group used. */
++static void
++bt_use_all(struct crocus_binding_table *bt, enum crocus_surface_group group)
++{
++   BITSET_ZERO(bt->used_mask[group]);
++   if (bt->sizes[group])
++      BITSET_SET_RANGE(bt->used_mask[group], 0, bt->sizes[group] - 1);
++}
++
+ static void
+ mark_used_with_src(struct crocus_binding_table *bt, nir_src *src,
+                    enum crocus_surface_group group)
+@@ -793,10 +801,10 @@ mark_used_with_src(struct crocus_binding_table *bt, nir_src *src,
+    if (nir_src_is_const(*src)) {
+       uint64_t index = nir_src_as_uint(*src);
+       assert(index < bt->sizes[group]);
+-      bt->used_mask[group] |= 1ull << index;
++      BITSET_SET(bt->used_mask[group], index);
+    } else {
+       /* There's an indirect usage, we need all the surfaces. */
+-      bt->used_mask[group] = BITFIELD64_MASK(bt->sizes[group]);
++      bt_use_all(bt, group);
+    }
+ }
+ 
+@@ -831,16 +839,14 @@ crocus_setup_binding_table(const struct intel_device_info *devinfo,
+    if (info->stage == MESA_SHADER_FRAGMENT) {
+       bt->sizes[CROCUS_SURFACE_GROUP_RENDER_TARGET] = num_render_targets;
+       /* All render targets used. */
+-      bt->used_mask[CROCUS_SURFACE_GROUP_RENDER_TARGET] =
+-         BITFIELD64_MASK(num_render_targets);
++      bt_use_all(bt, CROCUS_SURFACE_GROUP_RENDER_TARGET);
+ 
+       /* Setup render target read surface group in order to support non-coherent
+        * framebuffer fetch on Gfx7
+        */
+       if (devinfo->ver >= 6 && info->outputs_read) {
+          bt->sizes[CROCUS_SURFACE_GROUP_RENDER_TARGET_READ] = num_render_targets;
+-         bt->used_mask[CROCUS_SURFACE_GROUP_RENDER_TARGET_READ] =
+-            BITFIELD64_MASK(num_render_targets);
++         bt_use_all(bt, CROCUS_SURFACE_GROUP_RENDER_TARGET_READ);
+       }
+    } else if (info->stage == MESA_SHADER_COMPUTE) {
+       bt->sizes[CROCUS_SURFACE_GROUP_CS_WORK_GROUPS] = 1;
+@@ -850,16 +856,16 @@ crocus_setup_binding_table(const struct intel_device_info *devinfo,
+        */
+       if (devinfo->ver == 6) {
+          bt->sizes[CROCUS_SURFACE_GROUP_SOL] = ELK_MAX_SOL_BINDINGS;
+-         bt->used_mask[CROCUS_SURFACE_GROUP_SOL] = (uint64_t)-1;
++         bt_use_all(bt, CROCUS_SURFACE_GROUP_SOL);
+       }
+    }
+ 
+    bt->sizes[CROCUS_SURFACE_GROUP_TEXTURE] = BITSET_LAST_BIT(info->textures_used);
+-   bt->used_mask[CROCUS_SURFACE_GROUP_TEXTURE] = info->textures_used[0];
++   BITSET_COPY(bt->used_mask[CROCUS_SURFACE_GROUP_TEXTURE], info->textures_used);
+ 
+    if (info->uses_texture_gather && devinfo->ver < 8) {
+       bt->sizes[CROCUS_SURFACE_GROUP_TEXTURE_GATHER] = BITSET_LAST_BIT(info->textures_used);
+-      bt->used_mask[CROCUS_SURFACE_GROUP_TEXTURE_GATHER] = info->textures_used[0];
++      BITSET_COPY(bt->used_mask[CROCUS_SURFACE_GROUP_TEXTURE_GATHER], info->textures_used);
+    }
+ 
+    bt->sizes[CROCUS_SURFACE_GROUP_IMAGE] = info->num_images;
+@@ -890,7 +896,7 @@ crocus_setup_binding_table(const struct intel_device_info *devinfo,
+          nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+          switch (intrin->intrinsic) {
+          case nir_intrinsic_load_num_workgroups:
+-            bt->used_mask[CROCUS_SURFACE_GROUP_CS_WORK_GROUPS] = 1;
++            BITSET_SET(bt->used_mask[CROCUS_SURFACE_GROUP_CS_WORK_GROUPS], 0);
+             break;
+ 
+          case nir_intrinsic_load_output:
+@@ -934,7 +940,7 @@ crocus_setup_binding_table(const struct intel_device_info *devinfo,
+    /* When disable we just mark everything as used. */
+    if (unlikely(skip_compacting_binding_tables())) {
+       for (int i = 0; i < CROCUS_SURFACE_GROUP_COUNT; i++)
+-         bt->used_mask[i] = BITFIELD64_MASK(bt->sizes[i]);
++         bt_use_all(bt, (enum crocus_surface_group)i);
+    }
+ 
+    /* Calculate the offsets and the binding table size based on the used
+@@ -943,11 +949,12 @@ crocus_setup_binding_table(const struct intel_device_info *devinfo,
+     */
+    uint32_t next = 0;
+    for (int i = 0; i < CROCUS_SURFACE_GROUP_COUNT; i++) {
+-      if (bt->used_mask[i] != 0) {
++      if (!BITSET_IS_EMPTY(bt->used_mask[i])) {
+          bt->offsets[i] = next;
+-         next += util_bitcount64(bt->used_mask[i]);
++         next += BITSET_COUNT(bt->used_mask[i]);
+       }
+    }
++   assert(next <= CROCUS_MAX_BINDING_TABLE_SIZE);
+    bt->size_bytes = next * 4;
+ 
+    if (INTEL_DEBUG(DEBUG_BT)) {
+@@ -2304,7 +2311,7 @@ crocus_compile_ff_gs(struct crocus_context *ice, struct elk_ff_gs_prog_key *key)
+ 
+    if (screen->devinfo.ver == 6) {
+       bt.sizes[CROCUS_SURFACE_GROUP_SOL] = ELK_MAX_SOL_BINDINGS;
+-      bt.used_mask[CROCUS_SURFACE_GROUP_SOL] = (uint64_t)-1;
++      BITSET_SET_RANGE(bt.used_mask[CROCUS_SURFACE_GROUP_SOL], 0, ELK_MAX_SOL_BINDINGS - 1);
+ 
+       bt.size_bytes = ELK_MAX_SOL_BINDINGS * 4;
+    }
+diff --git a/src/gallium/drivers/crocus/crocus_resolve.c b/src/gallium/drivers/crocus/crocus_resolve.c
+index 7fd8cd2..9253f81 100644
+--- a/src/gallium/drivers/crocus/crocus_resolve.c
++++ b/src/gallium/drivers/crocus/crocus_resolve.c
+@@ -92,10 +92,13 @@ resolve_sampler_views(struct crocus_context *ice,
+                       bool *draw_aux_buffer_disabled,
+                       bool consider_framebuffer)
+ {
+-   uint32_t views = info ? (shs->bound_sampler_views & info->textures_used[0]) : 0;
++   if (!info)
++      return;
+ 
+-   while (views) {
+-      const int i = u_bit_scan(&views);
++   unsigned i;
++   BITSET_FOREACH_SET(i, info->textures_used, PIPE_MAX_SHADER_SAMPLER_VIEWS) {
++      if (!BITSET_TEST(shs->bound_sampler_views, i))
++         continue;
+       struct crocus_sampler_view *isv = shs->textures[i];
+ 
+       if (isv->res->base.b.target != PIPE_BUFFER) {
+@@ -133,10 +136,10 @@ resolve_image_views(struct crocus_context *ice,
+                     bool consider_framebuffer)
+ {
+    /* TODO: Consider images used by program */
+-   uint32_t views = shs->bound_image_views;
++   uint64_t views = shs->bound_image_views;
+ 
+    while (views) {
+-      const int i = u_bit_scan(&views);
++      const int i = u_bit_scan64(&views);
+       struct pipe_image_view *pview = &shs->image[i].base;
+       struct crocus_resource *res = (void *) pview->resource;
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_screen.c b/src/gallium/drivers/crocus/crocus_screen.c
+index 206c1a8..0f85479 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.c
++++ b/src/gallium/drivers/crocus/crocus_screen.c
+@@ -182,6 +182,12 @@ crocus_init_shader_caps(struct crocus_screen *screen)
+       caps->max_texture_samplers =
+       caps->max_sampler_views =
+          (devinfo->verx10 >= 75) ? CROCUS_MAX_TEXTURE_SAMPLERS : 16;
++      /* Haswell compute: OpenCL's full profile needs 128 read and 64 write
++       * images.  Sampler views (surfaces) are only bounded by the binding
++       * table (240 entries); sampler states stay at 32.
++       */
++      if (devinfo->verx10 >= 75 && i == MESA_SHADER_COMPUTE)
++         caps->max_sampler_views = PIPE_MAX_SHADER_SAMPLER_VIEWS;
+ 
+       /* Haswell's vec4 stages (VS/TCS/TES/GS) have typed surface messages
+        * too (SIMD4x2), and ELK's vec4 backend emits image load/store/atomics
+@@ -191,7 +197,9 @@ crocus_init_shader_caps(struct crocus_screen *screen)
+       if ((devinfo->ver >= 7 &&
+            (i == MESA_SHADER_FRAGMENT || i == MESA_SHADER_COMPUTE)) ||
+           devinfo->verx10 >= 75)
+-         caps->max_shader_images = CROCUS_MAX_TEXTURE_SAMPLERS;
++         caps->max_shader_images =
++            (devinfo->verx10 >= 75 && i == MESA_SHADER_COMPUTE) ?
++            PIPE_MAX_SHADER_IMAGES : CROCUS_MAX_TEXTURE_SAMPLERS;
+ 
+       caps->max_shader_buffers =
+          devinfo->ver >= 7 ? (CROCUS_MAX_ABOS + CROCUS_MAX_SSBOS) : 0;
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index be4bf07..1386df4 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -2605,6 +2605,14 @@ crocus_upload_sampler_states(struct crocus_context *ice,
+     */
+    unsigned count = info ? BITSET_LAST_BIT(info->textures_used) : 0;
+ 
++   /* Compute may use up to 128 textures (OpenCL images, all texel fetches
++    * that ignore sampler state) but only CROCUS_MAX_TEXTURE_SAMPLERS
++    * sampler states exist; OpenCL samplers are numbered separately.
++    */
++   if (info)
++      count = MAX2(MIN2(count, CROCUS_MAX_TEXTURE_SAMPLERS),
++                   BITSET_LAST_BIT(info->samplers_used));
++
+    if (!count)
+       return;
+ 
+@@ -2622,7 +2630,10 @@ crocus_upload_sampler_states(struct crocus_context *ice,
+       struct crocus_sampler_state *state = shs->samplers[i];
+       struct crocus_sampler_view *tex = shs->textures[i];
+ 
+-      if (!state || !tex) {
++      /* OpenCL binds samplers without a view at the same index; such a
++       * sampler state is still needed (texture-dependent tweaks skipped).
++       */
++      if (!state || (!tex && stage != MESA_SHADER_COMPUTE)) {
+          memset(map, 0, 4 * GENX(SAMPLER_STATE_length));
+       } else {
+          unsigned border_color_offset = 0;
+@@ -2636,7 +2647,9 @@ crocus_upload_sampler_states(struct crocus_context *ice,
+           * Override the wrap_t value here to GL_REPEAT to keep
+           * any nonexistent border pixels from floating in.
+           */
+-         if (tex->base.target == PIPE_TEXTURE_1D)
++         if (!tex)
++            ;
++         else if (tex->base.target == PIPE_TEXTURE_1D)
+             wa = SAMP_T_WRAP;
+          else if (tex->base.target == PIPE_TEXTURE_CUBE ||
+                   tex->base.target == PIPE_TEXTURE_CUBE_ARRAY) {
+@@ -2654,7 +2667,7 @@ crocus_upload_sampler_states(struct crocus_context *ice,
+          }
+ 
+          uint32_t first_level = 0;
+-         if (tex->base.target != PIPE_BUFFER)
++         if (tex && tex->base.target != PIPE_BUFFER)
+             first_level = tex->base.u.tex.first_level;
+ 
+          crocus_upload_sampler_state(batch, state, border_color_offset, wa, first_level, map);
+@@ -3054,7 +3067,7 @@ crocus_set_shader_images(struct pipe_context *ctx,
+    struct crocus_genx_state *genx = ice->state.genx;
+    struct isl_image_param *image_params = genx->shaders[stage].image_param;
+ 
+-   shs->bound_image_views &= ~u_bit_consecutive(start_slot, count);
++   shs->bound_image_views &= ~u_bit_consecutive64(start_slot, count);
+ 
+    for (unsigned i = 0; i < count; i++) {
+       struct crocus_image_view *iv = &shs->image[start_slot + i];
+@@ -3065,7 +3078,7 @@ crocus_set_shader_images(struct pipe_context *ctx,
+ 
+          util_copy_image_view(&iv->base, img);
+ 
+-         shs->bound_image_views |= 1 << (start_slot + i);
++         shs->bound_image_views |= BITFIELD64_BIT(start_slot + i);
+ 
+          res->bind_history |= PIPE_BIND_SHADER_IMAGE;
+          res->bind_stages |= 1 << stage;
+@@ -3147,7 +3160,8 @@ crocus_set_sampler_views(struct pipe_context *ctx,
+    mesa_shader_stage stage = stage_from_pipe(p_stage);
+    struct crocus_shader_state *shs = &ice->state.shaders[stage];
+ 
+-   shs->bound_sampler_views &= ~u_bit_consecutive(start, count);
++   if (count)
++      BITSET_CLEAR_RANGE(shs->bound_sampler_views, start, start + count - 1);
+ 
+    for (unsigned i = 0; i < count; i++) {
+       struct pipe_sampler_view *pview = views ? views[i] : NULL;
+@@ -3160,7 +3174,7 @@ crocus_set_sampler_views(struct pipe_context *ctx,
+          view->res->bind_history |= PIPE_BIND_SAMPLER_VIEW;
+          view->res->bind_stages |= 1 << stage;
+ 
+-         shs->bound_sampler_views |= 1 << (start + i);
++         BITSET_SET(shs->bound_sampler_views, start + i);
+       }
+    }
+ #if GFX_VER == 6
+@@ -8376,7 +8390,7 @@ crocus_destroy_state(struct crocus_context *ice)
+       for (int i = 0; i < PIPE_MAX_SHADER_BUFFERS; i++) {
+          pipe_resource_reference(&shs->ssbo[i].buffer, NULL);
+       }
+-      for (int i = 0; i < CROCUS_MAX_TEXTURE_SAMPLERS; i++) {
++      for (int i = 0; i < PIPE_MAX_SHADER_SAMPLER_VIEWS; i++) {
+          pipe_sampler_view_reference((struct pipe_sampler_view **)
+                                      &shs->textures[i], NULL);
+       }
+@@ -8483,9 +8497,8 @@ crocus_rebind_buffer(struct crocus_context *ice,
+       }
+ 
+       if (res->bind_history & PIPE_BIND_SAMPLER_VIEW) {
+-         uint32_t bound_sampler_views = shs->bound_sampler_views;
+-         while (bound_sampler_views) {
+-            const int i = u_bit_scan(&bound_sampler_views);
++         unsigned i;
++         BITSET_FOREACH_SET(i, shs->bound_sampler_views, PIPE_MAX_SHADER_SAMPLER_VIEWS) {
+             struct crocus_sampler_view *isv = shs->textures[i];
+             struct crocus_bo *bo = isv->res->bo;
+ 
+@@ -8496,9 +8509,9 @@ crocus_rebind_buffer(struct crocus_context *ice,
+       }
+ 
+       if (res->bind_history & PIPE_BIND_SHADER_IMAGE) {
+-         uint32_t bound_image_views = shs->bound_image_views;
++         uint64_t bound_image_views = shs->bound_image_views;
+          while (bound_image_views) {
+-            const int i = u_bit_scan(&bound_image_views);
++            const int i = u_bit_scan64(&bound_image_views);
+             struct crocus_image_view *iv = &shs->image[i];
+             struct crocus_bo *bo = crocus_resource_bo(iv->base.resource);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,27 @@
+--- a/src/compiler/glsl/gl_nir_link_uniforms.c
++++ b/src/compiler/glsl/gl_nir_link_uniforms.c
+@@ -1868,8 +1868,22 @@
+             }
+          }
+ 
+-         if (nir_variable_is_in_ssbo(var) &&
+-             !(var->data.access & ACCESS_NON_WRITEABLE)) {
++         const bool writable_ssbo = nir_variable_is_in_ssbo(var) &&
++                                    !(var->data.access & ACCESS_NON_WRITEABLE);
++         if (writable_ssbo && prog->data->spirv) {
++            /* An earlier stage can contribute private blocks between shared
++             * and private bindings of this stage. The write mask is indexed
++             * by stage slot. SPIR-V block arrays use consecutive GL bindings.
++             */
++            const unsigned count = MAX2(1, glsl_get_aoa_size(var->type));
++            const unsigned slots = MIN2(sh->Program->info.num_ssbos, 32);
++            for (unsigned i = 0; i < slots; ++i) {
++               unsigned binding = sh->Program->sh.ShaderStorageBlocks[i]->Binding;
++               if (binding >= var->data.binding &&
++                   binding - var->data.binding < count)
++                  state.shader_storage_blocks_write_access |= BITFIELD_BIT(i);
++            }
++         } else if (writable_ssbo) {
+             unsigned array_size = is_interface_array ?
+                glsl_get_length(var->type) : 1;
+ 

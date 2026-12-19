@@ -1,0 +1,232 @@
+diff --git a/src/gallium/drivers/v3d/v3d_point.cpp b/src/gallium/drivers/v3d/v3d_point.cpp
+index 984c386..5efc1c3 100644
+--- a/src/gallium/drivers/v3d/v3d_point.cpp
++++ b/src/gallium/drivers/v3d/v3d_point.cpp
+@@ -19,11 +19,17 @@ v3d_point_layout(const struct v3d_resource *r, const pipe_sampler_view *v,
+     const auto &t = r->base;
+     const auto &s = r->slices[0];
+     const auto &u = v->u.tex;
+-    if (t.width0 == 16384 && t.height0 == 16384 && t.bind == PIPE_BIND_SAMPLER_VIEW) {
++    // GL allocates renderable color images with both usage bits. This
++    // grants sampling only. Reject unrelated uses and unknown layout flags.
++    const unsigned allowed = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
++    if (!(t.bind & PIPE_BIND_SAMPLER_VIEW) || (t.bind & ~allowed) ||
++        (t.flags & ~PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY))
++        return POINT_DENY;
++    if (t.width0 == 16384 && t.height0 == 16384) {
+         const bool cube = t.target == PIPE_TEXTURE_CUBE;
+         if ((!cube && t.target != PIPE_TEXTURE_2D) || v->target != t.target ||
+             v->format != t.format || t.depth0 != 1 || t.nr_samples > 1 || t.nr_storage_samples > 1 ||
+-            t.flags || t.next || t.clientptr_heap || t.compression_rate || t.nr_sparse_levels ||
++            t.next || t.clientptr_heap || t.compression_rate || t.nr_sparse_levels ||
+             !r->tiled || r->scanout || s.ub_pad || s.tiling != V3D_TILING_UIF_XOR ||
+             s.padded_height != 16384 || s.stride != 16384u*r->cpp || s.size != 16384u*s.stride ||
+             u.first_layer || bytes < r->size || !address || address%4096 ||
+@@ -72,8 +78,8 @@ v3d_point_layout(const struct v3d_resource *r, const pipe_sampler_view *v,
+     }
+     const bool wide = t.width0 == 16384 && t.height0 == 65;
+     const bool tall = t.width0 == 65 && t.height0 == 16384;
+-    if (t.target != PIPE_TEXTURE_2D || t.bind != PIPE_BIND_SAMPLER_VIEW)
+-        return POINT_NORMAL;
++    if (t.target != PIPE_TEXTURE_2D)
++        return POINT_DENY;
+     if (!wide && !tall)
+         return POINT_DENY;
+     const uint32_t pitch = wide ? 65536 : 384;
+@@ -81,7 +87,7 @@ v3d_point_layout(const struct v3d_resource *r, const pipe_sampler_view *v,
+     if (v->target != t.target || v->format != t.format || t.format != PIPE_FORMAT_R8G8B8A8_UNORM ||
+         t.depth0 != 1 || t.array_size != 1 || t.last_level || t.nr_samples > 1 ||
+         t.nr_storage_samples > 1 || u.first_layer || u.last_layer || u.first_level || u.last_level ||
+-        t.flags || t.next || t.clientptr_heap || t.compression_rate || t.nr_sparse_levels ||
++        t.next || t.clientptr_heap || t.compression_rate || t.nr_sparse_levels ||
+         !r->tiled || r->cpp != 4 || r->scanout || r->tmu_layer_zero_only ||
+         s.offset || s.ub_pad || s.stride != pitch || s.padded_height != padded ||
+         s.tiling != (wide ? V3D_TILING_UIF_NO_XOR : V3D_TILING_UIF_XOR) ||
+@@ -99,7 +105,7 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+     const bool chain=shape==POINT_CHAIN;
+     const bool cube=shape==POINT_CUBE, tail=shape==POINT_TAIL || chain;
+     if ((!cube && !tail && shape!=POINT_SQUARE && shape!=POINT_WIDE && shape!=POINT_TALL) ||
+-        s->info.stage!=MESA_SHADER_COMPUTE)
++        (s->info.stage!=MESA_SHADER_COMPUTE && s->info.stage!=MESA_SHADER_FRAGMENT))
+         return POINT_DENY;
+     bool found = false, linear = false;
+     nir_foreach_function_impl(fn, s) nir_foreach_block(block, fn) nir_foreach_instr(ins, block) {
+@@ -111,6 +117,16 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+             return POINT_DENY;
+         if (t->op == nir_texop_query_levels && !t->num_srcs)
+             continue;
++        if (chain && t->op == nir_texop_tex && s->info.stage == MESA_SHADER_FRAGMENT) {
++            const int uv = nir_tex_instr_src_index(t, nir_tex_src_coord);
++            if (t->sampler_index || t->num_srcs != 1 || t->coord_components != 2 ||
++                t->dest_type != nir_type_float32 || t->def.bit_size != 32 ||
++                t->def.num_components != 4 || uv < 0 ||
++                t->src[uv].src.ssa->bit_size != 32 || t->src[uv].src.ssa->num_components != 2)
++                return POINT_DENY;
++            found = linear = true;
++            continue;
++        }
+         if (chain && t->op == nir_texop_txd) {
+             // Only the normalized, non-array two-dimensional path above.
+             if (t->sampler_index || t->coord_components != 2 || t->num_srcs != 3 ||
+@@ -329,6 +345,19 @@ lower(nir_builder *b, nir_tex_instr *t, void *state)
+     return true;
+ }
+ 
++// Derivatives belong to the continuous logical coordinates. Taking
++// them after splitting a UIF column would manufacture discontinuities.
++static bool logical_derivatives(nir_builder *b, nir_tex_instr *t, void *)
++{
++    if (t->op != nir_texop_tex) return false;
++    auto *uv = t->src[nir_tex_instr_src_index(t, nir_tex_src_coord)].src.ssa;
++    b->cursor = nir_before_instr(&t->instr);
++    t->op = nir_texop_txd;
++    nir_tex_instr_add_src(t, nir_tex_src_ddx, nir_ddx(b, uv));
++    nir_tex_instr_add_src(t, nir_tex_src_ddy, nir_ddy(b, uv));
++    return true;
++}
++
+ extern "C" void
+ v3d_point_lower(nir_shader *s, v3d_point_mode mode)
+ {
+@@ -336,6 +365,8 @@ v3d_point_lower(nir_shader *s, v3d_point_mode mode)
+     if ((mode & POINT_CHAIN) == POINT_CHAIN) {
+         // Let Mesa compute LOD using the logical size before rebasing the tail.
+         // The accepted sampler excludes anisotropy, bias and custom clamps.
++        if (s->info.stage == MESA_SHADER_FRAGMENT)
++            nir_shader_tex_pass(s, logical_derivatives, nir_metadata_control_flow, nullptr);
+         nir_lower_tex_options options{};
+         options.lower_txd = true;
+         nir_lower_tex(s, &options);
+@@ -350,7 +381,7 @@ v3d_point_digest(unsigned char *key, v3d_point_mode mode)
+ {
+     blake3_hasher h;
+     _mesa_blake3_init(&h);
+-    constexpr char version[] = "v3d-71-point-chain-gradient-v5";
++    constexpr char version[] = "v3d-71-point-fragment-v6";
+     _mesa_blake3_update(&h,version,sizeof version);
+     _mesa_blake3_update(&h,key,BLAKE3_KEY_LEN);
+     _mesa_blake3_update(&h,&mode,sizeof mode);
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 60aec8b..fca92a8 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -550,14 +550,16 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+         cache_key.key = key;
+         memcpy(cache_key.blake3, uncompiled->blake3, sizeof(cache_key.blake3));
+         enum v3d_point_mode point = POINT_NORMAL;
+-        if (s->info.stage == MESA_SHADER_COMPUTE) {
+-                struct pipe_sampler_view *p = v3d->tex[MESA_SHADER_COMPUTE].textures[0];
++        if (s->info.stage == MESA_SHADER_COMPUTE || s->info.stage == MESA_SHADER_FRAGMENT) {
++                const struct v3d_texture_stateobj *textures = &v3d->tex[s->info.stage];
++                struct pipe_sampler_view *p = textures->num_textures == 1 ?
++                                              textures->textures[0] : NULL;
+                 if (p) {
+                         unsigned mode = v3d_sampler_view(p)->point_mode;
+                         if (mode != POINT_NORMAL && mode != POINT_DENY) {
+                                 enum v3d_point_mode candidate =
+                                         v3d_point_variant(s, mode,
+-                                                v3d->tex[MESA_SHADER_COMPUTE].samplers[0]);
++                                                textures->num_samplers ? textures->samplers[0] : NULL);
+                                 if (candidate != POINT_DENY) {
+                                         point = candidate;
+                                         v3d_point_digest(cache_key.blake3, point);
+diff --git a/src/gallium/drivers/v3d/v3d_uniforms.c b/src/gallium/drivers/v3d/v3d_uniforms.c
+index e03b486..7ec5acc 100644
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -132,14 +132,15 @@ write_tmu_p0(struct v3d_job *job,
+              uint32_t data)
+ {
+         int unit = v3d_unit_data_get_unit(data);
+-        /* Only a verified one-view compute variant can request the extra
+-         * base descriptor. Real multi-unit bindings are never redirected. */
+-        const bool chain_base = unit == 1 &&
+-                texstate == &job->v3d->tex[MESA_SHADER_COMPUTE] &&
++        // Resolve the synthetic base descriptor against this stage only.
++        struct v3d_context *ctx = job->v3d;
++        const struct v3d_compiled_shader *bound =
++                texstate == &ctx->tex[MESA_SHADER_COMPUTE] ? ctx->prog.compute :
++                texstate == &ctx->tex[MESA_SHADER_FRAGMENT] ? ctx->prog.fs : NULL;
++        const bool chain_base = unit == 1 && bound &&
+                 texstate->num_textures == 1 && texstate->textures[0] &&
+                 v3d_sampler_view(texstate->textures[0])->point_mode == POINT_CHAIN &&
+-                job->v3d->prog.compute &&
+-                (job->v3d->prog.compute->point_mode & POINT_CHAIN) == POINT_CHAIN;
++                (bound->point_mode & POINT_CHAIN) == POINT_CHAIN;
+         if (chain_base)
+                 unit = 0;
+         struct pipe_sampler_view *psview = texstate->textures[unit];
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 868fd9d..23b39b1 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1150,12 +1150,41 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ 
+         struct v3d_context *v3d = v3d_context(pctx);
+ 
+-        /* This experimental view has a compute-only coordinate transform. */
++        unsigned point = POINT_NORMAL;
+         for (unsigned stage = 0; stage < MESA_SHADER_COMPUTE; ++stage) {
+                 struct v3d_texture_stateobj *tex = &v3d->tex[stage];
+                 for (unsigned i = 0; i < tex->num_textures; ++i) {
+-                        if (tex->textures[i] && v3d_sampler_view(tex->textures[i])->point_mode) {
+-                                mesa_loge("V3D point view cannot be used for graphics");
++                        if (!tex->textures[i])
++                                continue;
++                        struct v3d_sampler_view *sv = v3d_sampler_view(tex->textures[i]);
++                        if (!sv->point_mode)
++                                continue;
++                        if (stage != MESA_SHADER_FRAGMENT || !v3d->prog.bind_fs ||
++                            i || tex->num_textures != 1 || sv->point_mode == POINT_DENY) {
++                                mesa_loge("Unsupported V3D graphics view");
++                                return;
++                        }
++                        struct v3d_resource *image = v3d_resource(sv->texture);
++                        struct v3d_point_shape shape;
++                        if (!image->bo || !image->bo->private ||
++                            sv->texture != sv->base.texture || sv->serial_id != image->serial_id ||
++                            v3d_point_layout(image, &sv->base, image->bo->offset,
++                                             image->bo->size, &shape) != sv->point_mode) {
++                                mesa_loge("Invalid V3D fragment view layout");
++                                return;
++                        }
++                        for (unsigned k = 0; k < v3d->framebuffer.nr_cbufs; ++k) {
++                                if (v3d->framebuffer.cbufs[k].texture == sv->texture) {
++                                        mesa_loge("Unsupported V3D fragment feedback");
++                                        return;
++                                }
++                        }
++                        point = v3d_point_variant(v3d->prog.bind_fs->base.ir.nir,
++                                                  sv->point_mode,
++                                                  tex->num_samplers ? tex->samplers[0] : NULL);
++                        if (point == POINT_DENY ||
++                            ((point & POINT_LINEAR) && tex->num_samplers != 1)) {
++                                mesa_loge("Unsupported V3D fragment sampler or operation");
+                                 return;
+                         }
+                 }
+@@ -1314,6 +1343,10 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         v3d_update_compiled_shaders(v3d, info->mode);
+         if (!v3d_check_compiled_shaders(v3d))
+                 return;
++        if (!v3d->prog.fs || v3d->prog.fs->point_mode != point) {
++                mesa_loge("Incompatible V3D fragment view variant");
++                return;
++        }
+         if (record_bytes) {
+                 assert(!job->command_geometry);
+                 job->command_geometry = v3d_bo_alloc(v3d->screen, record_bytes, "GS vertices");
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index d2519c3..eb537ff 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -1052,8 +1052,7 @@ v3dX(create_texture_shader_state_bo)(struct v3d_context *v3d,
+         so->point_mode = POINT_NORMAL;
+         if (V3D_VERSION == 71 && dev->rev == 10 && dev->compat_rev == 2 &&
+             (prsc->target == PIPE_TEXTURE_2D ||
+-             (prsc->target == PIPE_TEXTURE_CUBE && prsc->width0 == 16384 &&
+-              prsc->height0 == 16384)) && prsc->bind == PIPE_BIND_SAMPLER_VIEW &&
++             prsc->target == PIPE_TEXTURE_CUBE) &&
+             (prsc->width0 == 16384 || prsc->height0 == 16384)) {
+                 so->point_mode = v3d_point_layout(rsc, cso, rsc->bo->offset,
+                                                   rsc->bo->size, &shape);

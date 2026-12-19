@@ -1,0 +1,167 @@
+diff --git a/src/gallium/drivers/v3d/v3d_point.cpp b/src/gallium/drivers/v3d/v3d_point.cpp
+index 5efc1c3..f597512 100644
+--- a/src/gallium/drivers/v3d/v3d_point.cpp
++++ b/src/gallium/drivers/v3d/v3d_point.cpp
+@@ -99,6 +99,11 @@ v3d_point_layout(const struct v3d_resource *r, const pipe_sampler_view *v,
+     return wide ? POINT_WIDE : POINT_TALL;
+ }
+ 
++// The low two bits describe the orientation of a thin resource. For
++// POINT_CHAIN only, the image is always square, so use those bits to
++// distinguish filtered variants without widening the shader cache fields.
++static constexpr unsigned chain_nearest = 1u, chain_linear_mag = 2u;
++
+ extern "C" v3d_point_mode
+ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state *sampler)
+ {
+@@ -175,17 +180,31 @@ v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state
+     auto supported = [](unsigned wrap) {
+         return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE || wrap == PIPE_TEX_WRAP_REPEAT;
+     };
+-    if (!sampler || !supported(sampler->wrap_s) || !supported(sampler->wrap_t) ||
+-        sampler->min_img_filter != PIPE_TEX_FILTER_LINEAR ||
+-        sampler->mag_img_filter != PIPE_TEX_FILTER_LINEAR ||
+-        sampler->min_mip_filter != (tail?PIPE_TEX_MIPFILTER_LINEAR:PIPE_TEX_MIPFILTER_NONE) || sampler->max_anisotropy > 1 ||
++    if (!sampler || !supported(sampler->wrap_s) || !supported(sampler->wrap_t))
++        return POINT_DENY;
++    unsigned extra = 0;
++    if (chain && s->info.stage == MESA_SHADER_FRAGMENT &&
++        sampler->min_img_filter == PIPE_TEX_FILTER_NEAREST &&
++        sampler->min_mip_filter == PIPE_TEX_MIPFILTER_NEAREST &&
++        (sampler->mag_img_filter == PIPE_TEX_FILTER_NEAREST ||
++         sampler->mag_img_filter == PIPE_TEX_FILTER_LINEAR)) {
++        extra = chain_nearest;
++        if (sampler->mag_img_filter == PIPE_TEX_FILTER_LINEAR)
++            extra |= chain_linear_mag;
++    } else if (sampler->min_img_filter != PIPE_TEX_FILTER_LINEAR ||
++               sampler->mag_img_filter != PIPE_TEX_FILTER_LINEAR ||
++               sampler->min_mip_filter != (tail ? PIPE_TEX_MIPFILTER_LINEAR :
++                                                  PIPE_TEX_MIPFILTER_NONE)) {
++        return POINT_DENY;
++    }
++    if (sampler->max_anisotropy > 1 ||
+         sampler->reduction_mode != PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE ||
+         sampler->compare_mode || sampler->unnormalized_coords ||
+         sampler->lod_bias != 0 || sampler->min_lod != 0 || sampler->max_lod != (chain?14:tail?13:0) ||
+         (cube && (sampler->seamless_cube_map || sampler->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
+                   sampler->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE)))
+         return POINT_DENY;
+-    return static_cast<v3d_point_mode>(shape | POINT_LINEAR |
++    return static_cast<v3d_point_mode>(shape | POINT_LINEAR | extra |
+         (sampler->wrap_s == PIPE_TEX_WRAP_REPEAT ? POINT_REPEAT_S : 0) |
+         (sampler->wrap_t == PIPE_TEX_WRAP_REPEAT ? POINT_REPEAT_T : 0));
+ }
+@@ -237,8 +256,26 @@ axis(nir_builder *b, nir_def *uv, int extent, bool repeat)
+     return {lo,hi,nir_fsub(b,z,base)};
+ }
+ 
++// Both speculative fetches stay in bounds. For repeat, preserve the
++// sign through floor. A negative fraction very close to zero otherwise
++// rounds to one before the multiplication and selects the wrong texel.
++static nir_def *
++nearest_axis(nir_builder *b, nir_def *uv, nir_def *size, bool repeat)
++{
++    auto *last = nir_iadd_imm(b, size, -1);
++    auto *extent = nir_u2f32(b, size);
++    if (repeat) {
++        auto *f = nir_ffract(b, nir_fabs(b, uv));
++        auto *signed_f = nir_bcsel(b, nir_flt(b, uv, nir_imm_float(b,0)), nir_fneg(b,f), f);
++        auto *cell = nir_f2i32(b, nir_ffloor(b, nir_fmul(b, signed_f, extent)));
++        return nir_iand(b, cell, last); // Power-of-two chain only.
++    }
++    auto *i = nir_f2u32(b, nir_fmul(b, nir_fsat(b,uv), extent));
++    return nir_bcsel(b, nir_ult(b, i, size), i, last);
++}
++
+ static void
+-bilinear(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode, bool tall)
++filtered_2d_or_cube(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode, bool tall)
+ {
+     nir_def *face=nullptr;
+     if (mode & POINT_CUBE) {
+@@ -262,8 +299,8 @@ bilinear(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode, bool tall
+         };
+         uv=nir_vec2(b,norm(u),norm(v));
+     }
+-    Axis x = axis(b,nir_channel(b,uv,0),(mode&3)==POINT_TALL?65:16384,mode & POINT_REPEAT_S);
+-    Axis y = axis(b,nir_channel(b,uv,1),(mode&3)==POINT_WIDE?65:16384,mode & POINT_REPEAT_T);
++    const bool chain = (mode & POINT_CHAIN) == POINT_CHAIN;
++    const unsigned layout = chain ? 0 : mode & 3u;
+     // These are integer array reads. The original hardware sampler
+     // cannot combine taps across two UIF columns or an 8192-row split.
+     auto tap = [&](nir_def *u,nir_def *v) {
+@@ -286,14 +323,48 @@ bilinear(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode, bool tall
+     auto mix = [&](nir_def *a,nir_def *d,nir_def *f) {
+         return nir_fadd(b,a,nir_fmul(b,nir_fsub(b,d,a),f));
+     };
+-    auto *p00 = tap(x.low,y.low);
+-    auto *p10 = tap(x.high,y.low);
+-    auto *p01 = tap(x.low,y.high);
+-    auto *p11 = tap(x.high,y.high);
+-    auto *row0 = mix(p00,p10,x.weight);
+-    auto *row1 = mix(p01,p11,x.weight);
+-    auto *base = mix(row0,row1,y.weight);
+-    if ((mode & POINT_CHAIN) == POINT_CHAIN) {
++    auto linear_base = [&]() {
++        Axis x = axis(b, nir_channel(b,uv,0), layout == POINT_TALL ? 65 : 16384, mode & POINT_REPEAT_S);
++        Axis y = axis(b, nir_channel(b,uv,1), layout == POINT_WIDE ? 65 : 16384, mode & POINT_REPEAT_T);
++        auto *p00 = tap(x.low,y.low);
++        auto *p10 = tap(x.high,y.low);
++        auto *p01 = tap(x.low,y.high);
++        auto *p11 = tap(x.high,y.high);
++        auto *row0 = mix(p00,p10,x.weight);
++        auto *row1 = mix(p01,p11,x.weight);
++        return mix(row0,row1,y.weight);
++    };
++    if (chain && (mode & chain_nearest)) {
++        auto &level = t->src[nir_tex_instr_src_index(t,nir_tex_src_lod)].src;
++        auto &coord = t->src[nir_tex_instr_src_index(t,nir_tex_src_coord)].src;
++        auto *lod = level.ssa;
++        // GL 4.6 eq. 8.14, prefer the lower level at an exact half.
++        auto *limited = nir_fmin(b, nir_fmax(b, lod, nir_imm_float(b,0)), nir_imm_float(b,14));
++        auto *d = nir_f2u32(b, nir_fceil(b, nir_fadd_imm(b,limited,-0.5f)));
++        auto *at_base = nir_ieq_imm(b, d, 0);
++        auto *native_level = nir_bcsel(b, at_base, nir_imm_int(b,0), nir_iadd_imm(b,d,-1));
++        auto *side = nir_ushr(b, nir_imm_int(b,8192), native_level);
++        auto axis_at = [&](unsigned index, nir_def *size) {
++            return nearest_axis(b, nir_channel(b,uv,index), size,
++                                mode & (index ? POINT_REPEAT_T : POINT_REPEAT_S));
++        };
++        auto *full = nir_imm_int(b,16384);
++        auto *base = tap(axis_at(0,full), axis_at(1,full));
++        if (mode & chain_linear_mag)
++            base = nir_bcsel(b,nir_fge(b,nir_imm_float(b,0),lod),linear_base(),base);
++        // Integer addressing prevents the tail's first level from using
++        // the magnification filter when the logical LOD is positive.
++        t->op = nir_texop_txf;
++        nir_src_rewrite(&coord, nir_vec2(b, axis_at(0,side), axis_at(1,side)));
++        nir_src_rewrite(&level, native_level);
++        BITSET_SET(b->shader->info.textures_used,1);
++        b->cursor = nir_after_instr(&t->instr);
++        auto *answer = nir_bcsel(b,at_base,base,&t->def);
++        nir_def_rewrite_uses_after(&t->def,answer);
++        return;
++    }
++    auto *base = linear_base();
++    if (chain) {
+         // Keep the original normalized TXL on the native 8192 mip tail.
+         // For lod <= 1 the tail returns level 1, then the original LOD
+         // selects the blend. At lod >= 1 use the native result exactly.
+@@ -324,7 +395,7 @@ lower(nir_builder *b, nir_tex_instr *t, void *state)
+     auto &coord = t->src[nir_tex_instr_src_index(t, nir_tex_src_coord)].src;
+     if (t->op == nir_texop_txl) {
+         assert(mode & POINT_LINEAR);
+-        bilinear(b,t,coord.ssa,mode,tall);
++        filtered_2d_or_cube(b,t,coord.ssa,mode,tall);
+         return true;
+     }
+     auto *x = nir_channel(b, coord.ssa, 0);
+@@ -381,7 +452,7 @@ v3d_point_digest(unsigned char *key, v3d_point_mode mode)
+ {
+     blake3_hasher h;
+     _mesa_blake3_init(&h);
+-    constexpr char version[] = "v3d-71-point-fragment-v6";
++    constexpr char version[] = "v3d-71-point-fragment-nearest-v8";
+     _mesa_blake3_update(&h,version,sizeof version);
+     _mesa_blake3_update(&h,key,BLAKE3_KEY_LEN);
+     _mesa_blake3_update(&h,&mode,sizeof mode);

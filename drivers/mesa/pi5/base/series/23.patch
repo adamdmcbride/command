@@ -1,0 +1,177 @@
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 4db9028..36ebf82 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -2,6 +2,7 @@
+ #include "route.hpp"
+ #include "vertex.hpp"
+ #include "forward.hpp"
++#include "scratch.hpp"
+ #include "constants.hpp"
+ #include "restart.hpp"
+ #include "util/u_inlines.h"
+@@ -195,24 +196,15 @@ struct Batch {
+         if(ve) ctx->delete_vertex_elements_state(ctx,ve);
+         for(auto &v:read) pipe_sampler_view_reference(&v,nullptr);
+         if(sampler) ctx->delete_sampler_state(ctx,sampler);
+-        for(auto &v:private_data)pipe_resource_reference(&v.buffer,nullptr);
+     }
+     patch_result setup(pipe_context *c,const patch_state &st,control::Grid grid,
+-                       const patch_bindings &saved,Constants &used,nir_shader *orig,const Fetch &fetch,pipe_resource *index) {
++                       const patch_bindings &saved,Constants &used,nir_shader *orig,const Fetch &fetch,pipe_resource *index,Scratch &scratch) {
+         ctx=c;g=grid;input_count=fetch.slots;
+         auto dev=c->screen;
+-        const uint32_t n=g.patches*g.instances;
+-        if(!g.fits(UINT32_MAX,UINT32_MAX))return PATCH_CAPACITY;
+-        uint32_t bytes[]={n*g.in*g.input_stride(),(n*g.stride()+15)&~15u,n*coord_stride*8,n*index_stride*4,n*20};
+-        const unsigned flags[]={0,PIPE_BIND_SAMPLER_VIEW,PIPE_BIND_SAMPLER_VIEW,
+-                                PIPE_BIND_INDEX_BUFFER,PIPE_BIND_COMMAND_ARGS_BUFFER};
+         auto pre=fetch.lower(orig,g);
+         if(!pre) return PATCH_BAD_STAGE;
+-        for(unsigned i=0;i<5;i++) {
+-            auto res=pipe_buffer_create(dev,PIPE_BIND_SHADER_BUFFER|flags[i],PIPE_USAGE_DEFAULT,bytes[i]);
+-            if(!res) return PATCH_ALLOC;
+-            private_data[i]={res,0,bytes[i]};
+-        }
++        auto status=scratch.acquire(dev,g,private_data);
++        if(status!=PATCH_OK)return status;
+         for(unsigned i=0;i<input_count;++i)
+             if(auto attr=fetch.buffers[i])input[i]={attr,0,attr->width0};
+         input[1]=private_data[0];
+@@ -381,6 +373,8 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+     if(!width||width>32) return PATCH_BAD_STAGE;
+     auto count=patches>per_batch ? ((patches+per_batch-1)/per_batch)*draws :
+                                  (draws+per_batch/patches-1)/(per_batch/patches);
++    if(count>1&&!b.submit_readers&&!ctx->flush)return PATCH_BAD_BINDING;
++    Scratch scratch;
+     std::unique_ptr<Batch[]> batches(new(std::nothrow) Batch[count]);
+     if (!batches) return PATCH_ALLOC;
+     // Size through the last occupied location, including any explicit
+@@ -399,7 +393,7 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+             grid.inputs=source->info.outputs_written;
+             grid.mask=VARYING_BIT_POS|(draw.control->info.outputs_written&control::Grid::generic);
+             if(pos>=count) return PATCH_CAPACITY;
+-            auto status=batches[pos++].setup(ctx,draw,grid,b,used,source.get(),f,idx);
++            auto status=batches[pos++].setup(ctx,draw,grid,b,used,source.get(),f,idx,scratch);
+             if(status!=PATCH_OK) return status;
+         }
+         instance+=instances;
+@@ -410,7 +404,10 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+         restore.compute.bind(MESA_SHADER_COMPUTE,{});
+         restart.launch(idx,state,cmd,split);
+     }
+-    for(unsigned i=0;i<count;i++) batches[i].launch(state,b,used,restore);
++    for(unsigned i=0;i<count;++i){
++        if(i)scratch.before_reuse(ctx,b);
++        batches[i].launch(state,b,used,restore);
++    }
+     return PATCH_OK;
+ }
+ }
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.h b/src/gallium/drivers/v3d/patches/dispatch.h
+index 25a2d23..6c39633 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -13,6 +13,7 @@ struct patch_textures {
+     void *samplers[PIPE_MAX_SAMPLERS];
+ };
+ struct patch_bindings {
++    void (*submit_readers)(struct pipe_context *,struct pipe_resource *);
+     void *vs, *cs, *ve;
+     struct nir_shader *source;
+     struct pipe_vertex_element input[PATCH_ATTRIBUTES];
+diff --git a/src/gallium/drivers/v3d/patches/scratch.hpp b/src/gallium/drivers/v3d/patches/scratch.hpp
+new file mode 100644
+index 0000000..11206b5
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/scratch.hpp
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "stages.hpp"
++#include "dispatch.h"
++#include "util/u_inlines.h"
++
++namespace mesh {
++// Owned by the draw, borrowed by each batch until all of them have
++// submitted their draws. Distinct roles never alias the same buffer.
++struct Scratch {
++    Views storage{};
++    Scratch()=default;
++    Scratch(const Scratch &)=delete;
++    Scratch &operator=(const Scratch &)=delete;
++    ~Scratch(){
++        for(auto &v:storage)pipe_resource_reference(&v.buffer,nullptr);
++    }
++    // Allocate all five roles before creating any consumers. The first
++    // batch has maximal patch occupancy. Tail views must expose only their
++    // own byte ranges to both the compute and the vertex texture paths.
++    patch_result acquire(pipe_screen *dev,const control::Grid &g,Views &out){
++        const uint64_t n=uint64_t(g.patches)*g.instances;
++        if(n>16||!g.fits(UINT32_MAX,UINT32_MAX))return PATCH_CAPACITY;
++        const uint64_t bytes[]={
++            n*g.in*g.input_stride(),(n*g.stride()+15)&~uint64_t(15),
++            n*coord_stride*8,n*index_stride*4,n*20
++        };
++        constexpr unsigned flags[]={0,PIPE_BIND_SAMPLER_VIEW,PIPE_BIND_SAMPLER_VIEW,
++                                    PIPE_BIND_INDEX_BUFFER,PIPE_BIND_COMMAND_ARGS_BUFFER};
++        for(unsigned i=0;i<storage.size();++i){
++            if(!bytes[i] || bytes[i]>UINT32_MAX || bytes[i]>dev->caps.max_shader_buffer_size)
++                return PATCH_CAPACITY;
++            if(storage[i].buffer&&bytes[i]>storage[i].buffer_size)return PATCH_CAPACITY;
++        }
++        for(unsigned i=0;i<storage.size();++i){
++            if(storage[i].buffer)continue;
++            auto size=uint32_t(bytes[i]);
++            auto p=pipe_buffer_create(dev,PIPE_BIND_SHADER_BUFFER|flags[i],PIPE_USAGE_DEFAULT,size);
++            if(!p)return PATCH_ALLOC;
++            storage[i]={p,0,size};
++        }
++        for(unsigned i=0;i<storage.size();++i)
++            out[i]={storage[i].buffer,0,uint32_t(bytes[i])};
++        return PATCH_OK;
++    }
++    // Submit the queued draw, including a current-framebuffer job. A memory
++    // barrier alone does not retire V3D readers. CSD waits on the resulting
++    // out_sync, without mapping the data or waiting on the host. Only the
++    // private software reference lacks the V3D callback.
++    void before_reuse(pipe_context *ctx,const patch_bindings &saved)const{
++        if(saved.submit_readers){
++            // The commands and indices are each relocated into the BCL.
++            // Also cover both vertex texture inputs even if a shader drops one.
++            for(unsigned role:{4u,3u,2u,1u})
++                saved.submit_readers(ctx,storage[role].buffer);
++        }else ctx->flush(ctx,nullptr,0);
++    }
++};
++}
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index 5907267..a5a9c5f 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -509,16 +509,24 @@ fail:
+         return NULL;
+ }
+ 
++static void
++v3d_patch_submit_readers(struct pipe_context *ctx, struct pipe_resource *resource)
++{
++        v3d_flush_jobs_using_bo(v3d_context(ctx), v3d_resource(resource)->bo);
++}
++
+ struct patch_state *
+ v3d_patch_access(struct pipe_context *ctx, struct patch_bindings *b)
+ {
+         struct v3d_context *v = v3d_context(ctx);
+         if (b) {
++                b->submit_readers = v3d_patch_submit_readers;
+                 b->vs = v->prog.bind_vs;
+                 b->source = v->prog.bind_vs ? v->prog.bind_vs->base.ir.nir : NULL;
+                 b->cs = v->prog.bind_compute;
+                 b->ve = v->vtx;
+-                b->unsupported = v->prog.bind_gs || v->streamout.num_targets ||
++                b->unsupported = v->in_fence_fd >= 0 || v->prog.bind_gs ||
++                                 v->streamout.num_targets ||
+                                  v->cond_query || !v->prog.bind_fs ||
+                                  (v->prog.bind_vs && v->prog.bind_vs->num_tf_specs);
+                 b->vertex_uniform_bytes = true;

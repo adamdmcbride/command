@@ -1,0 +1,37 @@
+--- a/src/gallium/drivers/v3d/v3d_point.cpp
++++ b/src/gallium/drivers/v3d/v3d_point.cpp
+@@ -165,6 +165,25 @@
+         if (t->texture_index != 0 || t->is_array || t->is_shadow || t->is_sparse ||
+             t->sampler_dim != (cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D))
+             return POINT_DENY;
++        // A shader may inspect the logical image without sampling it.
++        // The uniform writer uses the view, not the split TMU descriptor.
++        if ((cube || rect) && (t->op == nir_texop_txs || t->op == nir_texop_query_levels)) {
++            const bool size = t->op == nir_texop_txs;
++            if (t->sampler_index || t->def.bit_size != 32 ||
++                t->def.num_components != (size ? 2 : 1) ||
++                (t->dest_type != nir_type_int32 && t->dest_type != nir_type_uint32) ||
++                t->num_srcs > 1 || (size && !t->num_srcs))
++                return POINT_DENY;
++            if (t->num_srcs) {
++                const auto &lod = t->src[0];
++                if (lod.src_type != nir_tex_src_lod || lod.src.ssa->bit_size != 32 ||
++                    lod.src.ssa->num_components != 1 || !nir_src_is_const(lod.src) ||
++                    nir_src_as_uint(lod.src) != 0)
++                    return POINT_DENY;
++            }
++            found = true;
++            continue;
++        }
+         if (t->op == nir_texop_query_levels && !t->num_srcs)
+             continue;
+         // A cube here has just level zero and identical min/mag filters.
+@@ -744,7 +763,7 @@
+ {
+     blake3_hasher h;
+     _mesa_blake3_init(&h);
+-    constexpr char version[] = "v3d-71-point-fragment-fetch-v14";
++    constexpr char version[] = "v3d-71-point-fragment-fetch-v16";
+     _mesa_blake3_update(&h,version,sizeof version);
+     _mesa_blake3_update(&h,key,BLAKE3_KEY_LEN);
+     _mesa_blake3_update(&h,&mode,sizeof mode);

@@ -1,0 +1,1002 @@
+From aa4cc313e181271a8ef44552b294d7b1edcc480a Mon Sep 17 00:00:00 2001
+From: intel-gl <lane@local>
+Date: Fri, 18 Dec 2026 22:59:06 -0500
+Subject: [PATCH] crocus: OpenCL global bindings and kernel input relocations;
+ rusticl: crocus
+
+---
+ meson.options                                 |   2 +-
+ src/gallium/drivers/crocus/crocus_batch.c     |   2 +-
+ src/gallium/drivers/crocus/crocus_batch.h     |  19 +-
+ src/gallium/drivers/crocus/crocus_cl.cpp      | 338 ++++++++++++++++++
+ src/gallium/drivers/crocus/crocus_cl.h        |  72 ++++
+ src/gallium/drivers/crocus/crocus_context.h   |  44 +++
+ src/gallium/drivers/crocus/crocus_program.c   |  35 ++
+ src/gallium/drivers/crocus/crocus_resource.h  |  15 +-
+ src/gallium/drivers/crocus/crocus_screen.c    |  12 +
+ src/gallium/drivers/crocus/crocus_state.c     |  78 +++-
+ src/gallium/drivers/crocus/meson.build        |   2 +
+ src/gallium/frontends/rusticl/core/queue.rs   |   6 +-
+ .../frontends/rusticl/mesa/pipe/device.rs     |   2 +
+ src/gallium/targets/rusticl/meson.build       |   1 +
+ 14 files changed, 609 insertions(+), 19 deletions(-)
+ create mode 100644 src/gallium/drivers/crocus/crocus_cl.cpp
+ create mode 100644 src/gallium/drivers/crocus/crocus_cl.h
+
+diff --git a/meson.options b/meson.options
+index f3b9e88..c034571 100644
+--- a/meson.options
++++ b/meson.options
+@@ -140,7 +140,7 @@ option(
+   'gallium-rusticl-enable-drivers',
+   type : 'array',
+   value : ['auto'],
+-  choices : ['auto', 'asahi', 'freedreno', 'panfrost', 'radeonsi'],
++  choices : ['auto', 'asahi', 'crocus', 'freedreno', 'panfrost', 'radeonsi'],
+   description : 'List of gallium drivers for which rusticl will be enabled ' +
+                 'by default',
+ )
+diff --git a/src/gallium/drivers/crocus/crocus_batch.c b/src/gallium/drivers/crocus/crocus_batch.c
+index 868a72b..00ca4f3 100644
+--- a/src/gallium/drivers/crocus/crocus_batch.c
++++ b/src/gallium/drivers/crocus/crocus_batch.c
+@@ -301,7 +301,7 @@ ensure_exec_obj_space(struct crocus_batch *batch, uint32_t count)
+    }
+ }
+ 
+-static struct drm_i915_gem_exec_object2 *
++struct drm_i915_gem_exec_object2 *
+ crocus_use_bo(struct crocus_batch *batch, struct crocus_bo *bo, bool writable)
+ {
+    assert(bo->bufmgr == batch->command.bo->bufmgr);
+diff --git a/src/gallium/drivers/crocus/crocus_batch.h b/src/gallium/drivers/crocus/crocus_batch.h
+index ae2f8aa..91dccef 100644
+--- a/src/gallium/drivers/crocus/crocus_batch.h
++++ b/src/gallium/drivers/crocus/crocus_batch.h
+@@ -37,6 +37,10 @@
+ #include "crocus_fine_fence.h"
+ 
+ #include "crocus_bufmgr.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
+ /* The kernel assumes batchbuffers are smaller than 256kB. */
+ #define MAX_BATCH_SIZE (256 * 1024)
+ 
+@@ -202,6 +206,11 @@ bool crocus_batch_prepare_noop(struct crocus_batch *batch, bool noop_enable);
+ 
+ void crocus_use_pinned_bo(struct crocus_batch *batch, struct crocus_bo *bo,
+                           bool writable);
++/* Add a BO to the batch validation list (used for OpenCL global memory, which
++ * the kernel reaches by address rather than through a relocated pointer). */
++struct drm_i915_gem_exec_object2 *
++crocus_use_bo(struct crocus_batch *batch, struct crocus_bo *bo, bool writable);
++
+ uint64_t crocus_command_reloc(struct crocus_batch *batch, uint32_t batch_offset,
+                               struct crocus_bo *target, uint32_t target_offset,
+                               unsigned int reloc_flags);
+@@ -217,7 +226,7 @@ void crocus_grow_buffer(struct crocus_batch *batch, bool grow_state,
+ static inline unsigned
+ crocus_batch_bytes_used(struct crocus_batch *batch)
+ {
+-   return batch->command.map_next - batch->command.map;
++   return (char *)batch->command.map_next - (char *)batch->command.map;
+ }
+ 
+ /**
+@@ -240,7 +249,7 @@ crocus_require_command_space(struct crocus_batch *batch, unsigned size)
+               MAX_BATCH_SIZE);
+ 
+       crocus_grow_buffer(batch, false, used, new_size);
+-      batch->command.map_next = (void *)batch->command.map + used;
++      batch->command.map_next = (char *)batch->command.map + used;
+       assert(crocus_batch_bytes_used(batch) + size < batch->command.bo->size);
+    }
+ }
+@@ -256,7 +265,7 @@ crocus_get_command_space(struct crocus_batch *batch, unsigned bytes)
+ {
+    crocus_require_command_space(batch, bytes);
+    void *map = batch->command.map_next;
+-   batch->command.map_next += bytes;
++   batch->command.map_next = (char *)batch->command.map_next + bytes;
+    return map;
+ }
+ 
+@@ -322,4 +331,8 @@ crocus_require_statebuffer_space(struct crocus_batch *batch, int size)
+    if (batch->state.used + size >= STATE_SZ)
+       crocus_batch_flush(batch);
+ }
++#ifdef __cplusplus
++}
++#endif
++
+ #endif
+diff --git a/src/gallium/drivers/crocus/crocus_cl.cpp b/src/gallium/drivers/crocus/crocus_cl.cpp
+new file mode 100644
+index 0000000..81ee46f
+--- /dev/null
++++ b/src/gallium/drivers/crocus/crocus_cl.cpp
+@@ -0,0 +1,338 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * OpenCL global memory for crocus on Haswell (Gfx7.5).
++ *
++ * Haswell has no A64 messages; ELK lowers global memory to A32 stateless
++ * access (elk_nir_lower_global_stateless), so a global pointer is the BO's
++ * GTT address.  Under aliasing PPGTT that address space is shared by every
++ * context and the kernel may move a BO, so addresses are never chosen by us:
++ * set_global_binding writes the presumed address into the frontend's handle,
++ * and when the kernel input (compute cbuf0) arrives, each address word in it
++ * gets an execbuf relocation (RELOC_32BIT | RELOC_WRITE) in the state buffer
++ * copy the shader reads.  Learned from iris_set_global_binding and
++ * iris_use_global_bindings, which do the same with A64 softpin addresses.
++ */
++
++#include "crocus_cl.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#include "drm-uapi/i915_drm.h"
++#include "common/intel_gem.h"
++
++#include "compiler/elk/elk_compiler.h"
++#include "compiler/nir/nir_builder.h"
++#include "pipe/p_state.h"
++#include "util/u_inlines.h"
++#include "util/u_range.h"
++
++#include "crocus_batch.h"
++#include "crocus_context.h"
++#include "crocus_resource.h"
++#include "crocus_screen.h"
++
++namespace {
++
++void
++mark_valid(crocus_resource *res)
++{
++   util_range_add(&res->base.b, &res->valid_buffer_range, 0,
++                  res->base.b.width0);
++}
++
++} /* namespace */
++
++extern "C" void
++crocus_cl_set_global_binding(struct pipe_context *ctx,
++                             unsigned start_slot, unsigned count,
++                             struct pipe_resource **resources,
++                             uint32_t **handles)
++{
++   auto *ice = reinterpret_cast<crocus_context *>(ctx);
++   auto &gb = ice->state.global_bindings;
++
++   assert(start_slot + count <= CROCUS_MAX_GLOBAL_BINDINGS);
++   for (unsigned i = 0; i < count; i++) {
++      const unsigned slot = start_slot + i;
++      if (resources && resources[i]) {
++         auto *res = reinterpret_cast<crocus_resource *>(resources[i]);
++         assert(res->base.b.target == PIPE_BUFFER);
++         pipe_resource_reference(&gb[slot].res, resources[i]);
++         mark_valid(res);
++         uint32_t delta;
++         std::memcpy(&delta, handles[i], sizeof(delta));
++         delta += static_cast<uint32_t>(res->offset);
++         gb[slot].handle = handles[i];
++         gb[slot].delta = delta;
++         const uint32_t addr = static_cast<uint32_t>(res->bo->gtt_offset) + delta;
++         std::memcpy(handles[i], &addr, sizeof(addr));
++         ice->state.num_global_bindings =
++            MAX2(ice->state.num_global_bindings, slot + 1);
++      } else {
++         pipe_resource_reference(&gb[slot].res, nullptr);
++         gb[slot].handle = nullptr;
++      }
++   }
++   while (ice->state.num_global_bindings &&
++          !gb[ice->state.num_global_bindings - 1].res)
++      ice->state.num_global_bindings--;
++
++   ice->state.stage_dirty |= CROCUS_STAGE_DIRTY_BINDINGS_CS;
++}
++
++extern "C" void
++crocus_cl_capture_input(struct crocus_context *ice, const void *data,
++                        unsigned size)
++{
++   auto &in = ice->state.cl_input;
++   free(in.data);
++   in.data = nullptr;
++   in.num_relocs = 0;
++   if (!data)
++      return;
++
++   const auto *begin = static_cast<const uint8_t *>(data);
++   const auto *end = begin + size;
++   for (unsigned i = 0; i < ice->state.num_global_bindings; i++) {
++      const auto &b = ice->state.global_bindings[i];
++      const auto *h = reinterpret_cast<const uint8_t *>(b.handle);
++      if (!b.res || h < begin || h + 4 > end)
++         continue;
++      if (!in.data) {
++         in.data = malloc(size);
++         std::memcpy(in.data, data, size);
++         in.size = size;
++      }
++      const unsigned n = in.num_relocs++;
++      in.relocs[n].offset = static_cast<uint32_t>(h - begin);
++      in.relocs[n].res = b.res;
++      in.relocs[n].delta = b.delta;
++   }
++}
++
++extern "C" void
++crocus_cl_write_input(struct crocus_context *ice, struct crocus_batch *batch,
++                      uint8_t *map, uint32_t data_offset)
++{
++   const auto &in = ice->state.cl_input;
++   static const bool debug = getenv("CROCUS_CL_DEBUG") != nullptr;
++   std::memcpy(map, in.data, in.size);
++   for (unsigned i = 0; i < in.num_relocs; i++) {
++      const uint32_t off = in.relocs[i].offset;
++      const uint32_t addr = static_cast<uint32_t>(
++         crocus_state_reloc(batch, data_offset + off,
++                            crocus_resource_bo(in.relocs[i].res),
++                            in.relocs[i].delta,
++                            RELOC_32BIT | RELOC_WRITE));
++      std::memcpy(map + off, &addr, sizeof(addr));
++      if (debug)
++         fprintf(stderr, "crocus-cl: input+%u -> bo %u gtt 0x%08x + %u = 0x%08x\n",
++                 off, crocus_resource_bo(in.relocs[i].res)->gem_handle,
++                 static_cast<uint32_t>(crocus_resource_bo(in.relocs[i].res)->gtt_offset),
++                 in.relocs[i].delta, addr);
++   }
++}
++
++extern "C" void
++crocus_cl_use_globals(struct crocus_context *ice, struct crocus_batch *batch,
++                      const struct pipe_grid_info *grid)
++{
++   for (unsigned i = 0; i < ice->state.num_global_bindings; i++) {
++      if (pipe_resource *res = ice->state.global_bindings[i].res)
++         crocus_use_bo(batch, crocus_resource_bo(res), true);
++   }
++   for (unsigned i = 0; i < grid->num_globals; i++) {
++      auto *res = reinterpret_cast<crocus_resource *>(grid->globals[i]);
++      crocus_use_bo(batch, res->bo, true);
++      mark_valid(res);
++   }
++}
++
++extern "C" void
++crocus_cl_destroy(struct crocus_context *ice)
++{
++   for (auto &b : ice->state.global_bindings)
++      pipe_resource_reference(&b.res, nullptr);
++   free(ice->state.cl_input.data);
++   ice->state.cl_input.data = nullptr;
++}
++
++extern "C" void
++crocus_cl_get_compute_state_info(struct pipe_context *ctx, void *state,
++                                 struct pipe_compute_state_object_info *info)
++{
++   auto *ice = reinterpret_cast<crocus_context *>(ctx);
++   auto *screen = reinterpret_cast<crocus_screen *>(ctx->screen);
++   auto *ish = static_cast<crocus_uncompiled_shader *>(state);
++
++   info->max_threads = 32 * screen->devinfo.max_cs_workgroup_threads;
++   info->preferred_simd_size = 16;
++   info->simd_sizes = 8 | 16 | 32;
++   info->private_memory = 0;
++   if (crocus_compiled_shader *shader = crocus_get_default_cs_variant(ice, ish))
++      info->private_memory = shader->prog_data->total_scratch;
++}
++
++extern "C" uint32_t
++crocus_cl_get_compute_state_subgroup_size(struct pipe_context *ctx, void *state,
++                                          const uint32_t block[3])
++{
++   auto *ice = reinterpret_cast<crocus_context *>(ctx);
++   auto *screen = reinterpret_cast<crocus_screen *>(ctx->screen);
++   auto *ish = static_cast<crocus_uncompiled_shader *>(state);
++
++   crocus_compiled_shader *shader = crocus_get_default_cs_variant(ice, ish);
++   if (!shader)
++      return 0;
++   auto *cs = reinterpret_cast<const struct elk_cs_prog_data *>(shader->prog_data);
++   return elk_cs_get_dispatch_info(&screen->devinfo, cs, block).simd_size;
++}
++
++extern "C" void
++crocus_cl_query_memory_info(struct pipe_screen *pscreen,
++                            struct pipe_memory_info *info)
++{
++   auto *screen = reinterpret_cast<crocus_screen *>(pscreen);
++   drm_i915_gem_get_aperture ap = {};
++   if (intel_ioctl(screen->fd, DRM_IOCTL_I915_GEM_GET_APERTURE, &ap) != 0)
++      return;
++   info->total_device_memory = 0;
++   info->avail_device_memory = 0;
++   info->total_staging_memory = static_cast<unsigned>(ap.aper_size / 1024);
++   info->avail_staging_memory = static_cast<unsigned>(ap.aper_available_size / 1024);
++   info->device_memory_evicted = 0;
++   info->nr_device_memory_evictions = 0;
++}
++
++namespace {
++
++/* OpenCL requires double division (also 1/x) and sqrt to be correctly
++ * rounded; Haswell has fused DF MAD in hardware but no DF divide or sqrt,
++ * and ELK's generic fp64 lowering (lower_fdiv: a * rcp(b); rcp and sqrt from
++ * a float estimate plus Newton steps) can be 1 ulp off.  Following
++ * Markstein's correction steps (as used by IA-64 and most GPU fp64 libraries):
++ *   reciprocal r of y:  r' = r + r * (1 - y * r)
++ *   quotient of x / y:  q0 = x * r', e = x - y * q0 (exact), q = q0 + e * r'
++ *   sqrt s of x:        e = x - s * s (exact), s' = s + e * (0.5 * rsq(x))
++ * Each correction is guarded (on the exponent bits) to the range where its
++ * residual cannot over- or underflow; outside it the generic result is kept
++ * (it already returns the right zero, inf and nan).
++ */
++/* Biased exponent field of a double in [lo, hi], tested on the integer bits:
++ * float compares against constants like 2^-1021 must not be used here, as
++ * later fp64 lowering may evaluate them in single precision.
++ */
++nir_def *
++exp_in(nir_builder *b, nir_def *v, unsigned lo, unsigned hi)
++{
++   nir_def *e = nir_ubitfield_extract_imm(b, nir_unpack_64_2x32_split_y(b, v), 20, 11);
++   return nir_iand(b, nir_uge_imm(b, e, lo), nir_uge(b, nir_imm_int(b, hi), e));
++}
++
++nir_alu_instr *
++plain_src_alu(nir_alu_instr *alu, unsigned i, nir_op op)
++{
++   nir_def *d = alu->src[i].src.ssa;
++   if (nir_def_instr_type(d) != nir_instr_type_alu)
++      return nullptr;
++   nir_alu_instr *src = nir_def_as_alu(d);
++   if (src->op != op)
++      return nullptr;
++   for (unsigned c = 0; c < alu->def.num_components; c++)
++      if (alu->src[i].swizzle[c] != c)
++         return nullptr;
++   return src;
++}
++
++/* pass 1: x * rcp(y) (what lower_fdiv made of x / y) */
++bool
++lower_quotient(nir_builder *b, nir_alu_instr *alu, void *)
++{
++   if (alu->op != nir_op_fmul || alu->def.bit_size != 64)
++      return false;
++   unsigned ri = 2;
++   for (unsigned i = 0; i < 2 && ri == 2; i++)
++      if (plain_src_alu(alu, i, nir_op_frcp))
++         ri = i;
++   if (ri == 2)
++      return false;
++   nir_alu_instr *rcp = nir_def_as_alu(alu->src[ri].src.ssa);
++
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *x = nir_ssa_for_alu_src(b, alu, 1 - ri);
++   nir_def *y = nir_ssa_for_alu_src(b, rcp, 0);
++   nir_def *r = nir_frcp(b, y);            /* corrected by pass 2 */
++   nir_def *q0 = nir_fmul(b, x, r);
++   nir_def *e = nir_ffma(b, nir_fneg(b, y), q0, x);
++   nir_def *q = nir_ffma(b, e, r, q0);
++   /* exponent fields: q0 in [2^-1021, 2^1022), x normal and finite,
++    * y in [2^-1022, 2^1021] */
++   nir_def *ok = nir_iand(b, exp_in(b, q0, 2, 2045),
++                          nir_iand(b, exp_in(b, x, 1, 2046), exp_in(b, y, 1, 2044)));
++   nir_def_replace(&alu->def, nir_bcsel(b, ok, q, q0));
++   return true;
++}
++
++/* pass 2: every rcp (1 / y) */
++bool
++lower_reciprocal(nir_builder *b, nir_alu_instr *alu, void *)
++{
++   if (alu->op != nir_op_frcp || alu->def.bit_size != 64)
++      return false;
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *y = nir_ssa_for_alu_src(b, alu, 0);
++   nir_def *r = nir_frcp(b, y);
++   nir_def *e = nir_ffma(b, nir_fneg(b, y), r, nir_imm_double(b, 1.0));
++   nir_def *r1 = nir_ffma(b, e, r, r);
++   nir_def *ok = exp_in(b, y, 2, 2044);
++   nir_def_replace(&alu->def, nir_bcsel(b, ok, r1, r));
++   return true;
++}
++
++/* pass 3: sqrt */
++bool
++lower_square_root(nir_builder *b, nir_alu_instr *alu, void *)
++{
++   if (alu->op != nir_op_fsqrt || alu->def.bit_size != 64)
++      return false;
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
++   nir_def *s = nir_fsqrt(b, x);
++   nir_def *e = nir_ffma(b, nir_fneg(b, s), s, x);
++   nir_def *h = nir_fmul_imm(b, nir_frsq(b, x), 0.5);
++   nir_def *s1 = nir_ffma(b, e, h, s);
++   /* x positive, at least 2^-1000, finite */
++   nir_def *hi = nir_unpack_64_2x32_split_y(b, x);
++   nir_def *lo = nir_unpack_64_2x32_split_x(b, x);
++   nir_def *pos = nir_ieq_imm(b, nir_ushr_imm(b, hi, 31), 0);
++   nir_def *ok = nir_iand(b, pos, exp_in(b, x, 23, 2046));
++   /* sqrt of a negative number (not -0) is nan, and a nan stays nan; the
++    * generic lowering returns +inf for negatives. */
++   nir_def *mag_nonzero = nir_ine_imm(b, nir_ior(b, nir_iand_imm(b, hi, 0x7fffffff), lo), 0);
++   nir_def *is_nan = nir_iand(b, exp_in(b, x, 2047, 2047),
++                              nir_ine_imm(b, nir_ior(b, nir_iand_imm(b, hi, 0xfffff), lo), 0));
++   nir_def *neg = nir_iand(b, nir_inot(b, pos), mag_nonzero);
++   nir_def *special = nir_bcsel(b, is_nan, x,
++                                nir_bcsel(b, neg, nir_imm_double(b, NAN), s));
++   nir_def_replace(&alu->def, nir_bcsel(b, ok, s1, special));
++   return true;
++}
++
++} /* namespace */
++
++extern "C" bool
++crocus_cl_lower_ddiv(nir_shader *nir)
++{
++   bool progress = false;
++   progress |= nir_shader_alu_pass(nir, lower_quotient, nir_metadata_control_flow, nullptr);
++   progress |= nir_shader_alu_pass(nir, lower_reciprocal, nir_metadata_control_flow, nullptr);
++   progress |= nir_shader_alu_pass(nir, lower_square_root, nir_metadata_control_flow, nullptr);
++   if (progress)
++      nir_opt_dce(nir);
++   return progress;
++}
+diff --git a/src/gallium/drivers/crocus/crocus_cl.h b/src/gallium/drivers/crocus/crocus_cl.h
+new file mode 100644
+index 0000000..8a1a67a
+--- /dev/null
++++ b/src/gallium/drivers/crocus/crocus_cl.h
+@@ -0,0 +1,72 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * OpenCL (rusticl) support for crocus on Haswell: global memory by address.
++ */
++#ifndef CROCUS_CL_H
++#define CROCUS_CL_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct pipe_context;
++struct pipe_resource;
++struct pipe_grid_info;
++struct crocus_context;
++struct crocus_batch;
++struct pipe_compute_state_object_info;
++struct pipe_screen;
++struct nir_shader;
++struct pipe_memory_info;
++
++/* pipe_context::set_global_binding */
++void crocus_cl_set_global_binding(struct pipe_context *ctx,
++                                  unsigned start_slot, unsigned count,
++                                  struct pipe_resource **resources,
++                                  uint32_t **handles);
++
++/* Called from set_constant_buffer(compute, 0): remember which words of the
++ * kernel input hold global addresses.  data == NULL clears it.
++ */
++void crocus_cl_capture_input(struct crocus_context *ice,
++                             const void *data, unsigned size);
++
++/* Copy the captured kernel input to map (state buffer at data_offset) and
++ * emit one relocation per address word.
++ */
++void crocus_cl_write_input(struct crocus_context *ice,
++                           struct crocus_batch *batch,
++                           uint8_t *map, uint32_t data_offset);
++
++/* Put every global buffer the kernel may reach by address in the batch. */
++void crocus_cl_use_globals(struct crocus_context *ice,
++                           struct crocus_batch *batch,
++                           const struct pipe_grid_info *grid);
++
++void crocus_cl_destroy(struct crocus_context *ice);
++
++/* OpenCL kernels only: make 64-bit division, reciprocal and sqrt correctly
++ * rounded (the generic fp64 lowering can be 1 ulp off). */
++bool crocus_cl_lower_ddiv(struct nir_shader *nir);
++
++/* pipe_screen::query_memory_info: UMA, so the GPU-visible memory is the GTT
++ * aperture the kernel reports (I915_GEM_GET_APERTURE), all as "staging". */
++void crocus_cl_query_memory_info(struct pipe_screen *pscreen,
++                                 struct pipe_memory_info *info);
++
++/* pipe_context::get_compute_state_info / get_compute_state_subgroup_size */
++void crocus_cl_get_compute_state_info(struct pipe_context *ctx, void *state,
++                                      struct pipe_compute_state_object_info *info);
++uint32_t crocus_cl_get_compute_state_subgroup_size(struct pipe_context *ctx,
++                                                   void *state,
++                                                   const uint32_t block[3]);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/gallium/drivers/crocus/crocus_context.h b/src/gallium/drivers/crocus/crocus_context.h
+index de28bc5..183b30e 100644
+--- a/src/gallium/drivers/crocus/crocus_context.h
++++ b/src/gallium/drivers/crocus/crocus_context.h
+@@ -37,6 +37,10 @@
+ #include "util/u_blitter.h"
+ #include "util/u_framebuffer.h"
+ 
++#ifdef __cplusplus
++extern "C" {
++#endif
++
+ struct crocus_bo;
+ struct crocus_context;
+ struct blorp_batch;
+@@ -324,6 +328,9 @@ struct crocus_uncompiled_shader {
+    /** Constant data scraped from the shader by nir_opt_large_constants */
+    struct pipe_resource *const_data;
+ 
++   /** OpenCL: static __local size requested at create time */
++   unsigned kernel_shared_size;
++
+    /** Surface state for const_data */
+    struct crocus_state_ref const_data_state;
+ };
+@@ -442,6 +449,8 @@ struct crocus_scissor_state {
+  *
+  * Most driver state is tracked here.
+  */
++#define CROCUS_MAX_GLOBAL_BINDINGS 128
++
+ struct crocus_context {
+    struct pipe_context ctx;
+    struct threaded_context *thrctx;
+@@ -606,6 +615,34 @@ struct crocus_context {
+       /** Reference to the BO containing the compute grid size */
+       struct crocus_state_ref grid_size;
+ 
++      /**
++       * OpenCL global bindings (pipe_context::set_global_binding).  Haswell
++       * reaches global memory through A32 stateless addresses, which are GTT
++       * offsets shared by all contexts under aliasing PPGTT, so every address
++       * the frontend stores in the kernel input must be a relocation.
++       */
++      struct {
++         struct pipe_resource *res;
++         uint32_t *handle;   /* frontend's slot in its kernel input copy */
++         uint32_t delta;     /* offset within the resource */
++      } global_bindings[CROCUS_MAX_GLOBAL_BINDINGS];
++      unsigned num_global_bindings;
++
++      /**
++       * Compute cbuf0 contents with relocated global addresses: re-emitted
++       * into the state buffer with one relocation per address.
++       */
++      struct {
++         void *data;
++         unsigned size;
++         unsigned num_relocs;
++         struct {
++            uint32_t offset;
++            struct pipe_resource *res;
++            uint32_t delta;
++         } relocs[CROCUS_MAX_GLOBAL_BINDINGS];
++      } cl_input;
++
+       /**
+        * Array of aux usages for drawing, altered to account for any
+        * self-dependencies from resources bound for sampling and rendering.
+@@ -843,6 +880,9 @@ void crocus_init_flush_functions(struct pipe_context *ctx);
+ /* crocus_program.c */
+ const struct shader_info *crocus_get_shader_info(const struct crocus_context *ice,
+                                                  mesa_shader_stage stage);
++struct crocus_compiled_shader *
++crocus_get_default_cs_variant(struct crocus_context *ice,
++                              struct crocus_uncompiled_shader *ish);
+ struct crocus_bo *crocus_get_scratch_space(struct crocus_context *ice,
+                                            unsigned per_thread_scratch,
+                                            mesa_shader_stage stage);
+@@ -1012,4 +1052,8 @@ static inline bool crocus_check_conditional_render(struct crocus_context *ice)
+ #  undef genX
+ #endif
+ 
++#ifdef __cplusplus
++}
++#endif
++
+ #endif
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index 531740e..01bf55a 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -47,6 +47,7 @@
+ #include "intel/compiler/elk/elk_reg.h"
+ #include "intel/compiler/intel_nir.h"
+ #include "intel/compiler/intel_prim.h"
++#include "crocus_cl.h"
+ #include "crocus_context.h"
+ #include "nir/tgsi_to_nir.h"
+ #include "program/prog_instruction.h"
+@@ -2569,6 +2570,27 @@ crocus_compile_cs(struct crocus_context *ice,
+    return shader;
+ }
+ 
++/**
++ * OpenCL queries (crocus_cl.cpp): the compute variant for an unbound shader,
++ * compiled with the default key, as iris_get_compute_state_subgroup_size does.
++ */
++struct crocus_compiled_shader *
++crocus_get_default_cs_variant(struct crocus_context *ice,
++                              struct crocus_uncompiled_shader *ish)
++{
++   struct crocus_screen *screen = (struct crocus_screen *)ice->ctx.screen;
++   struct elk_cs_prog_key key = { KEY_INIT() };
++   screen->vtbl.populate_cs_key(ice, &key);
++
++   struct crocus_compiled_shader *shader =
++      crocus_find_cached_shader(ice, CROCUS_CACHE_CS, sizeof(key), &key);
++   if (!shader)
++      shader = crocus_disk_cache_retrieve(ice, ish, &key, sizeof(key));
++   if (!shader)
++      shader = crocus_compile_cs(ice, ish, &key);
++   return shader;
++}
++
+ static void
+ crocus_update_compiled_cs(struct crocus_context *ice)
+ {
+@@ -2902,10 +2924,21 @@ crocus_create_compute_state(struct pipe_context *ctx,
+ 
+    struct crocus_context *ice = (void *) ctx;
+    struct crocus_screen *screen = (void *) ctx->screen;
++   /* OpenCL kernels (rusticl) arrive as MESA_SHADER_KERNEL; by now they are
++    * plain compute NIR, and ELK and crocus only know the compute stage.
++    */
++   nir_shader *nir = (nir_shader *) state->prog;
++   if (nir->info.stage == MESA_SHADER_KERNEL) {
++      nir->info.stage = MESA_SHADER_COMPUTE;
++      /* OpenCL needs correctly rounded double division. */
++      crocus_cl_lower_ddiv(nir);
++   }
++
+    struct crocus_uncompiled_shader *ish =
+       crocus_create_uncompiled_shader(ctx, (void *) state->prog, NULL);
+ 
+    ish->nos |= (1ull << CROCUS_NOS_TEXTURES);
++   ish->kernel_shared_size = state->static_shared_mem;
+    // XXX: disallow more than 64KB of shared variables
+ 
+    if (screen->precompile) {
+@@ -3115,6 +3148,8 @@ crocus_init_program_functions(struct pipe_context *ctx)
+    ctx->create_gs_state  = crocus_create_gs_state;
+    ctx->create_fs_state  = crocus_create_fs_state;
+    ctx->create_compute_state = crocus_create_compute_state;
++   ctx->get_compute_state_info = crocus_cl_get_compute_state_info;
++   ctx->get_compute_state_subgroup_size = crocus_cl_get_compute_state_subgroup_size;
+ 
+    ctx->delete_vs_state  = crocus_delete_vs_state;
+    ctx->delete_tcs_state = crocus_delete_tcs_state;
+diff --git a/src/gallium/drivers/crocus/crocus_resource.h b/src/gallium/drivers/crocus/crocus_resource.h
+index 79e868e..47cbd9e 100644
+--- a/src/gallium/drivers/crocus/crocus_resource.h
++++ b/src/gallium/drivers/crocus/crocus_resource.h
+@@ -46,7 +46,8 @@ pipe_to_isl_swizzle(const enum pipe_swizzle pswz, bool green_to_blue)
+ {
+    unsigned swz = (pswz + 4) & 7;
+ 
+-   return (green_to_blue && swz == ISL_CHANNEL_SELECT_GREEN) ? ISL_CHANNEL_SELECT_BLUE : swz;
++   return (green_to_blue && swz == ISL_CHANNEL_SELECT_GREEN) ? ISL_CHANNEL_SELECT_BLUE
++                                                           : (enum isl_channel_select)swz;
+ }
+ 
+ static inline struct isl_swizzle
+@@ -292,7 +293,7 @@ struct crocus_memory_object {
+ static inline struct crocus_bo *
+ crocus_resource_bo(struct pipe_resource *p_res)
+ {
+-   struct crocus_resource *res = (void *) p_res;
++   struct crocus_resource *res = (struct crocus_resource *) p_res;
+    return res->bo;
+ }
+ 
+@@ -327,17 +328,17 @@ crocus_get_depth_stencil_resources(const struct intel_device_info *devinfo,
+ {
+    /* gen4/5 only supports packed ds */
+    if (devinfo->ver < 6) {
+-      *out_z = (void *)res;
+-      *out_s = (void *)res;
++      *out_z = (struct crocus_resource *)res;
++      *out_s = (struct crocus_resource *)res;
+       return;
+    }
+ 
+    if (res && res->format != PIPE_FORMAT_S8_UINT) {
+-      *out_z = (void *) res;
+-      *out_s = (void *) _crocus_resource_get_separate_stencil(res);
++      *out_z = (struct crocus_resource *) res;
++      *out_s = (struct crocus_resource *) _crocus_resource_get_separate_stencil(res);
+    } else {
+       *out_z = NULL;
+-      *out_s = (void *) res;
++      *out_s = (struct crocus_resource *) res;
+    }
+ }
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_screen.c b/src/gallium/drivers/crocus/crocus_screen.c
+index b0e4489..8173791 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.c
++++ b/src/gallium/drivers/crocus/crocus_screen.c
+@@ -46,6 +46,7 @@
+ #include "util/ralloc.h"
+ #include "util/xmlconfig.h"
+ #include "drm-uapi/i915_drm.h"
++#include "crocus_cl.h"
+ #include "crocus_context.h"
+ #include "crocus_defines.h"
+ #include "crocus_fence.h"
+@@ -227,6 +228,16 @@ crocus_init_compute_caps(struct crocus_screen *screen)
+    caps->subgroup_sizes = ELK_SUBGROUP_SIZE;
+ 
+    caps->max_variable_threads_per_block = max_invocations;
++
++   /* OpenCL (rusticl).  The Haswell context GTT is 2 GiB and shared with
++    * every other client (aliasing PPGTT), so report half of it as global
++    * memory; a single RAW buffer surface is limited to 1 GiB on Gfx7.
++    */
++   caps->max_subgroups = devinfo->max_cs_workgroup_threads;
++   caps->max_global_size = 1ull << 30;
++   caps->max_mem_alloc_size = 512ull << 20;
++   caps->max_clock_frequency = devinfo->verx10 == 75 ? 1100 : 1000;
++   caps->max_compute_units = intel_device_info_subslice_total(devinfo);
+ }
+ 
+ static void
+@@ -485,6 +496,7 @@ static void
+ crocus_query_memory_info(struct pipe_screen *pscreen,
+                          struct pipe_memory_info *info)
+ {
++   crocus_cl_query_memory_info(pscreen, info);
+ }
+ 
+ static struct disk_cache *
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index 337d552..be4bf07 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -104,6 +104,7 @@
+ #include "util/u_upload_mgr.h"
+ #include "util/u_viewport.h"
+ #include "crocus_batch.h"
++#include "crocus_cl.h"
+ #include "crocus_context.h"
+ #include "crocus_defines.h"
+ #include "crocus_pipe.h"
+@@ -3530,6 +3531,13 @@ crocus_set_constant_buffer(struct pipe_context *ctx,
+          assert(map);
+          memcpy(map, input->user_buffer, input->buffer_size);
+       }
++      if (stage == MESA_SHADER_COMPUTE && index == 0) {
++         if (input->user_buffer)
++            crocus_cl_capture_input(ice, input->user_buffer, input->buffer_size);
++         else
++            crocus_cl_capture_input(ice, NULL, 0);
++         ice->state.stage_dirty |= CROCUS_STAGE_DIRTY_BINDINGS_CS;
++      }
+       cbuf->buffer_size =
+          MIN2(input->buffer_size,
+               crocus_resource_bo(cbuf->buffer)->size - cbuf->buffer_offset);
+@@ -3539,6 +3547,8 @@ crocus_set_constant_buffer(struct pipe_context *ctx,
+       res->bind_stages |= 1 << stage;
+    } else {
+       shs->bound_cbufs &= ~(1u << index);
++      if (stage == MESA_SHADER_COMPUTE && index == 0)
++         crocus_cl_capture_input(ice, NULL, 0);
+    }
+ 
+    ice->state.stage_dirty |= CROCUS_STAGE_DIRTY_CONSTANTS_VS << stage;
+@@ -5177,6 +5187,37 @@ emit_ubo_buffer(struct crocus_context *ice,
+    return offset;
+ }
+ 
++/**
++ * OpenCL kernel input (compute cbuf0) holding global addresses: copy it into
++ * the state buffer and relocate every address slot, so the kernel patches
++ * them if it moves a buffer.  The UBO surface then points at the copy.
++ */
++static uint32_t
++emit_cl_input_buffer(struct crocus_context *ice,
++                     struct crocus_batch *batch)
++{
++   UNUSED struct isl_device *isl_dev = &batch->screen->isl_dev;
++   const unsigned size = ice->state.cl_input.size;
++   uint32_t data_offset = 0;
++   uint8_t *map = (uint8_t *)stream_state(batch, align(size, 64), 64, &data_offset);
++   crocus_cl_write_input(ice, batch, map, data_offset);
++
++   uint32_t offset = 0;
++   uint32_t *surf_state = stream_state(batch, isl_dev->ss.size,
++                                       isl_dev->ss.align, &offset);
++   isl_buffer_fill_state(isl_dev, surf_state,
++                         .address = crocus_state_reloc(batch, offset + isl_dev->ss.addr_offset,
++                                                       batch->state.bo,
++                                                       data_offset,
++                                                       RELOC_32BIT),
++                         .size_B = size,
++                         .format = 0,
++                         .swizzle = ISL_SWIZZLE_IDENTITY,
++                         .stride_B = 1,
++                         .mocs = crocus_mocs(batch->state.bo, isl_dev));
++   return offset;
++}
++
+ static uint32_t
+ emit_ssbo_buffer(struct crocus_context *ice,
+                  struct crocus_batch *batch,
+@@ -5499,7 +5540,9 @@ crocus_populate_binding_table(struct crocus_context *ice,
+       s++;
+    }
+    foreach_surface_used(i, CROCUS_SURFACE_GROUP_UBO) {
+-      if (shs->constbufs[i].buffer)
++      if (stage == MESA_SHADER_COMPUTE && i == 0 && ice->state.cl_input.data)
++         surf_offsets[s] = emit_cl_input_buffer(ice, batch);
++      else if (shs->constbufs[i].buffer)
+          surf_offsets[s] = emit_ubo_buffer(ice, batch, &shs->constbufs[i]);
+       else
+          emit_null_surface(batch, &surf_offsets[s]);
+@@ -5588,6 +5631,11 @@ crocus_update_surface_base_address(struct crocus_batch *batch)
+        */
+       sba.DynamicStateAccessUpperBound = ro_bo(NULL, 0xfffff000);
+       sba.DynamicStateAccessUpperBoundModifyEnable = true;
++      /* A32 stateless access (OpenCL global memory, scratch) is bounds
++       * checked against General State Access Upper Bound on Gfx6-7 as well;
++       * like HasVK, don't rely on zero meaning "no check".
++       */
++      sba.GeneralStateAccessUpperBound = ro_bo(NULL, 0xfffff000);
+ #else
+       /* Same idea but using General State Base Address on Gen4-5 */
+       sba.GeneralStateAccessUpperBound = ro_bo(NULL, 0xfffff000);
+@@ -8079,6 +8127,15 @@ crocus_upload_compute_state(struct crocus_context *ice,
+    if ((stage_dirty & CROCUS_STAGE_DIRTY_CONSTANTS_CS) && shs->sysvals_need_upload)
+       upload_sysvals(ice, MESA_SHADER_COMPUTE);
+ 
++   /* OpenCL global memory: every buffer the kernel may reach by address. */
++   crocus_cl_use_globals(ice, batch, grid);
++
++   struct crocus_uncompiled_shader *cs_ish =
++      ice->shaders.uncompiled[MESA_SHADER_COMPUTE];
++   const unsigned cl_shared = cs_ish ?
++      cs_ish->kernel_shared_size + grid->variable_shared_mem : 0;
++   const unsigned slm_size = MAX2(prog_data->total_shared, cl_shared);
++
+    if (stage_dirty & CROCUS_STAGE_DIRTY_BINDINGS_CS) {
+       crocus_populate_binding_table(ice, batch, MESA_SHADER_COMPUTE, false);
+       ice->shaders.prog[MESA_SHADER_COMPUTE]->bind_bo_offset =
+@@ -8172,10 +8229,10 @@ crocus_upload_compute_state(struct crocus_context *ice,
+       }
+    }
+ 
+-   if (stage_dirty & (CROCUS_STAGE_DIRTY_SAMPLER_STATES_CS |
+-                      CROCUS_STAGE_DIRTY_BINDINGS_CS |
+-                      CROCUS_STAGE_DIRTY_CONSTANTS_CS |
+-                      CROCUS_STAGE_DIRTY_CS)) {
++   if ((stage_dirty & (CROCUS_STAGE_DIRTY_SAMPLER_STATES_CS |
++                       CROCUS_STAGE_DIRTY_BINDINGS_CS |
++                       CROCUS_STAGE_DIRTY_CONSTANTS_CS |
++                       CROCUS_STAGE_DIRTY_CS)) || cl_shared) {
+       uint32_t desc[GENX(INTERFACE_DESCRIPTOR_DATA_length)];
+       const uint64_t ksp = KSP(ice,shader) + elk_cs_prog_data_prog_offset(cs_prog_data, dispatch.simd_size);
+       crocus_pack_state(GENX(INTERFACE_DESCRIPTOR_DATA), desc, idd) {
+@@ -8187,7 +8244,7 @@ crocus_upload_compute_state(struct crocus_context *ice,
+          idd.ConstantURBEntryReadLength = cs_prog_data->push.per_thread.regs;
+          idd.BarrierEnable = cs_prog_data->uses_barrier;
+          idd.SharedLocalMemorySize = intel_compute_slm_encode_size(GFX_VER,
+-                                                                   prog_data->total_shared);
++                                                                   slm_size);
+ #if GFX_VERx10 >= 75
+          idd.CrossThreadConstantDataReadLength = cs_prog_data->push.cross_thread.regs;
+ #endif
+@@ -8306,6 +8363,8 @@ crocus_destroy_state(struct crocus_context *ice)
+ 
+    util_unreference_framebuffer_state(cso);
+ 
++   crocus_cl_destroy(ice);
++
+    for (int stage = 0; stage < MESA_SHADER_STAGES; stage++) {
+       struct crocus_shader_state *shs = &ice->state.shaders[stage];
+       for (int i = 0; i < PIPE_MAX_CONSTANT_BUFFERS; i++) {
+@@ -9164,6 +9223,9 @@ static void crocus_fill_clamp_mask(const struct crocus_sampler_state *samp,
+                                    uint32_t *clamp_mask)
+ {
+ #if GFX_VER < 8
++   /* OpenCL images read with no sampler bound (read_image without one). */
++   if (!samp)
++      return;
+    if (samp->pstate.min_img_filter != PIPE_TEX_FILTER_NEAREST &&
+        samp->pstate.mag_img_filter != PIPE_TEX_FILTER_NEAREST) {
+       if (samp->pstate.wrap_s == PIPE_TEX_WRAP_CLAMP)
+@@ -9296,6 +9358,10 @@ genX(crocus_init_state)(struct crocus_context *ice)
+    ctx->draw_vbo = crocus_draw_vbo;
+    ctx->draw_vbo_buffers = util_draw_vbo_buffers;
+    ctx->launch_grid = crocus_launch_grid;
++#if GFX_VERx10 == 75
++   /* OpenCL global memory via A32 stateless (elk_nir_lower_global_stateless) */
++   ctx->set_global_binding = crocus_cl_set_global_binding;
++#endif
+ 
+    ctx->set_frontend_noop = crocus_set_frontend_noop;
+ 
+diff --git a/src/gallium/drivers/crocus/meson.build b/src/gallium/drivers/crocus/meson.build
+index f6928fc..1184a9e 100644
+--- a/src/gallium/drivers/crocus/meson.build
++++ b/src/gallium/drivers/crocus/meson.build
+@@ -10,6 +10,8 @@ files_libcrocus = files(
+   'crocus_bufmgr.c',
+   'crocus_bufmgr.h',
+   'crocus_clear.c',
++  'crocus_cl.cpp',
++  'crocus_cl.h',
+   'crocus_context.c',
+   'crocus_context.h',
+   'crocus_draw.c',
+diff --git a/src/gallium/frontends/rusticl/core/queue.rs b/src/gallium/frontends/rusticl/core/queue.rs
+index 1a77b6b..1e0e912 100644
+--- a/src/gallium/frontends/rusticl/core/queue.rs
++++ b/src/gallium/frontends/rusticl/core/queue.rs
+@@ -76,7 +76,11 @@ impl<'a> QueueContext<'a> {
+             builds: None,
+             variant: NirKernelVariant::Default,
+             cso: None,
+-            use_stream: self.dev.prefers_real_buffer_in_cb0(),
++            // With 32-bit device addresses and no softpin (crocus on Haswell),
++            // the driver relocates the global addresses inside the kernel input
++            // at submit time, which needs the handles set_global_binding saw to
++            // point into the buffer it is given: pass the input as user memory.
++            use_stream: self.dev.prefers_real_buffer_in_cb0() && self.dev.address_bits() == 64,
+             bound_sampler_views: Vec::new(),
+             bound_shader_images: Vec::new(),
+             samplers: HashMap::new(),
+diff --git a/src/gallium/frontends/rusticl/mesa/pipe/device.rs b/src/gallium/frontends/rusticl/mesa/pipe/device.rs
+index 1b28128..a43f902 100644
+--- a/src/gallium/frontends/rusticl/mesa/pipe/device.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/device.rs
+@@ -74,6 +74,8 @@ fn get_enabled_devs() -> HashMap<String, u32> {
+     let default_devs: &[&str] = &[
+         #[cfg(any(rusticl_enable_asahi, rusticl_enable_auto))]
+         "asahi",
++        #[cfg(rusticl_enable_crocus)]
++        "crocus",
+         #[cfg(any(rusticl_enable_freedreno, rusticl_enable_auto))]
+         "freedreno",
+         #[cfg(any(rusticl_enable_panfrost, rusticl_enable_auto))]
+diff --git a/src/gallium/targets/rusticl/meson.build b/src/gallium/targets/rusticl/meson.build
+index 46f645b..8691a4b 100644
+--- a/src/gallium/targets/rusticl/meson.build
++++ b/src/gallium/targets/rusticl/meson.build
+@@ -34,6 +34,7 @@ librusticl = shared_library(
+   ],
+   dependencies : [
+     driver_asahi,
++    driver_crocus,
+     driver_earthqaic,
+     driver_freedreno,
+     driver_iris,
+-- 
+2.54.0 (Apple Git-157)
+

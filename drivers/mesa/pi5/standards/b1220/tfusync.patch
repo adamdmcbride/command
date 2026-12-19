@@ -1,0 +1,90 @@
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index 7b35e2f..77783c7 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -334,6 +334,8 @@ v3d_context_destroy(struct pipe_context *pctx)
+         /* Make sure all jobs are done before destroying the context */
+         drmSyncobjWait(v3d->fd, &v3d->out_sync, 1, INT64_MAX,
+                        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++        if (v3d->sand_sync)
++                drmSyncobjDestroy(v3d->fd, v3d->sand_sync);
+ 
+         if (getenv("V3D_HW_TESS_STATS") &&
+             (v3d->patches.hw.draws || v3d->patches.hw.fallbacks)) {
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index d219b88..6444477 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -693,6 +693,8 @@ struct v3d_context {
+ 
+         /** Sync object that our RCL or TFU job will update as its out_sync. */
+         uint32_t out_sync;
++        /** Out-sync of a SAND detile TFU job before it joins out_sync. */
++        uint32_t sand_sync;
+ 
+         /* Stream uploader used by gallium internals.  This could also be used
+          * by driver internals, but we tend to use the v3d_cl.h interfaces
+diff --git a/src/gallium/drivers/v3d/v3dx_tfu.c b/src/gallium/drivers/v3d/v3dx_tfu.c
+index 4505f05..4666c00 100644
+--- a/src/gallium/drivers/v3d/v3dx_tfu.c
++++ b/src/gallium/drivers/v3d/v3dx_tfu.c
+@@ -24,6 +24,7 @@
+ #include "v3d_context.h"
+ #include "broadcom/common/v3d_tfu.h"
+ #include "util/perf/cpu_trace.h"
++#include "util/libsync.h"
+ #include "v3dx_format_table.h"
+ 
+ bool
+@@ -289,6 +290,24 @@ v3dX(tfu_sand)(struct pipe_context *pctx,
+                 .out_sync = v3d->out_sync,
+         };
+ 
++        /* A video frame's detile depends only on its two buffers, which the
++         * kernel already orders through their reservations (implicit sync on
++         * every TFU BO). Do not wait for earlier rendering: the TFU then
++         * detiles frame N+1 while the core still draws frame N, and
++         * out_sync becomes the merge of both, so fences and glFinish still
++         * cover everything submitted. Any failure keeps the serial path.
++         */
++        int prior = -1;
++        if (!v3d->sand_sync &&
++            drmSyncobjCreate(v3d->fd, 0, &v3d->sand_sync))
++                v3d->sand_sync = 0;
++        if (v3d->sand_sync &&
++            !drmSyncobjExportSyncFile(v3d->fd, v3d->out_sync, &prior) &&
++            prior >= 0) {
++                tfu.in_sync = 0;
++                tfu.out_sync = v3d->sand_sync;
++        }
++
+         tfu.icfg = (V3D71_TFU_ICFG_SVSWIZ_NONE << V3D71_TFU_ICFG_SVSWIZ_SHIFT) |
+                    (V3D71_TFU_ICFG_SVTWID_128 << V3D71_TFU_ICFG_SVTWID_SHIFT) |
+                    (V3D71_TFU_ICFG_FORMAT_SAND << V3D71_TFU_ICFG_IFORMAT_SHIFT) |
+@@ -310,9 +329,26 @@ v3dX(tfu_sand)(struct pipe_context *pctx,
+ 
+         int ret = v3d_ioctl(screen->fd, DRM_IOCTL_V3D_SUBMIT_TFU, &tfu);
+         if (ret != 0) {
++                if (prior >= 0)
++                        close(prior);
+                 mesa_loge("Failed to submit TFU job: %d", ret);
+                 return false;
+         }
++        if (prior >= 0) {
++                int done = -1;
++                bool merged =
++                        !drmSyncobjExportSyncFile(v3d->fd, v3d->sand_sync, &done) &&
++                        done >= 0 && !sync_accumulate("v3d", &prior, done) &&
++                        !drmSyncobjImportSyncFile(v3d->fd, v3d->out_sync, prior);
++                if (done >= 0)
++                        close(done);
++                close(prior);
++                /* Should never happen; fall back to a CPU wait so out_sync
++                 * cannot signal before this detile. */
++                if (!merged)
++                        drmSyncobjWait(v3d->fd, &v3d->sand_sync, 1, INT64_MAX,
++                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++        }
+         if (V3D_DBG(SYNC)) {
+                 drmSyncobjWait(v3d->fd, &v3d->out_sync, 1, INT64_MAX,
+                                DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);

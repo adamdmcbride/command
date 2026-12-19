@@ -1,0 +1,259 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index c2d247c..4240ff3 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -20,6 +20,7 @@ libbroadcom_compiler_files = files(
+   'v3d_tex.c',
+   'v3d_compiler.h',
+   'v3d_nir_lower_blend.c',
++  'v3d_nir_lower_cull.c',
+   'v3d_nir_lower_io.c',
+   'v3d_viewport.cpp',
+   'v3d_packed.cpp',
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index fe3cae4..2ea09a6 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -404,6 +404,8 @@ struct v3d_fs_key {
+         uint8_t snorm;
+ 
+         uint8_t ucp_enables;
++        /* Cull distances written by the last pre-raster stage. */
++        uint8_t cull_count;
+ 
+         /* Color format information per render target. Only set when logic
+          * operations are enabled, when fbfetch is in use or when falling back
+@@ -1230,6 +1232,8 @@ bool vir_opt_constant_alu(struct v3d_compile *c);
+ bool vir_opt_alu(struct v3d_compile *c);
+ bool vir_opt_redundant_setnnmode(struct v3d_compile *c);
+ bool v3d_nir_lower_io(nir_shader *s, struct v3d_compile *c);
++bool v3d_nir_lower_cull_outputs(nir_shader *s);
++bool v3d_nir_lower_cull_fs(nir_shader *s, unsigned count);
+ bool v3d_nir_lower_line_smooth(nir_shader *shader);
+ bool v3d_nir_lower_logic_ops(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_scratch(nir_shader *s);
+diff --git a/src/broadcom/compiler/v3d_nir_lower_cull.c b/src/broadcom/compiler/v3d_nir_lower_cull.c
+new file mode 100644
+index 0000000..1deae0a
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_nir_lower_cull.c
+@@ -0,0 +1,144 @@
++/*
++ * Copyright 2023 Valve Corporation
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * Cull distances (ARB_cull_distance, GL 4.5) on V3D, which has no hardware
++ * cull planes. This follows Asahi's agx_nir_lower_cull_distance.c (Mesa,
++ * MIT): the spec culls a primitive when, for some cull distance, the value
++ * is negative at every vertex.
++ *
++ * The last pre-raster stage additionally writes, for each cull distance d,
++ *
++ *    q = d >= 0.0 ? 1.0 : 0.0
++ *
++ * to VARYING_SLOT_CULL_DIST0/1 (unused on V3D: GLSL merges gl_CullDistance
++ * into the CLIP_DIST slots, so the raw values still reach transform feedback
++ * and later stages unchanged). The fragment shader interpolates q without
++ * perspective. q is zero at every vertex exactly when it is zero at this
++ * fragment and both of its screen-space derivatives are zero, because the
++ * interpolant is linear. Such fragments are demoted, which removes every
++ * fragment of a culled primitive and none of a primitive that is kept.
++ */
++
++#include "compiler/nir/nir_builder.h"
++#include "v3d_compiler.h"
++
++static bool
++lower_cull_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++        if (intr->intrinsic != nir_intrinsic_store_output)
++                return false;
++
++        nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++        if (sem.location != VARYING_SLOT_CLIP_DIST0 &&
++            sem.location != VARYING_SLOT_CLIP_DIST1)
++                return false;
++        if (!nir_src_is_const(intr->src[1]))
++                return false;
++
++        const unsigned clip = b->shader->info.clip_distance_array_size;
++        const unsigned cull = b->shader->info.cull_distance_array_size;
++        unsigned loc = sem.location + nir_src_as_uint(intr->src[1]);
++        unsigned first = (loc - VARYING_SLOT_CLIP_DIST0) * 4 +
++                         nir_intrinsic_component(intr);
++
++        b->cursor = nir_after_instr(&intr->instr);
++        bool progress = false;
++        for (unsigned i = 0; i < intr->num_components; i++) {
++                if (!(nir_intrinsic_write_mask(intr) & (1u << i)))
++                        continue;
++                unsigned total = first + i;
++                if (total < clip || total >= clip + cull)
++                        continue;
++                unsigned j = total - clip;
++                nir_def *d = nir_channel(b, intr->src[0].ssa, i);
++                nir_def *q = nir_b2f32(b, nir_fge_imm(b, d, 0.0));
++                nir_store_output(b, q, nir_imm_int(b, 0),
++                                 .base = 0,
++                                 .write_mask = 0x1,
++                                 .component = j % 4,
++                                 .src_type = nir_type_float32,
++                                 .io_semantics.location =
++                                         VARYING_SLOT_CULL_DIST0 + j / 4,
++                                 .io_semantics.num_slots = 1);
++                progress = true;
++        }
++        return progress;
++}
++
++/* Run after nir_lower_io on the outputs of a vertex or geometry program
++ * (including tessellation evaluation programs compiled as vertex programs).
++ * The extra outputs are dropped by the VPM layout when the next stage does
++ * not read them.
++ */
++bool
++v3d_nir_lower_cull_outputs(nir_shader *s)
++{
++        if (!s->info.cull_distance_array_size)
++                return false;
++
++        bool progress = nir_shader_intrinsics_pass(s, lower_cull_write,
++                                                   nir_metadata_control_flow,
++                                                   NULL);
++        if (progress) {
++                s->info.outputs_written |= VARYING_BIT_CULL_DIST0;
++                if (s->info.cull_distance_array_size > 4)
++                        s->info.outputs_written |= VARYING_BIT_CULL_DIST1;
++        }
++        return progress;
++}
++
++bool
++v3d_nir_lower_cull_fs(nir_shader *s, unsigned count)
++{
++        assert(s->info.stage == MESA_SHADER_FRAGMENT);
++        if (!count)
++                return false;
++        count = MIN2(count, 8);
++
++        nir_function_impl *impl = nir_shader_get_entrypoint(s);
++        nir_builder b = nir_builder_at(nir_before_impl(impl));
++
++        nir_def *culled = nir_imm_false(&b);
++        for (unsigned slot = 0; slot < DIV_ROUND_UP(count, 4); slot++) {
++                unsigned n = MIN2(count - slot * 4, 4);
++                nir_variable *var = nir_variable_create_zeroed(s);
++                var->data.mode = nir_var_shader_in;
++                var->data.driver_location = s->num_inputs++;
++                var->data.location = VARYING_SLOT_CULL_DIST0 + slot;
++                var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
++                var->type = glsl_vector_type(GLSL_TYPE_FLOAT, n);
++                nir_variable_set_namef(s, var, "v3d_cull_q%u", slot);
++                nir_shader_add_variable(s, var);
++
++                /* The fragment IO is already lowered here; the variable only
++                 * describes the input slot and its interpolation for the
++                 * varying setup, as nir_lower_clip_fs does.
++                 */
++                nir_def *q = nir_load_input(&b, n, 32, nir_imm_int(&b, 0),
++                                            .base = var->data.driver_location,
++                                            .component = 0,
++                                            .dest_type = nir_type_float32,
++                                            .io_semantics.location =
++                                                    var->data.location,
++                                            .io_semantics.num_slots = 1);
++                for (unsigned i = 0; i < n; i++) {
++                        nir_def *v = nir_channel(&b, q, i);
++                        nir_def *zero = nir_iand(&b,
++                                nir_feq_imm(&b, v, 0.0),
++                                nir_iand(&b,
++                                         nir_feq_imm(&b, nir_ddx(&b, v), 0.0),
++                                         nir_feq_imm(&b, nir_ddy(&b, v), 0.0)));
++                        culled = nir_ior(&b, culled, zero);
++                }
++                s->info.inputs_read |= BITFIELD64_BIT(var->data.location);
++        }
++
++        nir_demote_if(&b, culled);
++        s->info.fs.uses_discard = true;
++        s->info.fs.needs_coarse_quad_helper_invocations = true;
++        return nir_progress(true, impl, nir_metadata_none);
++}
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 95714da..02771f2 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -1116,6 +1116,8 @@ v3d_nir_lower_vs_early(struct v3d_compile *c)
+                  type_size_vec4,
+                  (nir_lower_io_options)0);
+         c->s->info.disable_output_offset_src_constant_folding = true;
++        if (!c->vs_key->is_coord)
++                NIR_PASS(_, c->s, v3d_nir_lower_cull_outputs);
+ 
+         /* For geometry stages using the same segment for inputs and outputs
+          * we need to read all inputs before writing any output. If we switch
+@@ -1161,6 +1163,8 @@ v3d_nir_lower_gs_early(struct v3d_compile *c)
+                  type_size_vec4,
+                  (nir_lower_io_options)0);
+         c->s->info.disable_output_offset_src_constant_folding = true;
++        if (!c->gs_key->is_coord)
++                NIR_PASS(_, c->s, v3d_nir_lower_cull_outputs);
+ 
+         /* clean up nir_lower_io's deref_var remains and do a constant folding pass
+          * on the code it generated.
+@@ -1337,6 +1341,10 @@ v3d_nir_lower_fs_late(struct v3d_compile *c)
+         if (c->fs_key->ucp_enables)
+                 NIR_PASS(_, c->s, nir_lower_clip_fs, c->fs_key->ucp_enables, true, false);
+ 
++        /* Cull distances: see v3d_nir_lower_cull.c. */
++        if (c->fs_key->cull_count)
++                NIR_PASS(_, c->s, v3d_nir_lower_cull_fs, c->fs_key->cull_count);
++
+         NIR_PASS(_, c->s, nir_lower_io_to_scalar, nir_var_shader_in, NULL, NULL);
+ }
+ 
+diff --git a/src/gallium/drivers/v3d/patch_caps.cpp b/src/gallium/drivers/v3d/patch_caps.cpp
+index 3844af0..c14c318 100644
+--- a/src/gallium/drivers/v3d/patch_caps.cpp
++++ b/src/gallium/drivers/v3d/patch_caps.cpp
+@@ -85,6 +85,10 @@ v3d_init_patch_caps(const pipe_screen *dev, pipe_shader_caps *out, pipe_caps *ba
+         // the language level can be the highest the front end supports. Each
+         // GL 4.x level is gated by its own features and limits.
+         base->glsl_feature_level = 460;
++        // Cull distances are emulated with fragment demotes, as on Asahi
++        // (v3d_nir_lower_cull.c). Clip and cull share the eight CLIP_DIST
++        // components.
++        base->cull_distance = true;
+         // textureSamples uses a stage-local uniform. imageSamples uses the
+         // bound image variant. Tessellation stages have sampler views only.
+         // Require the same index lowering on the compute path as in graphics.
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 3f28ffc..a587ff7 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -909,6 +909,8 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+                             V3D_DIRTY_RASTERIZER |
+                             V3D_DIRTY_SAMPLE_STATE |
+                             V3D_DIRTY_FRAGTEX |
++                            V3D_DIRTY_UNCOMPILED_VS |
++                            V3D_DIRTY_UNCOMPILED_GS |
+                             V3D_DIRTY_UNCOMPILED_FS))) {
+                 return;
+         }
+@@ -916,6 +918,13 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         memset(key, 0, sizeof(*key));
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_FRAGMENT]);
+         key->ucp_enables = v3d->rasterizer->base.clip_plane_enable;
++        {
++                /* Cull distances of the last pre-raster stage. */
++                struct v3d_uncompiled_shader *last =
++                        v3d->prog.bind_gs ? v3d->prog.bind_gs : v3d->prog.bind_vs;
++                key->cull_count = last ?
++                        last->base.ir.nir->info.cull_distance_array_size : 0;
++        }
+         key->command_views = v3d->views.active;
+         key->is_points = v3d_rasterizes_points(v3d, prim_mode);
+         key->is_lines = v3d_rasterizes_lines(v3d, prim_mode);

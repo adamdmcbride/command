@@ -1,0 +1,112 @@
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index d2603b8..99870a7 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -168,8 +168,8 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+         case nir_intrinsic_load_ubo:continue;
+         case nir_intrinsic_load_primitive_id:
+             if(g.stored_ids()){
+-                auto last=nir_iadd_imm(&b,nir_imul_imm(&b,patch,g.stride()/16),g.stride()/16-1);
+-                v=nir_channel(&b,fetch(&b,1,last),2);
++                auto id=nir_iadd_imm(&b,nir_imul_imm(&b,patch,g.stride()/16),Grid::id_offset/16);
++                v=nir_channel(&b,fetch(&b,1,id),(Grid::id_offset%16)/4);
+             }else v=nir_iadd_imm(&b,nir_umod(&b,patch,nir_imm_int(&b,g.patches)),g.first_patch);
+             break;
+         case nir_intrinsic_load_patch_vertices_in:
+@@ -187,7 +187,8 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+             const bool inner=op->intrinsic==nir_intrinsic_load_tess_level_inner;
+             auto location=outer?VARYING_SLOT_TESS_LEVEL_OUTER:inner?VARYING_SLOT_TESS_LEVEL_INNER:
+                           gl_varying_slot(nir_intrinsic_io_semantics(op).location);
+-            auto off=4*poly_tcs_out_offs_el(0,location,g.patch_slots,g.mask);
++            auto off=g.output_offset(location);
++            assert(!(off%16) && !(g.stride()%16));
+             auto address=nir_iadd_imm(&b,nir_imul_imm(&b,patch,g.stride()),off);
+             nir_def *inside=nullptr;
+             if(op->intrinsic==nir_intrinsic_load_per_vertex_input){
+@@ -200,17 +201,10 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+                 auto offset=op->src[op->intrinsic==nir_intrinsic_load_input?0:1];
+                 address=control::slot_address(&b,address,nir_intrinsic_io_semantics(op),offset,inside);
+             }
+-            // Components may straddle two texels. Do not read the following
+-            // texel for aligned values at the end of the buffer.
+-            auto q=nir_ushr_imm(&b,address,4);
+-            auto shifted=nir_test_mask(&b,address,8);
+-            auto lo=fetch(&b,1,q);
+-            auto hi=fetch(&b,1,nir_iadd(&b,q,nir_b2i32(&b,shifted)));
+-            auto joined=nir_vec4(&b,nir_channel(&b,lo,2),nir_channel(&b,lo,3),
+-                                 nir_channel(&b,hi,0),nir_channel(&b,hi,1));
+-            // The GL linker may pack scalars and subvectors within a slot.
+-            // Swizzle only after recovering the full, possibly split, slot.
+-            auto slot=nir_bcsel(&b,shifted,joined,lo);
++            // The record stride, vertex stride, dynamic array steps and
++            // slot offsets are multiples of 16. Swizzle packed components
++            // only after reading the whole aligned RGBA32UI texel.
++            auto slot=fetch(&b,1,nir_ushr_imm(&b,address,4));
+             const unsigned component=outer||inner?0:nir_intrinsic_component(op);
+             const unsigned mask=((1u<<op->def.num_components)-1u)<<component;
+             v=nir_channels(&b,slot,mask);
+diff --git a/src/gallium/drivers/v3d/patches/primitive_ids.hpp b/src/gallium/drivers/v3d/patches/primitive_ids.hpp
+index e89aa43..30902c2 100644
+--- a/src/gallium/drivers/v3d/patches/primitive_ids.hpp
++++ b/src/gallium/drivers/v3d/patches/primitive_ids.hpp
+@@ -103,7 +103,7 @@ inline Program prefix(const nir_shader_compiler_options *opts,const control::Gri
+                              .access=ACCESS_NON_WRITEABLE,.align_mul=4);
+     nir_def *patch;
+     if(g.stored_ids()){
+-        auto at=nir_iadd_imm(&b,nir_imul_imm(&b,i,g.stride()),g.stride()-8);
++        auto at=nir_iadd_imm(&b,nir_imul_imm(&b,i,g.stride()),control::Grid::id_offset);
+         patch=nir_load_ssbo(&b,1,32,c(1),at,.access=ACCESS_NON_WRITEABLE,.align_mul=4);
+     }else{
+         patch=nir_iadd_imm(&b,nir_umod(&b,i,c(g.patches)),g.first_patch);
+diff --git a/src/gallium/drivers/v3d/patches/tess/control.hpp b/src/gallium/drivers/v3d/patches/tess/control.hpp
+index 2f22509..3c94971 100644
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -31,7 +31,15 @@ struct Grid {
+         return 16*util_bitcount64(inputs&((UINT64_C(1)<<slot)-1));
+     }
+     uint32_t vertex_stride() const { return 16*util_bitcount64(mask); }
+-    uint32_t stride() const { return poly_tcs_out_stride(patch_slots,out,mask)+(stored_ids()?8:0); }
++    // Keep Poly's six factor words in place for the mesh generator. Use
++    // the remaining half texel for the optional primitive ID and padding.
++    // Each user slot then has a single 16-byte address on every row.
++    static constexpr unsigned id_offset = 6 * sizeof(uint32_t);
++    uint32_t output_offset(gl_varying_slot location) const {
++        const unsigned bytes = 4 * poly_tcs_out_offs_el(0,location,patch_slots,mask);
++        return bytes < id_offset ? bytes : bytes + 8;
++    }
++    uint32_t stride() const { return poly_tcs_out_stride(patch_slots,out,mask)+8; }
+     bool fits(uint64_t src, uint64_t dst) const {
+         if (!(inputs&VARYING_BIT_POS) || (inputs&~(VARYING_BIT_POS|generic)))return false;
+         if (!(mask&VARYING_BIT_POS) || (mask&~(VARYING_BIT_POS|generic)))return false;
+@@ -66,11 +74,9 @@ static inline void guard_patches(nir_function_impl *fn,const Grid &g,unsigned ta
+     auto count=nir_load_ssbo(&b,1,32,c(table),c(g.commands?28:0),.access=ACCESS_NON_WRITEABLE,.align_mul=4);
+     auto live=nir_push_if(&b,nir_ult(&b,nir_iadd_imm(&b,x,g.first_patch),count));
+     if(tcs&&g.stored_ids()){
+-        // Poly's six level words leave the natural stride 8 mod 16.
+-        // Use the added half texel for the TES primitive number.
+         auto lane=nir_channel(&b,nir_load_local_invocation_id(&b),0);
+         auto writer=nir_push_if(&b,nir_ieq_imm(&b,lane,0));
+-        auto addr=nir_iadd_imm(&b,nir_imul_imm(&b,x,g.stride()),g.stride()-8);
++        auto addr=nir_iadd_imm(&b,nir_imul_imm(&b,x,g.stride()),Grid::id_offset);
+         nir_store_ssbo(&b,stream_id(&b,g,false),c(1),addr,
+                        .write_mask=1,.access=ACCESS_NON_READABLE,.align_mul=4);
+         nir_pop_if(&b,writer);
+@@ -84,7 +90,7 @@ static inline void guard_patches(nir_function_impl *fn,const Grid &g,unsigned ta
+         auto offset=nir_imul_imm(&b,local,g.stride());
+         if(g.id_slot&&g.stored_ids()){
+             // Padding at the end of a decoder page must not reset a carry.
+-            nir_store_ssbo(&b,c(UINT32_MAX),c(1),nir_iadd_imm(&b,offset,g.stride()-8),
++            nir_store_ssbo(&b,c(UINT32_MAX),c(1),nir_iadd_imm(&b,offset,Grid::id_offset),
+                            .write_mask=1,.access=ACCESS_NON_READABLE,.align_mul=4);
+         }
+         nir_store_ssbo(&b,nir_imm_zero(&b,4,32),c(1),offset,.write_mask=15,
+@@ -245,7 +251,7 @@ static inline nir_shader *lower(nir_shader *original,const Grid &g,uint64_t src,
+             if(input)constant+=g.input_offset(nir_intrinsic_io_semantics(op).location);
+             else{
+                 auto slot=gl_varying_slot(nir_intrinsic_io_semantics(op).location);
+-                constant+=4*poly_tcs_out_offs_el(0,slot,g.patch_slots,g.mask);
++                constant+=g.output_offset(slot);
+             }
+             offset=nir_iadd_imm(&b,offset,constant);
+             nir_def *valid=nullptr;

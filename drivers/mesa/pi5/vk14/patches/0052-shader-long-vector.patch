@@ -1,0 +1,1458 @@
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 882c8fb..34ca52c 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -266,6 +266,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .EXT_memory_priority                  = true,
+       .EXT_pageable_device_local_memory     = true,
+       .EXT_shader_replicated_composites     = true,
++      .EXT_shader_long_vector               = device->devinfo.ver >= 71,
+       .EXT_zero_initialize_device_memory    = true,
+       .AMD_shader_trinary_minmax            = true,
+       .GOOGLE_decorate_string               = true,
+@@ -923,6 +924,11 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* VK_EXT_shader_replicated_composites (handled by spirv_to_nir) */
+       .shaderReplicatedComposites = true,
+ 
++      /* VK_EXT_shader_long_vector: spirv_to_nir splits long vectors into
++       * components, which the V3D 7.x pipeline handles like any scalar code.
++       */
++      .longVector = physical_device->devinfo.ver >= 71,
++
+       /* VK_EXT_zero_initialize_device_memory: device memory is never taken
+        * from the BO cache (only private driver BOs are), so every allocation
+        * comes zeroed from the kernel.
+@@ -1830,6 +1836,11 @@ get_device_properties(const struct v3dv_physical_device *device,
+       /* VkPhysicalDeviceMultiDrawPropertiesEXT */
+       .maxMultiDrawCount = 2048,
+ 
++      /* VK_EXT_shader_long_vector: the required minimum; spirv_to_nir has no
++       * limit of its own, as long vectors are arrays of components in NIR.
++       */
++      .maxVectorComponents = 1024,
++
+       /* VkPhysicalDevicePCIBusInfoPropertiesEXT is not supported
+        * and is left unfilled
+        */
+diff --git a/src/compiler/spirv/meson.build b/src/compiler/spirv/meson.build
+index 0cd6987..f6fee84 100644
+--- a/src/compiler/spirv/meson.build
++++ b/src/compiler/spirv/meson.build
+@@ -39,6 +39,7 @@ files_libvtn = files(
+   'vtn_constants.c',
+   'vtn_debug.c',
+   'vtn_glsl450.c',
++  'vtn_long_vector.c',
+   'vtn_opencl.c',
+   'vtn_private.h',
+   'vtn_structured_cfg.c',
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index efbf934..22b1851 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -132,6 +132,7 @@ static const struct spirv_capabilities implemented_capabilities = {
+    .Kernel = true,
+    .Linkage = true,
+    .LiteralSampler = true,
++   .LongVectorEXT = true,
+    .Matrix = true,
+    .MeshShadingEXT = true,
+    .MeshShadingNV = true,
+@@ -2115,21 +2116,18 @@ vtn_handle_type(struct vtn_builder *b, SpvOp opcode,
+       break;
+    }
+ 
+-   case SpvOpTypeVector: {
++   case SpvOpTypeVector:
++   case SpvOpTypeVectorIdEXT: {
+       struct vtn_type *base = vtn_get_type(b, w[2]);
+-      unsigned elems = w[3];
+-
+-      vtn_fail_if(base->base_type != vtn_base_type_scalar,
+-                  "Base type for OpTypeVector must be a scalar");
+-      vtn_fail_if((elems < 2 || elems > 4) && (elems != 8) && (elems != 16),
+-                  "Invalid component count for OpTypeVector");
+-
+-      val->type->base_type = vtn_base_type_vector;
+-      val->type->type = glsl_vector_type(glsl_get_base_type(base->type), elems);
+-      val->type->length = elems;
+-      val->type->stride = glsl_type_is_boolean(val->type->type)
+-         ? 4 : glsl_get_bit_size(base->type) / 8;
+-      val->type->array_element = base;
++      unsigned elems;
++      if (opcode == SpvOpTypeVector) {
++         elems = w[3];
++      } else {
++         vtn_fail_if(!b->enabled_capabilities.LongVectorEXT,
++                     "OpTypeVectorIdEXT requires the LongVectorEXT capability");
++         elems = vtn_constant_uint(b, w[3]);
++      }
++      vtn_vector_type_init(b, val->type, base, elems);
+       break;
+    }
+ 
+@@ -4691,6 +4689,9 @@ static void
+ vtn_handle_composite(struct vtn_builder *b, SpvOp opcode,
+                      const uint32_t *w, unsigned count)
+ {
++   if (b->has_long_vectors && vtn_long_vector_composite(b, opcode, w, count))
++      return;
++
+    struct vtn_type *type = vtn_get_type(b, w[1]);
+    struct vtn_ssa_value *ssa = vtn_create_ssa_value(b, type->type);
+ 
+@@ -5773,6 +5774,7 @@ vtn_handle_variable_or_type_instruction(struct vtn_builder *b, SpvOp opcode,
+    case SpvOpTypeInt:
+    case SpvOpTypeFloat:
+    case SpvOpTypeVector:
++   case SpvOpTypeVectorIdEXT:
+    case SpvOpTypeMatrix:
+    case SpvOpTypeImage:
+    case SpvOpTypeSampler:
+@@ -5905,7 +5907,7 @@ vtn_handle_select(struct vtn_builder *b, SpvOp opcode,
+ 
+    vtn_fail_if((cond_val->type->base_type != vtn_base_type_scalar &&
+                 cond_val->type->base_type != vtn_base_type_vector) ||
+-               !glsl_type_is_boolean(cond_val->type->type),
++               !glsl_type_is_boolean(glsl_without_array(cond_val->type->type)),
+                "OpSelect must have either a vector of booleans or "
+                "a boolean as Condition type");
+ 
+@@ -5932,6 +5934,9 @@ vtn_handle_select(struct vtn_builder *b, SpvOp opcode,
+       vtn_fail("Result type of OpSelect must be a scalar, composite, or pointer");
+    }
+ 
++   if (b->has_long_vectors && vtn_long_vector_select(b, w, count))
++      return;
++
+    vtn_push_ssa_value(b, w[2],
+       vtn_nir_select(b, vtn_ssa_value(b, w[3]),
+                         vtn_ssa_value(b, w[4]),
+diff --git a/src/compiler/spirv/vtn_alu.c b/src/compiler/spirv/vtn_alu.c
+index d19e238..5408e92 100644
+--- a/src/compiler/spirv/vtn_alu.c
++++ b/src/compiler/spirv/vtn_alu.c
+@@ -456,7 +456,9 @@ fp_math_ctrl_for_type(struct vtn_builder *b, struct vtn_type *type)
+ 
+    /* Some ALU like modf and frexp return a struct of two values. */
+    if (glsl_type_is_struct(type->type)) {
+-      base_type = glsl_get_base_type(type->type->fields.structure[0].type);
++      base_type = glsl_get_base_type(glsl_without_array(type->type->fields.structure[0].type));
++   } else if (vtn_type_is_long_vector(type)) {
++      base_type = glsl_get_base_type(type->array_element->type);
+    } else if (glsl_type_is_cmat(type->type)) {
+       struct glsl_cmat_description desc = *glsl_get_cmat_description(type->type);
+       base_type = desc.element_type;
+@@ -765,6 +767,9 @@ void
+ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
+                const uint32_t *w, unsigned count)
+ {
++   if (b->has_long_vectors && vtn_long_vector_alu(b, opcode, w, count))
++      return;
++
+    struct vtn_value *dest_val = vtn_untyped_value(b, w[2]);
+    const struct glsl_type *dest_type = vtn_get_type(b, w[1])->type;
+ 
+@@ -1200,6 +1205,9 @@ void
+ vtn_handle_integer_dot(struct vtn_builder *b, SpvOp opcode,
+                        const uint32_t *w, unsigned count)
+ {
++   if (b->has_long_vectors && vtn_long_vector_integer_dot(b, opcode, w, count))
++      return;
++
+    const struct glsl_type *dest_type = vtn_get_type(b, w[1])->type;
+    const unsigned dest_size = glsl_get_bit_size(dest_type);
+ 
+@@ -1494,6 +1502,9 @@ vtn_handle_bitcast(struct vtn_builder *b, const uint32_t *w, unsigned count)
+       return;
+    }
+ 
++   if (b->has_long_vectors && vtn_long_vector_bitcast(b, w, count))
++      return;
++
+    struct nir_def *src = vtn_get_nir_ssa(b, w[3]);
+ 
+    vtn_fail_if(src->num_components * src->bit_size !=
+diff --git a/src/compiler/spirv/vtn_amd.c b/src/compiler/spirv/vtn_amd.c
+index 3adfaf8..032b238 100644
+--- a/src/compiler/spirv/vtn_amd.c
++++ b/src/compiler/spirv/vtn_amd.c
+@@ -105,6 +105,11 @@ vtn_handle_amd_shader_trinary_minmax_instruction(struct vtn_builder *b, SpvOp ex
+ {
+    struct nir_builder *nb = &b->nb;
+ 
++   if (b->has_long_vectors &&
++       vtn_long_vector_ext_inst(b, vtn_handle_amd_shader_trinary_minmax_instruction,
++                                ext_opcode, w, count))
++      return true;
++
+    unsigned num_inputs = count - 5;
+    assert(num_inputs == 3);
+    nir_def *src[3] = { NULL, };
+diff --git a/src/compiler/spirv/vtn_constants.c b/src/compiler/spirv/vtn_constants.c
+index cfc206a..2e8a13a 100644
+--- a/src/compiler/spirv/vtn_constants.c
++++ b/src/compiler/spirv/vtn_constants.c
+@@ -17,7 +17,6 @@ vtn_null_constant(struct vtn_builder *b, struct vtn_type *type)
+ 
+    switch (type->base_type) {
+    case vtn_base_type_scalar:
+-   case vtn_base_type_vector:
+    case vtn_base_type_cooperative_matrix:
+       c->is_null_constant = true;
+       /* Nothing to do here.  It's already initialized to zero */
+@@ -46,6 +45,13 @@ vtn_null_constant(struct vtn_builder *b, struct vtn_type *type)
+       /* For those we have to return something but it doesn't matter what. */
+       break;
+ 
++   case vtn_base_type_vector:
++      if (!vtn_type_is_long_vector(type)) {
++         c->is_null_constant = true;
++         break;
++      }
++      /* A long vector is an array of its components. */
++      FALLTHROUGH;
+    case vtn_base_type_matrix:
+    case vtn_base_type_array:
+       vtn_assert(type->length > 0);
+@@ -155,6 +161,11 @@ vtn_handle_spec_constant_op(struct vtn_builder *b, struct vtn_value *val,
+    vtn_foreach_decoration(b, val, spec_constant_decoration_cb, &u32op);
+    SpvOp opcode = u32op.u32;
+ 
++   if (b->has_long_vectors &&
++       vtn_long_vector_spec_constant_op(b, val, opcode, w, count,
++                                        vtn_handle_spec_constant_op))
++      return;
++
+    switch (opcode) {
+    case SpvOpBitcast: {
+       struct vtn_value *src = &b->values[w[4]];
+@@ -287,7 +298,11 @@ vtn_handle_spec_constant_op(struct vtn_builder *b, struct vtn_value *val,
+ 
+             switch (type->base_type) {
+             case vtn_base_type_vector:
+-               elem = w[i];
++               if (vtn_type_is_long_vector(type)) {
++                  c = &(*c)->elements[w[i]];
++               } else {
++                  elem = w[i];
++               }
+                type = type->array_element;
+                break;
+ 
+@@ -634,12 +649,15 @@ vtn_handle_constants(struct vtn_builder *b, SpvOp opcode,
+       }
+ 
+       switch (val->type->base_type) {
+-      case vtn_base_type_vector: {
+-         assert(glsl_type_is_vector(val->type->type));
+-         for (unsigned i = 0; i < elem_count; i++)
+-            val->constant->values[i] = elems[i]->values[0];
+-         break;
+-      }
++      case vtn_base_type_vector:
++         if (!vtn_type_is_long_vector(val->type)) {
++            assert(glsl_type_is_vector(val->type->type));
++            for (unsigned i = 0; i < elem_count; i++)
++               val->constant->values[i] = elems[i]->values[0];
++            break;
++         }
++         /* A long vector is an array of its components. */
++         FALLTHROUGH;
+ 
+       case vtn_base_type_matrix:
+       case vtn_base_type_struct:
+diff --git a/src/compiler/spirv/vtn_glsl450.c b/src/compiler/spirv/vtn_glsl450.c
+index a0e53bb..831c85e 100644
+--- a/src/compiler/spirv/vtn_glsl450.c
++++ b/src/compiler/spirv/vtn_glsl450.c
+@@ -630,6 +630,13 @@ vtn_handle_glsl450_instruction(struct vtn_builder *b, SpvOp ext_opcode,
+                                const uint32_t *w, unsigned count)
+ {
+    vtn_handle_fp_fast_math(b, vtn_untyped_value(b, w[2]), vtn_untyped_value(b, w[5]));
++
++   if (b->has_long_vectors &&
++       vtn_long_vector_glsl450(b, ext_opcode, w, count)) {
++      b->nb.fp_math_ctrl = nir_fp_fast_math;
++      return true;
++   }
++
+    switch ((enum GLSLstd450)ext_opcode) {
+    case GLSLstd450Determinant: {
+       vtn_push_nir_ssa(b, w[2], build_mat_det(b, vtn_ssa_value(b, w[5])));
+diff --git a/src/compiler/spirv/vtn_long_vector.c b/src/compiler/spirv/vtn_long_vector.c
+new file mode 100644
+index 0000000..35a3f63
+--- /dev/null
++++ b/src/compiler/spirv/vtn_long_vector.c
+@@ -0,0 +1,1090 @@
++/*
++ * Copyright © 2026 Command Engine contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * SPV_EXT_long_vector: vector types with one component or more than four
++ * (OpTypeVector, and OpTypeVectorIdEXT whose count is a constant or a
++ * specialization constant).
++ *
++ * A NIR value has at most NIR_MAX_VEC_COMPONENTS components, so a vector
++ * that is not a native 2-4 component vector (or an OpenCL vec8/vec16) is
++ * represented as an array of scalars:
++ *
++ *  - its glsl_type is an array of the component type with an explicit stride
++ *    of one component, so explicitly laid out blocks see the components
++ *    packed back to back exactly like a vector, and implicit layouts get the
++ *    bare array;
++ *  - its vtn_ssa_value has one scalar element per component;
++ *  - its nir_constant has one scalar element per component.
++ *
++ * Loads, stores and copies in every storage class, access chains, composite
++ * extract/insert/construct-from-scalars, OpPhi, function parameters and
++ * return values, OpSelect with a scalar condition, OpUndef, OpConstantNull and
++ * constant composites then use the existing array paths.
++ *
++ * Instructions that compute on vectors are split here into chunks of at most
++ * four components.  Each chunk is handed to the regular handler with the
++ * long-vector operands and the result type temporarily replaced by the
++ * chunk's native vector values and types, so every component-wise ALU,
++ * GLSL.std.450, AMD and subgroup instruction keeps one implementation.
++ * Instructions that reduce a vector to a scalar (OpDot, OpAny, OpAll,
++ * OpGroupNonUniformAllEqual) combine the chunk results; the remaining
++ * instructions that mix components (shuffles, dynamic extract/insert,
++ * constructs from vectors, bitcasts, integer dot products, and the
++ * GLSL.std.450 geometric functions) are written out per component.
++ */
++
++#include <math.h>
++
++#include "vtn_private.h"
++#include "GLSL.std.450.h"
++
++#define LV_CHUNK 4
++#define LV_MAX_OPERANDS 8
++
++static bool
++lv_native_count(struct vtn_builder *b, unsigned elems)
++{
++   if (elems >= 2 && elems <= 4)
++      return true;
++
++   /* OpenCL kernels keep their native vec8/vec16. */
++   return (elems == 8 || elems == 16) &&
++          b->options->environment == NIR_SPIRV_OPENCL;
++}
++
++void
++vtn_vector_type_init(struct vtn_builder *b, struct vtn_type *type,
++                     struct vtn_type *base, unsigned elems)
++{
++   vtn_fail_if(base->base_type != vtn_base_type_scalar,
++               "Base type for a vector type must be a scalar");
++   vtn_fail_if(elems == 0, "Vector types must have at least one component");
++   vtn_fail_if((elems < 2 || elems > 4) && elems != 8 && elems != 16 &&
++               !b->enabled_capabilities.LongVectorEXT,
++               "Invalid component count for OpTypeVector");
++
++   type->base_type = vtn_base_type_vector;
++   type->length = elems;
++   type->stride = glsl_type_is_boolean(base->type)
++      ? 4 : glsl_get_bit_size(base->type) / 8;
++   type->array_element = base;
++
++   if (lv_native_count(b, elems)) {
++      type->type = glsl_vector_type(glsl_get_base_type(base->type), elems);
++   } else {
++      type->type = glsl_array_type(base->type, elems, type->stride);
++      b->has_long_vectors = true;
++   }
++}
++
++/* Component count of a long vector, or of the long vector members of a
++ * struct result (OpIAddCarry, ModfStruct, ...); 0 otherwise.
++ */
++static unsigned
++lv_length(const struct vtn_type *type)
++{
++   if (type == NULL)
++      return 0;
++
++   if (vtn_type_is_long_vector(type))
++      return type->length;
++
++   if (type->base_type == vtn_base_type_struct) {
++      for (unsigned i = 0; i < type->length; i++) {
++         if (vtn_type_is_long_vector(type->members[i]))
++            return type->members[i]->length;
++      }
++   }
++
++   return 0;
++}
++
++static bool
++lv_value_is_long(struct vtn_builder *b, uint32_t id)
++{
++   struct vtn_value *val = vtn_untyped_value(b, id);
++   return val->type != NULL && vtn_type_is_long_vector(val->type);
++}
++
++/* Chunks of at most four components.  A remainder of one component is
++ * avoided (5 = 3 + 2) so every chunk but that of a one-component vector is a
++ * real vector.
++ */
++static unsigned
++lv_chunk_size(unsigned n, unsigned first)
++{
++   const unsigned left = n - first;
++   if (left <= LV_CHUNK)
++      return left;
++   if (left == LV_CHUNK + 1)
++      return 3;
++   return LV_CHUNK;
++}
++
++static const struct glsl_type *
++lv_component_glsl_type(const struct vtn_type *type)
++{
++   return type->array_element->type;
++}
++
++static struct vtn_type *
++lv_chunk_type(struct vtn_builder *b, struct vtn_type *type, unsigned k)
++{
++   if (vtn_type_is_long_vector(type)) {
++      if (k == 1)
++         return type->array_element;
++
++      struct vtn_type *t = vtn_zalloc(b, struct vtn_type);
++      t->id = type->id;
++      t->base_type = vtn_base_type_vector;
++      t->type = glsl_vector_type(glsl_get_base_type(lv_component_glsl_type(type)), k);
++      t->length = k;
++      t->stride = type->stride;
++      t->array_element = type->array_element;
++      return t;
++   }
++
++   if (type->base_type == vtn_base_type_struct && lv_length(type)) {
++      struct vtn_type *t = vtn_alloc(b, struct vtn_type);
++      *t = *type;
++      t->members = vtn_alloc_array(b, struct vtn_type *, type->length);
++      struct glsl_struct_field *fields =
++         vtn_zalloc_array(b, struct glsl_struct_field, type->length);
++      for (unsigned i = 0; i < type->length; i++) {
++         t->members[i] = lv_chunk_type(b, type->members[i], k);
++         fields[i] = *glsl_get_struct_field_data(type->type, i);
++         fields[i].type = t->members[i]->type;
++         fields[i].offset = -1;
++      }
++      t->type = glsl_struct_type(fields, type->length,
++                                 glsl_get_type_name(type->type), false);
++      return t;
++   }
++
++   return type;
++}
++
++static struct vtn_ssa_value *
++lv_chunk_value(struct vtn_builder *b, struct vtn_ssa_value *val,
++               struct vtn_type *type, unsigned first, unsigned k)
++{
++   if (vtn_type_is_long_vector(type)) {
++      if (k == 1)
++         return val->elems[first];
++
++      nir_def *comps[LV_CHUNK];
++      for (unsigned i = 0; i < k; i++)
++         comps[i] = val->elems[first + i]->def;
++
++      struct vtn_ssa_value *chunk =
++         vtn_create_ssa_value(b, lv_chunk_type(b, type, k)->type);
++      chunk->def = nir_vec(&b->nb, comps, k);
++      return chunk;
++   }
++
++   if (type->base_type == vtn_base_type_struct && lv_length(type)) {
++      struct vtn_ssa_value *chunk =
++         vtn_create_ssa_value(b, lv_chunk_type(b, type, k)->type);
++      for (unsigned i = 0; i < type->length; i++) {
++         chunk->elems[i] = lv_chunk_value(b, val->elems[i], type->members[i],
++                                          first, k);
++      }
++      return chunk;
++   }
++
++   return val;
++}
++
++static void
++lv_scatter(struct vtn_builder *b, struct vtn_ssa_value *dest,
++           struct vtn_ssa_value *chunk, struct vtn_type *type,
++           unsigned first, unsigned k)
++{
++   if (vtn_type_is_long_vector(type)) {
++      vtn_assert(glsl_type_is_vector_or_scalar(chunk->type));
++      for (unsigned i = 0; i < k; i++) {
++         dest->elems[first + i]->def =
++            k == 1 ? chunk->def : nir_channel(&b->nb, chunk->def, i);
++      }
++   } else {
++      vtn_assert(type->base_type == vtn_base_type_struct);
++      for (unsigned i = 0; i < type->length; i++)
++         lv_scatter(b, dest->elems[i], chunk->elems[i], type->members[i],
++                    first, k);
++   }
++}
++
++/* The components of a long or native vector (or a scalar) as scalars. */
++static nir_def **
++lv_comps(struct vtn_builder *b, struct vtn_ssa_value *val, unsigned *n_out)
++{
++   nir_def **comps;
++   unsigned n;
++
++   if (glsl_type_is_vector_or_scalar(val->type)) {
++      n = val->def->num_components;
++      comps = vtn_alloc_array(b, nir_def *, n);
++      for (unsigned i = 0; i < n; i++)
++         comps[i] = nir_channel(&b->nb, val->def, i);
++   } else {
++      vtn_assert(glsl_type_is_array(val->type));
++      n = glsl_get_length(val->type);
++      comps = vtn_alloc_array(b, nir_def *, n);
++      for (unsigned i = 0; i < n; i++)
++         comps[i] = val->elems[i]->def;
++   }
++
++   if (n_out)
++      *n_out = n;
++   return comps;
++}
++
++/* A value of a (long or native) vector type from its components. */
++static struct vtn_ssa_value *
++lv_build(struct vtn_builder *b, struct vtn_type *type, nir_def **comps)
++{
++   struct vtn_ssa_value *val = vtn_create_ssa_value(b, type->type);
++   if (vtn_type_is_long_vector(type)) {
++      for (unsigned i = 0; i < type->length; i++)
++         val->elems[i]->def = comps[i];
++   } else if (type->base_type == vtn_base_type_vector) {
++      val->def = nir_vec(&b->nb, comps, type->length);
++   } else {
++      vtn_assert(type->base_type == vtn_base_type_scalar);
++      val->def = comps[0];
++   }
++   return val;
++}
++
++static nir_def **
++lv_value_comps(struct vtn_builder *b, uint32_t id, unsigned *n_out)
++{
++   return lv_comps(b, vtn_ssa_value(b, id), n_out);
++}
++
++struct lv_scope {
++   unsigned num;
++   uint32_t ids[LV_MAX_OPERANDS + 2];
++   struct vtn_value saved[LV_MAX_OPERANDS + 2];
++};
++
++static void
++lv_save(struct vtn_builder *b, struct lv_scope *scope, uint32_t id)
++{
++   for (unsigned i = 0; i < scope->num; i++) {
++      if (scope->ids[i] == id)
++         return;
++   }
++   vtn_assert(scope->num < ARRAY_SIZE(scope->ids));
++   scope->ids[scope->num] = id;
++   scope->saved[scope->num] = *vtn_untyped_value(b, id);
++   scope->num++;
++}
++
++static void
++lv_restore(struct vtn_builder *b, struct lv_scope *scope)
++{
++   for (unsigned i = scope->num; i-- > 0;)
++      b->values[scope->ids[i]] = scope->saved[i];
++}
++
++typedef void (*lv_handler)(struct vtn_builder *b, const uint32_t *w,
++                           unsigned count, const void *data);
++
++/* Runs an instruction chunk by chunk.  Operand words from first_operand on
++ * that name long-vector values are split; literal_mask marks operand words
++ * that are literals.  A long (or struct-of-long) result is assembled from the
++ * chunk results; a scalar result is the chunk results folded with combine.
++ * Returns false when no operand and not the result is a long vector.
++ */
++static bool
++lv_split(struct vtn_builder *b, const uint32_t *w, unsigned count,
++         unsigned first_operand, uint32_t literal_mask, nir_op combine,
++         lv_handler handler, const void *data)
++{
++   struct vtn_type *dest_type = vtn_get_type(b, w[1]);
++   const bool dest_long = lv_length(dest_type) != 0;
++   unsigned n = lv_length(dest_type);
++
++   unsigned num_ops = 0;
++   uint32_t op_ids[LV_MAX_OPERANDS];
++   struct vtn_type *op_types[LV_MAX_OPERANDS];
++   struct vtn_ssa_value *op_vals[LV_MAX_OPERANDS];
++
++   for (unsigned i = first_operand; i < count; i++) {
++      if (i < 32 && (literal_mask & (1u << i)))
++         continue;
++      if (!lv_value_is_long(b, w[i]))
++         continue;
++
++      bool seen = false;
++      for (unsigned j = 0; j < num_ops; j++)
++         seen |= op_ids[j] == w[i];
++      if (seen)
++         continue;
++
++      struct vtn_type *type = vtn_get_value_type(b, w[i]);
++      vtn_fail_if(num_ops == LV_MAX_OPERANDS,
++                  "Too many vector operands for %%%u", w[2]);
++      vtn_fail_if(n != 0 && type->length != n,
++                  "Vector operands and result of %%%u must have the same "
++                  "number of components", w[2]);
++      n = type->length;
++      op_ids[num_ops] = w[i];
++      op_types[num_ops] = type;
++      op_vals[num_ops] = vtn_ssa_value(b, w[i]);
++      num_ops++;
++   }
++
++   if (n == 0)
++      return false;
++
++   vtn_fail_if(!dest_long && combine == nir_num_opcodes,
++               "Unsupported instruction (%%%u) on a vector of %u components",
++               w[2], n);
++
++   struct vtn_ssa_value *dest =
++      dest_long ? vtn_create_ssa_value(b, dest_type->type) : NULL;
++   nir_def *acc = NULL;
++
++   for (unsigned first = 0; first < n;) {
++      const unsigned k = lv_chunk_size(n, first);
++
++      struct lv_scope scope = { 0 };
++      lv_save(b, &scope, w[1]);
++      lv_save(b, &scope, w[2]);
++      for (unsigned j = 0; j < num_ops; j++)
++         lv_save(b, &scope, op_ids[j]);
++
++      if (dest_long) {
++         struct vtn_type *chunk_type = lv_chunk_type(b, dest_type, k);
++         b->values[w[1]].type = chunk_type;
++         b->values[w[2]].type = chunk_type;
++      }
++      for (unsigned j = 0; j < num_ops; j++) {
++         struct vtn_value *val = &b->values[op_ids[j]];
++         val->value_type = vtn_value_type_ssa;
++         val->is_null_constant = false;
++         val->is_undef_constant = false;
++         val->type = lv_chunk_type(b, op_types[j], k);
++         val->ssa = lv_chunk_value(b, op_vals[j], op_types[j], first, k);
++      }
++
++      handler(b, w, count, data);
++
++      struct vtn_value *res = &b->values[w[2]];
++      vtn_assert(res->value_type == vtn_value_type_ssa);
++      struct vtn_ssa_value *part = res->ssa;
++      lv_restore(b, &scope);
++
++      if (dest_long) {
++         lv_scatter(b, dest, part, dest_type, first, k);
++      } else if (acc) {
++         struct vtn_value *dest_val = vtn_untyped_value(b, w[2]);
++         vtn_handle_fp_fast_math(b, dest_val, dest_val);
++         acc = nir_build_alu2(&b->nb, combine, acc, part->def);
++         b->nb.fp_math_ctrl = nir_fp_fast_math;
++      } else {
++         acc = part->def;
++      }
++
++      first += k;
++   }
++
++   if (dest_long)
++      vtn_push_ssa_value(b, w[2], dest);
++   else
++      vtn_push_nir_ssa(b, w[2], acc);
++
++   return true;
++}
++
++static void
++lv_alu_handler(struct vtn_builder *b, const uint32_t *w, unsigned count,
++               const void *data)
++{
++   vtn_handle_alu(b, *(const SpvOp *)data, w, count);
++}
++
++bool
++vtn_long_vector_alu(struct vtn_builder *b, SpvOp opcode,
++                    const uint32_t *w, unsigned count)
++{
++   nir_op combine = nir_num_opcodes;
++   switch (opcode) {
++   case SpvOpAny:
++      combine = nir_op_ior;
++      break;
++   case SpvOpAll:
++      combine = nir_op_iand;
++      break;
++   case SpvOpDot:
++      combine = nir_op_fadd;
++      vtn_fail_if(lv_value_is_long(b, w[3]) &&
++                  glsl_type_is_bfloat_16(vtn_get_type(b, w[1])->type),
++                  "OpDot of bfloat16 vectors with more than four components "
++                  "is not supported");
++      break;
++   default:
++      break;
++   }
++
++   return lv_split(b, w, count, 3, 0, combine, lv_alu_handler, &opcode);
++}
++
++struct lv_ext_data {
++   vtn_instruction_handler handler;
++   SpvOp ext_opcode;
++};
++
++static void
++lv_ext_handler(struct vtn_builder *b, const uint32_t *w, unsigned count,
++               const void *data)
++{
++   const struct lv_ext_data *ext = data;
++   ext->handler(b, ext->ext_opcode, w, count);
++}
++
++bool
++vtn_long_vector_ext_inst(struct vtn_builder *b, vtn_instruction_handler handler,
++                         SpvOp ext_opcode, const uint32_t *w, unsigned count)
++{
++   const struct lv_ext_data data = { handler, ext_opcode };
++   return lv_split(b, w, count, 5, 0, nir_num_opcodes, lv_ext_handler, &data);
++}
++
++static nir_def *
++lv_dot(struct vtn_builder *b, nir_def **x, nir_def **y, unsigned n)
++{
++   nir_def *sum = NULL;
++   for (unsigned first = 0; first < n;) {
++      const unsigned k = lv_chunk_size(n, first);
++      nir_def *d = nir_fdot(&b->nb, nir_vec(&b->nb, x + first, k),
++                                    nir_vec(&b->nb, y + first, k));
++      sum = sum ? nir_fadd(&b->nb, sum, d) : d;
++      first += k;
++   }
++   return sum;
++}
++
++static nir_def **
++lv_new_comps(struct vtn_builder *b, unsigned n)
++{
++   return vtn_alloc_array(b, nir_def *, n);
++}
++
++/* The GLSL.std.450 instructions that mix components, and the forms that
++ * write a vector through a pointer.
++ */
++static bool
++lv_glsl450_special(struct vtn_builder *b, enum GLSLstd450 op,
++                   const uint32_t *w, UNUSED unsigned count)
++{
++   nir_builder *nb = &b->nb;
++
++   if (!lv_value_is_long(b, w[5]))
++      return false;
++
++   struct vtn_type *dest_type = vtn_get_type(b, w[1]);
++   unsigned n;
++   nir_def **x = lv_value_comps(b, w[5], &n);
++   const unsigned bit_size = x[0]->bit_size;
++   nir_def **out = lv_new_comps(b, n);
++
++   switch (op) {
++   case GLSLstd450Length:
++      vtn_push_nir_ssa(b, w[2], nir_fsqrt(nb, lv_dot(b, x, x, n)));
++      return true;
++
++   case GLSLstd450Distance: {
++      nir_def **y = lv_value_comps(b, w[6], NULL);
++      for (unsigned i = 0; i < n; i++)
++         out[i] = nir_fsub(nb, x[i], y[i]);
++      vtn_push_nir_ssa(b, w[2], nir_fsqrt(nb, lv_dot(b, out, out, n)));
++      return true;
++   }
++
++   case GLSLstd450Normalize: {
++      nir_def *rsq = nir_frsq(nb, lv_dot(b, x, x, n));
++      for (unsigned i = 0; i < n; i++)
++         out[i] = nir_fmul(nb, x[i], rsq);
++      break;
++   }
++
++   case GLSLstd450FaceForward: {
++      /* FaceForward(N, I, Nref) */
++      nir_def **i_comps = lv_value_comps(b, w[6], NULL);
++      nir_def **nref = lv_value_comps(b, w[7], NULL);
++      nir_def *neg = nir_flt(nb, lv_dot(b, nref, i_comps, n),
++                             nir_imm_floatN_t(nb, 0.0, bit_size));
++      for (unsigned i = 0; i < n; i++)
++         out[i] = nir_bcsel(nb, neg, x[i], nir_fneg(nb, x[i]));
++      break;
++   }
++
++   case GLSLstd450Reflect: {
++      /* I - 2 * dot(N, I) * N */
++      nir_def **nrm = lv_value_comps(b, w[6], NULL);
++      nir_def *d2 = nir_fmul(nb, lv_dot(b, nrm, x, n),
++                             nir_imm_floatN_t(nb, 2.0, bit_size));
++      for (unsigned i = 0; i < n; i++)
++         out[i] = nir_a_minus_bc(nb, x[i], nrm[i], d2);
++      break;
++   }
++
++   case GLSLstd450Refract: {
++      nir_def **nrm = lv_value_comps(b, w[6], NULL);
++      nir_def *eta = vtn_get_nir_ssa(b, w[7]);
++      if (eta->bit_size != bit_size) {
++         eta = nir_type_convert(nb, eta, nir_type_float,
++                                nir_type_float | bit_size,
++                                nir_rounding_mode_undef);
++      }
++      nir_def *one = nir_imm_floatN_t(nb, 1.0, bit_size);
++      nir_def *zero = nir_imm_floatN_t(nb, 0.0, bit_size);
++      nir_def *n_dot_i = lv_dot(b, nrm, x, n);
++      /* k = 1.0 - eta * eta * (1.0 - dot(N, I) * dot(N, I)) */
++      nir_def *k =
++         nir_a_minus_bc(nb, one, eta,
++                        nir_fmul(nb, eta, nir_a_minus_bc(nb, one, n_dot_i, n_dot_i)));
++      nir_def *s = nir_ffma_weak(nb, eta, n_dot_i, nir_fsqrt(nb, k));
++      nir_def *tir = nir_flt(nb, k, zero);
++      for (unsigned i = 0; i < n; i++) {
++         nir_def *r = nir_a_minus_bc(nb, nir_fmul(nb, eta, x[i]), s, nrm[i]);
++         out[i] = nir_bcsel(nb, tir, zero, r);
++      }
++      break;
++   }
++
++   case GLSLstd450Modf: {
++      struct vtn_pointer *ptr =
++         vtn_value(b, w[6], vtn_value_type_pointer)->pointer;
++      nir_def **whole = lv_new_comps(b, n);
++      nir_def *inf = nir_imm_floatN_t(nb, INFINITY, bit_size);
++      nir_def *sign_bit =
++         nir_imm_intN_t(nb, (uint64_t)1 << (bit_size - 1), bit_size);
++      for (unsigned i = 0; i < n; i++) {
++         nir_def *signed_zero = nir_iand(nb, x[i], sign_bit);
++         nir_def *abs = nir_fabs(nb, x[i]);
++         out[i] = nir_bcsel(nb, nir_ieq(nb, abs, inf), signed_zero,
++                            nir_ior(nb, signed_zero, nir_ffract(nb, abs)));
++         whole[i] = nir_ior(nb, signed_zero, nir_ffloor(nb, abs));
++      }
++      vtn_variable_store(b, lv_build(b, ptr->type->pointed, whole), ptr, 0);
++      break;
++   }
++
++   case GLSLstd450Frexp: {
++      struct vtn_pointer *ptr =
++         vtn_value(b, w[6], vtn_value_type_pointer)->pointer;
++      struct vtn_type *exp_type = ptr->type->pointed;
++      vtn_fail_if(!vtn_type_is_long_vector(exp_type) || exp_type->length != n,
++                  "Frexp Exp must point to a vector of %u components", n);
++      const unsigned exp_bit_size = glsl_get_bit_size(lv_component_glsl_type(exp_type));
++      nir_def **exps = lv_new_comps(b, n);
++      for (unsigned i = 0; i < n; i++) {
++         out[i] = nir_frexp_sig(nb, x[i]);
++         exps[i] = nir_i2iN(nb, nir_frexp_exp(nb, x[i]), exp_bit_size);
++      }
++      vtn_variable_store(b, lv_build(b, exp_type, exps), ptr, 0);
++      break;
++   }
++
++   default:
++      UNREACHABLE("not a special GLSL.std.450 instruction");
++   }
++
++   vtn_push_ssa_value(b, w[2], lv_build(b, dest_type, out));
++   return true;
++}
++
++bool
++vtn_long_vector_glsl450(struct vtn_builder *b, SpvOp ext_opcode,
++                        const uint32_t *w, unsigned count)
++{
++   switch ((enum GLSLstd450)ext_opcode) {
++   case GLSLstd450Length:
++   case GLSLstd450Distance:
++   case GLSLstd450Normalize:
++   case GLSLstd450FaceForward:
++   case GLSLstd450Reflect:
++   case GLSLstd450Refract:
++   case GLSLstd450Modf:
++   case GLSLstd450Frexp:
++      return lv_glsl450_special(b, (enum GLSLstd450)ext_opcode, w, count);
++   default:
++      return vtn_long_vector_ext_inst(b, vtn_handle_glsl450_instruction,
++                                      ext_opcode, w, count);
++   }
++}
++
++static void
++lv_subgroup_handler(struct vtn_builder *b, const uint32_t *w, unsigned count,
++                    const void *data)
++{
++   vtn_handle_subgroup(b, *(const SpvOp *)data, w, count);
++}
++
++bool
++vtn_long_vector_subgroup(struct vtn_builder *b, SpvOp opcode,
++                         const uint32_t *w, unsigned count)
++{
++   uint32_t literal_mask = 0;
++   nir_op combine = nir_num_opcodes;
++
++   switch (opcode) {
++   case SpvOpGroupNonUniformAllEqual:
++   case SpvOpSubgroupAllEqualKHR:
++      combine = nir_op_iand;
++      break;
++
++   /* These take a GroupOperation literal before the value. */
++   case SpvOpGroupNonUniformIAdd:
++   case SpvOpGroupNonUniformFAdd:
++   case SpvOpGroupNonUniformIMul:
++   case SpvOpGroupNonUniformFMul:
++   case SpvOpGroupNonUniformSMin:
++   case SpvOpGroupNonUniformUMin:
++   case SpvOpGroupNonUniformFMin:
++   case SpvOpGroupNonUniformSMax:
++   case SpvOpGroupNonUniformUMax:
++   case SpvOpGroupNonUniformFMax:
++   case SpvOpGroupNonUniformBitwiseAnd:
++   case SpvOpGroupNonUniformBitwiseOr:
++   case SpvOpGroupNonUniformBitwiseXor:
++   case SpvOpGroupNonUniformLogicalAnd:
++   case SpvOpGroupNonUniformLogicalOr:
++   case SpvOpGroupNonUniformLogicalXor:
++   case SpvOpGroupIAdd:
++   case SpvOpGroupFAdd:
++   case SpvOpGroupFMin:
++   case SpvOpGroupUMin:
++   case SpvOpGroupSMin:
++   case SpvOpGroupFMax:
++   case SpvOpGroupUMax:
++   case SpvOpGroupSMax:
++   case SpvOpGroupIMulKHR:
++   case SpvOpGroupFMulKHR:
++   case SpvOpGroupBitwiseAndKHR:
++   case SpvOpGroupBitwiseOrKHR:
++   case SpvOpGroupBitwiseXorKHR:
++   case SpvOpGroupLogicalAndKHR:
++   case SpvOpGroupLogicalOrKHR:
++   case SpvOpGroupLogicalXorKHR:
++   case SpvOpGroupIAddNonUniformAMD:
++   case SpvOpGroupFAddNonUniformAMD:
++   case SpvOpGroupFMinNonUniformAMD:
++   case SpvOpGroupUMinNonUniformAMD:
++   case SpvOpGroupSMinNonUniformAMD:
++   case SpvOpGroupFMaxNonUniformAMD:
++   case SpvOpGroupUMaxNonUniformAMD:
++   case SpvOpGroupSMaxNonUniformAMD:
++      literal_mask = 1u << 4;
++      break;
++
++   default:
++      break;
++   }
++
++   return lv_split(b, w, count, 3, literal_mask, combine,
++                   lv_subgroup_handler, &opcode);
++}
++
++bool
++vtn_long_vector_select(struct vtn_builder *b, const uint32_t *w,
++                       UNUSED unsigned count)
++{
++   if (!lv_value_is_long(b, w[3]))
++      return false;
++
++   unsigned n;
++   nir_def **cond = lv_value_comps(b, w[3], &n);
++   nir_def **x = lv_value_comps(b, w[4], NULL);
++   nir_def **y = lv_value_comps(b, w[5], NULL);
++   nir_def **out = lv_new_comps(b, n);
++   for (unsigned i = 0; i < n; i++)
++      out[i] = nir_bcsel(&b->nb, cond[i], x[i], y[i]);
++
++   vtn_push_ssa_value(b, w[2], lv_build(b, vtn_get_type(b, w[1]), out));
++   return true;
++}
++
++/* bcsel over the components: no memory traffic, and NIR folds it when the
++ * index is constant.  Out-of-range indices are undefined in SPIR-V.
++ */
++static nir_def *
++lv_dynamic_extract(struct vtn_builder *b, nir_def **comps, unsigned n,
++                   nir_def *index)
++{
++   nir_def *res = comps[0];
++   for (unsigned i = 1; i < n; i++) {
++      res = nir_bcsel(&b->nb,
++                      nir_ieq_imm(&b->nb, index, i), comps[i], res);
++   }
++   return res;
++}
++
++bool
++vtn_long_vector_composite(struct vtn_builder *b, SpvOp opcode,
++                          const uint32_t *w, unsigned count)
++{
++   struct vtn_type *type = vtn_get_type(b, w[1]);
++
++   switch (opcode) {
++   case SpvOpVectorExtractDynamic: {
++      if (!lv_value_is_long(b, w[3]))
++         return false;
++      unsigned n;
++      nir_def **comps = lv_value_comps(b, w[3], &n);
++      nir_def *res = lv_dynamic_extract(b, comps, n, vtn_get_nir_ssa(b, w[4]));
++      vtn_push_ssa_value(b, w[2], lv_build(b, type, &res));
++      return true;
++   }
++
++   case SpvOpVectorInsertDynamic: {
++      if (!vtn_type_is_long_vector(type))
++         return false;
++      unsigned n;
++      nir_def **comps = lv_value_comps(b, w[3], &n);
++      nir_def *comp = vtn_get_nir_ssa(b, w[4]);
++      nir_def *index = vtn_get_nir_ssa(b, w[5]);
++      nir_def **out = lv_new_comps(b, n);
++      for (unsigned i = 0; i < n; i++)
++         out[i] = nir_bcsel(&b->nb, nir_ieq_imm(&b->nb, index, i), comp, comps[i]);
++      vtn_push_ssa_value(b, w[2], lv_build(b, type, out));
++      return true;
++   }
++
++   case SpvOpVectorShuffle: {
++      if (!vtn_type_is_long_vector(type) &&
++          !lv_value_is_long(b, w[3]) && !lv_value_is_long(b, w[4]))
++         return false;
++
++      unsigned n0, n1;
++      nir_def **c0 = lv_value_comps(b, w[3], &n0);
++      nir_def **c1 = lv_value_comps(b, w[4], &n1);
++      vtn_fail_if(count - 5 != type->length,
++                  "OpVectorShuffle needs one Component literal per result "
++                  "component");
++
++      nir_def **out = lv_new_comps(b, type->length);
++      for (unsigned i = 0; i < type->length; i++) {
++         const uint32_t index = w[5 + i];
++         if (index == 0xffffffff) {
++            out[i] = nir_undef(&b->nb, 1, c0[0]->bit_size);
++         } else {
++            vtn_fail_if(index >= n0 + n1,
++                        "OpVectorShuffle: All Component literals must either "
++                        "be FFFFFFFF or in [0, N - 1] (inclusive)");
++            out[i] = index < n0 ? c0[index] : c1[index - n0];
++         }
++      }
++      vtn_push_ssa_value(b, w[2], lv_build(b, type, out));
++      return true;
++   }
++
++   case SpvOpCompositeConstruct: {
++      if (type->base_type != vtn_base_type_vector)
++         return false;
++
++      bool any_long = vtn_type_is_long_vector(type);
++      for (unsigned i = 3; i < count; i++)
++         any_long |= lv_value_is_long(b, w[i]);
++      if (!any_long)
++         return false;
++
++      nir_def **out = lv_new_comps(b, type->length);
++      unsigned num = 0;
++      for (unsigned i = 3; i < count; i++) {
++         unsigned n;
++         nir_def **comps = lv_value_comps(b, w[i], &n);
++         vtn_fail_if(num + n > type->length,
++                     "OpCompositeConstruct has more components than the "
++                     "result type");
++         memcpy(out + num, comps, n * sizeof(*comps));
++         num += n;
++      }
++      vtn_fail_if(num != type->length,
++                  "OpCompositeConstruct has %u components, expected %u",
++                  num, type->length);
++      vtn_push_ssa_value(b, w[2], lv_build(b, type, out));
++      return true;
++   }
++
++   default:
++      return false;
++   }
++}
++
++static unsigned
++lv_vector_bit_size(const struct vtn_type *type)
++{
++   return glsl_get_bit_size(type->base_type == vtn_base_type_scalar ?
++                            type->type : lv_component_glsl_type(type));
++}
++
++bool
++vtn_long_vector_bitcast(struct vtn_builder *b, const uint32_t *w,
++                        UNUSED unsigned count)
++{
++   struct vtn_type *type = vtn_get_type(b, w[1]);
++   struct vtn_type *src_type = vtn_get_value_type(b, w[3]);
++   if (!vtn_type_is_long_vector(type) && !vtn_type_is_long_vector(src_type))
++      return false;
++
++   unsigned ns;
++   nir_def **src = lv_value_comps(b, w[3], &ns);
++   const unsigned bs = src[0]->bit_size;
++   const unsigned n = type->base_type == vtn_base_type_scalar ? 1 : type->length;
++   const unsigned bd = lv_vector_bit_size(type);
++
++   vtn_fail_if(ns * bs != n * bd,
++               "Source (%%%u) and destination (%%%u) of OpBitcast must have "
++               "the same total number of bits", w[3], w[2]);
++
++   nir_def **out = lv_new_comps(b, n);
++   for (unsigned i = 0; i < n; i++) {
++      if (bs == bd) {
++         out[i] = src[i];
++      } else if (bd > bs) {
++         const unsigned r = bd / bs;
++         out[i] = nir_extract_bits(&b->nb, src + i * r, r, 0, 1, bd);
++      } else {
++         const unsigned r = bs / bd;
++         out[i] = nir_extract_bits(&b->nb, src + i / r, 1, (i % r) * bd, 1, bd);
++      }
++   }
++
++   vtn_push_ssa_value(b, w[2], lv_build(b, type, out));
++   return true;
++}
++
++bool
++vtn_long_vector_integer_dot(struct vtn_builder *b, SpvOp opcode,
++                            const uint32_t *w, UNUSED unsigned count)
++{
++   if (!lv_value_is_long(b, w[3]) && !lv_value_is_long(b, w[4]))
++      return false;
++
++   const struct glsl_type *dest_type = vtn_get_type(b, w[1])->type;
++   const unsigned dest_size = glsl_get_bit_size(dest_type);
++
++   bool src0_signed = false, src1_signed = false, acc = false;
++   switch (opcode) {
++   case SpvOpSDotAccSatKHR:
++      acc = true;
++      FALLTHROUGH;
++   case SpvOpSDotKHR:
++      src0_signed = src1_signed = true;
++      break;
++   case SpvOpUDotAccSatKHR:
++      acc = true;
++      FALLTHROUGH;
++   case SpvOpUDotKHR:
++      break;
++   case SpvOpSUDotAccSatKHR:
++      acc = true;
++      FALLTHROUGH;
++   case SpvOpSUDotKHR:
++      src0_signed = true;
++      break;
++   default:
++      UNREACHABLE("not an integer dot product");
++   }
++
++   unsigned n0, n1;
++   nir_def **x = lv_value_comps(b, w[3], &n0);
++   nir_def **y = lv_value_comps(b, w[4], &n1);
++   vtn_fail_if(n0 != n1 || x[0]->bit_size != y[0]->bit_size,
++               "Vector 1 and vector 2 source of opcode %s must have the "
++               "same type", spirv_op_to_string(opcode));
++
++   /* The SPV_KHR_integer_dot_product spec says overflow of the products and
++    * sums is undefined except for the final accumulation, so the sum is
++    * computed in the result's width.
++    */
++   nir_def *sum = NULL;
++   for (unsigned i = 0; i < n0; i++) {
++      nir_def *a = src0_signed ? nir_i2iN(&b->nb, x[i], dest_size)
++                               : nir_u2uN(&b->nb, x[i], dest_size);
++      nir_def *c = src1_signed ? nir_i2iN(&b->nb, y[i], dest_size)
++                               : nir_u2uN(&b->nb, y[i], dest_size);
++      nir_def *p = nir_imul(&b->nb, a, c);
++      sum = sum ? nir_iadd(&b->nb, sum, p) : p;
++   }
++
++   if (acc) {
++      nir_def *accum = vtn_get_nir_ssa(b, w[5]);
++      vtn_fail_if(accum->bit_size != dest_size,
++                  "Accumulator type must be the same as Result Type for "
++                  "opcode %s", spirv_op_to_string(opcode));
++      sum = src0_signed ? nir_iadd_sat(&b->nb, sum, accum)
++                        : nir_uadd_sat(&b->nb, sum, accum);
++   }
++
++   vtn_push_nir_ssa(b, w[2], sum);
++   return true;
++}
++
++static nir_const_value
++lv_const_comp(struct vtn_value *val, unsigned i)
++{
++   if (val->value_type != vtn_value_type_constant)
++      return (nir_const_value) { .u64 = 0 }; /* undef */
++   if (vtn_type_is_long_vector(val->type))
++      return val->constant->elements[i]->values[0];
++   return val->constant->values[i];
++}
++
++static unsigned
++lv_type_comps(const struct vtn_type *type)
++{
++   return type->base_type == vtn_base_type_scalar ? 1 : type->length;
++}
++
++static void
++lv_const_set(struct vtn_builder *b, struct vtn_value *val,
++             const nir_const_value *comps)
++{
++   const unsigned n = lv_type_comps(val->type);
++   if (vtn_type_is_long_vector(val->type)) {
++      val->constant->num_elements = n;
++      val->constant->elements = ralloc_array(val->constant, nir_constant *, n);
++      for (unsigned i = 0; i < n; i++) {
++         val->constant->elements[i] = rzalloc(val->constant, nir_constant);
++         val->constant->elements[i]->values[0] = comps[i];
++      }
++   } else {
++      for (unsigned i = 0; i < n; i++)
++         val->constant->values[i] = comps[i];
++   }
++}
++
++bool
++vtn_long_vector_spec_constant_op(struct vtn_builder *b, struct vtn_value *val,
++                                 SpvOp opcode, const uint32_t *w, unsigned count,
++                                 void (*eval)(struct vtn_builder *b,
++                                              struct vtn_value *val,
++                                              const uint32_t *w,
++                                              unsigned count))
++{
++   switch (opcode) {
++   case SpvOpCompositeExtract:
++   case SpvOpCompositeInsert:
++      /* The common code walks long vectors like arrays. */
++      return false;
++
++   case SpvOpVectorShuffle: {
++      struct vtn_value *v0 = vtn_untyped_value(b, w[4]);
++      struct vtn_value *v1 = vtn_untyped_value(b, w[5]);
++      if (!vtn_type_is_long_vector(val->type) &&
++          !vtn_type_is_long_vector(v0->type) &&
++          !vtn_type_is_long_vector(v1->type))
++         return false;
++
++      const unsigned n = lv_type_comps(val->type);
++      const unsigned n0 = lv_type_comps(v0->type);
++      const unsigned n1 = lv_type_comps(v1->type);
++      vtn_fail_if(count - 6 != n, "OpVectorShuffle needs one Component "
++                  "literal per result component");
++      nir_const_value *comps = vtn_alloc_array(b, nir_const_value, n);
++      for (unsigned i = 0; i < n; i++) {
++         const uint32_t index = w[6 + i];
++         if (index == 0xffffffff) {
++            comps[i] = nir_const_value_for_raw_uint(0xdeadbeefdeadbeef,
++                                                    lv_vector_bit_size(val->type));
++         } else {
++            vtn_fail_if(index >= n0 + n1,
++                        "All Component literals must either be FFFFFFFF "
++                        "or in [0, N - 1] (inclusive).");
++            comps[i] = index < n0 ? lv_const_comp(v0, index)
++                                  : lv_const_comp(v1, index - n0);
++         }
++      }
++      lv_const_set(b, val, comps);
++      return true;
++   }
++
++   case SpvOpBitcast: {
++      struct vtn_value *src = vtn_untyped_value(b, w[4]);
++      if (!vtn_type_is_long_vector(val->type) &&
++          !vtn_type_is_long_vector(src->type))
++         return false;
++
++      const unsigned ns = lv_type_comps(src->type);
++      const unsigned n = lv_type_comps(val->type);
++      const unsigned bs = lv_vector_bit_size(src->type);
++      const unsigned bd = lv_vector_bit_size(val->type);
++      vtn_fail_if(ns * bs != n * bd || bs < 8 || bd < 8,
++                  "Invalid OpBitcast in OpSpecConstantOp");
++
++      uint8_t *bytes = vtn_zalloc_array(b, uint8_t, ns * bs / 8);
++      for (unsigned i = 0; i < ns; i++) {
++         uint64_t v = nir_const_value_as_uint(lv_const_comp(src, i), bs);
++         memcpy(bytes + i * (bs / 8), &v, bs / 8);
++      }
++      nir_const_value *comps = vtn_alloc_array(b, nir_const_value, n);
++      for (unsigned i = 0; i < n; i++) {
++         uint64_t v = 0;
++         memcpy(&v, bytes + i * (bd / 8), bd / 8);
++         comps[i] = nir_const_value_for_uint(v, bd);
++      }
++      lv_const_set(b, val, comps);
++      return true;
++   }
++
++   default:
++      break;
++   }
++
++   bool any_long = vtn_type_is_long_vector(val->type);
++   for (unsigned i = 4; i < count; i++)
++      any_long |= lv_value_is_long(b, w[i]);
++   if (!any_long)
++      return false;
++
++   vtn_fail_if(!vtn_type_is_long_vector(val->type),
++               "Unsupported OpSpecConstantOp on a long vector");
++
++   /* Evaluate component by component with scalar operands. */
++   const unsigned n = val->type->length;
++   struct vtn_type *long_type = val->type;
++   nir_constant *result = rzalloc(b, nir_constant);
++   result->num_elements = n;
++   result->elements = ralloc_array(result, nir_constant *, n);
++
++   for (unsigned c = 0; c < n; c++) {
++      struct lv_scope scope = { 0 };
++      for (unsigned i = 4; i < count; i++) {
++         if (!lv_value_is_long(b, w[i]))
++            continue;
++         struct vtn_value *op = vtn_untyped_value(b, w[i]);
++         vtn_fail_if(op->type->length != n,
++                     "Vector operands of OpSpecConstantOp must have the "
++                     "same number of components");
++         lv_save(b, &scope, w[i]);
++      }
++      for (unsigned s = 0; s < scope.num; s++) {
++         struct vtn_value *op = &b->values[scope.ids[s]];
++         struct vtn_value *orig = &scope.saved[s];
++         vtn_fail_if(orig->value_type != vtn_value_type_constant,
++                     "OpSpecConstantOp operands must be constants");
++         op->type = orig->type->array_element;
++         op->constant = orig->constant->elements[c];
++      }
++
++      val->type = long_type->array_element;
++      val->constant = rzalloc(b, nir_constant);
++      eval(b, val, w, count);
++      result->elements[c] = val->constant;
++
++      val->type = long_type;
++      lv_restore(b, &scope);
++   }
++
++   val->constant = result;
++   return true;
++}
+diff --git a/src/compiler/spirv/vtn_private.h b/src/compiler/spirv/vtn_private.h
+index 62725bf..852860b 100644
+--- a/src/compiler/spirv/vtn_private.h
++++ b/src/compiler/spirv/vtn_private.h
+@@ -428,6 +428,16 @@ bool vtn_types_compatible(struct vtn_builder *b,
+ 
+ struct vtn_type *vtn_type_without_array(struct vtn_type *type);
+ 
++/* SPV_EXT_long_vector: a vector that is not a native NIR vector is an array
++ * of its components (see vtn_long_vector.c).
++ */
++static inline bool
++vtn_type_is_long_vector(const struct vtn_type *type)
++{
++   return type->base_type == vtn_base_type_vector &&
++          glsl_type_is_array(type->type);
++}
++
+ struct vtn_variable;
+ 
+ enum vtn_access_mode {
+@@ -686,6 +696,9 @@ struct vtn_builder {
+    struct spirv_capabilities supported_capabilities;
+    struct spirv_capabilities enabled_capabilities;
+ 
++   /* A vector type is represented as an array (SPV_EXT_long_vector). */
++   bool has_long_vectors;
++
+    /* VK_EXT_shader_tile_image NonCoherent*AttachmentReadEXT exec modes. */
+    bool tile_image_color_non_coherent;
+    bool tile_image_depth_non_coherent;
+@@ -1060,6 +1073,34 @@ vtn_u64_literal(const uint32_t *w)
+    return (uint64_t)w[1] << 32 | w[0];
+ }
+ 
++void vtn_vector_type_init(struct vtn_builder *b, struct vtn_type *type,
++                          struct vtn_type *base, unsigned elems);
++bool vtn_long_vector_alu(struct vtn_builder *b, SpvOp opcode,
++                         const uint32_t *w, unsigned count);
++bool vtn_long_vector_ext_inst(struct vtn_builder *b,
++                              vtn_instruction_handler handler,
++                              SpvOp ext_opcode, const uint32_t *w,
++                              unsigned count);
++bool vtn_long_vector_glsl450(struct vtn_builder *b, SpvOp ext_opcode,
++                             const uint32_t *w, unsigned count);
++bool vtn_long_vector_subgroup(struct vtn_builder *b, SpvOp opcode,
++                              const uint32_t *w, unsigned count);
++bool vtn_long_vector_select(struct vtn_builder *b, const uint32_t *w,
++                            unsigned count);
++bool vtn_long_vector_composite(struct vtn_builder *b, SpvOp opcode,
++                               const uint32_t *w, unsigned count);
++bool vtn_long_vector_bitcast(struct vtn_builder *b, const uint32_t *w,
++                             unsigned count);
++bool vtn_long_vector_integer_dot(struct vtn_builder *b, SpvOp opcode,
++                                 const uint32_t *w, unsigned count);
++bool vtn_long_vector_spec_constant_op(struct vtn_builder *b,
++                                      struct vtn_value *val, SpvOp opcode,
++                                      const uint32_t *w, unsigned count,
++                                      void (*eval)(struct vtn_builder *b,
++                                                   struct vtn_value *val,
++                                                   const uint32_t *w,
++                                                   unsigned count));
++
+ bool vtn_handle_amd_gcn_shader_instruction(struct vtn_builder *b, SpvOp ext_opcode,
+                                            const uint32_t *words, unsigned count);
+ 
+diff --git a/src/compiler/spirv/vtn_subgroup.c b/src/compiler/spirv/vtn_subgroup.c
+index a1af880..66b143b 100644
+--- a/src/compiler/spirv/vtn_subgroup.c
++++ b/src/compiler/spirv/vtn_subgroup.c
+@@ -53,6 +53,9 @@ void
+ vtn_handle_subgroup(struct vtn_builder *b, SpvOp opcode,
+                     const uint32_t *w, unsigned count)
+ {
++   if (b->has_long_vectors && vtn_long_vector_subgroup(b, opcode, w, count))
++      return;
++
+    struct vtn_type *dest_type = vtn_get_type(b, w[1]);
+ 
+    switch (opcode) {

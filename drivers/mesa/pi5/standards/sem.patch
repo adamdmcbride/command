@@ -1,0 +1,201 @@
+diff --git a/src/gallium/drivers/v3d/v3d_fence.c b/src/gallium/drivers/v3d/v3d_fence.c
+index 0d5ee83..684b85d 100644
+--- a/src/gallium/drivers/v3d/v3d_fence.c
++++ b/src/gallium/drivers/v3d/v3d_fence.c
+@@ -45,7 +45,11 @@
+ 
+ struct v3d_fence {
+         struct pipe_reference reference;
++        /* Sync file of the work this fence waits for, or -1. */
+         int fd;
++        /* An imported opaque syncobj (GL_EXT_semaphore_fd), or 0. */
++        uint32_t syncobj;
++        int drm_fd;
+ };
+ 
+ static void
+@@ -59,7 +63,10 @@ v3d_fence_reference(struct pipe_screen *pscreen,
+ 
+         if (pipe_reference(old ? &old->reference : NULL,
+                            f ? &f->reference : NULL)) {
+-                close(old->fd);
++                if (old->fd >= 0)
++                        close(old->fd);
++                if (old->syncobj)
++                        drmSyncobjDestroy(old->drm_fd, old->syncobj);
+                 free(old);
+         }
+         *p = f;
+@@ -86,6 +93,19 @@ v3d_fence_wait(struct v3d_screen *screen,
+ 
+         MESA_TRACE_FUNC();
+ 
++        uint64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
++        if (abs_timeout == OS_TIMEOUT_INFINITE)
++                abs_timeout = INT64_MAX;
++
++        if (fence->syncobj) {
++                return drmSyncobjWait(screen->fd, &fence->syncobj, 1, abs_timeout,
++                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
++                                      NULL) >= 0;
++        }
++        /* A semaphore nothing has signalled yet has no work to wait for. */
++        if (fence->fd < 0)
++                return true;
++
+         ret = drmSyncobjCreate(screen->fd, 0, &syncobj);
+         if (ret) {
+                 mesa_loge("Failed to create syncobj to wait on: %d", ret);
+@@ -95,13 +115,10 @@ v3d_fence_wait(struct v3d_screen *screen,
+         ret = drmSyncobjImportSyncFile(screen->fd, syncobj, fence->fd);
+         if (ret) {
+                 mesa_loge("Failed to import fence to syncobj: %d", ret);
++                drmSyncobjDestroy(screen->fd, syncobj);
+                 return false;
+         }
+ 
+-        uint64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
+-        if (abs_timeout == OS_TIMEOUT_INFINITE)
+-                abs_timeout = INT64_MAX;
+-
+         ret = drmSyncobjWait(screen->fd, &syncobj, 1, abs_timeout, 0, NULL);
+ 
+         drmSyncobjDestroy(screen->fd, syncobj);
+@@ -129,6 +146,7 @@ v3d_fence_create(struct v3d_context *v3d, int fd)
+                 return NULL;
+ 
+         f->fd = fd;
++        f->drm_fd = v3d->fd;
+         pipe_reference_init(&f->reference, 1);
+ 
+         return f;
+@@ -141,10 +159,68 @@ v3d_fence_create_fd(struct pipe_context *pctx, struct pipe_fence_handle **pf,
+         struct v3d_context *v3d = (struct v3d_context *)pctx;
+         struct v3d_fence **fence = (struct v3d_fence **)pf;
+ 
++        if (type == PIPE_FD_TYPE_SYNCOBJ) {
++                uint32_t syncobj;
++                *fence = NULL;
++                if (drmSyncobjFDToHandle(v3d->fd, fd, &syncobj))
++                        return;
++                struct v3d_fence *f = v3d_fence_create(v3d, -1);
++                if (!f) {
++                        drmSyncobjDestroy(v3d->fd, syncobj);
++                        return;
++                }
++                f->syncobj = syncobj;
++                *fence = f;
++                return;
++        }
+         assert(type == PIPE_FD_TYPE_NATIVE_SYNC);
+         *fence = v3d_fence_create(v3d, fcntl(fd, F_DUPFD_CLOEXEC, 3));
+ }
+ 
++/* Semaphores (GL_EXT_semaphore, cl_khr_semaphore) start with no work and
++ * take the context's latest submission at each signal. This follows
++ * agx_semaphore_create/agx_fence_server_signal in the Asahi driver.
++ */
++static struct pipe_fence_handle *
++v3d_semaphore_create(struct pipe_screen *pscreen)
++{
++        struct v3d_fence *f = calloc(1, sizeof(*f));
++        if (!f)
++                return NULL;
++        f->fd = -1;
++        f->drm_fd = v3d_screen(pscreen)->fd;
++        pipe_reference_init(&f->reference, 1);
++        return (struct pipe_fence_handle *)f;
++}
++
++static void
++v3d_fence_server_signal(struct pipe_context *pctx,
++                        struct pipe_fence_handle *pfence,
++                        uint64_t value)
++{
++        struct v3d_context *v3d = (struct v3d_context *)pctx;
++        struct v3d_fence *fence = (struct v3d_fence *)pfence;
++        int fd = -1;
++        assert(!value);
++
++        MESA_TRACE_FUNC();
++
++        v3d_flush(pctx);
++        if (drmSyncobjExportSyncFile(v3d->fd, v3d->out_sync, &fd) || fd < 0) {
++                mesa_loge("Failed to export the context fence to signal");
++                return;
++        }
++        if (fence->syncobj) {
++                if (drmSyncobjImportSyncFile(v3d->fd, fence->syncobj, fd))
++                        mesa_loge("Failed to signal an imported semaphore");
++                close(fd);
++                return;
++        }
++        if (fence->fd >= 0)
++                close(fence->fd);
++        fence->fd = fd;
++}
++
+ static void
+ v3d_fence_server_sync(struct pipe_context *pctx,
+                       struct pipe_fence_handle *pfence,
+@@ -156,7 +232,18 @@ v3d_fence_server_sync(struct pipe_context *pctx,
+ 
+         MESA_TRACE_FUNC();
+ 
+-        sync_accumulate("v3d", &v3d->in_fence_fd, fence->fd);
++        if (fence->syncobj) {
++                int fd = -1;
++                /* A binary semaphore with no submitted signal has nothing
++                 * to wait for. */
++                if (!drmSyncobjExportSyncFile(v3d->fd, fence->syncobj, &fd) && fd >= 0) {
++                        sync_accumulate("v3d", &v3d->in_fence_fd, fd);
++                        close(fd);
++                }
++                return;
++        }
++        if (fence->fd >= 0)
++                sync_accumulate("v3d", &v3d->in_fence_fd, fence->fd);
+ }
+ 
+ static int
+@@ -166,6 +253,14 @@ v3d_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *pfence)
+ 
+         MESA_TRACE_FUNC();
+ 
++        if (fence->syncobj) {
++                int fd = -1;
++                if (drmSyncobjExportSyncFile(fence->drm_fd, fence->syncobj, &fd))
++                        return -1;
++                return fd;
++        }
++        if (fence->fd < 0)
++                return -1;
+         return fcntl(fence->fd, F_DUPFD_CLOEXEC, 3);
+ }
+ 
+@@ -174,6 +269,7 @@ v3d_fence_context_init(struct v3d_context *v3d)
+ {
+         v3d->base.create_fence_fd = v3d_fence_create_fd;
+         v3d->base.fence_server_sync = v3d_fence_server_sync;
++        v3d->base.fence_server_signal = v3d_fence_server_signal;
+         v3d->in_fence_fd = -1;
+ 
+         /* Since we initialize the in_fence_fd to -1 (no wait necessary),
+@@ -199,4 +295,5 @@ v3d_fence_screen_init(struct v3d_screen *screen)
+         screen->base.fence_reference = v3d_fence_reference;
+         screen->base.fence_finish = v3d_fence_finish;
+         screen->base.fence_get_fd = v3d_fence_get_fd;
++        screen->base.semaphore_create = v3d_semaphore_create;
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 819637b..1a3d152 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -417,6 +417,7 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+                 screen->devinfo.compat_rev == 2 && screen->has_cache_flush && screen->has_csd;
+ 
+         caps->native_fence_fd = true;
++        caps->fence_signal = true;
+         /* EXT_multisampled_render_to_texture: 4x tile buffer, resolved on
+          * store (v3d_job.c, v3dx_rcl.c). */
+         caps->surface_sample_count = true;

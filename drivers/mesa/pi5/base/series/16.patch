@@ -1,0 +1,110 @@
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index 195b1c2..5ae7440 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -8,6 +8,22 @@ using control::Grid;
+ constexpr unsigned pitch=POLY_TES_PATCH_ID_STRIDE;
+ static_assert(pitch==8192);
+ 
++// A TES output becomes a vertex-stage output for the existing fragment
++// shader. Keep the linked semantic and component, even across location holes.
++// Mesa's unlowering pass expects static stores to use a single zero-based slot.
++static bool valid_output(nir_intrinsic_instr *o){
++    auto sem=nir_intrinsic_io_semantics(o);
++    const unsigned slot=sem.location;
++    auto value=o->src[0].ssa;
++    const unsigned n=value->num_components, component=nir_intrinsic_component(o);
++    const unsigned mask=nir_intrinsic_write_mask(o);
++    if(!n||n>4||component+n>4||!mask||(mask>>n)||value->bit_size!=32||
++       sem.high_16bits||sem.num_slots!=1||!nir_src_is_const(o->src[1])||
++       nir_src_as_uint(o->src[1])!=0)return false;
++    if(slot==VARYING_SLOT_POS)return n==4&&mask==15;
++    return slot>=VARYING_SLOT_VAR0 && slot<VARYING_SLOT_MAX;
++}
++
+ static bool supported(nir_intrinsic_instr *o,const Grid &g){
+     switch(o->intrinsic){
+     case nir_intrinsic_load_uniform:
+@@ -21,7 +37,8 @@ static bool supported(nir_intrinsic_instr *o,const Grid &g){
+                o->def.num_components==(o->intrinsic==nir_intrinsic_load_tess_level_outer?4:2);
+     case nir_intrinsic_load_input:
+     case nir_intrinsic_load_per_vertex_input:
+-    case nir_intrinsic_store_output:break;
++        break;
++    case nir_intrinsic_store_output:return valid_output(o);
+     default:return false;
+     }
+     const auto sem=nir_intrinsic_io_semantics(o);
+@@ -32,9 +49,6 @@ static bool supported(nir_intrinsic_instr *o,const Grid &g){
+             return false;
+     }else if(!nir_src_is_const(offset)||nir_src_as_uint(offset)||sem.num_slots!=1)
+         return false;
+-    if(o->intrinsic==nir_intrinsic_store_output)
+-        return !nir_intrinsic_component(o)&&slot==VARYING_SLOT_POS&&o->src[0].ssa->num_components==4&&o->src[0].ssa->bit_size==32&&
+-               nir_intrinsic_write_mask(o)==15;
+     if(o->def.bit_size!=32||!o->def.num_components||
+        nir_intrinsic_component(o)+o->def.num_components>4)return false;
+     if(o->intrinsic==nir_intrinsic_load_input)
+@@ -65,7 +79,8 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+     if(!g.fits(UINT32_MAX,patch_bytes)||xy_bytes>UINT32_MAX||patches*pitch*8>xy_bytes||
+        tes->info.stage!=MESA_SHADER_TESS_EVAL||tes->xfb_info||
+        tes->info.num_ssbos||!exec_list_is_empty(&tes->variables)||
+-       tes->info.outputs_written!=VARYING_BIT_POS)return nullptr;
++       !(tes->info.outputs_written&VARYING_BIT_POS)||
++       (tes->info.outputs_written&~(VARYING_BIT_POS|Grid::generic)))return nullptr;
+     const auto mode=tes->info.tess._primitive_mode;
+     if(mode!=TESS_PRIMITIVE_TRIANGLES&&mode!=TESS_PRIMITIVE_QUADS&&mode!=TESS_PRIMITIVE_ISOLINES)return nullptr;
+     auto s=nir_shader_clone(nullptr,tes);
+@@ -88,9 +103,7 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+     }
+     s->info.tess={};s->info.vs={};
+     s->info.stage=MESA_SHADER_VERTEX;s->info.next_stage=MESA_SHADER_FRAGMENT;
+-    s->info.num_ssbos=0;s->info.io_lowered=false;s->num_outputs=1;s->num_inputs=0;
+-    auto pos=nir_variable_create(s,nir_var_shader_out,glsl_vec4_type(),"position");
+-    pos->data.location=VARYING_SLOT_POS;pos->data.driver_location=0;
++    s->info.num_ssbos=0;s->info.io_lowered=true;s->num_inputs=0;
+     auto b=nir_builder_create(impl);
+     b.cursor=nir_before_impl(impl);
+     auto raw=nir_load_vertex_id(&b);
+@@ -154,9 +167,11 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+             break;
+         }
+         case nir_intrinsic_store_output:{
++            if(nir_intrinsic_io_semantics(op).location!=VARYING_SLOT_POS)continue;
+             // Keep invalid reads in bounds. Validate all indices before drawing.
+             auto clip=nir_bcsel(&b,valid,op->src[0].ssa,nir_imm_vec4(&b,2,2,2,1));
+-            nir_store_var(&b,pos,clip,15);break;
++            nir_src_rewrite(&op->src[0],clip);
++            continue;
+         }
+         default:return reject();
+         }
+@@ -164,7 +179,13 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+         nir_instr_remove(ins);
+     }
+     nir_progress(true,impl,nir_metadata_control_flow);
++    // Follow st_program.c's path for drivers that consume I/O variables.
++    // Rebuild compact driver locations after removing the patch inputs.
++    nir_opt_dce(s);
++    nir_unlower_io_to_vars(s,false);
++    if(s->num_inputs || !s->num_outputs || s->info.io_lowered)return reject();
+     nir_shader_gather_info(s,impl);
++    if(s->info.outputs_written!=tes->info.outputs_written)return reject();
+     mesh::collect_textures(s);
+     return s;
+ }
+diff --git a/src/gallium/drivers/v3d/patches/patch_program.cpp b/src/gallium/drivers/v3d/patches/patch_program.cpp
+index 99d321a..d6d93c8 100644
+--- a/src/gallium/drivers/v3d/patches/patch_program.cpp
++++ b/src/gallium/drivers/v3d/patches/patch_program.cpp
+@@ -53,6 +53,10 @@ std::unique_ptr<Stages> Stages::prepare(pipe_screen *dev,control::Grid g,const V
+         if(!result->controls)return {};
+         result->vertices.reset(evaluation::lower(tes,g,v[1].buffer_size,v[2].buffer_size));
+         if(!result->vertices||result->vertices->info.num_ssbos!=0||
++           // Fixed-function position is separate from the fragment payload.
++           util_bitcount64(result->vertices->info.outputs_written &
++                           ~dev->caps.ignored_output_varyings[MESA_SHADER_TESS_EVAL])>
++              dev->shader_caps[MESA_SHADER_VERTEX].max_outputs||
+            result->vertices->info.num_textures>internal_views+PATCH_SAMPLERS)return {};
+         Generator gen(dev->nir_options[MESA_SHADER_COMPUTE],result->spacing,result->clockwise,tes->info.tess.point_mode);
+         result->generate.reset(gen.make(g,result->domain));

@@ -1,0 +1,49 @@
+diff --git a/src/gallium/drivers/v3d/v3d_fb_window.c b/src/gallium/drivers/v3d/v3d_fb_window.c
+index cf724a4488f..50e2e6bd39f 100644
+--- a/src/gallium/drivers/v3d/v3d_fb_window.c
++++ b/src/gallium/drivers/v3d/v3d_fb_window.c
+@@ -38,8 +38,14 @@ window_offset(const struct pipe_surface *psurf, bool stencil,
+                         return true;
+                 rsc = rsc->separate_stencil;
+         }
+-        if (rsc->base.nr_samples > 1 || psurf->level > rsc->base.last_level)
++        if (psurf->level > rsc->base.last_level)
+                 return false;
++        /* A multisampled image is a single-level UIF image of twice the
++         * size, with the 2x2 samples of each pixel side by side. */
++        if (rsc->base.nr_samples > 1) {
++                x *= 2;
++                y *= 2;
++        }
+         const struct v3d_resource_slice *s = &rsc->slices[psurf->level];
+         const unsigned uw = v3d_utile_width(rsc->cpp);
+         const unsigned uh = v3d_utile_height(rsc->cpp);
+@@ -89,7 +95,7 @@ v3d_fb_window_plan(const struct pipe_framebuffer_state *fb,
+                    struct v3d_fb_window *out)
+ {
+         if (!fb->width || !fb->height || fb->width > 16384 || fb->height > 16384 ||
+-            fb->samples > 1 || fb->viewmask)
++            fb->viewmask)
+                 return 0;
+         unsigned n = 0;
+         for (unsigned y = 0; y < fb->height; y += V3D_FB_WINDOW_STEP) {
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index 50b618d1db1..ee3811315e9 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -637,11 +637,11 @@ v3d_setup_slices(struct v3d_screen *screen, struct v3d_resource *rsc,
+             !width || !height || !depth || !prsc->array_size ||
+             (prsc->target != PIPE_BUFFER &&
+              (width > 16384 || height > 16384 || depth > 16384)) ||
+-            /* Multisampled images are always renderable and render windows
+-             * do not split them: keep them within the render limit.
++            /* Multisampled images are stored at twice their size, which
++             * the TMU must still address: at most 8192 pixels a side. Render
++             * windows split them like single-sampled ones.
+              */
+-            (prsc->nr_samples > 1 &&
+-             (width > V3D_MAX_FRAMEBUFFER_SIZE(71) || height > V3D_MAX_FRAMEBUFFER_SIZE(71))))
++            (prsc->nr_samples > 1 && (width > 8192 || height > 8192)))
+                 return false;
+ 
+         const uint32_t max_size = UINT32_MAX - V3D_TFU_READAHEAD_SIZE - 4095;

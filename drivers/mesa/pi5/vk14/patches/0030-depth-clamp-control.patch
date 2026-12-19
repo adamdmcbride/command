@@ -1,0 +1,57 @@
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index a159c43..1b211b0 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -3022,8 +3022,11 @@ v3dv_cmd_buffer_emit_pre_draw(struct v3dv_cmd_buffer *cmd_buffer,
+     * swap uniform (V3DV_DRAW_PARAMS_VATTR).
+     */
+    /* A new Z range convention changes the viewport transform */
+-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE))
++   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
++       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE)) {
+       BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
++      BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE);
++   }
+ 
+    if (pipeline->dynamic_vi &&
+        (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI) ||
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 4429cdb..842be7a 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -321,6 +321,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .EXT_shader_uniform_buffer_unsized_array = true,
+       .EXT_legacy_vertex_attributes         = device->devinfo.ver >= 71,
+       .EXT_extended_dynamic_state3          = true,
++      .EXT_depth_clamp_control              = device->devinfo.ver >= 71,
+       .EXT_external_memory_dma_buf          = true,
+ #ifdef V3DV_USE_WSI_PLATFORM
+       .EXT_hdr_metadata                     = true,
+@@ -617,6 +618,9 @@ get_features(const struct v3dv_physical_device *physical_device,
+        * coverage/one, logic op, blend equations of software blending) or
+        * not supported by the hardware.
+        */
++      /* VK_EXT_depth_clamp_control: CLIPPER_Z_MIN_MAX takes the range */
++      .depthClampControl = physical_device->devinfo.ver >= 71,
++
+       .extendedDynamicState3PolygonMode = true,
+       .extendedDynamicState3ProvokingVertexMode = true,
+       .extendedDynamicState3LineRasterizationMode = true,
+diff --git a/src/broadcom/vulkan/v3dvx_cmd_buffer.c b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+index fd01b9d..f4ce9ac 100644
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -1426,6 +1426,13 @@ v3dX(cmd_buffer_emit_viewport)(struct v3dv_cmd_buffer *cmd_buffer)
+             zmax = MAX3(zmax, a, t + s);
+          }
+       }
++      /* VK_EXT_depth_clamp_control: the clamp range, in framebuffer depth */
++      const struct vk_viewport_state *vps =
++         &cmd_buffer->vk.dynamic_graphics_state.vp;
++      if (vps->depth_clamp_mode == VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
++         zmin = vps->depth_clamp_range.minDepthClamp;
++         zmax = vps->depth_clamp_range.maxDepthClamp;
++      }
+       clip.minimum_zw = zmin;
+       clip.maximum_zw = zmax;
+    }

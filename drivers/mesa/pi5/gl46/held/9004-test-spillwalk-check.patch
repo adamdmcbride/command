@@ -1,0 +1,33 @@
+TEST ONLY (never shipped): report spill-walk uses/defs outside the victim's live range
+
+diff --git a/src/broadcom/compiler/vir_register_allocate.c b/src/broadcom/compiler/vir_register_allocate.c
+index cd0476e..61b7372 100644
+--- a/src/broadcom/compiler/vir_register_allocate.c
++++ b/src/broadcom/compiler/vir_register_allocate.c
+@@ -23,6 +23,7 @@
+ 
+ #include <stdlib.h>
+ #include <string.h>
++#include <stdio.h>
+ #include "util/ralloc.h"
+ #include "util/register_allocate.h"
+ #include "common/v3d_device_info.h"
+@@ -898,6 +899,18 @@ v3d_spill_reg(struct v3d_compile *c,
+          */
+         const int32_t range_start = c->temp_start[spill_temp];
+         const int32_t range_end = c->temp_end[spill_temp];
++        { /* 9004 test only: report uses/defs outside the range */
++                int32_t lo = INT32_MAX, hi = INT32_MIN; unsigned n = 0;
++                vir_for_each_inst_inorder(inst, c) {
++                        bool hit = inst->dst.file == QFILE_TEMP && inst->dst.index == spill_temp;
++                        for (int i = 0; i < vir_get_nsrc(inst); i++)
++                                hit |= inst->src[i].file == QFILE_TEMP && inst->src[i].index == spill_temp;
++                        if (hit) { n++; lo = MIN2(lo, inst->ip); hi = MAX2(hi, inst->ip); }
++                }
++                if (n && (lo < range_start || hi > range_end))
++                        fprintf(stderr, "SPILLWALK-OUT temp=%u type=%d range=[%d,%d] uses=[%d,%d] n=%u valid=%d\n",
++                                spill_temp, (int)spill_type, range_start, range_end, lo, hi, n, c->live_intervals_valid);
++        }
+         bool walking = false;
+         vir_for_each_block(block, c) {
+                 if (list_is_empty(&block->instructions))

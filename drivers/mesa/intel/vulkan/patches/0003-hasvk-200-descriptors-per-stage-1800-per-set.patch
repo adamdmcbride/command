@@ -1,0 +1,99 @@
+diff --git a/src/intel/vulkan_hasvk/anv_descriptor_set.c b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+index 46bf8c7..bb35c47 100644
+--- a/src/intel/vulkan_hasvk/anv_descriptor_set.c
++++ b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+@@ -386,7 +386,7 @@ void anv_GetDescriptorSetLayoutSupport(
+          uint32_t left = UINT16_MAX;
+          anv_foreach_stage(s, varying_stages) {
+             uint32_t others = surface_count[s] - varying_count;
+-            uint32_t room = MAX_BINDING_TABLE_SIZE - MAX_RTS;
++            uint32_t room = MAX_BINDING_TABLE_SIZE - MAX_RTS - 1 - 2 * (device->info->platform == INTEL_PLATFORM_HSW);
+             left = MIN2(left, others < room ? room - others : 0);
+          }
+          vdcls->maxVariableDescriptorCount = left;
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 974c7e8..3d238d6 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -914,13 +914,16 @@ get_properties_1_2(const struct anv_physical_device *pdevice,
+       const uint32_t uab_samplers = pdevice->has_bindless_samplers ? UINT16_MAX : 16;
+       p->shaderStorageBufferArrayNonUniformIndexingNative   = false;
+       p->maxPerStageDescriptorUpdateAfterBindSamplers       = uab_samplers;
+-      p->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 64;
+-      p->maxPerStageDescriptorUpdateAfterBindSampledImages  = 128;
++      p->maxPerStageDescriptorUpdateAfterBindUniformBuffers = 200;
++      p->maxDescriptorSetUpdateAfterBindUniformBuffers      = 9 * 200;
++      p->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 200;
++      p->maxPerStageDescriptorUpdateAfterBindSampledImages  = 200;
+       p->maxPerStageDescriptorUpdateAfterBindStorageImages  = MAX_IMAGES;
+-      p->maxPerStageUpdateAfterBindResources                = MAX_BINDING_TABLE_SIZE - MAX_RTS;
++      p->maxPerStageUpdateAfterBindResources                = MAX_BINDING_TABLE_SIZE - MAX_RTS - 1 -
++                                                              2 * (pdevice->info.platform == INTEL_PLATFORM_HSW);
+       p->maxDescriptorSetUpdateAfterBindSamplers            = uab_samplers;
+-      p->maxDescriptorSetUpdateAfterBindStorageBuffers      = 6 * 64;
+-      p->maxDescriptorSetUpdateAfterBindSampledImages       = 6 * 128;
++      p->maxDescriptorSetUpdateAfterBindStorageBuffers      = 9 * 200;
++      p->maxDescriptorSetUpdateAfterBindSampledImages       = 9 * 200;
+       p->maxDescriptorSetUpdateAfterBindStorageImages       = 6 * MAX_IMAGES;
+    }
+ 
+@@ -1038,8 +1041,18 @@ get_properties(const struct anv_physical_device *pdevice,
+    if (!os_get_page_size(&page_size))
+       page_size = 4096;         /* fallback */
+ 
+-   const uint32_t max_ssbos = pdevice->has_a64_buffer_access ? UINT16_MAX : 64;
+-   const uint32_t max_textures = 128;
++   /* Gfx7.x without A64: every buffer and image a shader uses statically
++    * takes a binding-table entry, and only statically used bindings are put
++    * in a stage's table, so each type may go up to 200 per stage (Roadmap
++    * 2022/2026); maxPerStageResources (229) bounds their sum.
++    */
++   const uint32_t max_bt_per_type = 200;
++   const uint32_t max_ssbos = pdevice->has_a64_buffer_access ? UINT16_MAX : max_bt_per_type;
++   const uint32_t max_ubos = pdevice->has_a64_buffer_access ?
++      MAX_PER_STAGE_DESCRIPTOR_UNIFORM_BUFFERS : max_bt_per_type;
++   const uint32_t max_textures = pdevice->has_a64_buffer_access ? 128 : max_bt_per_type;
++   /* Set limits: Roadmap 2022/2026 ask for 1800 per set. */
++   const uint32_t set_mult = pdevice->has_a64_buffer_access ? 6 : 9;
+    const uint32_t max_samplers =
+       pdevice->has_bindless_samplers ? UINT16_MAX :
+       (devinfo->verx10 >= 75) ? 128 : 16;
+@@ -1141,18 +1154,18 @@ get_properties(const struct anv_physical_device *pdevice,
+       .sparseAddressSpaceSize                   = 0,
+       .maxBoundDescriptorSets                   = MAX_SETS,
+       .maxPerStageDescriptorSamplers            = max_samplers,
+-      .maxPerStageDescriptorUniformBuffers      = MAX_PER_STAGE_DESCRIPTOR_UNIFORM_BUFFERS,
++      .maxPerStageDescriptorUniformBuffers      = max_ubos,
+       .maxPerStageDescriptorStorageBuffers      = max_ssbos,
+       .maxPerStageDescriptorSampledImages       = max_textures,
+       .maxPerStageDescriptorStorageImages       = max_images,
+       .maxPerStageDescriptorInputAttachments    = MAX_PER_STAGE_DESCRIPTOR_INPUT_ATTACHMENTS,
+       .maxPerStageResources                     = max_per_stage,
+       .maxDescriptorSetSamplers                 = 6 * max_samplers, /* number of stages * maxPerStageDescriptorSamplers */
+-      .maxDescriptorSetUniformBuffers           = 6 * MAX_PER_STAGE_DESCRIPTOR_UNIFORM_BUFFERS,           /* number of stages * maxPerStageDescriptorUniformBuffers */
++      .maxDescriptorSetUniformBuffers           = set_mult * max_ubos,           /* number of stages * maxPerStageDescriptorUniformBuffers */
+       .maxDescriptorSetUniformBuffersDynamic    = MAX_DYNAMIC_BUFFERS / 2,
+-      .maxDescriptorSetStorageBuffers           = 6 * max_ssbos,    /* number of stages * maxPerStageDescriptorStorageBuffers */
++      .maxDescriptorSetStorageBuffers           = set_mult * max_ssbos,    /* number of stages * maxPerStageDescriptorStorageBuffers */
+       .maxDescriptorSetStorageBuffersDynamic    = MAX_DYNAMIC_BUFFERS / 2,
+-      .maxDescriptorSetSampledImages            = 6 * max_textures, /* number of stages * maxPerStageDescriptorSampledImages */
++      .maxDescriptorSetSampledImages            = set_mult * max_textures, /* number of stages * maxPerStageDescriptorSampledImages */
+       .maxDescriptorSetStorageImages            = 6 * max_images,   /* number of stages * maxPerStageDescriptorStorageImages */
+       .maxDescriptorSetInputAttachments         = MAX_DESCRIPTOR_SET_INPUT_ATTACHMENTS,
+       .maxVertexInputAttributes                 = MAX_VES,
+@@ -1317,9 +1330,12 @@ get_properties(const struct anv_physical_device *pdevice,
+       props->maxDescriptorSetTotalUniformBuffersDynamic = MAX_DYNAMIC_BUFFERS;
+       props->maxDescriptorSetTotalStorageBuffersDynamic = MAX_DYNAMIC_BUFFERS;
+       props->maxDescriptorSetTotalBuffersDynamic = MAX_DYNAMIC_BUFFERS;
+-      props->maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic = 0;
+-      props->maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = 0;
+-      props->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = 0;
++      /* Dynamic buffers are bound per command buffer (never update-after-
++       * bind themselves), so an update-after-bind pool holds as many as any.
++       */
++      props->maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic = MAX_DYNAMIC_BUFFERS;
++      props->maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = MAX_DYNAMIC_BUFFERS;
++      props->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = MAX_DYNAMIC_BUFFERS;
+    }
+ 
+    /* VK_KHR_maintenance9: unbound vertex attributes read (0,0,0,0), see

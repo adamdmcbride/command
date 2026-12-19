@@ -1,0 +1,102 @@
+diff --git a/src/broadcom/vulkan/v3dv_fp64.cpp b/src/broadcom/vulkan/v3dv_fp64.cpp
+index 09fa392..66fd7f1 100644
+--- a/src/broadcom/vulkan/v3dv_fp64.cpp
++++ b/src/broadcom/vulkan/v3dv_fp64.cpp
+@@ -132,6 +132,87 @@ shader_has_64bit(nir_shader *nir)
+    return false;
+ }
+ 
++
++/* Conversions between doubles and 8/16-bit values. The soft-fp64 library
++ * only converts to and from 32-bit values, so:
++ *  - f16 -> f64 and [iu]8/16 -> f64 widen to 32 bits first (exact);
++ *  - f64 -> f16 rounds once: the double is narrowed to a float with
++ *    round-to-odd (truncate, OR the sticky bits into the last bit), which
++ *    has 13 more bits than a half, so the float -> half conversion with the
++ *    instruction's own rounding gives the correctly rounded result.
++ *    Overflow narrows to the largest odd float, which rounds to inf
++ *    (or to 65504 for round-toward-zero); underflow narrows to signed 0.
++ *  - f64 -> [iu]8/16 converts through 32 bits (truncation is exact).
++ */
++static nir_def *
++f64_to_f32_round_to_odd(nir_builder *b, nir_def *x)
++{
++   nir_def *lo = nir_unpack_64_2x32_split_x(b, x);
++   nir_def *hi = nir_unpack_64_2x32_split_y(b, x);
++   nir_def *sign = nir_iand_imm(b, hi, 0x80000000u);
++   nir_def *exp = nir_iand_imm(b, nir_ushr_imm(b, hi, 20), 0x7ff);
++   nir_def *man_hi = nir_iand_imm(b, hi, 0xfffff);
++   nir_def *e32 = nir_iadd_imm(b, exp, 127 - 1023);
++   nir_def *man32 = nir_ior(b, nir_ishl_imm(b, man_hi, 3), nir_ushr_imm(b, lo, 29));
++   nir_def *sticky = nir_b2i32(b, nir_ine_imm(b, nir_iand_imm(b, lo, 0x1fffffff), 0));
++   nir_def *normal = nir_ior(b, nir_ior(b, sign, nir_ishl_imm(b, e32, 23)),
++                             nir_ior(b, man32, sticky));
++   nir_def *is_nan_inf = nir_ieq_imm(b, exp, 0x7ff);
++   nir_def *nan_inf =
++      nir_ior(b, nir_ior_imm(b, sign, 0x7f800000u),
++              nir_bcsel(b, nir_ine_imm(b, nir_ior(b, man_hi, lo), 0),
++                        nir_imm_int(b, 0x400000), nir_imm_int(b, 0)));
++   nir_def *r = nir_bcsel(b, nir_ige_imm(b, e32, 255),
++                          nir_ior_imm(b, sign, 0x7f7fffffu), normal);
++   r = nir_bcsel(b, nir_ile_imm(b, e32, 0), sign, r);
++   r = nir_bcsel(b, is_nan_inf, nan_inf, r);
++   return r;
++}
++
++static bool
++lower_small_double_conversion(nir_builder *b, nir_alu_instr *alu, void *)
++{
++   const nir_op op = alu->op;
++   if (nir_op_infos[op].num_inputs != 1)
++      return false;
++   const unsigned src_bits = nir_src_bit_size(alu->src[0].src);
++   const unsigned dst_bits = alu->def.bit_size;
++   const nir_alu_type src_t = nir_alu_type_get_base_type(nir_op_infos[op].input_types[0]);
++   const nir_alu_type dst_t = nir_alu_type_get_base_type(nir_op_infos[op].output_type);
++   if (!nir_op_infos[op].is_conversion && op != nir_op_f2f16_rtne && op != nir_op_f2f16_rtz)
++      return false;
++   if (src_t != nir_type_float && src_t != nir_type_int && src_t != nir_type_uint)
++      return false;
++
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
++   nir_def *r = NULL;
++
++   if (dst_bits == 64 && src_bits < 32 && dst_t == nir_type_float) {
++      /* f16/i8/i16/u8/u16 -> f64 */
++      nir_def *w = src_t == nir_type_float ? nir_f2f32(b, src) :
++                   src_t == nir_type_int   ? nir_i2i32(b, src) : nir_u2u32(b, src);
++      r = src_t == nir_type_float ? nir_f2f64(b, w) :
++          src_t == nir_type_int   ? nir_i2f64(b, w) : nir_u2f64(b, w);
++   } else if (src_bits == 64 && dst_bits < 32 && src_t == nir_type_float) {
++      if (dst_t == nir_type_float) {
++         nir_def *f = f64_to_f32_round_to_odd(b, src);
++         nir_alu_instr *cvt = nir_alu_instr_create(b->shader, op);
++         cvt->src[0].src = nir_src_for_ssa(f);
++         nir_def_init(&cvt->instr, &cvt->def, alu->def.num_components, dst_bits);
++         nir_builder_instr_insert(b, &cvt->instr);
++         r = &cvt->def;
++      } else {
++         nir_def *w = dst_t == nir_type_int ? nir_f2i32(b, src) : nir_f2u32(b, src);
++         r = dst_t == nir_type_int ? nir_i2iN(b, w, dst_bits) : nir_u2uN(b, w, dst_bits);
++      }
++   }
++   if (!r)
++      return false;
++   nir_def_replace(&alu->def, r);
++   return true;
++}
++
+ extern "C" int
+ v3dv_nir_lower_64bit(nir_shader *nir, v3dv_fp64_library_cb get_library, void *data)
+ {
+@@ -158,6 +239,9 @@ v3dv_nir_lower_64bit(nir_shader *nir, v3dv_fp64_library_cb get_library, void *da
+       NIR_PASS(progress, nir, nir_lower_frexp);
+    }
+ 
++   NIR_PASS(progress, nir, nir_shader_alu_pass, lower_small_double_conversion,
++            nir_metadata_control_flow, NULL);
++
+    /* int64 <-> float conversions in either direction, before the double
+     * library so the double halves of them are lowered too.
+     */

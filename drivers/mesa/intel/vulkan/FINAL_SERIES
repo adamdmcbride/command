@@ -1,0 +1,44 @@
+# Intel MacBook Vulkan lane (HasVK, Iris 5100 Haswell GT3): final series for the R-0687 bundle.
+# Base: the shared claude-elk source with hsw-l3-dc reversed. Git tree d8ea3a6ac31f9766977b513978bcb18e35147fff,
+# identical to intel-perf 8246fd2 and intel-gl 3ec3217 (checked with rev-parse ^{tree}).
+# Applies in order with git apply / patch -p1. Rebuilt from the lane's v48 tree onto this base; every patch
+# applies cleanly and the result is byte-identical to the rebased tree (checked).
+#
+# Kit last tested on the real Iris: v48 (2026-12-19, targeted lists only, R-0642):
+#   t-mi 10/10 Pass, t-toff 35 Pass/7 NS, t-vdec 14 Pass/14 NS, t-fsr 22/22, t-bord 11 Pass/7 NS,
+#   t-b7a 9 Pass/32 NS, all with 0 Fail. Known open: cb (clustered bool, 6 Fail), the RT jump-overflow case
+#   (fixed in v49 below). Results are in ~/claude-intel-vk/v48/cts-summary.txt on command-mbp.
+#
+# Shared compiler code (NIR, ELK), one patch per file. The intel-gl series carries identical copies of several
+# of these lane patches (MOV_INDIRECT, vec4 TES payload, hf-fallback, vec4 16-bit/waterfall, quad swizzle,
+# bindless sampler, GCM pin, exact jumps). Where theirs applied first, these fail as CONFLICT and the code
+# is the same.
+base 8246fd2
+patch final/shared/01-nir_conversion_builder_h.patch
+patch final/shared/02-nir_lower_fp16_conv_c.patch
+patch final/shared/03-nir_opt_gcm_c.patch
+patch final/shared/04-elk_inst_h.patch
+patch final/shared/05-elk_eu_h.patch
+patch final/shared/06-elk_eu_emit_c.patch
+patch final/shared/07-elk_compiler_c.patch
+patch final/shared/08-elk_nir_c.patch
+patch final/shared/09-elk_fs_cpp.patch
+patch final/shared/10-elk_fs_generator_cpp.patch
+patch final/shared/11-elk_fs_nir_cpp.patch
+patch final/shared/12-elk_lower_logical_sends_cpp.patch
+patch final/shared/13-elk_ir_vec4_h.patch
+patch final/shared/14-elk_vec4_generator_cpp.patch
+patch final/shared/15-elk_vec4_nir_cpp.patch
+patch final/shared/16-elk_vec4_tes_cpp.patch
+patch final/shared/17-elk_vec4_visitor_cpp.patch
+# HasVK itself (src/intel/vulkan_hasvk plus meson.build with_bvh, vk_video.h extern "C", WSI, the noop drm shim).
+patch final/hasvk-v48.patch
+# v49: RT dispatcher 64-bit lowering after descriptor lowering. On the Iris, shaderRecordExplicitScalarOffset_2
+# now compiles and passes (v49 t-rt2: 15 Pass / 2 Fail / 36 NS). v49's RT probes did not run: the v49 lib was
+# built against expat 2.9 headers and needs XML_GetCurrentByteIndex64, which the MacBook's expat 2.8.2 lacks.
+# The lane's builds now use expat 2.8.2 headers. So under the rule "only if its RT probes passed",
+# this patch stays out unless a probe pass is recorded.
+optional final/hasvk-v49-rt-64bit.patch needs /home/deck/claude-intel-vk/v49/rtpipe.log:^END rtpipe .* fail=0
+# Shim tests (CPU, no GPU): the device enumerates as Vulkan 1.4 with the lane's extensions.
+test LD_PRELOAD=$SHIM INTEL_STUB_GPU_DEVICE_ID=0x0a2e vkdump $LIB --device | grep -q '"apiVersionString":"1.4'
+test LD_PRELOAD=$SHIM INTEL_STUB_GPU_DEVICE_ID=0x0a2e vkdump $LIB --device | grep -q '"VK_EXT_custom_border_color"'

@@ -1,0 +1,97 @@
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 33b703b3761..da0ed8a5cb1 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -1436,6 +1436,36 @@ sign_extend(struct v3d_compile *c,
+         return value;
+ }
+ 
++/**
++ * We have small immediate encodings available for integers in the range
++ * -16..15. Some operations only care about the low 5 bits of the amount
++ * (0..31), but N and N-32 produce the same low 5-bit, so we can always
++ * produce an argument in the small immediate range.
++ *
++ * This holds for any NIR bit size, since the hardware operates on the
++ * 32-bit register and reads the low 5 bits of the amount either way.
++ */
++static struct qreg
++ntq_shift_amount(struct v3d_compile *c,
++                 nir_alu_instr *instr,
++                 struct qreg amount)
++{
++        if (nir_src_is_const(instr->src[1].src)) {
++                uint32_t orig = nir_alu_src_as_uint(instr->src[1]);
++                uint32_t n = orig & 31;
++                if (n >= 16)
++                        n -= 32;
++
++                /* Keep the original source if it is already in range, so
++                 * it is still shared with other users of the same constant.
++                 */
++                if (n != orig)
++                        return vir_uniform_ui(c, n);
++        }
++
++        return amount;
++}
++
+ static void
+ ntq_emit_alu(struct v3d_compile *c, nir_alu_instr *instr)
+ {
+@@ -1777,6 +1807,10 @@ ntq_emit_alu(struct v3d_compile *c, nir_alu_instr *instr)
+                 result = vir_CLZ(c, src[0]);
+                 break;
+ 
++        case nir_op_uror:
++                result = vir_ROR(c, src[0], ntq_shift_amount(c, instr, src[1]));
++                break;
++
+         case nir_op_imul:
+                 result = vir_UMUL(c, src[0], src[1]);
+                 break;
+diff --git a/src/broadcom/compiler/v3d_nir_lower_algebraic.py b/src/broadcom/compiler/v3d_nir_lower_algebraic.py
+index 74a178e51b3..b3e85b11718 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_algebraic.py
++++ b/src/broadcom/compiler/v3d_nir_lower_algebraic.py
+@@ -4,6 +4,7 @@ import argparse
+ import sys
+ 
+ a = 'a'
++b = 'b'
+ 
+ has_unpack_sat = 'c && v3d_device_has_unpack_sat(c->devinfo)'
+ has_unpack_max0 = 'c && v3d_device_has_unpack_max0(c->devinfo)'
+@@ -27,6 +28,8 @@ lower_alu = [
+     (('fmin', ('fmax', 'a@32', -1.0), 1.0), ('fsat_signed', a), has_unpack_sat),
+     (('fmax', ('fmin', 'a@32', 1.0), -1.0), ('fsat_signed', a), has_unpack_sat),
+     (('fmax', 'a@32', 0.0), ('fclamp_pos', a), has_unpack_max0),
++
++    (('urol@32', a, b), ('uror', a, ('ineg', b))),
+ ]
+ 
+ def main():
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index bc77efa44e2..e88844a744e 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -208,6 +208,7 @@ v3dv_pipeline_get_nir_options(const struct v3d_device_info *devinfo)
+       .has_isub = true,
+       .has_imul24 = true,
+       .has_umul24 = true,
++      .has_rotate32 = true,
+       .has_uclz = true,
+       .vertex_id_zero_based = false, /* FIXME: to set this to true, the intrinsic
+                                       * needs to be supported */
+diff --git a/src/gallium/drivers/v3d/screen_opts.inc b/src/gallium/drivers/v3d/screen_opts.inc
+index e0f48ae13d9..4d68a60b21b 100644
+--- a/src/gallium/drivers/v3d/screen_opts.inc
++++ b/src/gallium/drivers/v3d/screen_opts.inc
+@@ -85,6 +85,7 @@
+     .has_isub = true,
+     .has_imul24 = true,
+     .has_umul24 = true,
++    .has_rotate32 = true,
+     .has_uclz = true,
+     .divergence_analysis_options =
+            nir_divergence_multiple_workgroup_per_compute_subgroup,

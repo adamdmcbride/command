@@ -1,0 +1,148 @@
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 8d3f3ce..5bbbc02 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2150,9 +2150,18 @@ v3d_attempt_compile(struct v3d_compile *c)
+                 NIR_PASS(lowered, c->s, nir_shader_intrinsics_pass,
+                          lower_robust_vertex_input, nir_metadata_control_flow,
+                          NULL);
++                /* Only add the system values the lowering reads: a full
++                 * nir_shader_gather_info here would drop the outputs that
++                 * v3d_nir_lower_io already turned into VPM stores (PSIZ),
++                 * and the shader record would leave out the point size.
++                 */
+                 if (lowered) {
+-                        nir_shader_gather_info(c->s,
+-                                               nir_shader_get_entrypoint(c->s));
++                        BITSET_SET(c->s->info.system_values_read,
++                                   SYSTEM_VALUE_VERTEX_ID);
++                        BITSET_SET(c->s->info.system_values_read,
++                                   SYSTEM_VALUE_INSTANCE_ID);
++                        BITSET_SET(c->s->info.system_values_read,
++                                   SYSTEM_VALUE_BASE_INSTANCE);
+                 }
+         }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index d48b67f..e9e4349 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -3929,8 +3929,10 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+     * it selects and the fragment shader drops what falls outside that
+     * viewport and its scissor (v3d_viewport.h).
+     */
++   /* (outputs_written is not gathered yet here: look for the variable) */
+    if (p_stage_gs && pipeline_wants_multi_viewport(pipeline, state) &&
+-       (p_stage_gs->nir->info.outputs_written & VARYING_BIT_VIEWPORT)) {
++       nir_find_variable_with_location(p_stage_gs->nir, nir_var_shader_out,
++                                       VARYING_SLOT_VIEWPORT)) {
+       pipeline->multi_viewport = true;
+       NIR_PASS(_, p_stage_fs->nir, lower_fs_viewport_bounds);
+    }
+@@ -4519,6 +4521,44 @@ shared_type_info(const struct glsl_type *type, unsigned *size, unsigned *align)
+    *align = comp_size * (length == 3 ? 4 : length);
+ }
+ 
++
++/* computeDerivativeGroupQuads: lane l of a workgroup gets the local ID of
++ * 2x2 quad l / 4, position l % 4 (0 1 / 2 3); the local index follows the
++ * ID. The lane index is a load_local_invocation_index the pass adds and
++ * keeps in 'raw'.
++ */
++static bool
++lower_quad_local_ids(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   if (intr->intrinsic != nir_intrinsic_load_local_invocation_id &&
++       intr->intrinsic != nir_intrinsic_load_local_invocation_index)
++      return false;
++   struct set *raw = data;
++   if (_mesa_set_search(raw, &intr->instr))
++      return false;
++
++   const unsigned sx = b->shader->info.workgroup_size[0];
++   const unsigned sy = b->shader->info.workgroup_size[1];
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *lane = nir_load_local_invocation_index(b);
++   _mesa_set_add(raw, nir_def_instr(lane));
++   nir_def *q = nir_ushr_imm(b, lane, 2);
++   nir_def *sub = nir_iand_imm(b, lane, 3);
++   nir_def *qx = nir_umod_imm(b, q, sx / 2);
++   nir_def *qy = nir_udiv_imm(b, q, sx / 2);
++   nir_def *x = nir_iadd(b, nir_imul_imm(b, qx, 2), nir_iand_imm(b, sub, 1));
++   nir_def *yy = nir_iadd(b, nir_imul_imm(b, qy, 2), nir_ushr_imm(b, sub, 1));
++   nir_def *y = nir_umod_imm(b, yy, sy);
++   nir_def *z = nir_udiv_imm(b, yy, sy);
++   nir_def *res;
++   if (intr->intrinsic == nir_intrinsic_load_local_invocation_id)
++      res = nir_vec3(b, x, y, z);
++   else
++      res = nir_iadd(b, x, nir_imul_imm(b, nir_iadd(b, y, nir_imul_imm(b, z, sy)), sx));
++   nir_def_replace(&intr->def, nir_u2uN(b, res, intr->def.bit_size));
++   return true;
++}
++
+ static void
+ lower_compute(struct nir_shader *nir)
+ {
+@@ -4548,10 +4588,20 @@ lower_compute(struct nir_shader *nir)
+       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    }
+ 
++   /* computeDerivativeGroupQuads: lane quads are 2x2 (0 1 / 2 3). The
++    * compiler options lower local IDs to the lane index, which skips
++    * nir_lower_compute_system_values' own shuffle, so do it here.
++    */
++   if (nir->info.derivative_group == DERIVATIVE_GROUP_QUADS) {
++      struct set *raw = _mesa_pointer_set_create(NULL);
++      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_quad_local_ids,
++               nir_metadata_control_flow, raw);
++      _mesa_set_destroy(raw, NULL);
++      nir->info.derivative_group = DERIVATIVE_GROUP_LINEAR;
++   }
++
+    struct nir_lower_compute_system_values_options sysval_options = {
+       .has_base_workgroup_id = true,
+-      /* computeDerivativeGroupQuads: lane quads are 2x2 (0 1 / 2 3) */
+-      .shuffle_local_ids_for_quad_derivatives = true,
+    };
+    NIR_PASS(_, nir, nir_lower_compute_system_values, &sysval_options);
+ }
+diff --git a/src/broadcom/vulkan/v3dvx_cmd_buffer.c b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+index 800b2bb..390b84f 100644
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -2777,6 +2777,18 @@ v3dX(cmd_buffer_emit_gl_shader_state)(struct v3dv_cmd_buffer *cmd_buffer)
+    const uint32_t packet_length =
+       cl_packet_length(GL_SHADER_STATE_ATTRIBUTE_RECORD);
+ 
++   /* VK_KHR_maintenance9 records of inputs without an attribute read
++    * nothing: if no record is read by the VS, one must still be (GFXH-930,
++    * GFXH-1602), as for the coordinate shader below. The compiler reads no
++    * attribute then, so the extra VPM value is unused.
++    */
++   bool vs_loaded_any = false;
++   for (uint32_t i = 0; i < MAX_VERTEX_ATTRIBS; i++) {
++      if (pipeline->va[i].vk_format != VK_FORMAT_UNDEFINED &&
++          prog_data_vs->vattr_sizes[i])
++         vs_loaded_any = true;
++   }
++
+    uint32_t emitted_va_count = 0;
+    for (uint32_t i = 0; emitted_va_count < pipeline->va_count; i++) {
+       assert(i < MAX_VERTEX_ATTRIBS);
+@@ -2832,6 +2844,15 @@ v3dX(cmd_buffer_emit_gl_shader_state)(struct v3dv_cmd_buffer *cmd_buffer)
+             cs_loaded_any = true;
+          }
+ 
++         if (!vs_loaded_any) {
++            attr.number_of_values_read_by_vertex_shader = 1;
++            if (!attr.number_of_values_read_by_coordinate_shader) {
++               attr.number_of_values_read_by_coordinate_shader = 1;
++               cs_loaded_any = true;
++            }
++            vs_loaded_any = true;
++         }
++
+          attr.stride = pipeline->va[i].missing ? 0 :
+             cmd_buffer->vk.dynamic_graphics_state.vi_binding_strides[binding];
+ 

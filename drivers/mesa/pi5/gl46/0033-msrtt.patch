@@ -1,0 +1,72 @@
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index c1c8944..e724665 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -350,7 +350,11 @@ v3d_get_job(struct v3d_context *v3d,
+                                                         false);
+                         v3d_job_attach_surface(&job->cbufs[i], &cbufs[i]);
+ 
+-                        if (cbufs[i].texture->nr_samples > 1)
++                        /* EXT_multisampled_render_to_texture: a surface
++                         * may ask for more samples than its texture has;
++                         * the job renders 4x and resolves on store. */
++                        if (cbufs[i].texture->nr_samples > 1 ||
++                            cbufs[i].nr_samples > 1)
+                                 job->msaa = true;
+                 }
+         }
+@@ -359,7 +363,7 @@ v3d_get_job(struct v3d_context *v3d,
+                                                 V3D_FLUSH_DEFAULT,
+                                                 false);
+                 v3d_job_attach_surface(&job->zsbuf, zsbuf);
+-                if (zsbuf->texture->nr_samples > 1)
++                if (zsbuf->texture->nr_samples > 1 || zsbuf->nr_samples > 1)
+                         job->msaa = true;
+         }
+         if (bbuf && bbuf->texture) {
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index c057807..c19a319 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -336,6 +336,8 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+          * (v3d_vs_layer.c), as v3dv does for Vulkan multiview.
+          */
+         caps->multiview = 2;
++        /* EXT_multisampled_render_to_texture(2): see v3d_job.c, v3dx_rcl.c. */
++        caps->surface_sample_count = true;
+         /* EXT_window_rectangles: fragment shader test (v3d_program.c). */
+         caps->max_window_rectangles = PIPE_MAX_WINDOW_RECTANGLES;
+         caps->query_pipeline_statistics = true;
+diff --git a/src/gallium/drivers/v3d/v3dx_rcl.c b/src/gallium/drivers/v3d/v3dx_rcl.c
+index 378d220..c733d5b 100644
+--- a/src/gallium/drivers/v3d/v3dx_rcl.c
++++ b/src/gallium/drivers/v3d/v3dx_rcl.c
+@@ -186,7 +186,8 @@ store_general(struct v3d_job *job,
+                          * resolving directly from TLB to a resolve buffer
+                          */
+                         assert((job->bbuf.texture && job->bbuf.texture->nr_samples > 1) ||
+-                               (job->dbuf.texture && job->dbuf.texture->nr_samples <= 1));
++                               (job->dbuf.texture && job->dbuf.texture->nr_samples <= 1) ||
++                               (job->msaa && psurf->nr_samples > 1));
+                         store.decimate_mode = V3D_DECIMATE_MODE_4X;
+                 } else {
+                         store.decimate_mode = V3D_DECIMATE_MODE_SAMPLE_0;
+@@ -299,10 +300,15 @@ v3d_rcl_emit_stores(struct v3d_job *job, struct v3d_cl *cl, int layer)
+                 if (!(job->store & bit))
+                         continue;
+ 
++                /* A single-sampled texture attached with more samples
++                 * (EXT_multisampled_render_to_texture) gets the implicit
++                 * resolve of the 4x tile buffer as it is stored. */
+                 bool blit_resolve =
+-                        job->bbuf.texture &&
+-                        job->bbuf.texture->nr_samples > 1 &&
+-                        psurf->texture->nr_samples <= 1;
++                        (job->bbuf.texture &&
++                         job->bbuf.texture->nr_samples > 1 &&
++                         psurf->texture->nr_samples <= 1) ||
++                        (job->msaa && psurf->nr_samples > 1 &&
++                         psurf->texture->nr_samples <= 1);
+                 store_general(job, cl, psurf, layer, RENDER_TARGET_0 + i, bit,
+                               &stores_pending, general_color_clear, blit_resolve);
+         }

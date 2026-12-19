@@ -1,0 +1,557 @@
+diff --git a/src/gallium/drivers/v3d/geometry.cpp b/src/gallium/drivers/v3d/geometry.cpp
+new file mode 100644
+index 0000000..00322a0
+--- /dev/null
++++ b/src/gallium/drivers/v3d/geometry.cpp
+@@ -0,0 +1,256 @@
++// SPDX-License-Identifier: MIT
++// The bin program owns all observable geometry invocations. Render may
++// run for many tiles, or never run at all. It only replays emitted outputs.
++#include "geometry.h"
++#include "compiler/nir/nir_builder.h"
++#include "compiler/glsl_types.h"
++#include <algorithm>
++#include "util/mesa-blake3.h"
++
++namespace {
++constexpr uint32_t MaxBytes = 64u << 20;
++constexpr uint32_t Unsupported = UINT32_MAX;
++uint32_t components(const glsl_type *type) {
++    if (glsl_type_is_vector_or_scalar(type)) {
++        auto n = glsl_get_vector_elements(type);
++        if (glsl_get_bit_size(type) != 32 || n > 4)
++            return 0;
++        return n;
++    }
++    if (!glsl_type_is_array_or_matrix(type))
++        return 0;
++    auto count = glsl_get_length(type);
++    if (!count || count > 64)
++        return 0;
++    auto item =
++        glsl_type_is_matrix(type) ? glsl_get_column_type(type) : glsl_get_array_element(type);
++    auto width = components(item);
++    return width > 256 / count ? 0 : width * count;
++}
++bool writes(nir_shader *s) {
++    nir_foreach_function_impl(fn, s) nir_foreach_block(block, fn) nir_foreach_instr(ins, block) {
++        if (ins->type != nir_instr_type_intrinsic)
++            continue;
++        switch (nir_instr_as_intrinsic(ins)->intrinsic) {
++        case nir_intrinsic_image_store:
++        case nir_intrinsic_image_atomic:
++        case nir_intrinsic_image_atomic_swap:
++            return true;
++        default:
++            break;
++        }
++    }
++    return false;
++}
++
++// One header word per invocation, followed by vertices. Each vertex starts
++// with a new-strip flag, then all shader outputs in declaration order.
++struct Record {
++    nir_builder b;
++    uint32_t stride, vertex;
++    nir_def *address, *valid;
++    nir_variable *next;
++    Record(nir_shader *s, nir_function_impl *fn, unsigned primitive_bytes, unsigned slot)
++        : b(nir_builder_at(nir_before_impl(fn))) {
++        unsigned calls = std::max(1u, unsigned(s->info.gs.invocations));
++        stride = primitive_bytes / calls;
++        vertex = (stride - 4) / s->info.gs.vertices_out;
++        auto prim = nir_load_primitive_id(&b);
++        auto instance = calls > 1 ? nir_load_invocation_id(&b) : imm(0);
++        auto bytes = nir_get_ssbo_size(&b, 32, imm(0));
++        auto row = bytes;
++        auto base = imm(0);
++        valid = nir_ult_imm(&b, instance, calls);
++        if (slot) {
++            // The second view is one instance's slice of the same backing BO.
++            row = nir_get_ssbo_size(&b, 32, imm(1));
++            auto arr = glsl_array_type(glsl_uint_type(), s->info.gs.vertices_in, 0);
++            auto v = nir_variable_create(s, nir_var_shader_in, arr, "command_instance");
++            v->data.location = slot;
++            v->data.driver_location = s->num_inputs++;
++            v->data.interpolation = INTERP_MODE_FLAT;
++            auto id =
++                nir_load_deref(&b, nir_build_deref_array_imm(&b, nir_build_deref_var(&b, v), 0));
++            valid = nir_iand(&b, valid,
++                             nir_ult(&b, id, nir_udiv(&b, bytes, nir_umax(&b, row, imm(1)))));
++            base = nir_imul(&b, id, row);
++        }
++        valid = nir_iand(&b, valid, nir_ult(&b, prim, nir_udiv_imm(&b, row, primitive_bytes)));
++        address = nir_iadd(&b, base,
++                           nir_iadd(&b, nir_imul_imm(&b, prim, primitive_bytes),
++                                    nir_imul_imm(&b, instance, stride)));
++        next = nir_local_variable_create(fn, glsl_uint_type(), "command_vertex");
++        nir_store_var(&b, next, imm(0), 1);
++    }
++    nir_def *imm(unsigned x) {
++        return nir_imm_int(&b, x);
++    }
++    nir_def *at(nir_def *base, unsigned offset) {
++        return nir_iadd_imm(&b, base, offset);
++    }
++    nir_def *start(nir_def *index) {
++        return nir_iadd(&b, at(address, 4), nir_imul_imm(&b, index, vertex));
++    }
++    void put(nir_def *offset, nir_def *value) {
++        nir_store_ssbo(&b, value, imm(0), offset, .write_mask = (1u << value->num_components) - 1,
++                       .access = ACCESS_COHERENT, .align_mul = 4);
++    }
++    nir_def *get(nir_def *offset, unsigned n = 1) {
++        return nir_load_ssbo(&b, n, 32, imm(0), offset, .access = ACCESS_COHERENT, .align_mul = 4);
++    }
++    void field(nir_deref_instr *d, nir_def *base, unsigned &offset, bool save) {
++        if (glsl_type_is_array_or_matrix(d->type)) {
++            for (unsigned i = 0; i < glsl_get_length(d->type); ++i)
++                field(nir_build_deref_array_imm(&b, d, i), base, offset, save);
++            return;
++        }
++        unsigned n = glsl_get_vector_elements(d->type);
++        if (save)
++            put(at(base, offset), nir_load_deref(&b, d));
++        else
++            nir_store_deref(&b, d, get(at(base, offset), n), (1u << n) - 1);
++        offset += 4 * n;
++    }
++    void fields(nir_def *base, bool save) {
++        unsigned offset = 4;
++        nir_foreach_shader_out_variable(var, b.shader)
++            field(nir_build_deref_var(&b, var), base, offset, save);
++        assert(offset == vertex);
++    }
++    void capture(nir_function_impl *fn) {
++        auto first = nir_local_variable_create(fn, glsl_uint_type(), "command_first");
++        nir_store_var(&b, first, imm(1), 1);
++        // Work backwards so a new conditional never changes traversal.
++        nir_foreach_block_reverse_safe(block, fn) nir_foreach_instr_reverse_safe(ins, block) {
++            if (ins->type != nir_instr_type_intrinsic)
++                continue;
++            auto op = nir_instr_as_intrinsic(ins);
++            b.cursor = nir_before_instr(ins);
++            if (op->intrinsic == nir_intrinsic_end_primitive) {
++                nir_store_var(&b, first, imm(1), 1);
++            } else if (op->intrinsic == nir_intrinsic_emit_vertex) {
++                auto i = nir_load_var(&b, next);
++                auto legal =
++                    nir_iand(&b, valid, nir_ult_imm(&b, i, b.shader->info.gs.vertices_out));
++                nir_push_if(&b, legal);
++                auto record = start(i);
++                put(record, nir_load_var(&b, first));
++                fields(record, true);
++                nir_store_var(&b, next, at(i, 1), 1);
++                nir_pop_if(&b, nullptr);
++                nir_store_var(&b, first, imm(0), 1);
++            }
++        }
++        b.cursor = nir_after_impl(fn);
++        nir_push_if(&b, valid);
++        put(address, nir_load_var(&b, next));
++        nir_pop_if(&b, nullptr);
++        nir_progress(true, fn, nir_metadata_none);
++        // Loads above must see the same values as the actual EmitVertex.
++        nir_lower_io_vars_to_temporaries(b.shader, fn, nir_var_shader_out);
++        nir_lower_global_vars_to_local(b.shader);
++        nir_lower_var_copies(b.shader);
++    }
++    void replay(nir_function_impl *fn) {
++        nir_push_if(&b, valid);
++        auto count = nir_umin(&b, get(address), imm(b.shader->info.gs.vertices_out));
++        nir_push_loop(&b);
++        auto i = nir_load_var(&b, next);
++        nir_push_if(&b, nir_uge(&b, i, count));
++        nir_jump(&b, nir_jump_break);
++        nir_pop_if(&b, nullptr);
++        auto record = start(i);
++        nir_push_if(&b, nir_iand(&b, nir_ine_imm(&b, i, 0), nir_ine_imm(&b, get(record), 0)));
++        nir_end_primitive(&b, .stream_id = 0);
++        nir_pop_if(&b, nullptr);
++        fields(record, false);
++        nir_emit_vertex(&b, .stream_id = 0);
++        nir_store_var(&b, next, at(i, 1), 1);
++        nir_pop_loop(&b, nullptr);
++        nir_pop_if(&b, nullptr);
++        nir_progress(true, fn, nir_metadata_none);
++    }
++};
++} // namespace
++extern "C" uint32_t command_geometry_stride(nir_shader *s) {
++    if (s->info.stage != MESA_SHADER_GEOMETRY || !writes(s))
++        return 0;
++    if (!s->info.gs.vertices_out || s->info.num_ssbos || (s->info.gs.active_stream_mask & ~1u))
++        return Unsupported;
++    unsigned words = 1;
++    nir_foreach_shader_out_variable(var, s) {
++        auto n = components(var->type);
++        if (!n || n > 256 || words > 257 - n)
++            return Unsupported;
++        words += n;
++    }
++    uint64_t total = (1ull + uint64_t(words) * s->info.gs.vertices_out) * 4 *
++                     std::max(1u, unsigned(s->info.gs.invocations));
++    return total > MaxBytes ? Unsupported : uint32_t(total);
++}
++extern "C" uint32_t command_geometry_bytes(uint32_t stride, uint32_t capacity, uint32_t instances) {
++    // One row per draw instance. Check both factors before multiplying.
++    if (!stride || !instances || !capacity || capacity > MaxBytes / stride / instances)
++        return 0;
++    return stride * capacity * instances;
++}
++extern "C" uint32_t command_geometry_slot(nir_shader *vs, nir_shader *gs) {
++    if (!vs || !gs || !gs->info.gs.vertices_in)
++        return 0;
++    uint64_t used = vs->info.outputs_written | gs->info.inputs_read;
++    unsigned scalar = 0;
++    nir_foreach_shader_in_variable(var, gs) {
++        if (!glsl_type_is_array(var->type))
++            return 0;
++        auto n = components(glsl_get_array_element(var->type));
++        if (!n || n >= 64 || scalar >= 64 - n)
++            return 0;
++        scalar += n;
++    }
++    for (unsigned i = VARYING_SLOT_VAR0; i <= VARYING_SLOT_VAR31; i++)
++        if (!(used & BITFIELD64_BIT(i)))
++            return i;
++    return 0;
++}
++extern "C" void command_geometry_key(unsigned char *key, uint32_t slot) {
++    blake3_hasher h;
++    _mesa_blake3_init(&h);
++    const char tag[] = "command-gs-instance-1";
++    _mesa_blake3_update(&h, tag, sizeof tag);
++    _mesa_blake3_update(&h, key, BLAKE3_KEY_LEN);
++    _mesa_blake3_update(&h, &slot, sizeof slot);
++    _mesa_blake3_final(&h, key);
++}
++extern "C" void command_geometry_vertex(nir_shader *vs, uint32_t slot) {
++    auto fn = nir_shader_get_entrypoint(vs);
++    auto v = nir_variable_create(vs, nir_var_shader_out, glsl_uint_type(), "command_instance");
++    v->data.location = slot;
++    v->data.driver_location = vs->num_outputs++;
++    v->data.interpolation = INTERP_MODE_FLAT;
++    auto b = nir_builder_at(nir_before_impl(fn));
++    nir_store_var(&b, v, nir_load_instance_id(&b), 1);
++    nir_progress(true, fn, nir_metadata_none);
++    nir_shader_gather_info(vs, fn);
++}
++extern "C" void command_geometry_lower(nir_shader *s, uint32_t stride, bool bin, uint32_t slot) {
++    assert(stride && stride != Unsupported);
++    auto fn = nir_shader_get_entrypoint(s);
++    if (bin) {
++        nir_lower_returns(s);
++        Record(s, fn, stride, slot).capture(fn);
++    } else {
++        auto function = fn->function;
++        fn = nir_function_impl_create_bare(s);
++        nir_function_set_impl(function, fn);
++        Record(s, fn, stride, slot).replay(fn);
++        nir_remove_dead_variables(s, nir_var_image | nir_var_shader_in | nir_var_mem_ubo, nullptr);
++        s->info.num_images = 0;
++        s->info.inputs_read = 0;
++        s->info.num_ubos = 0;
++    }
++    s->info.num_ssbos = slot ? 2 : 1;
++    nir_lower_vars_to_ssa(s);
++    nir_opt_dce(s);
++    nir_shader_gather_info(s, fn);
++    nir_validate_shader(s, "Command geometry transfer");
++}
+diff --git a/src/gallium/drivers/v3d/geometry.h b/src/gallium/drivers/v3d/geometry.h
+new file mode 100644
+index 0000000..146576f
+--- /dev/null
++++ b/src/gallium/drivers/v3d/geometry.h
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "compiler/nir/nir.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++// Zero means ordinary V3D geometry, UINT32_MAX means an unhandled layout.
++uint32_t command_geometry_stride(nir_shader *shader);
++uint32_t command_geometry_bytes(uint32_t stride, uint32_t capacity, uint32_t instances);
++uint32_t command_geometry_slot(nir_shader *vs, nir_shader *gs);
++void command_geometry_vertex(nir_shader *vs, uint32_t slot);
++void command_geometry_lower(nir_shader *shader, uint32_t stride, bool bin, uint32_t slot);
++void command_geometry_key(unsigned char *key, uint32_t slot);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gallium/drivers/v3d/images.cpp b/src/gallium/drivers/v3d/images.cpp
+index 1d8e90f..ef4aa5d 100644
+--- a/src/gallium/drivers/v3d/images.cpp
++++ b/src/gallium/drivers/v3d/images.cpp
+@@ -151,7 +151,7 @@ extern "C" uint64_t command_image_mask(nir_shader *shader) {
+ extern "C" void command_image_digest(const command_images *views, unsigned char *id) {
+     // Same byte stream for the in-memory and disk caches. Zeroed unused
+     // slots cannot accidentally import a format from a different stage.
+-    static constexpr char version[] = "v3d71-gl-image-store-v2";
++    static constexpr char version[] = "v3d71-gl-image-store-v3-gs";
+     blake3_hasher h;
+     _mesa_blake3_init(&h);
+     _mesa_blake3_update(&h, version, sizeof version);
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 8a79c2e..f0a55bb 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -6,6 +6,7 @@ files_libv3d = files(
+   'patches/dispatch.cpp',
+   'cube_nir.cpp',
+   'images.cpp',
++  'geometry.cpp',
+   'v3d_blit.c',
+   'v3d_bufmgr.c',
+   'v3d_bufmgr.h',
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 18f3a42..27b685b 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -246,6 +246,7 @@ struct v3d_uncompiled_shader {
+         uint32_t num_tf_specs;
+ 
+         uint64_t command_image_mask;
++        uint32_t command_geometry_stride;
+         /* For caching */
+         unsigned char blake3[BLAKE3_KEY_LEN];
+ };
+@@ -375,6 +376,10 @@ struct v3d_job {
+         struct v3d_cl bcl;
+         struct v3d_cl rcl;
+         struct v3d_cl indirect;
++        /* Non-null only while emitting this draw's two GS uniform lists. */
++        struct v3d_bo *command_geometry;
++        uint32_t command_geometry_bytes;
++        uint32_t command_geometry_row;
+         struct v3d_bo *tile_alloc;
+         struct v3d_bo *tile_state;
+ 
+@@ -715,6 +720,7 @@ struct v3d_context {
+ 
+         struct pipe_poly_stipple stipple;
+         struct pipe_viewport_state viewport;
++        uint32_t command_instance_slot;
+         struct v3d_ssbo_stateobj ssbo[MESA_SHADER_STAGES];
+         struct v3d_shaderimg_stateobj shaderimg[MESA_SHADER_STAGES];
+         struct v3d_constbuf_stateobj constbuf[MESA_SHADER_STAGES];
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 9e427d9..1e0c528 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -39,6 +39,7 @@
+ #include "v3d_context.h"
+ #include "cube_variant.hpp"
+ #include "images.h"
++#include "geometry.h"
+ /* packets here are the same across V3D versions. */
+ #include "broadcom/cle/v3d_packet_v42_pack.h"
+ 
+@@ -414,6 +415,8 @@ v3d_uncompiled_shader_create(struct pipe_context *pctx,
+         so->base.ir.nir = s;
+         so->command_image_mask = v3d->screen->base.caps.image_store_formatted ?
+                                  command_image_mask(s) : 0;
++        if (so->command_image_mask && s->info.stage == MESA_SHADER_GEOMETRY)
++                so->command_geometry_stride = command_geometry_stride(s);
+ 
+         /* Generate blake3 from NIR for caching */
+         struct blob blob;
+@@ -514,6 +517,13 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                 }
+                 command_image_digest(&views, cache_key.blake3);
+         }
++        /* Shader-db precompiles can run between draws. Only the pair
++         * bound for this draw participates in the private varying. */
++        bool participant = uncompiled == v3d->prog.bind_vs ||
++                           uncompiled == v3d->prog.bind_gs;
++        uint32_t instance_slot = participant ? v3d->command_instance_slot : 0;
++        if (instance_slot)
++                command_geometry_key(cache_key.blake3, instance_slot);
+         struct hash_entry *entry = _mesa_hash_table_search(ht, &cache_key);
+         if (entry)
+                 return entry->data;
+@@ -540,6 +550,16 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                         if (!variant)
+                                 variant = nir_shader_clone(NULL, s);
+                         command_image_lower(variant, &views);
++                        uint32_t stride = uncompiled->command_geometry_stride;
++                        if (stride && stride != UINT32_MAX) {
++                                const struct v3d_gs_key *gs = (const struct v3d_gs_key *)key;
++                                command_geometry_lower(variant, stride, gs->is_coord, instance_slot);
++                        }
++                }
++                if (instance_slot && s->info.stage == MESA_SHADER_VERTEX) {
++                        if (!variant)
++                                variant = nir_shader_clone(NULL, s);
++                        command_geometry_vertex(variant, instance_slot);
+                 }
+                 qpu_insts = v3d_compile(v3d->screen->compiler, key,
+                                         &shader->prog_data.base, variant ? variant : s,
+@@ -866,6 +886,8 @@ v3d_update_compiled_gs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         }
+ 
+         if (!v3d->prog.bind_gs) {
++                if (v3d->prog.gs || v3d->prog.gs_bin)
++                        v3d->dirty |= V3D_DIRTY_GS_INPUTS | V3D_DIRTY_FS_INPUTS;
+                 v3d->prog.gs = NULL;
+                 v3d->prog.gs_bin = NULL;
+                 return;
+@@ -885,6 +907,8 @@ v3d_update_compiled_gs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+                  v3d->rasterizer->base.point_size_per_vertex);
+ 
+         struct v3d_uncompiled_shader *uncompiled = v3d->prog.bind_gs;
++        struct v3d_compiled_shader *old_gs = v3d->prog.gs;
++        struct v3d_compiled_shader *old_bin = v3d->prog.gs_bin;
+         struct v3d_compiled_shader *gs =
+                 v3d_get_compiled_shader(v3d, &key->base, sizeof(*key),
+                                         uncompiled);
+@@ -911,18 +935,16 @@ v3d_update_compiled_gs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         }
+         key->num_used_outputs = uncompiled->num_tf_outputs;
+ 
+-        struct v3d_compiled_shader *old_gs = v3d->prog.gs;
+         struct v3d_compiled_shader *gs_bin =
+                 v3d_get_compiled_shader(v3d, &key->base, sizeof(*key),
+                                         uncompiled);
+-        if (gs_bin != old_gs) {
++        if (gs_bin != old_bin) {
+                 v3d->prog.gs_bin = gs_bin;
+                 v3d->dirty |= V3D_DIRTY_COMPILED_GS_BIN;
+         }
+ 
+-        if (old_gs && memcmp(v3d->prog.gs->prog_data.gs->input_slots,
+-                             old_gs->prog_data.gs->input_slots,
+-                             sizeof(v3d->prog.gs->prog_data.gs->input_slots))) {
++        /* Rendering and binning can read different vertex outputs. */
++        if (old_gs != gs || old_bin != gs_bin) {
+                 v3d->dirty |= V3D_DIRTY_GS_INPUTS;
+         }
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_uniforms.c b/src/gallium/drivers/v3d/v3d_uniforms.c
+index 0ef6ce0..245835e 100644
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -360,6 +360,10 @@ v3d_write_uniforms(struct v3d_context *v3d, struct v3d_job *job,
+                 }
+ 
+                 case QUNIFORM_SSBO_OFFSET: {
++                        if (stage == MESA_SHADER_GEOMETRY && data == 0 && job->command_geometry) {
++                                cl_aligned_reloc(&job->indirect, &uniforms, job->command_geometry, 0);
++                                break;
++                        }
+                         struct pipe_shader_buffer *sb =
+                                 &v3d->ssbo[stage].sb[data];
+ 
+@@ -370,6 +374,11 @@ v3d_write_uniforms(struct v3d_context *v3d, struct v3d_job *job,
+                 }
+ 
+                 case QUNIFORM_GET_SSBO_SIZE:
++                        if (stage == MESA_SHADER_GEOMETRY && data < 2 && job->command_geometry) {
++                                cl_aligned_u32(&uniforms, data == 0 ? job->command_geometry_bytes :
++                                               job->command_geometry_row);
++                                break;
++                        }
+                         cl_aligned_u32(&uniforms,
+                                        v3d->ssbo[stage].sb[data].buffer_size);
+                         break;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 21f589a..c553387 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -34,6 +34,7 @@
+ 
+ #include "v3d_context.h"
+ #include "v3d_resource.h"
++#include "geometry.h"
+ #include "v3d_cl.h"
+ #include "broadcom/compiler/v3d_compiler.h"
+ #include "broadcom/common/v3d_macros.h"
+@@ -1153,6 +1154,33 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                 }
+         }
+ 
++        uint32_t record_bytes = 0, instance_slot = 0;
++        if (v3d->prog.bind_gs && v3d->prog.bind_gs->command_geometry_stride) {
++                uint32_t stride = v3d->prog.bind_gs->command_geometry_stride;
++                if (indirect && indirect->buffer && !indirect->count_from_stream_output) {
++                        util_draw_indirect(pctx, info, drawid_offset, indirect);
++                        return;
++                }
++                if (info->instance_count > 1)
++                        instance_slot = command_geometry_slot(v3d->prog.bind_vs->base.ir.nir,
++                                                              v3d->prog.bind_gs->base.ir.nir);
++                if (!indirect && (info->instance_count == 1 || instance_slot)) {
++                        /* Fixed groups have a tighter allocation bound. Restart
++                         * can only decrease their primitive count. */
++                        uint32_t capacity = draws[0].count;
++                        if (info->mode == MESA_PRIM_TRIANGLES)
++                                capacity /= 3;
++                        else if (info->mode == MESA_PRIM_LINES)
++                                capacity /= 2;
++                        record_bytes = command_geometry_bytes(stride, capacity,
++                                                              info->instance_count);
++                }
++                if (!record_bytes) {
++                        mesa_loge("Command GS: unsupported record layout or draw");
++                        return;
++                }
++        }
++
+         /* Before setting up the draw, flush anything writing to the resources
+          * that we read from or reading from resources we write to.
+          */
+@@ -1239,9 +1267,24 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         }
+ 
+         v3d_start_draw(v3d);
++        if (instance_slot != v3d->command_instance_slot) {
++                v3d->command_instance_slot = instance_slot;
++                v3d->dirty |= V3D_DIRTY_GEOMTEX | V3D_DIRTY_VERTTEX;
++        }
+         v3d_update_compiled_shaders(v3d, info->mode);
+         if (!v3d_check_compiled_shaders(v3d))
+                 return;
++        if (record_bytes) {
++                assert(!job->command_geometry);
++                job->command_geometry = v3d_bo_alloc(v3d->screen, record_bytes, "GS vertices");
++                if (!job->command_geometry) {
++                        mesa_loge("Command GS: record allocation failed");
++                        return;
++                }
++                job->command_geometry_bytes = record_bytes;
++                job->command_geometry_row = record_bytes / info->instance_count;
++                v3d->dirty |= V3D_DIRTY_SSBO;
++        }
+         v3d_update_job_ez(v3d, job);
+ 
+         /* If this job was writing to transform feedback buffers before this
+@@ -1256,7 +1299,7 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ 
+         v3dX(emit_state)(pctx);
+ 
+-        if (v3d->dirty & (V3D_DIRTY_VTXBUF |
++        if (record_bytes || (v3d->dirty & (V3D_DIRTY_VTXBUF |
+                           V3D_DIRTY_VTXSTATE |
+                           V3D_DIRTY_PRIM_MODE |
+                           V3D_DIRTY_RASTERIZER |
+@@ -1271,10 +1314,16 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                                     v3d->prog.gs_bin->uniform_dirty_bits : 0) |
+                           (v3d->prog.gs ?
+                                     v3d->prog.gs->uniform_dirty_bits : 0) |
+-                          v3d->prog.fs->uniform_dirty_bits)) {
++                          v3d->prog.fs->uniform_dirty_bits))) {
+                 v3d_emit_gl_shader_state(v3d, info);
+         }
+ 
++        if (record_bytes) {
++                /* Both relocations retain the BO through job->bos. */
++                v3d_bo_unreference(&job->command_geometry);
++                job->command_geometry_bytes = job->command_geometry_row = 0;
++        }
++
+         /* Keep the compute state dirty until the next dispatch. */
+         v3d->dirty &= V3D_DIRTY_UNCOMPILED_COMPUTE | V3D_DIRTY_COMPTEX;
+ 

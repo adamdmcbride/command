@@ -1,0 +1,44 @@
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -51,6 +51,8 @@
+ enum capture_plan v3d_pack_stream_output(const struct pipe_stream_output_info *,
+                                          struct pipe_stream_output_info *);
+ struct patch_state {
++    /* Only meaningful during the synchronous guarded control launch. */
++    const struct pipe_grid_info *guarded_control;
+     const struct pipe_stream_output_info *(*capture)(struct pipe_context *,struct patch_bindings *);
+     enum mesa_prim capture_mode;
+     bool in_capture;
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -349,7 +349,10 @@
+             }
+             ctx->bind_compute_state(ctx,cs[stage]);
+             ctx->set_shader_buffers(ctx,MESA_SHADER_COMPUTE,0,count,buffers,mask);
++            const auto previous=st.guarded_control;
++            if(stage==1 && g.restart) st.guarded_control=&info;
+             ctx->launch_grid(ctx,&info);
++            st.guarded_control=previous;
+             if(ctx->memory_barrier) ctx->memory_barrier(ctx,PIPE_BARRIER_SHADER_BUFFER|PIPE_BARRIER_TEXTURE|
+                 PIPE_BARRIER_INDEX_BUFFER|PIPE_BARRIER_INDIRECT_BUFFER);
+             else ctx->flush(ctx,nullptr,0);
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1605,10 +1605,16 @@
+ 
+         struct v3d_compute_prog_data *compute =
+                 v3d->prog.compute->prog_data.compute;
++        /* A discarded patch skips the control shader, including its
++         * barriers. TSY synchronizes a whole supergroup, so don't pack
++         * live and discarded workgroups into the same rendezvous.
++         */
++        const bool guarded_barrier = v3d->patches.guarded_control == info &&
++                                     compute->base.has_control_barrier;
+         uint32_t wgs_per_sg =
+                 v3d_csd_choose_workgroups_per_supergroup(
+                         &v3d->screen->devinfo,
+-                        compute->can_use_supergroups,
++                        compute->can_use_supergroups && !guarded_barrier,
+                         compute->base.has_control_barrier,
+                         compute->base.threads,
+                         num_wgs, wg_size);

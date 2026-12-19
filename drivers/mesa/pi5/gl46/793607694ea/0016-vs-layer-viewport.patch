@@ -1,0 +1,252 @@
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 5f80d3fa089..2849bfdbb91 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -49,6 +49,7 @@ files_libv3d = files(
+   'v3d_query.h',
+   'v3d_query_perfcnt.c',
+   'v3d_query_pipe.c',
++  'v3d_vs_layer.c',
+   'v3d_resource.c',
+   'v3d_resource.h',
+   'v3d_screen.c',
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index f63f9814e6e..8bd2d50a8cb 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -307,6 +307,10 @@ struct v3d_uncompiled_shader {
+         unsigned variable_count;
+         uint16_t variable_block[8][3];
+         struct v3d_uncompiled_shader *variable_sized[8];
++        /* Passthrough geometry shaders for a VS that writes gl_Layer or
++         * gl_ViewportIndex (v3d_vs_layer.c).
++         */
++        void *layer_gs;
+         /* For caching */
+         unsigned char blake3[BLAKE3_KEY_LEN];
+ };
+@@ -1014,6 +1018,13 @@ struct pipe_context *v3d_context_create(struct pipe_screen *pscreen,
+ void v3d_program_init(struct pipe_context *pctx);
+ void v3d_program_fini(struct pipe_context *pctx);
+ void v3d_query_init(struct pipe_context *pctx);
++bool v3d_vs_layer_needed(struct v3d_context *v3d, const struct pipe_draw_info *info);
++void v3d_vs_layer_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
++                       unsigned drawid_offset,
++                       const struct pipe_draw_indirect_info *indirect,
++                       const struct pipe_draw_start_count_bias *draws,
++                       unsigned num_draws, pipe_draw_func forward);
++void v3d_vs_layer_free(struct v3d_context *v3d, struct v3d_uncompiled_shader *vs);
+ 
+ static inline bool
+ v3d_transform_feedback_enabled(struct v3d_context *v3d)
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 8a70a7db416..a043858b5bd 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -1949,6 +1949,7 @@ v3d_shader_state_delete(struct pipe_context *pctx, void *hwcso)
+         struct v3d_uncompiled_shader *so = hwcso;
+         nir_shader *s = so->base.ir.nir;
+ 
++        v3d_vs_layer_free(v3d, so);
+         for (unsigned i = 0; i < so->variable_count; i++) {
+                 if (v3d->prog.compute_sized == so->variable_sized[i])
+                         v3d->prog.compute_sized = NULL;
+diff --git a/src/gallium/drivers/v3d/v3d_query_pipe.c b/src/gallium/drivers/v3d/v3d_query_pipe.c
+index 7717fb3debe..b95fbc52765 100644
+--- a/src/gallium/drivers/v3d/v3d_query_pipe.c
++++ b/src/gallium/drivers/v3d/v3d_query_pipe.c
+@@ -709,6 +709,22 @@ v3d_stats_count_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
+         }
+ }
+ 
++/* The API draw, after counting: a VS that writes the layer or viewport
++ * index runs with a passthrough GS (v3d_vs_layer.c). */
++static void
++v3d_api_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
++             unsigned drawid_offset,
++             const struct pipe_draw_indirect_info *indirect,
++             const struct pipe_draw_start_count_bias *draws,
++             unsigned num_draws)
++{
++        if (v3d_vs_layer_needed(v3d, info))
++                v3d_vs_layer_draw(v3d, info, drawid_offset, indirect, draws,
++                                  num_draws, v3d->stats_draw);
++        else
++                v3d->stats_draw(&v3d->base, info, drawid_offset, indirect, draws, num_draws);
++}
++
+ static void
+ v3d_stats_draw(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                unsigned drawid_offset,
+@@ -719,7 +735,10 @@ v3d_stats_draw(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         struct v3d_context *v3d = v3d_context(pctx);
+         if (!v3d->stats_queries || !v3d->active_queries || v3d->stats_depth ||
+             v3d_blackhole(v3d)) {
+-                v3d->stats_draw(pctx, info, drawid_offset, indirect, draws, num_draws);
++                if (v3d->stats_depth)
++                        v3d->stats_draw(pctx, info, drawid_offset, indirect, draws, num_draws);
++                else
++                        v3d_api_draw(v3d, info, drawid_offset, indirect, draws, num_draws);
+                 return;
+         }
+         if (num_draws > 1) {
+@@ -728,7 +747,7 @@ v3d_stats_draw(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         }
+         v3d_stats_count_draw(v3d, info, indirect, draws);
+         v3d->stats_depth++;
+-        v3d->stats_draw(pctx, info, drawid_offset, indirect, draws, num_draws);
++        v3d_api_draw(v3d, info, drawid_offset, indirect, draws, num_draws);
+         v3d->stats_depth--;
+ }
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 543b697fef8..7944622e808 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -329,6 +329,8 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         /* ARB_pipeline_statistics_query (v3d_query_pipe.c). */
+         /* EXT_shader_image_load_store: v3d_nir_lower_atomic_wrap.c. */
+         caps->image_atomic_inc_wrap = true;
++        /* AMD_vertex_shader_layer/viewport_index: v3d_vs_layer.c. */
++        caps->vs_layer_viewport = true;
+         caps->query_pipeline_statistics = true;
+         caps->query_pipeline_statistics_single = true;
+         /* NV_timeline_semaphore: DRM syncobj timelines, as v3dv. */
+diff --git a/src/gallium/drivers/v3d/v3d_vs_layer.c b/src/gallium/drivers/v3d/v3d_vs_layer.c
+new file mode 100644
+index 00000000000..ac46d9c9015
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_vs_layer.c
+@@ -0,0 +1,132 @@
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/**
++ * AMD_vertex_shader_layer and AMD_vertex_shader_viewport_index.
++ *
++ * V3D takes the layer only from the geometry shader header, and Codex's
++ * viewport arrays (view_array.cpp) take the index from a GS output. When a
++ * vertex shader is the last pre-raster stage and writes gl_Layer or
++ * gl_ViewportIndex, the draw runs with a passthrough GS (Mesa's
++ * nir_create_passthrough_gs, as Asahi and zink use) that also forwards each
++ * vertex's layer. The VS stores both to the VPM as ordinary GS inputs
++ * (v3d_nir_lower_io.c). The GS is made once per VS and input primitive.
++ */
++
++#include "v3d_context.h"
++#include "compiler/nir/nir_builder.h"
++#include "util/u_prim.h"
++
++struct v3d_layer_gs {
++        void *gs[MESA_PRIM_COUNT];
++};
++
++static void
++forward_layer(nir_shader *gs, enum mesa_prim prim)
++{
++        nir_variable *in = nir_create_variable_with_location(
++                gs, nir_var_shader_in, VARYING_SLOT_LAYER,
++                glsl_array_type(glsl_int_type(), mesa_vertices_per_prim(prim), 0));
++        in->data.interpolation = INTERP_MODE_FLAT;
++        nir_variable *out = nir_create_variable_with_location(
++                gs, nir_var_shader_out, VARYING_SLOT_LAYER, glsl_int_type());
++        out->data.interpolation = INTERP_MODE_FLAT;
++
++        /* The k-th emitted vertex is input start + k * step, as in
++         * nir_create_passthrough_gs. */
++        unsigned start = 0, step = 1;
++        if (prim == MESA_PRIM_LINES_ADJACENCY)
++                start = 1;
++        else if (prim == MESA_PRIM_TRIANGLES_ADJACENCY)
++                step = 2;
++
++        nir_function_impl *impl = nir_shader_get_entrypoint(gs);
++        nir_builder b = nir_builder_create(impl);
++        unsigned k = 0;
++        nir_foreach_block(block, impl) {
++                nir_foreach_instr_safe(instr, block) {
++                        if (instr->type != nir_instr_type_intrinsic ||
++                            nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_emit_vertex)
++                                continue;
++                        b.cursor = nir_before_instr(instr);
++                        nir_store_var(&b, out, nir_load_array_var_imm(&b, in, start + k * step), 1);
++                        k++;
++                }
++        }
++        nir_progress(true, impl, nir_metadata_none);
++        gs->info.outputs_written |= VARYING_BIT_LAYER;
++        gs->info.inputs_read |= VARYING_BIT_LAYER;
++}
++
++static void *
++layer_gs(struct v3d_context *v3d, struct v3d_uncompiled_shader *vs, enum mesa_prim prim)
++{
++        struct v3d_layer_gs *cache = vs->layer_gs;
++        if (!cache) {
++                cache = vs->layer_gs = calloc(1, sizeof(*cache));
++                if (!cache)
++                        return NULL;
++        }
++        if (cache->gs[prim])
++                return cache->gs[prim];
++
++        const nir_shader *src = vs->base.ir.nir;
++        nir_shader *gs = nir_create_passthrough_gs(src->options, src, prim, prim,
++                                                   false, false, false);
++        if (!gs)
++                return NULL;
++        if (src->info.outputs_written & VARYING_BIT_LAYER)
++                forward_layer(gs, prim);
++        struct pipe_shader_state state = {
++                .type = PIPE_SHADER_IR_NIR,
++                .ir.nir = gs,
++                .stream_output = vs->base.stream_output,
++        };
++        cache->gs[prim] = v3d->base.create_gs_state(&v3d->base, &state);
++        return cache->gs[prim];
++}
++
++bool
++v3d_vs_layer_needed(struct v3d_context *v3d, const struct pipe_draw_info *info)
++{
++        struct v3d_uncompiled_shader *vs = v3d->prog.bind_vs;
++        return vs && !v3d->prog.bind_gs && !v3d->patches.evaluation &&
++               info->mode != MESA_PRIM_PATCHES &&
++               (vs->base.ir.nir->info.outputs_written &
++                (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT));
++}
++
++void
++v3d_vs_layer_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
++                  unsigned drawid_offset,
++                  const struct pipe_draw_indirect_info *indirect,
++                  const struct pipe_draw_start_count_bias *draws,
++                  unsigned num_draws, pipe_draw_func forward)
++{
++        struct pipe_context *pctx = &v3d->base;
++        const enum mesa_prim prim = u_decomposed_prim(info->mode);
++        void *gs = layer_gs(v3d, v3d->prog.bind_vs, prim);
++        if (!gs) {
++                mesa_loge("v3d: no passthrough GS for VS gl_Layer/gl_ViewportIndex");
++                return;
++        }
++        pctx->bind_gs_state(pctx, gs);
++        forward(pctx, info, drawid_offset, indirect, draws, num_draws);
++        pctx->bind_gs_state(pctx, NULL);
++}
++
++void
++v3d_vs_layer_free(struct v3d_context *v3d, struct v3d_uncompiled_shader *vs)
++{
++        struct v3d_layer_gs *cache = vs->layer_gs;
++        if (!cache)
++                return;
++        for (unsigned i = 0; i < MESA_PRIM_COUNT; i++) {
++                if (cache->gs[i])
++                        v3d->base.delete_gs_state(&v3d->base, cache->gs[i]);
++        }
++        free(cache);
++        vs->layer_gs = NULL;
++}

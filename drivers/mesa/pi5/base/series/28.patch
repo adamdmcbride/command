@@ -1,0 +1,115 @@
+diff --git a/src/gallium/drivers/v3d/patches/commands.hpp b/src/gallium/drivers/v3d/patches/commands.hpp
+index 36c1570..abd9dba 100644
+--- a/src/gallium/drivers/v3d/patches/commands.hpp
++++ b/src/gallium/drivers/v3d/patches/commands.hpp
+@@ -97,12 +97,7 @@ struct Commands {
+         auto origin=nir_iadd(&b,first,split?n:mul(n,width));
+         nir_if *complete=nullptr;
+         if(split){
+-            auto addr=mul(origin,index_bytes);
+-            auto token=load(2,nir_iand_imm(&b,addr,~3u));
+-            if(index_bytes!=4){
+-                auto shift=mul(nir_iand_imm(&b,addr,3),8);
+-                token=nir_iand_imm(&b,nir_ushr(&b,token,shift),index_bytes==1?255u:65535u);
+-            }
++            auto token=read_index(&b,2,origin,index_bytes);
+             auto used=nir_bcsel(&b,nir_ieq(&b,token,c(marker)),c(0),plus(get(partial),1));
+             put(partial,used);
+             complete=nir_push_if(&b,nir_ieq(&b,used,c(width)));
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index adc6b66..5aa61c6 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -323,7 +323,8 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+             return PATCH_BAD_BINDING;
+     const auto valid=[dev](pipe_resource *p,unsigned flags) {
+         return p && p->screen==dev && p->target==PIPE_BUFFER && (p->bind&flags) &&
+-               !(p->bind&PIPE_BIND_SHARED) && p->width0 && !(p->width0&3) &&
++               !(p->bind&PIPE_BIND_SHARED) && p->width0 &&
++               (flags==PIPE_BIND_INDEX_BUFFER||!(p->width0&3)) &&
+                p->width0<=dev->caps.max_shader_buffer_size;
+     };
+     if(cmd){
+diff --git a/src/gallium/drivers/v3d/patches/restart.hpp b/src/gallium/drivers/v3d/patches/restart.hpp
+index 7a4d280..17f1627 100644
+--- a/src/gallium/drivers/v3d/patches/restart.hpp
++++ b/src/gallium/drivers/v3d/patches/restart.hpp
+@@ -23,7 +23,7 @@ struct Restart {
+ 
+     static bool fits(unsigned first,unsigned count,unsigned bytes,unsigned size,unsigned width){
+         return width&&width<=32&&count>=width&&count/width<=256&&
+-               (bytes==1||bytes==2||bytes==4)&&!(size&3)&&
++               (bytes==1||bytes==2||bytes==4)&&
+                (uint64_t(first)+count)*bytes<=size;
+     }
+ 
+@@ -46,13 +46,7 @@ struct Restart {
+         auto n=nir_load_var(&b,position);
+         nir_break_if(&b,nir_uge(&b,n,c(count)));
+         auto index=nir_iadd_imm(&b,n,first);
+-        auto addr=nir_imul_imm(&b,index,bytes);
+-        auto token=nir_load_ssbo(&b,1,32,c(0),nir_iand_imm(&b,addr,~3u),
+-                                 .access=ACCESS_NON_WRITEABLE,.align_mul=4);
+-        if(bytes!=4){
+-            auto shift=nir_ishl_imm(&b,nir_iand_imm(&b,addr,3),3);
+-            token=nir_iand_imm(&b,nir_ushr(&b,token,shift),bytes==1?255u:65535u);
+-        }
++        auto token=read_index(&b,0,index,bytes);
+         // Compare before applying the signed base vertex. A restart resets
+         // the partial run only, never the ordinal of the next complete patch.
+         auto raw=nir_iadd_imm(&b,nir_load_var(&b,used),1);
+diff --git a/src/gallium/drivers/v3d/patches/vertex.hpp b/src/gallium/drivers/v3d/patches/vertex.hpp
+index da7c114..b5bf70d 100644
+--- a/src/gallium/drivers/v3d/patches/vertex.hpp
++++ b/src/gallium/drivers/v3d/patches/vertex.hpp
+@@ -7,6 +7,15 @@
+ #include "compiler/nir/nir_format_convert.h"
+ #include "util/format/u_format.h"
+ namespace mesh {
++// V3D supports unsigned scalar TMU accesses of all three index sizes.
++// One read per index, including a final element without word padding.
++// Callers check the range before dispatch or in the command decoder.
++inline nir_def *read_index(nir_builder *b,unsigned binding,nir_def *index,unsigned bytes) {
++    auto offset=nir_imul_imm(b,index,bytes);
++    auto value=nir_load_ssbo(b,1,8*bytes,nir_imm_int(b,binding),offset,
++                             .access=ACCESS_NON_WRITEABLE,.align_mul=bytes);
++    return bytes==4?value:nir_u2u32(b,value);
++}
+ struct Fetch {
+     uint32_t first, bias, index_size, start_instance;
+     struct Attribute {
+@@ -228,14 +237,7 @@ struct Fetch {
+             id=nir_iadd(b,base,lane);
+         }
+         if (index_size) {
+-            auto address=nir_imul_imm(b,id,index_size);
+-            auto aligned=nir_iand_imm(b,address,~3u);
+-            auto word=nir_load_ssbo(b,1,32,c(2),aligned,.access=ACCESS_NON_WRITEABLE,.align_mul=4);
+-            if(index_size<4){
+-                auto shift=nir_ishl_imm(b,nir_iand_imm(b,address,3),3);
+-                word=nir_iand_imm(b,nir_ushr(b,word,shift),index_size==1?255:65535);
+-            }
+-            id=nir_iadd(b,word,signed_bias);
++            id=nir_iadd(b,read_index(b,2,id,index_size),signed_bias);
+         }
+         nir_def *inputs[PATCH_ATTRIBUTES];
+         for(unsigned i=0;i<count;i++)inputs[i]=load(b,attrib[i],id,instance,base_instance);
+diff --git a/src/gallium/drivers/v3d/patches/window.hpp b/src/gallium/drivers/v3d/patches/window.hpp
+index f55aa80..0dc90b7 100644
+--- a/src/gallium/drivers/v3d/patches/window.hpp
++++ b/src/gallium/drivers/v3d/patches/window.hpp
+@@ -56,13 +56,7 @@ struct Window {
+         auto origin=plus(get(at),first);
+         nir_if *emit=nullptr;
+         if(split){
+-            auto addr=nir_imul_imm(&b,origin,index_bytes);
+-            auto token=nir_load_ssbo(&b,1,32,c(1),nir_iand_imm(&b,addr,~3u),
+-                                     .access=ACCESS_NON_WRITEABLE,.align_mul=4);
+-            if(index_bytes!=4){
+-                auto shift=nir_ishl_imm(&b,nir_iand_imm(&b,addr,3),3);
+-                token=nir_iand_imm(&b,nir_ushr(&b,token,shift),index_bytes==1?255u:65535u);
+-            }
++            auto token=read_index(&b,1,origin,index_bytes);
+             auto run=nir_bcsel(&b,nir_ieq(&b,token,c(marker)),c(0),plus(get(used),1));
+             put(used,run);
+             emit=nir_push_if(&b,nir_ieq(&b,run,c(width)));

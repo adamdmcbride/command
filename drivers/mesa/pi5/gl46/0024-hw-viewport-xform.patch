@@ -1,0 +1,314 @@
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 5b24c04..46604bd 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -4096,6 +4096,13 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                 ntq_store_def(c, &instr->def, 0, vir_uniform(c, QUNIFORM_DRAW_ID, 0));
+                 break;
+ 
++        case nir_intrinsic_load_fb_window_xform_v3d:
++                for (int i = 0; i < 4; i++) {
++                        ntq_store_def(c, &instr->def, i,
++                                      vir_uniform(c, QUNIFORM_FB_WINDOW_XFORM, i));
++                }
++                break;
++
+         case nir_intrinsic_load_tlb_color_brcm:
+                 vir_emit_tlb_color_read(c, instr);
+                 break;
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 46e6811..d1702e1 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -307,6 +307,8 @@ enum quniform_contents {
+          * Current value of DrawIndex for Multidraw
+          */
+         QUNIFORM_DRAW_ID,
++        /* Render-window clip-space transform, component in data (0..3). */
++        QUNIFORM_FB_WINDOW_XFORM,
+ 
+         /**
+          * Blend constants for software blend.
+@@ -372,6 +374,13 @@ struct v3d_key {
+         uint32_t command_cube_mask;
+ 
+         bool is_last_geometry_stage;
++        /* The last pre-raster stage maps clip XY into the render area
++         * (load_fb_window_xform_v3d), so the hardware viewport can be the
++         * render window or framebuffer: V3D 7.1 rasterizes wrongly when
++         * screen coordinates are more than about 4096 pixels from the
++         * viewport centre (16K framebuffers, viewports wider than 8192).
++         */
++        bool fb_window_xform;
+         bool robust_uniform_access;
+         bool robust_storage_access;
+         bool robust_image_access;
+diff --git a/src/broadcom/compiler/v3d_nir_lower_io.c b/src/broadcom/compiler/v3d_nir_lower_io.c
+index 2648175..028294a 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_io.c
++++ b/src/broadcom/compiler/v3d_nir_lower_io.c
+@@ -530,6 +530,19 @@ v3d_nir_setup_vpm_layout_gs(struct v3d_compile *c,
+                 state->gs.output_vertex_data_size * num_vertices;
+ }
+ 
++/* Map clip XY of the API viewport into the current render window
++ * (fb_window_xform): x' = x * t.x + w * t.y, y' = y * t.z + w * t.w.
++ */
++static void
++v3d_fb_window_xform(nir_builder *b, nir_def **xy, nir_def *w)
++{
++        nir_def *t = nir_load_fb_window_xform_v3d(b);
++        xy[0] = nir_fadd(b, nir_fmul(b, xy[0], nir_channel(b, t, 0)),
++                         nir_fmul(b, w, nir_channel(b, t, 1)));
++        xy[1] = nir_fadd(b, nir_fmul(b, xy[1], nir_channel(b, t, 2)),
++                         nir_fmul(b, w, nir_channel(b, t, 3)));
++}
++
+ static void
+ v3d_nir_emit_ff_vpm_outputs(struct v3d_compile *c, nir_builder *b,
+                             struct v3d_nir_lower_io_state *state)
+@@ -549,9 +562,17 @@ v3d_nir_emit_ff_vpm_outputs(struct v3d_compile *c, nir_builder *b,
+         nir_def *rcp_wc = nir_frcp(b, state->pos[3]);
+ 
+         if (state->pos_vpm_offset != -1) {
++                /* The binner clips these against the window-sized hardware
++                 * viewport, so they get the same window transform as the
++                 * screen coordinates. Captured gl_Position is a separate
++                 * varying store and keeps the API value.
++                 */
++                nir_def *clip[2] = { state->pos[0], state->pos[1] };
++                if (c->key->fb_window_xform && !state->viewport)
++                        v3d_fb_window_xform(b, clip, state->pos[3]);
+                 for (int i = 0; i < 4; i++) {
+                         v3d_nir_store_output(b, state->pos_vpm_offset + i,
+-                                             offset_reg, state->pos[i]);
++                                             offset_reg, i < 2 ? clip[i] : state->pos[i]);
+                 }
+         }
+ 
+@@ -559,6 +580,8 @@ v3d_nir_emit_ff_vpm_outputs(struct v3d_compile *c, nir_builder *b,
+         if (state->viewport)
+                 v3d_view_window(b, c->gs_key->command_view_unit,
+                                 nir_load_var(b, state->viewport), state->pos[3], window);
++        if (c->key->fb_window_xform)
++                v3d_fb_window_xform(b, window, state->pos[3]);
+ 
+         if (state->vp_vpm_offset != -1) {
+                 for (int i = 0; i < 2; i++) {
+diff --git a/src/broadcom/compiler/vir_dump.c b/src/broadcom/compiler/vir_dump.c
+index e09407b..836386b 100644
+--- a/src/broadcom/compiler/vir_dump.c
++++ b/src/broadcom/compiler/vir_dump.c
+@@ -34,6 +34,7 @@ vir_dump_uniform(enum quniform_contents contents,
+                 [QUNIFORM_LINE_WIDTH] = "line_width",
+                 [QUNIFORM_AA_LINE_WIDTH] = "aa_line_width",
+                 [QUNIFORM_VIEWPORT_X_SCALE] = "vp_x_scale",
++                [QUNIFORM_FB_WINDOW_XFORM] = "fb_window_xform",
+                 [QUNIFORM_VIEWPORT_Y_SCALE] = "vp_y_scale",
+                 [QUNIFORM_VIEWPORT_Z_OFFSET] = "vp_z_offset",
+                 [QUNIFORM_VIEWPORT_Z_SCALE] = "vp_z_scale",
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 844e56f..877c0f1 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -2544,6 +2544,11 @@ store("tlb_sample_color_v3d", [1], [BASE, COMPONENT, SRC_TYPE], [])
+ # the target framebuffer
+ intrinsic("load_fb_layers_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+ 
++# V3D-specific intrinsic: the clip-space XY transform of a render window
++# (x' = x * .x + w * .y, y' = y * .z + w * .w) for framebuffers split into
++# windows (gallium v3d, framebuffers above the 7680 render limit).
++intrinsic("load_fb_window_xform_v3d", dest_comp=4, bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
++
+ # V3D-specific intrinsic to load W coordinate from the fragment shader payload
+ intrinsic("load_fep_w_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 0987bab..63ec0f8 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -31,6 +31,7 @@
+ 
+ #include <stdio.h>
+ #include <string.h>
++#include <math.h>
+ 
+ #include "pipe/p_context.h"
+ #include "patches/dispatch.h"
+@@ -681,6 +682,8 @@ struct v3d_context {
+          */
+         const struct v3d_fb_window *fb_window;
+         bool fb_window_repeat;
++        /* The compiled pre-raster stages carry fb_window_xform. */
++        bool vp_xform;
+         bool clear_region_drawn;
+         bool small_vertex_ids;
+         bool bounded_divisor;
+@@ -915,6 +918,45 @@ struct v3d_blend_state {
+                 util_debug_message(&v3d->base.debug, PERF_INFO, __VA_ARGS__); \
+ } while (0)
+ 
++/* V3D 7.1 rasterizes wrongly once screen coordinates are more than about
++ * 4096 pixels from the viewport centre (measured on V3D 7.1.10.2: a viewport
++ * of half-width 4096 draws, 8192 drops or misplaces primitives). Viewports
++ * wider than that, and every draw inside a render window, therefore use a
++ * hardware viewport that covers just the render area, and the last
++ * pre-raster stage maps clip XY into it (fb_window_xform).
++ */
++#define V3D_HW_VIEWPORT_MAX_HALF 4096.0f
++
++static inline bool
++v3d_vp_xform_needed(const struct v3d_context *v3d)
++{
++        return v3d->fb_window ||
++               fabsf(v3d->viewport.scale[0]) > V3D_HW_VIEWPORT_MAX_HALF ||
++               fabsf(v3d->viewport.scale[1]) > V3D_HW_VIEWPORT_MAX_HALF;
++}
++
++/* The viewport programmed into the hardware. With vp_xform it is the render
++ * area (the window, or the framebuffer); v3d->viewport stays the API
++ * viewport (shifted to the window), which scissoring to the viewport and
++ * the transform uniforms use.
++ */
++static inline void
++v3d_hw_viewport(const struct v3d_context *v3d, float scale[3], float translate[3])
++{
++        for (int i = 0; i < 3; i++) {
++                scale[i] = v3d->viewport.scale[i];
++                translate[i] = v3d->viewport.translate[i];
++        }
++        if (v3d->vp_xform) {
++                const float hw = MAX2(v3d->framebuffer.width, 1) * 0.5f;
++                const float hh = MAX2(v3d->framebuffer.height, 1) * 0.5f;
++                scale[0] = scale[0] < 0 ? -hw : hw;
++                scale[1] = scale[1] < 0 ? -hh : hh;
++                translate[0] = hw;
++                translate[1] = hh;
++        }
++}
++
+ static inline struct v3d_context *
+ v3d_context(struct pipe_context *pcontext)
+ {
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 732e253..1632537 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -1194,6 +1194,7 @@ v3d_update_compiled_gs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         memset(key, 0, sizeof(*key));
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_GEOMETRY]);
+         key->base.is_last_geometry_stage = true;
++        key->base.fb_window_xform = v3d->vp_xform;
+         key->command_view_unit = v3d->views.active ? V3D_VIEW_UNIFORM : 0;
+         key->num_used_outputs = v3d->prog.fs->prog_data.fs->num_inputs;
+         STATIC_ASSERT(sizeof(key->used_outputs) ==
+@@ -1268,6 +1269,7 @@ v3d_update_compiled_vs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         memset(key, 0, sizeof(*key));
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_VERTEX]);
+         key->base.is_last_geometry_stage = !v3d->prog.bind_gs;
++        key->base.fb_window_xform = !v3d->prog.bind_gs && v3d->vp_xform;
+ 
+         if (!v3d->prog.bind_gs) {
+             key->num_used_outputs = v3d->prog.fs->prog_data.fs->num_inputs;
+@@ -1384,6 +1386,12 @@ v3d_update_compiled_shaders(struct v3d_context *v3d, enum mesa_prim prim_mode)
+                         v3d->dirty |= V3D_DIRTY_VIEWPORT | V3D_DIRTY_SCISSOR |
+                                       V3D_DIRTY_CONSTBUF;
+         }
++        const bool vp_xform = v3d_vp_xform_needed(v3d);
++        if (vp_xform != v3d->vp_xform) {
++                v3d->vp_xform = vp_xform;
++                v3d->dirty |= V3D_DIRTY_UNCOMPILED_VS | V3D_DIRTY_UNCOMPILED_GS |
++                              V3D_DIRTY_VIEWPORT;
++        }
+         /* Input assembly still uses prim_mode. The final geometry stage
+          * determines the fixed-function header and rasterization mode.
+          */
+diff --git a/src/gallium/drivers/v3d/v3d_uniforms.c b/src/gallium/drivers/v3d/v3d_uniforms.c
+index eb4901b..b406022 100644
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -286,11 +286,29 @@ v3d_write_uniforms(struct v3d_context *v3d, struct v3d_job *job,
+                         cl_aligned_u32(&uniforms, gallium_uniforms[data]);
+                         break;
+                 case QUNIFORM_VIEWPORT_X_SCALE: {
+-                        cl_aligned_f(&uniforms, v3d->viewport.scale[0] * devinfo->clipper_xy_granularity);
++                        float s[3], t[3];
++                        v3d_hw_viewport(v3d, s, t);
++                        cl_aligned_f(&uniforms, s[0] * devinfo->clipper_xy_granularity);
+                         break;
+                 }
+                 case QUNIFORM_VIEWPORT_Y_SCALE: {
+-                        cl_aligned_f(&uniforms, v3d->viewport.scale[1] * devinfo->clipper_xy_granularity);
++                        float s[3], t[3];
++                        v3d_hw_viewport(v3d, s, t);
++                        cl_aligned_f(&uniforms, s[1] * devinfo->clipper_xy_granularity);
++                        break;
++                }
++                case QUNIFORM_FB_WINDOW_XFORM: {
++                        /* Clip XY of the API viewport (already shifted to the
++                         * window) mapped into the window-sized hardware
++                         * viewport: x' = x * s / hs + w * (t - ht) / hs.
++                         */
++                        float s[3], t[3];
++                        v3d_hw_viewport(v3d, s, t);
++                        const unsigned axis = data / 2;
++                        const float hs = s[axis];
++                        cl_aligned_f(&uniforms, data & 1 ?
++                                     (v3d->viewport.translate[axis] - t[axis]) / hs :
++                                     v3d->viewport.scale[axis] / hs);
+                         break;
+                 }
+                 case QUNIFORM_VIEWPORT_Z_OFFSET:
+@@ -525,6 +543,7 @@ v3d_set_shader_uniform_dirty_flags(struct v3d_compiled_shader *shader)
+ 
+                 case QUNIFORM_VIEWPORT_X_SCALE:
+                 case QUNIFORM_VIEWPORT_Y_SCALE:
++                case QUNIFORM_FB_WINDOW_XFORM:
+                 case QUNIFORM_VIEWPORT_Z_OFFSET:
+                 case QUNIFORM_VIEWPORT_Z_SCALE:
+                         dirty |= V3D_DIRTY_VIEWPORT;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index d6ff259..62bb23a 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -2377,6 +2377,7 @@ v3d_draw_windows(struct v3d_context *v3d, void (*fn)(struct v3d_context *, void
+         uint32_t prims = v3d->prims_generated;
+         const uint64_t dirty = V3D_DIRTY_VIEWPORT | V3D_DIRTY_SCISSOR |
+                                V3D_DIRTY_FRAMEBUFFER | V3D_DIRTY_UNCOMPILED_FS |
++                               V3D_DIRTY_UNCOMPILED_VS | V3D_DIRTY_UNCOMPILED_GS |
+                                V3D_DIRTY_STREAMOUT;
+         for (unsigned i = 0; i < n; i++) {
+                 fb->width = w[i].width;
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index 4af206f..6f39586 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -485,11 +485,13 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                 }
+ #endif
+ #if V3D_VERSION >= 71
++                float hw_scale[3], hw_translate[3];
++                v3d_hw_viewport(v3d, hw_scale, hw_translate);
+                 cl_emit(&job->bcl, CLIPPER_XY_SCALING, clip) {
+                         clip.viewport_half_width_in_1_64th_of_pixel =
+-                                v3d->viewport.scale[0] * 64.0f;
++                                hw_scale[0] * 64.0f;
+                         clip.viewport_half_height_in_1_64th_of_pixel =
+-                                v3d->viewport.scale[1] * 64.0f;
++                                hw_scale[1] * 64.0f;
+                 }
+ #endif
+ 
+@@ -526,8 +528,10 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                 }
+ 
+                 cl_emit(&job->bcl, VIEWPORT_OFFSET, vp) {
+-                        float vp_fine_x = v3d->viewport.translate[0];
+-                        float vp_fine_y = v3d->viewport.translate[1];
++                        float vp_s[3], vp_t[3];
++                        v3d_hw_viewport(v3d, vp_s, vp_t);
++                        float vp_fine_x = vp_t[0];
++                        float vp_fine_y = vp_t[1];
+                         int32_t vp_coarse_x = 0;
+                         int32_t vp_coarse_y = 0;
+ 

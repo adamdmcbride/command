@@ -1,0 +1,79 @@
+# Pi 5 Vulkan Video (claude/pi5-vkvideo) - final series for the R-0687 bundle
+# Written 2026-12-19. Mesa base 5040b58efe + combined/next/Pi5-next.patch.
+# Paths are relative to components/mesa/pi5/vkvideo/ unless noted.
+
+## Mesa, on the R-0687 bundle stack (USE THIS for the bundle)
+# Bundle = Pi5-next + vk14 0bf5ff7 0001-0074 + perf 0003/0004 + standards fd90e7b 0001-0024
+# (M5 claude-perf/rebase commit fef727b2dbb "bundle: standards"). vk14 0057
+# (vkvideo-on-vk14-0042-base) already carries an older vkvideo; this patch moves it to v31.
+# order  file                                               sha256
+1  bundle stack up to fef727b2dbb                          (owned by perf/vk14/standards; unchanged)
+2  patches/on-bundle/vkvideo-on-bundle-fef727b.patch       2c60b7ff93c136e9de208475f69d52e87b11fe7a46dd4dbba612ab48067a7ac8
+   # v29-v31 on top of vk14 0057: undecodable-picture handling, DPB memory check, COINCIDE,
+   # query/memory/timeline helpers in C++ (v3dv_timeline.cpp/.h), lost-submission fix,
+   # vk_video.h extern "C" widened to the whole header (0057 had the partial block; this
+   # patch moves it, so it is applied once). Do NOT also apply on-vk14/*, vkvideo.patch,
+   # timeline.patch or shared/vk_video-h-extern-c.patch.
+   # Also applies cleanly (git apply -3) on top of 832b6e902a2 "bundle: gl46".
+   # Made by: old = v55 + vk14 0057, new = v55 + vkvideo-on-vk14-0042, diff old..new applied
+   # -3 on fef727b; one merged line fixed by hand (vk_device_check_status in
+   # queue_submit_jobs takes &queue->device->vk).
+M5     b2: Mesa 5040b58efe + Pi5-next + bundle stack + this patch: builds; PROBE OK (dec=0x3,
+       dpb+dst usage=0x1407, same as v31s); T1-T4 PASS, T5 RAN identical; VERDICT rc=0.
+PENDING on the Pi GPU: the on-bundle build itself (kit b2) has not run on the Pi. Its video
+       code is the v31 code tested below; the bundle's other lanes are new around it.
+
+## Mesa, stacked after vk14 a95fc6b 0001-0042 only (older vk14 head)
+# order  file                                               sha256
+1  Pi5-next.patch (combined/next)                          (owned by combined; unchanged)
+2  vk14 0001..0042 (claude/pi5-vk14 a95fc6b)               (owned by vk14; unchanged)
+3  patches/on-vk14/vkvideo-on-vk14-0042.patch              611690ceac4a7fe0dce1ebe46a3c994c09407845d81d2d104d3ffe8f56b17062
+   # One file: H.265 decode queue (v31) + v3dv_timeline.cpp + vk_video.h extern "C"
+   # + lost-submission fix (v3dv_queue_finish_lost_submit). Video files and the
+   # queue-family/CPU-job hooks only; one field moved in v3dv_cmd_buffer.h.
+
+## Mesa, without vk14 (Pi5-next only)
+1  patches/vkvideo.patch                                   63d8c3cb891f1ee94012aa31f3513c21d27639eb4fd43806744df9120a3aa4b7
+2  patches/timeline.patch                                  409d433edca604af0c5f68b0f2e70d41c322ed2c0640e6060347fc4a162fdbfe
+# patches/shared/vk_video-h-extern-c.patch (258aed3a...ecfee02) is already inside both
+# variants; do not apply it again. on-vk14/vkvideo-on-vk14-e05f1ce.patch
+# (023680141be1a0593e267347aa012fa28076f101521d31f1fc4b8877d937310f) is the older vk14 base; superseded.
+
+## Kits last tested (all on the Pi, Command OS r26 kernel, under ~/claude-gpu.lock)
+# kit-v31  = Pi5-next + vkvideo.patch + timeline.patch          (v31)
+# kit-v31s = Pi5-next + vk14 0001-0042 + vkvideo-on-vk14-0042   (v31)
+TESTED  r26 kit-v31  pi-round4.sh: 17 clips x FFmpeg+GStreamer bit-exact, dEQP-VK.video.decode.h265.* 56/56,
+                     4K60 8-bit 57.4 fps / 10-bit 49.4 fps (realtime=0 this run; r21 v29s gave 81.7/58.9), resets 79->79
+TESTED  r23 kit-v31s pi-round5.sh: dEQP-VK.video.* + memory.mapping, 3598 Pass, 9373 NotSupported, 0 Fail/Crash, resets 79->79
+TESTED  r25 kit-v31s pi-fallback.sh (test hook V3DV_VIDEO_BUF_LIMIT shrinks decoder memory):
+                     default (DPB check on): FFmpeg falls back to software, bit-exact; GStreamer stops cleanly
+                     (it has no software fallback); no hang (v31 lost-submit fix works), resets 78->78.
+                     Under the hook, the 4 dEQP h265 i_p_b_13 cases report Crash (CTS aborts on the refused
+                     image / device lost); they pass without the hook (r26 56/56).
+                     Test-only mode check OFF + limit 3: FFmpeg got device lost and its single output frame
+                     was wrong (wrong=1). That mode is not shipped (V3DV_VIDEO_PRECHECK=0 is a debug switch).
+TESTED  r21 kit-v29s full round4 (earlier version), 17/17 bit-exact, CTS 56/56
+PENDING 4K60 real-time on v31: r26 dipped below 60 fps (warm Pi, low CmaFree); recheck in the bundle run
+PENDING the native-timeline path of timeline.patch on the r28 kernel (DRIVER_SYNCOBJ_TIMELINE); only the
+        emulated path ran on r26. Check script to be queued after the full run.
+PENDING YCbCr CTS against the added G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 format (shared driver change)
+
+## Kernel (separate; not a Mesa patch)
+components/pi5/kernel/v3d/0001-v3d-syncobj-timeline.patch  cc70c8117335532d3173ac8fb436b59c8b2f766f294cc3fbb8523e6a2c98e161
+   # commit 9497017; applies after claude/pi5-perf 9fb4c7f 0001-0010; in r28. W=1 compile-checked on the M5;
+   # PENDING on hardware (r28 boot).
+components/pi5/kernel/v3d/standalone/0001-v3d-syncobj-timeline-r26.patch  4a6eb32f209ceac59ceab3501c039723daaf6e56b3b6d6d2efd95b832a651cd8
+   # same change on plain r26 without the perf series; not shipped.
+
+## Not in the series
+# av1gpu/ (AV1 on V3D compute): bit-exact on lavapipe only, never run on the Pi GPU. Excluded.
+# FFV1 stays off (reset hang, r12).
+
+## Run commands for the Pi perf lane (from scripts/, kit dir as first argument)
+# CTS:    flock ~/claude-gpu.lock command-fan-max -- env -u DISPLAY -u WAYLAND_DISPLAY -u LD_PRELOAD \
+#           scripts/pi-cts.sh <kit> <name> 'dEQP-VK\.video\.decode\.h265\.' <budget-s>
+#         (needs the five Khronos clips in the private suite copy; pi-cts.sh finds them)
+# Clips:  scripts/pi-clips.sh (UHD=1 for 2160p) once, then scripts/pi-round4.sh <kit> <name>
+#         per clip: scripts/pi-ffmpeg.sh, scripts/pi-gst.sh (bit-exact vs ffmpeg software, VK_SPEED lines)
+# Limits: scripts/pi-fallback.sh <kit> <name>; scripts/pi-memwrap.sh counts UNDECODABLE/DPB_CHECK_FAILED
+# Every player has timeout -k 10 and a 120 s cap; stop if dmesg shows a new v3d reset.

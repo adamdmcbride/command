@@ -1,0 +1,462 @@
+st: EXT_texture_compression_astc_decode_mode decoded on the GPU (replaces 0052)
+
+The TMU decodes ASTC at FP16 precision only. 0052 gave unorm8 decode-mode views
+an RGBA8 copy decoded on the CPU inside v3d. Now st keeps that RGBA8 decode in
+the shared st_astc_shadow (so a texture and its views see one decode) and writes
+it with the ASTC compute decoder in its 8-bit mode (astc_decoder.glsl, endpoints
+expanded as (C << 8) | 0x80, HDR blocks give the error colour, as decode_unorm8
+defines). Writes through st mark it stale; the next sample decodes it again.
+Contexts without compute decode on the CPU (Mesa's LDR decoder). The code is C++
+(st_astc_hdr.cpp). Any driver that sets no astc_decode_mode cap gets the
+extension this way; v3d no longer sets it.
+
+diff --git a/src/compiler/glsl/astc_decoder.glsl b/src/compiler/glsl/astc_decoder.glsl
+index f510123..080f2c2 100644
+--- a/src/compiler/glsl/astc_decoder.glsl
++++ b/src/compiler/glsl/astc_decoder.glsl
+@@ -200,8 +200,15 @@ ivec4 interpolate_endpoint(ivec4 ep0, ivec4 ep1, ivec4 weight, int decode_mode)
+         // This is correct if decode_unorm8 mode is used though,
+         // for sanity, we're going to assume unorm8 decoding mode
+         // is implied when using sRGB.
++#ifdef COMMAND_ASTC_UNORM8
++        /* Command: decode_unorm8 of linear LDR data replicates the
++         * endpoints, as astcenc does. */
++        ep0 *= 0x101;
++        ep1 *= 0x101;
++#else
+         ep0 = (ep0 << 8) | ivec4(0x80);
+         ep1 = (ep1 << 8) | ivec4(0x80);
++#endif
+     }
+     else
+     {
+diff --git a/src/mesa/state_tracker/st_astc_hdr.cpp b/src/mesa/state_tracker/st_astc_hdr.cpp
+index 9f81775..4c57d64 100644
+--- a/src/mesa/state_tracker/st_astc_hdr.cpp
++++ b/src/mesa/state_tracker/st_astc_hdr.cpp
+@@ -3,8 +3,10 @@
+  * SPDX-License-Identifier: MIT
+  *
+  * KHR_texture_compression_astc_hdr on drivers that sample only LDR ASTC: the
+- * RGBA16F decode that linear sampling of HDR data reads (see struct
+- * st_astc_shadow in st_texture.h). C++ (Command: new driver code is C++ or
++ * RGBA16F decode that linear sampling of HDR data reads; and
++ * EXT_texture_compression_astc_decode_mode on drivers that decode ASTC at
++ * FP16 only: the RGBA8 decode that unorm8 views read (see struct
++ * st_astc_shadow in st_texture.h). Both are decoded on the GPU. C++ (Command: new driver code is C++ or
+  * Rust); the C files of st call it through st_texture.h.
+  */
+ 
+@@ -25,6 +27,7 @@
+ #include "util/u_memory.h"
+ #include "util/u_sampler.h"
+ #include "util/texcompress_astc_full.h"
++#include "util/texcompress_astc.h"
+ #include "st_context.h"
+ #include "st_format.h"
+ 
+@@ -68,6 +71,7 @@ st_astc_shadow_reference(struct st_astc_shadow **ptr,
+       p_atomic_inc(&shadow->refcount);
+    if (*ptr && p_atomic_dec_zero(&(*ptr)->refcount)) {
+       pipe_resource_reference(&(*ptr)->res, NULL);
++      pipe_resource_reference(&(*ptr)->unorm8, NULL);
+       free(*ptr);
+    }
+    *ptr = shadow;
+@@ -78,7 +82,7 @@ bool
+ st_astc_shadow_candidate(const struct st_context *st,
+                          const struct gl_texture_image *img)
+ {
+-   return st->astc_hdr_cpu && img && img->pt &&
++   return (st->astc_hdr_cpu || st->astc_unorm8) && img && img->pt &&
+           _mesa_is_format_astc_2d(img->TexFormat);
+ }
+ 
+@@ -118,20 +122,23 @@ st_astc_region_has_hdr(struct st_context *st, struct gl_texture_image *img,
+ }
+ 
+ /** Decode a block-aligned region of one level and layer on the GPU, into
+- * the same place of the RGBA16F decode. False when compute is missing. */
++ * the same place of the RGBA16F (fp16) or RGBA8 decode. False when compute
++ * is missing. */
+ static bool
+-astc_decode_fp16_compute(struct st_context *st, struct pipe_resource *src,
+-                         unsigned level, unsigned layer, unsigned x,
+-                         unsigned y, unsigned w, unsigned h,
+-                         struct pipe_resource *dst)
++astc_decode_compute(struct st_context *st, struct pipe_resource *src,
++                    unsigned level, unsigned layer, unsigned x, unsigned y,
++                    unsigned w, unsigned h, struct pipe_resource *dst,
++                    bool fp16)
+ {
+    struct pipe_screen *screen = st->screen;
+    struct pipe_context *pipe = st->pipe;
+-   if (!screen->is_format_supported(screen, PIPE_FORMAT_R16G16B16A16_UINT,
+-                                    PIPE_TEXTURE_2D, 0, 0,
++   /* The decoder writes the bits through an unsigned image view. */
++   const enum pipe_format bits = fp16 ? PIPE_FORMAT_R16G16B16A16_UINT :
++                                        PIPE_FORMAT_R8G8B8A8_UINT;
++   if (!screen->is_format_supported(screen, bits, PIPE_TEXTURE_2D, 0, 0,
+                                     PIPE_BIND_SHADER_IMAGE))
+       return false;
+-   struct gl_program *prog = st_astc_decoder_program(st, src->format, true);
++   struct gl_program *prog = st_astc_decoder_program(st, src->format, fp16);
+    if (!prog)
+       return false;
+ 
+@@ -152,8 +159,7 @@ astc_decode_fp16_compute(struct st_context *st, struct pipe_resource *src,
+ 
+    /* Images have no offset: decode into a region-sized resource and copy. */
+    struct pipe_resource *tmp =
+-      st_texture_create(st, PIPE_TEXTURE_2D, PIPE_FORMAT_R16G16B16A16_FLOAT,
+-                        0, w, h, 1, 1, 0, 0,
++      st_texture_create(st, PIPE_TEXTURE_2D, dst->format, 0, w, h, 1, 1, 0, 0,
+                         PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_VIEW,
+                         false, PIPE_COMPRESSION_FIXED_RATE_NONE);
+    if (!tmp) {
+@@ -163,7 +169,7 @@ astc_decode_fp16_compute(struct st_context *st, struct pipe_resource *src,
+    struct pipe_image_view image;
+    memset(&image, 0, sizeof(image));
+    image.resource = tmp;
+-   image.format = PIPE_FORMAT_R16G16B16A16_UINT;
++   image.format = bits;
+    image.access = PIPE_IMAGE_ACCESS_WRITE;
+    image.shader_access = PIPE_IMAGE_ACCESS_WRITE;
+    st_astc_decoder_dispatch(st, prog, src->format, payload, &image);
+@@ -182,8 +188,8 @@ astc_shadow_decode(struct st_context *st, struct st_astc_shadow *shadow,
+                    struct pipe_resource *native, unsigned level,
+                    unsigned layer, int x, int y, int w, int h)
+ {
+-   if (astc_decode_fp16_compute(st, native, level, layer, x, y, w, h,
+-                                shadow->res))
++   if (astc_decode_compute(st, native, level, layer, x, y, w, h,
++                           shadow->res, true))
+       return true;
+ 
+    /* No compute: decode on the CPU. */
+@@ -252,6 +258,8 @@ st_astc_shadow_written(struct st_context *st, struct gl_texture_image *img,
+                        int x, int y, int z, int w, int h, int d, bool hdr)
+ {
+    struct gl_texture_object *obj = img->TexObject;
++   if (obj->astc_shadow)
++      obj->astc_shadow->unorm8_stale = true;
+    if (!obj->astc_shadow) {
+       if (!hdr)
+          return;
+@@ -279,22 +287,108 @@ st_astc_shadow_written(struct st_context *st, struct gl_texture_image *img,
+    }
+ }
+ 
++/** Decode one level and layer of the native resource to RGBA8. */
++static bool
++astc_unorm8_decode(struct st_context *st, struct pipe_resource *native,
++                   struct pipe_resource *dst, unsigned level, unsigned layer)
++{
++   const unsigned w = u_minify(native->width0, level);
++   const unsigned h = u_minify(native->height0, level);
++   if (astc_decode_compute(st, native, level, layer, 0, 0, w, h, dst, false))
++      return true;
++
++   /* No compute: decode on the CPU (Mesa's LDR decoder decodes to unorm8 as
++    * the ASTC decode_unorm8 mode defines it). */
++   struct pipe_transfer *src_t, *dst_t;
++   const uint8_t *src = (const uint8_t *)
++      pipe_texture_map(st->pipe, native, level, layer, PIPE_MAP_READ,
++                       0, 0, w, h, &src_t);
++   if (!src)
++      return false;
++   uint8_t *out = (uint8_t *)
++      pipe_texture_map(st->pipe, dst, level, layer,
++                       PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
++                       0, 0, w, h, &dst_t);
++   if (out) {
++      _mesa_unpack_astc_2d_ldr(out, dst_t->stride, src, src_t->stride, w, h,
++                               native->format);
++      pipe_texture_unmap(st->pipe, dst_t);
++   }
++   pipe_texture_unmap(st->pipe, src_t);
++   return out != NULL;
++}
++
++/** (Re)decode the RGBA8 decode of a texture object's resource. */
++static void
++astc_unorm8_build(struct st_context *st, struct gl_texture_object *texObj)
++{
++   struct st_astc_shadow *shadow = texObj->astc_shadow;
++   struct pipe_resource *native = texObj->pt;
++   if (!shadow->unorm8 || shadow->unorm8_native != native) {
++      struct pipe_resource *res =
++         st_texture_create(st, native->target, PIPE_FORMAT_R8G8B8A8_UNORM,
++                           native->last_level, native->width0,
++                           native->height0, native->depth0,
++                           native->array_size, native->nr_samples, 0,
++                           PIPE_BIND_SAMPLER_VIEW, false,
++                           PIPE_COMPRESSION_FIXED_RATE_NONE);
++      if (!res) {
++         _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "ASTC unorm8 decode");
++         return;
++      }
++      pipe_resource_reference(&shadow->unorm8, res);
++      pipe_resource_reference(&res, NULL);
++      shadow->unorm8_native = native;
++      shadow->serial++; /* views of the old decode are dropped */
++      _mesa_perf_debug(st->ctx, MESA_DEBUG_SEVERITY_LOW,
++                       "ASTC texture %u: unorm8 decode-mode views read an "
++                       "RGBA8 decode", texObj->Name);
++   }
++   shadow->unorm8_stale = false;
++
++   for (unsigned l = 0; l <= native->last_level; l++) {
++      for (unsigned z = 0; z < native->array_size; z++) {
++         if (!astc_unorm8_decode(st, native, shadow->unorm8, l, z))
++            _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "ASTC unorm8 decode");
++      }
++   }
++}
++
+ /**
+- * Before sampling: for linear sampling, build the shadow if its data has HDR
+- * blocks and it does not decode the current resource, and drop sampler views made for another
+- * shadow (one built through a view, or a rebuild).
++ * Before sampling: for linear sampling, build the RGBA16F decode if the data
++ * has HDR blocks and it does not decode the current resource; for a unorm8
++ * decode-mode view, bring the RGBA8 decode up to date; and drop sampler
++ * views made for another decode (one built through a view, or a rebuild).
+  */
+ void
+ st_astc_shadow_validate(struct st_context *st,
+                         struct gl_texture_object *texObj, bool srgb_skip_decode)
+ {
+-   struct st_astc_shadow *shadow = texObj->astc_shadow;
+-   /* Only linear sampling reads the decode. A view shares its origin's
++   /* Only linear sampling reads a decode. A view shares its origin's
+     * resource, so either can build it. */
+    const bool linear = srgb_skip_decode ||
+       !_mesa_is_format_srgb(_mesa_base_tex_image(texObj)->TexFormat);
+-   if (linear && shadow->hdr && texObj->pt && shadow->native != texObj->pt &&
+-       util_format_is_compressed(texObj->pt->format))
++   const bool native_astc = texObj->pt &&
++      util_format_description(texObj->pt->format)->layout ==
++         UTIL_FORMAT_LAYOUT_ASTC;
++   const bool unorm8 = st->astc_unorm8 && linear && native_astc &&
++      texObj->AstcDecodePrecision == GL_RGBA8 &&
++      _mesa_is_format_astc_2d(_mesa_base_tex_image(texObj)->TexFormat);
++   if (unorm8 && !texObj->astc_shadow) {
++      texObj->astc_shadow = CALLOC_STRUCT(st_astc_shadow);
++      if (!texObj->astc_shadow) {
++         _mesa_error(st->ctx, GL_OUT_OF_MEMORY, "ASTC unorm8 decode");
++         return;
++      }
++      texObj->astc_shadow->refcount = 1;
++   }
++   struct st_astc_shadow *shadow = texObj->astc_shadow;
++   if (!shadow)
++      return;
++   if (unorm8 && (!shadow->unorm8 || shadow->unorm8_native != texObj->pt ||
++                  shadow->unorm8_stale))
++      astc_unorm8_build(st, texObj);
++   if (linear && shadow->hdr && native_astc && shadow->native != texObj->pt)
+       astc_shadow_build(st, texObj);
+    if (texObj->astc_shadow_serial != shadow->serial) {
+       st_texture_release_all_sampler_views(st, texObj);
+diff --git a/src/mesa/state_tracker/st_cb_copyimage.c b/src/mesa/state_tracker/st_cb_copyimage.c
+index 3746a99..817a6de 100644
+--- a/src/mesa/state_tracker/st_cb_copyimage.c
++++ b/src/mesa/state_tracker/st_cb_copyimage.c
+@@ -720,7 +720,7 @@ st_CopyImageSubData(struct gl_context *ctx,
+    if (!st_astc_shadow_candidate(st, dst_image))
+       return;
+    struct gl_texture_object *dst_obj = dst_image->TexObject;
+-   const bool tracked = dst_obj->astc_shadow && dst_obj->astc_shadow->hdr;
++   const bool tracked = st_astc_shadow_tracked(dst_obj);
+    if (!tracked && !st_astc_copy_may_bring_hdr(src_image))
+       return;
+ 
+diff --git a/src/mesa/state_tracker/st_cb_texture.c b/src/mesa/state_tracker/st_cb_texture.c
+index 208a73d..aa3da5c 100644
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -3917,8 +3917,9 @@ st_TextureView(struct gl_context *ctx,
+    pipe_resource_reference(&tex->pt, orig->pt);
+ 
+    /* A 2D ASTC texture and its views share one shadow, created here so
+-    * that HDR data written through any of them is seen by all of them. */
+-   if (st->astc_hdr_cpu && _mesa_is_format_astc_2d(image->TexFormat)) {
++    * that data written through any of them is seen by all of them. */
++   if ((st->astc_hdr_cpu || st->astc_unorm8) &&
++       _mesa_is_format_astc_2d(image->TexFormat)) {
+       if (!orig->astc_shadow) {
+          orig->astc_shadow = CALLOC_STRUCT(st_astc_shadow);
+          if (orig->astc_shadow)
+diff --git a/src/mesa/state_tracker/st_context.c b/src/mesa/state_tracker/st_context.c
+index 89e14f6..91d19e9 100644
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -653,6 +653,8 @@ st_create_context_priv(struct gl_context *ctx, struct pipe_context *pipe,
+       !screen->is_format_supported(screen, PIPE_FORMAT_ASTC_4x4_FLOAT,
+                                    PIPE_TEXTURE_2D, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW);
++   st->astc_unorm8 = ctx->Extensions.EXT_texture_compression_astc_decode_mode &&
++                     !screen->caps.astc_decode_mode;
+    st->astc_3d_cpu = ctx->Extensions.OES_texture_compression_astc &&
+       !screen->is_format_supported(screen, PIPE_FORMAT_ASTC_3x3x3,
+                                    PIPE_TEXTURE_3D, 0, 0,
+diff --git a/src/mesa/state_tracker/st_context.h b/src/mesa/state_tracker/st_context.h
+index df8be2c..cc981d6 100644
+--- a/src/mesa/state_tracker/st_context.h
++++ b/src/mesa/state_tracker/st_context.h
+@@ -152,6 +152,8 @@ struct st_context
+    bool has_astc_5x5_ldr;
+    /** KHR_texture_compression_astc_hdr through an RGBA16F shadow (st_texture.h) */
+    bool astc_hdr_cpu;
++   /** EXT_texture_compression_astc_decode_mode through an RGBA8 decode */
++   bool astc_unorm8;
+    /** OES_texture_compression_astc 3D blocks through the CPU decoder */
+    bool astc_3d_cpu;
+    bool has_s3tc;
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index 5532fb4..991e6cf 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1229,6 +1229,14 @@ void st_init_extensions(struct pipe_screen *screen,
+                                    PIPE_TEXTURE_2D, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW))
+       extensions->KHR_texture_compression_astc_hdr = GL_TRUE;
++   /* Decode-mode views when the driver decodes ASTC at FP16 only: unorm8
++    * views read an RGBA8 decode (st_astc_shadow in st_texture.h). */
++   if (!extensions->EXT_texture_compression_astc_decode_mode &&
++       extensions->KHR_texture_compression_astc_ldr &&
++       screen->is_format_supported(screen, PIPE_FORMAT_R8G8B8A8_UNORM,
++                                   PIPE_TEXTURE_2D, 0, 0,
++                                   PIPE_BIND_SAMPLER_VIEW))
++      extensions->EXT_texture_compression_astc_decode_mode = GL_TRUE;
+    /* OES_texture_compression_astc (3D blocks, HDR profile) on the same CPU
+     * decoder unless the driver samples 3D ASTC: decoded on upload to RGBA16F
+     * (linear formats) or RGBA8 sRGB (sRGB formats). */
+diff --git a/src/mesa/state_tracker/st_sampler_view.c b/src/mesa/state_tracker/st_sampler_view.c
+index 7e7b26f..537e617 100644
+--- a/src/mesa/state_tracker/st_sampler_view.c
++++ b/src/mesa/state_tracker/st_sampler_view.c
+@@ -361,6 +361,11 @@ st_get_sampler_view_format(const struct st_context *st,
+    if (srgb_skip_decode)
+       format = util_format_linear(format);
+ 
++   /* A unorm8 decode-mode view of ASTC data reads the RGBA8 decode. */
++   if (st_astc_unorm8_active(texObj) &&
++       util_format_description(format)->layout == UTIL_FORMAT_LAYOUT_ASTC &&
++       !util_format_is_srgb(format))
++      return PIPE_FORMAT_R8G8B8A8_UNORM;
+    /* Linear sampling of ASTC data with HDR blocks reads the RGBA16F
+     * decode; sRGB sampling stays on the native LDR resource. */
+    if (st_astc_shadow_active(texObj) &&
+@@ -537,6 +542,9 @@ st_create_texture_sampler_view_from_stobj(struct st_context *st,
+    if (format == PIPE_FORMAT_R16G16B16A16_FLOAT &&
+        st_astc_shadow_active(texObj))
+       res = texObj->astc_shadow->res;
++   else if (format == PIPE_FORMAT_R8G8B8A8_UNORM &&
++            st_astc_unorm8_active(texObj))
++      res = texObj->astc_shadow->unorm8;
+    return st->pipe->create_sampler_view(st->pipe, res, &templ);
+ }
+ 
+@@ -555,7 +563,8 @@ st_get_texture_sampler_view_from_stobj(struct st_context *st,
+    if (!ignore_srgb_decode && samp->Attrib.sRGBDecode == GL_SKIP_DECODE_EXT)
+       srgb_skip_decode = true;
+ 
+-   if (texObj->astc_shadow)
++   if (texObj->astc_shadow ||
++       (st->astc_unorm8 && texObj->AstcDecodePrecision == GL_RGBA8))
+       st_astc_shadow_validate(st, texObj, srgb_skip_decode);
+ 
+    enum pipe_format format = st_get_sampler_view_format(st, texObj,
+@@ -571,7 +580,9 @@ st_get_texture_sampler_view_from_stobj(struct st_context *st,
+       struct pipe_sampler_view *view = sv->view;
+       assert(texObj->pt == view->texture ||
+              (st_astc_shadow_active(texObj) &&
+-              texObj->astc_shadow->res == view->texture));
++              texObj->astc_shadow->res == view->texture) ||
++             (st_astc_unorm8_active(texObj) &&
++              texObj->astc_shadow->unorm8 == view->texture));
+       assert(!check_sampler_swizzle(st, texObj, view, glsl130_or_later));
+       assert(format == view->format);
+       assert(gl_target_to_pipe(texObj->Target) == view->target);
+diff --git a/src/mesa/state_tracker/st_texcompress_compute.c b/src/mesa/state_tracker/st_texcompress_compute.c
+index 5b44e1f..f9bd405 100644
+--- a/src/mesa/state_tracker/st_texcompress_compute.c
++++ b/src/mesa/state_tracker/st_texcompress_compute.c
+@@ -70,6 +70,8 @@ enum compute_program_id {
+    COMMAND_PROGRAM_BC6S,
+    COMMAND_PROGRAM_ASTC_FP16_4x4,
+    COMMAND_PROGRAM_ASTC_FP16_12x12 = COMMAND_PROGRAM_ASTC_FP16_4x4 + 13,
++   COMMAND_PROGRAM_ASTC_U8_4x4,
++   COMMAND_PROGRAM_ASTC_U8_12x12 = COMMAND_PROGRAM_ASTC_U8_4x4 + 13,
+    COMPUTE_PROGRAM_COUNT
+ };
+ 
+@@ -792,8 +794,8 @@ st_astc_decoder_program(struct st_context *st, enum pipe_format format,
+    struct gl_program *prog = fp16 ?
+       get_compute_program(st, COMMAND_PROGRAM_ASTC_FP16_4x4 + i, astc_source,
+                           bw, bh, "#define COMMAND_ASTC_FP16 1") :
+-      get_compute_program(st, COMPUTE_PROGRAM_ASTC_4x4 + i, astc_source,
+-                          bw, bh, "");
++      get_compute_program(st, COMMAND_PROGRAM_ASTC_U8_4x4 + i, astc_source,
++                          bw, bh, "#define COMMAND_ASTC_UNORM8 1");
+    return prog && get_astc_partition_table_view(st, bw, bh) ? prog : NULL;
+ }
+ 
+diff --git a/src/mesa/state_tracker/st_texcompress_compute.h b/src/mesa/state_tracker/st_texcompress_compute.h
+index 14f05f0..bd110fc 100644
+--- a/src/mesa/state_tracker/st_texcompress_compute.h
++++ b/src/mesa/state_tracker/st_texcompress_compute.h
+@@ -50,7 +50,7 @@ st_compute_transcode_astc_to_dxt5(struct st_context *st,
+ 
+ /* The ASTC decoder (astc_decoder.glsl) for st_astc_hdr.cpp: the program for
+  * a format, writing FP16 bits (fp16, for an rgba16ui image view of RGBA16F)
+- * or RGBA8, or NULL without compute; the blocks as its payload; one dispatch.
++ * or decode_unorm8 RGBA8 (linear LDR, endpoints replicated), or NULL without compute; the blocks as its payload; one dispatch.
+  */
+ struct gl_program *
+ st_astc_decoder_program(struct st_context *st, enum pipe_format format,
+diff --git a/src/mesa/state_tracker/st_texture.h b/src/mesa/state_tracker/st_texture.h
+index c063bd0..f840238 100644
+--- a/src/mesa/state_tracker/st_texture.h
++++ b/src/mesa/state_tracker/st_texture.h
+@@ -274,6 +274,14 @@ struct st_astc_shadow {
+    struct pipe_resource *res;
+    /** The resource res decodes (not referenced; compared only). */
+    const struct pipe_resource *native;
++   /**
++    * EXT_texture_compression_astc_decode_mode (st->astc_unorm8): the RGBA8
++    * decode that views with GL_RGBA8 decode precision read, or NULL; the
++    * resource it decodes; set when the data changed after it was decoded.
++    */
++   struct pipe_resource *unorm8;
++   const struct pipe_resource *unorm8_native;
++   bool unorm8_stale;
+ };
+ 
+ enum pipe_format
+@@ -319,6 +327,23 @@ st_astc_shadow_active(const struct gl_texture_object *texObj)
+           texObj->pt && texObj->astc_shadow->native == texObj->pt;
+ }
+ 
++/** Does sampling this object read the RGBA8 decode? */
++static inline bool
++st_astc_unorm8_active(const struct gl_texture_object *texObj)
++{
++   return texObj->AstcDecodePrecision == GL_RGBA8 && texObj->astc_shadow &&
++          texObj->astc_shadow->unorm8 && texObj->pt &&
++          texObj->astc_shadow->unorm8_native == texObj->pt;
++}
++
++/** Must writes to this object keep a decode in step? */
++static inline bool
++st_astc_shadow_tracked(const struct gl_texture_object *texObj)
++{
++   return texObj->astc_shadow &&
++          (texObj->astc_shadow->hdr || texObj->astc_shadow->unorm8);
++}
++
+ static inline unsigned
+ st_image_access(GLenum access)
+ {

@@ -1,0 +1,378 @@
+--- a/src/mesa/meson.build
++++ b/src/mesa/meson.build
+@@ -352,6 +352,7 @@
+   'state_tracker/st_shader_cache.c',
+   'state_tracker/st_shader_cache.h',
+   'state_tracker/st_texcompress_compute.c',
++  'state_tracker/st_command_bc.cpp',
+   'state_tracker/st_texcompress_compute.h',
+   'state_tracker/st_texture.c',
+   'state_tracker/st_texture.h',
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -68,6 +68,7 @@
+ #include "state_tracker/st_atom.h"
+ #include "state_tracker/st_sampler_view.h"
+ #include "state_tracker/st_texcompress_compute.h"
++#include "st_command_bc.h"
+ #include "state_tracker/st_util.h"
+ 
+ #include "pipe/p_context.h"
+@@ -695,11 +696,26 @@
+    if (st_compressed_format_fallback(st, texImage->TexFormat)) {
+       /* Decompress the compressed image on upload if the driver doesn't
+        * support the compressed format. */
+-      unsigned z = slice + texImage->Face;
++      unsigned z = slice + texImage->Face +
++                   (command_bc_active(st) && _mesa_is_format_bptc(texImage->TexFormat) ? texImage->TexObject->Attrib.MinLayer : 0);
+       struct st_texture_image_transfer *itransfer = &texImage->transfer[z];
+ 
+       if (itransfer->box.depth != 0) {
+          assert(itransfer->box.depth == 1);
++
++         if (_mesa_is_format_bptc(texImage->TexFormat) && command_bc_active(st)) {
++            const unsigned kind =
++               texImage->TexFormat == MESA_FORMAT_BPTC_RGB_SIGNED_FLOAT ? 2 :
++               texImage->TexFormat == MESA_FORMAT_BPTC_RGB_UNSIGNED_FLOAT ? 1 : 0;
++            if (!command_bc_upload(st, texImage->pt,
++                                   st_texture_image_resource_level(texImage),
++                                   &itransfer->box, kind, itransfer->temp_data,
++                                   itransfer->temp_stride)) {
++               _mesa_error(ctx, GL_OUT_OF_MEMORY, "BPTC compute upload");
++            }
++            memset(itransfer, 0, sizeof(*itransfer));
++            return;
++         }
+ 
+          /* Toggle logging for the different unmap paths. */
+          const bool log_unmap_time = false;
+@@ -1149,6 +1165,8 @@
+    fmt = st_mesa_format_to_pipe_format(st, stImage->TexFormat);
+ 
+    bindings = default_bindings(st, fmt);
++   if (_mesa_is_format_bptc(stImage->TexFormat) && command_bc_active(st))
++      bindings |= PIPE_BIND_SHADER_IMAGE;
+ 
+    st_gl_texture_dims_to_pipe_dims(stObj->Target,
+                                    width, height, depth,
+@@ -1253,6 +1271,8 @@
+       enum pipe_format format =
+          st_mesa_format_to_pipe_format(st, texImage->TexFormat);
+       GLuint bindings = default_bindings(st, format);
++      if (_mesa_is_format_bptc(texImage->TexFormat) && command_bc_active(st))
++         bindings |= PIPE_BIND_SHADER_IMAGE;
+       unsigned ptWidth, ptHeight;
+       uint16_t ptDepth, ptLayers;
+ 
+@@ -3325,6 +3345,8 @@
+     */
+    if (!tObj->pt && !tObj->NullTexture) {
+       GLuint bindings = default_bindings(st, firstImageFormat);
++      if (_mesa_is_format_bptc(firstImage->TexFormat) && command_bc_active(st))
++         bindings |= PIPE_BIND_SHADER_IMAGE;
+ 
+       if (tObj->IsProtected) 
+          bindings |= PIPE_BIND_PROTECTED;
+@@ -3501,6 +3523,8 @@
+    fmt = st_mesa_format_to_pipe_format(st, texImage->TexFormat);
+ 
+    bindings = default_bindings(st, fmt);
++   if (_mesa_is_format_bptc(texImage->TexFormat) && command_bc_active(st))
++      bindings |= PIPE_BIND_SHADER_IMAGE;
+ 
+    if (memObj) {
+       memObj->TextureTiling = texObj->TextureTiling;
+@@ -3591,7 +3615,15 @@
+             texObj->Image[face][level];
+          pipe_resource_reference(&stImage->pt, texObj->pt);
+ 
+-         compressed_tex_fallback_allocate(st, stImage);
++         /* Immutable cube faces and array views share one layer-indexed
++          * block store per mip. Face zero already reserved all faces. */
++         if (face && _mesa_is_format_bptc(stImage->TexFormat) &&
++             command_bc_active(st)) {
++            stImage->compressed_data = texObj->Image[0][level]->compressed_data;
++            pipe_reference(NULL, &stImage->compressed_data->reference);
++         } else {
++            compressed_tex_fallback_allocate(st, stImage);
++         }
+       }
+    }
+ 
+@@ -3704,7 +3736,13 @@
+       for (face = 0; face < numFaces; face++) {
+          struct gl_texture_image *stImage =
+             texObj->Image[face][level];
+-         struct gl_texture_image *origImage =
++         /* MinLevel includes the parent's offset. Use the relative level
++          * for the backing pointer and the absolute layer in the map. */
++         const bool bc_view = _mesa_is_format_bptc(stImage->TexFormat) &&
++                              command_bc_active(st);
++         struct gl_texture_image *origImage = bc_view ?
++            origTexObj->Image[0][level + texObj->Attrib.MinLevel -
++                                 origTexObj->Attrib.MinLevel] :
+             origTexObj->Image[face][level];
+          pipe_resource_reference(&stImage->pt, tex->pt);
+          if (origImage &&
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -369,6 +369,8 @@
+ 
+    if (_mesa_has_compute_shaders(st->ctx) && st->transcode_astc)
+       st_destroy_texcompress_compute(st);
++   else
++      free(st->texcompress_compute.progs);
+ 
+    st_destroy_bound_texture_handles(st);
+    st_destroy_bound_image_handles(st);
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -46,6 +46,7 @@
+ #include "st_debug.h"
+ #include "st_extensions.h"
+ #include "st_format.h"
++#include "st_command_bc.h"
+ 
+ 
+ /*
+@@ -1933,4 +1934,19 @@
+                                     0, 0,
+                                     PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW)))
+       extensions->EXT_YUV_target = GL_TRUE;
++
++   /* The private decoder preserves compressed blocks and stores into
++    * sampleable textures. Require all three destinations and both
++    * unsigned image formats on this exact compute profile. */
++   if (api == API_OPENGL_CORE && extensions->ARB_ES3_1_compatibility &&
++       command_bc_supported(screen)) {
++      static const struct st_extension_format_mapping bc_compute[] = {
++         { { o(ARB_texture_compression_bptc) },
++           { PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_SRGB,
++             PIPE_FORMAT_R16G16B16A16_FLOAT } },
++      };
++      init_format_extensions(screen, extensions, bc_compute,
++                             ARRAY_SIZE(bc_compute), PIPE_TEXTURE_2D,
++                             PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE);
++   }
+ }
+--- a/src/mesa/state_tracker/st_format.c
++++ b/src/mesa/state_tracker/st_format.c
+@@ -51,6 +51,7 @@
+ #include "util/format/u_format.h"
+ #include "st_cb_texture.h"
+ #include "st_context.h"
++#include "st_command_bc.h"
+ #include "st_format.h"
+ #include "st_texture.h"
+ 
+@@ -161,7 +162,8 @@
+       switch (mesaFormat) {
+       case MESA_FORMAT_BPTC_RGB_SIGNED_FLOAT:
+       case MESA_FORMAT_BPTC_RGB_UNSIGNED_FLOAT:
+-         return PIPE_FORMAT_R16G16B16X16_FLOAT;
++         return command_bc_active(st) ? PIPE_FORMAT_R16G16B16A16_FLOAT :
++                                       PIPE_FORMAT_R16G16B16X16_FLOAT;
+       default:
+          return _mesa_is_format_srgb(mesaFormat) ? PIPE_FORMAT_R8G8B8A8_SRGB :
+                                                    PIPE_FORMAT_R8G8B8A8_UNORM;
+--- a/src/mesa/state_tracker/st_texcompress_compute.c
++++ b/src/mesa/state_tracker/st_texcompress_compute.c
+@@ -30,6 +30,7 @@
+ #include "compiler/glsl/etc2_rgba_stitch_glsl.h"
+ 
+ #include "main/context.h"
++#include "st_command_bc.h"
+ #include "main/shaderapi.h"
+ #include "main/shaderobj.h"
+ #include "util/texcompress_astc.h"
+@@ -64,6 +65,9 @@
+    COMPUTE_PROGRAM_ASTC_10x10,
+    COMPUTE_PROGRAM_ASTC_12x10,
+    COMPUTE_PROGRAM_ASTC_12x12,
++   COMMAND_PROGRAM_BC7,
++   COMMAND_PROGRAM_BC6U,
++   COMMAND_PROGRAM_BC6S,
+    COMPUTE_PROGRAM_COUNT
+ };
+ 
+@@ -850,3 +854,32 @@
+ 
+    return success;
+ }
++
++struct gl_program *
++command_bc_program(struct st_context *st, unsigned kind, const char *source)
++{
++   if (kind >= 3 || !st->shader_has_one_variant[MESA_SHADER_COMPUTE])
++      return NULL;
++   if (!st->texcompress_compute.progs) {
++      st->texcompress_compute.progs =
++         calloc(COMPUTE_PROGRAM_COUNT, sizeof(struct gl_program *));
++      if (!st->texcompress_compute.progs)
++         return NULL;
++   }
++   struct gl_program *prog =
++      get_compute_program(st, COMMAND_PROGRAM_BC7 + kind, "%s", source);
++   if (!prog || !prog->variants || !prog->variants->driver_shader ||
++       prog->info.num_ssbos != 1 || prog->info.num_images != 1 ||
++       prog->info.workgroup_size[0] != 64 ||
++       prog->info.workgroup_size[1] != 1 || prog->info.workgroup_size[2] != 1)
++      return NULL;
++   return prog;
++}
++
++void
++command_bc_launch(struct st_context *st, struct gl_program *prog,
++                  const struct pipe_shader_buffer *src,
++                  const struct pipe_image_view *img, unsigned groups)
++{
++   dispatch_compute_state(st, prog, NULL, src, img, groups, 1, 1);
++}
+--- /dev/null
++++ b/src/mesa/state_tracker/st_command_bc.cpp
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: MIT
++// Private V3D 7.1.10.2 uploader. Preserve the state tracker's compressed
++// backing for readback. Only copy compressed rows, never unpack on the CPU.
++#include "st_command_bc.h"
++#include "command_bc_shaders.h"
++#include "main/mtypes.h"
++#include "st_context.h"
++#include "util/u_inlines.h"
++#include <algorithm>
++#include <cstring>
++bool command_bc_supported(pipe_screen *screen) {
++  if (!screen || !screen->get_name || !screen->load_fp64_library ||
++      !screen->caps.patch_restart_on_gpu || !screen->caps.shareable_shaders ||
++      !screen->caps.compute || screen->caps.glsl_feature_level < 400 ||
++      screen->caps.max_shader_buffer_size < (1u << 22))
++    return false;
++  const char *name = screen->get_name(screen);
++  if (!name || std::strcmp(name, "V3D 7.1.10.2"))
++    return false;
++  const auto &cs = screen->shader_caps[MESA_SHADER_COMPUTE];
++  const auto &caps = screen->compute_caps;
++  if (!cs.integers || cs.max_shader_buffers < 1 || cs.max_shader_images < 1 ||
++      caps.max_grid_size[0] < 65535 || caps.max_block_size[0] < 64 ||
++      caps.max_threads_per_block < 1024)
++    return false;
++  for (auto target : {PIPE_TEXTURE_2D, PIPE_TEXTURE_2D_ARRAY, PIPE_TEXTURE_CUBE,
++                      PIPE_TEXTURE_CUBE_ARRAY}) {
++    for (auto fmt : {PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_SRGB,
++                     PIPE_FORMAT_R16G16B16A16_FLOAT})
++      if (!screen->is_format_supported(screen, fmt, target, 0, 0,
++                                       PIPE_BIND_SAMPLER_VIEW |
++                                           PIPE_BIND_SHADER_IMAGE))
++        return false;
++    for (auto fmt : {PIPE_FORMAT_R8G8B8A8_UINT, PIPE_FORMAT_R16G16B16A16_UINT})
++      if (!screen->is_format_supported(screen, fmt, target, 0, 0,
++                                       PIPE_BIND_SHADER_IMAGE))
++        return false;
++  }
++  return true;
++}
++bool command_bc_active(const struct st_context *st) {
++  return st && !st->has_bptc && st->ctx->API == API_OPENGL_CORE &&
++         st->ctx->Extensions.ARB_texture_compression_bptc &&
++         st->ctx->Extensions.ARB_ES3_1_compatibility &&
++         command_bc_supported(st->screen);
++}
++bool command_bc_upload(struct st_context *st, pipe_resource *dst, unsigned level,
++                       const pipe_box *box, unsigned kind, const void *data,
++                       unsigned stride) {
++  if (!dst || kind >= 3 || !box || !data || level > dst->last_level ||
++      level >= 31 || box->x < 0 || box->y < 0 || box->z < 0 ||
++      box->z >= dst->array_size || box->depth != 1 || (box->x & 3) ||
++      (box->y & 3) || box->width <= 0 || box->height <= 0 ||
++      !(dst->bind & PIPE_BIND_SHADER_IMAGE) || !st->pipe->memory_barrier)
++    return false;
++  if (kind ? dst->format != PIPE_FORMAT_R16G16B16A16_FLOAT
++           : (dst->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
++              dst->format != PIPE_FORMAT_R8G8B8A8_SRGB))
++    return false;
++  const unsigned x = box->x, y = box->y, w = box->width, h = box->height;
++  const unsigned tw = std::max(1u, dst->width0 >> level),
++                 th = std::max(1u, dst->height0 >> level);
++  if (tw > 16384 || th > 16384 || x >= tw || y >= th || w > tw - x ||
++      h > th - y)
++    return false;
++  const unsigned pitch = (w + 3) / 4, rows = (h + 3) / 4;
++  constexpr unsigned header = 16 + sizeof(command_parts);
++  constexpr unsigned maxblocks = ((1u << 22) - header) / 16;
++  const unsigned step = maxblocks / pitch;
++  if (stride < pitch * 16 || !step)
++    return false;
++  auto *prog = command_bc_program(st, kind, command_bptc_src[kind]);
++  if (!prog)
++    return false;
++  pipe_image_view image{};
++  image.resource = dst;
++  image.format =
++      kind ? PIPE_FORMAT_R16G16B16A16_UINT : PIPE_FORMAT_R8G8B8A8_UINT;
++  image.access = PIPE_IMAGE_ACCESS_WRITE;
++  image.shader_access = PIPE_IMAGE_ACCESS_WRITE;
++  image.u.tex.level = level;
++  image.u.tex.first_layer = image.u.tex.last_layer = box->z;
++  image.u.tex.single_layer_view = true;
++  auto *pipe = st->pipe;
++  for (unsigned row = 0; row < rows; row += step) {
++    const unsigned lines = std::min(step, rows - row), n = pitch * lines;
++    const unsigned size = header + n * 16;
++    auto *buf = pipe_buffer_create(st->screen, PIPE_BIND_SHADER_BUFFER,
++                                   PIPE_USAGE_STREAM, size);
++    if (!buf)
++      return false;
++    pipe_transfer *transfer = nullptr;
++    auto *ptr = static_cast<uint8_t *>(pipe_buffer_map(
++        pipe, buf, PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE,
++        &transfer));
++    if (!ptr) {
++      pipe_resource_reference(&buf, nullptr);
++      return false;
++    }
++    const uint32_t region[4] = {x, y + 4 * row, w,
++                                std::min(h - 4 * row, 4 * lines)};
++    std::memcpy(ptr, region, 16);
++    std::memcpy(ptr + 16, command_parts, sizeof(command_parts));
++    for (unsigned j = 0; j < lines; j++)
++      std::memcpy(ptr + header + j * pitch * 16,
++                  static_cast<const uint8_t *>(data) + size_t(row + j) * stride,
++                  pitch * 16);
++    pipe_buffer_unmap(pipe, transfer);
++    pipe_shader_buffer ssbo{};
++    ssbo.buffer = buf;
++    ssbo.buffer_size = size;
++    command_bc_launch(st, prog, &ssbo, &image, (n + 3) / 4);
++    pipe->memory_barrier(pipe, PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE |
++                                   PIPE_BARRIER_UPDATE_TEXTURE);
++    pipe_resource_reference(&buf, nullptr);
++  }
++  return true;
++}
+--- /dev/null
++++ b/src/mesa/state_tracker/st_command_bc.h
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "pipe/p_screen.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct st_context;
++struct gl_program;
++struct pipe_box;
++struct pipe_image_view;
++struct pipe_shader_buffer;
++bool command_bc_supported(struct pipe_screen *);
++bool command_bc_active(const struct st_context *);
++bool command_bc_upload(struct st_context *, struct pipe_resource *, unsigned,
++                       const struct pipe_box *, unsigned, const void *,
++                       unsigned);
++struct gl_program *command_bc_program(struct st_context *, unsigned,
++                                      const char *);
++void command_bc_launch(struct st_context *, struct gl_program *,
++                       const struct pipe_shader_buffer *,
++                       const struct pipe_image_view *, unsigned);
++#ifdef __cplusplus
++}
++#endif

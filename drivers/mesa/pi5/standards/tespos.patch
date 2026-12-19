@@ -1,0 +1,37 @@
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index d6d26c8..cd61f9f 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -114,12 +114,21 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+     if(!g.fits(UINT32_MAX,patch_bytes)||xy_bytes>UINT32_MAX||patches*pitch*8>xy_bytes||
+        tes->info.stage!=MESA_SHADER_TESS_EVAL||
+        tes->info.num_ssbos||!exec_list_is_empty(&tes->variables)||
+-       !(tes->info.outputs_written&VARYING_BIT_POS)||
+        (tes->info.outputs_written&~(VARYING_BIT_POS|VARYING_BIT_PSIZ|Grid::generic)))return nullptr;
+     const auto mode=tes->info.tess._primitive_mode;
+     if(mode!=TESS_PRIMITIVE_TRIANGLES&&mode!=TESS_PRIMITIVE_QUADS&&mode!=TESS_PRIMITIVE_ISOLINES)return nullptr;
+     auto s=nir_shader_clone(nullptr,tes);
+     auto reject=[&]()->nir_shader*{ralloc_free(s);return nullptr;};
++    // A TES that writes no gl_Position (captured only by transform
++    // feedback, as in the CTS gl_MaxPatchVertices tests) leaves the
++    // position undefined. The vertex route still needs one.
++    if(!(s->info.outputs_written&VARYING_BIT_POS)){
++        auto e=nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
++        nir_io_semantics sem{};sem.location=VARYING_SLOT_POS;sem.num_slots=1;
++        nir_store_output(&e,nir_imm_vec4(&e,0,0,0,1),nir_imm_int(&e,0),.base=0,.write_mask=0xf,
++                         .component=0,.src_type=nir_type_float32,.io_semantics=sem);
++        s->info.outputs_written|=VARYING_BIT_POS;
++    }
+     // Without a linked control stage a loop over gl_PatchVerticesIn
+     // can be unrolled to the maximum width. Specialize the private clone
+     // and remove unreachable reads before checking every surviving index.
+@@ -236,7 +245,8 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+     nir_opt_dce(s);
+     nir_unlower_io_to_vars(s,false);
+     if(s->num_inputs || !s->num_outputs || s->info.io_lowered)return reject();
+-    uint64_t expected=tes->info.outputs_written;
++    // Including the default position added above.
++    uint64_t expected=tes->info.outputs_written|VARYING_BIT_POS;
+     if(g.id_slot){
+         // Prefixes are stored in the final full texel of each XY region.
+         // Use an existing RGBA32UI buffer view and no additional sampler.

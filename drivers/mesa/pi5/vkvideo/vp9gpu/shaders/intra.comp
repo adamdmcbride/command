@@ -1,0 +1,130 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Intra prediction plus residual (libvpx vp9_reconintra.c, vpx_dsp/intrapred.c)
+// for one chain: all intra transform blocks of one plane of one 64x64
+// superblock, in decode order. Chains run as a wavefront (step = sb_row +
+// sb_col): a block reads only pixels left, above and above-left of its
+// superblock (above-right never crosses the block, see have_right).
+// Record: x | y << 16, plane | txsize << 2 | mode << 4 | have_top << 8 |
+// have_left << 9 | have_right << 10 | has_res << 11, residual offset.
+// Edge pixels clamp to the decoded area (y_width/uv_width, aligned to 8),
+// which is what libvpx's edge-extension branches produce in every case.
+// SPDX-License-Identifier: BSD-3-Clause
+#include "common.glsl"
+layout(local_size_x = 64) in;
+
+shared int A[65];   // A[0] = above-left, A[1 + i] = above row i (0..2bs-1)
+shared int L[32];   // left column
+
+int AV2(int a, int b) { return (a + b + 1) >> 1; }
+int AV3(int a, int b, int c) { return (a + 2 * b + c + 2) >> 2; }
+int ab(int i) { return A[1 + i]; }       // i may be -1
+int lf(int i, int bs) { return L[min(i, bs - 1)]; }
+
+int predict(int mode, int bs, int r, int c) {
+  switch (mode) {
+    case 0: {  // DC
+      // computed by the caller (needs sums); never reached
+      return 0;
+    }
+    case 1: return ab(c);   // V
+    case 2: return L[r];    // H
+    case 3: {               // D45
+      if (bs == 4) return (r + c < 6) ? AV3(ab(r + c), ab(r + c + 1), ab(r + c + 2)) : ab(7);
+      return (r + c < bs - 1) ? AV3(ab(r + c), ab(r + c + 1), ab(r + c + 2)) : ab(bs - 1);
+    }
+    case 4: {  // D135: E[d] with E[0] = A[-1], E[1 + i] = A[i], E[-1 - i] = L[i]
+      const int d = c - r;
+      int e[3];
+      for (int k = 0; k < 3; ++k) {
+        const int j = d - 1 + k;
+        e[k] = j >= 0 ? ab(j - 1) : L[-j - 1];
+      }
+      return AV3(e[0], e[1], e[2]);
+    }
+    case 5: {  // D117
+      const int h = r >> 1;
+      if (c >= h) {
+        const int cc = c - h;
+        if ((r & 1) == 0) return AV2(ab(cc - 1), ab(cc));
+        return cc == 0 ? AV3(L[0], ab(-1), ab(0)) : AV3(ab(cc - 2), ab(cc - 1), ab(cc));
+      }
+      const int rr = r - 2 * c;  // >= 2
+      return rr == 2 ? AV3(ab(-1), L[0], L[1]) : AV3(L[rr - 3], L[rr - 2], L[rr - 1]);
+    }
+    case 6: {  // D153
+      const int h = c >> 1;
+      if (r >= h) {
+        const int rr = r - h;
+        // E[-k] = L[k - 1] for k >= 1, E[0] = A[-1]
+        const int e0 = rr == 0 ? ab(-1) : L[rr - 1];
+        const int e1 = L[rr];
+        if ((c & 1) == 0) return AV2(e0, e1);
+        const int em1 = rr == 0 ? ab(0) : (rr == 1 ? ab(-1) : L[rr - 2]);
+        return AV3(em1, e0, e1);
+      }
+      const int cc = c - 2 * r;  // >= 2
+      return AV3(ab(cc - 3), ab(cc - 2), ab(cc - 1));
+    }
+    case 7: {  // D207
+      const int k = c >> 1, i = r + k;
+      return (c & 1) != 0 ? AV3(lf(i, bs), lf(i + 1, bs), lf(i + 2, bs)) : AV2(lf(i, bs), lf(i + 1, bs));
+    }
+    case 8: {  // D63
+      const int k = r >> 1;
+      if (bs > 4 && r >= 2 && c >= bs - 1 - k) return ab(bs - 1);
+      return (r & 1) != 0 ? AV3(ab(c + k), ab(c + k + 1), ab(c + k + 2)) : AV2(ab(c + k), ab(c + k + 1));
+    }
+    default: return clip_px(L[r] + ab(c) - ab(-1));  // TM
+  }
+}
+
+shared int dcsum[64];
+
+void main() {
+  const uvec4 ch = chain[pc.base + gl_WorkGroupID.x];
+  const int tid = int(gl_LocalInvocationID.x);
+  const int base = 128 << (bd - 8);
+  for (uint n = 0u; n < ch.y; ++n) {
+    const uvec4 rec = intra_rec[ch.x + n];
+    const int x0 = int(rec.x & 0xffffu), y0 = int(rec.x >> 16);
+    const int plane = int(rec.y & 3u), tx = int((rec.y >> 2) & 3u);
+    const int mode = int((rec.y >> 4) & 15u);
+    const bool top = ((rec.y >> 8) & 1u) != 0u, left = ((rec.y >> 9) & 1u) != 0u;
+    const bool right = ((rec.y >> 10) & 1u) != 0u, has_res = ((rec.y >> 11) & 1u) != 0u;
+    const int bs = 4 << tx;
+    const int fw = pl[plane].w, fh = pl[plane].h;
+    // edges
+    if (tid < 2 * bs) {
+      int v;
+      if (!top) v = base - 1;
+      else if (tid < bs || (bs == 4 && right)) v = cur_get(plane, min(x0 + tid, fw - 1), y0 - 1);
+      else v = cur_get(plane, min(x0 + bs - 1, fw - 1), y0 - 1);
+      A[1 + tid] = v;
+    }
+    if (tid == 0) A[0] = !top ? base - 1 : (left ? cur_get(plane, x0 - 1, y0 - 1) : base + 1);
+    if (tid < bs) L[tid] = left ? cur_get(plane, x0 - 1, min(y0 + tid, fh - 1)) : base + 1;
+    barrier();
+    int dc = 0;
+    if (mode == 0) {
+      int s = 0;
+      if (tid < bs) s = (top ? ab(tid) : 0) + (left ? L[tid] : 0);
+      dcsum[tid] = s;
+      barrier();
+      for (int st = 32; st > 0; st >>= 1) {
+        if (tid < st) dcsum[tid] += dcsum[tid + st];
+        barrier();
+      }
+      const int cnt = (top ? bs : 0) + (left ? bs : 0);
+      dc = cnt == 0 ? base : (dcsum[0] + (cnt >> 1)) / cnt;
+    }
+    for (int i = tid; i < bs * bs; i += 64) {
+      const int r = i / bs, c = i % bs;
+      int v = mode == 0 ? dc : predict(mode, bs, r, c);
+      if (has_res) v = clip_px(v + resid[rec.z + uint(i)]);
+      cur_set(plane, x0 + c, y0 + r, v);
+    }
+    memoryBarrierBuffer();
+    barrier();
+  }
+}

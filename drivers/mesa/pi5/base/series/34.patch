@@ -1,0 +1,359 @@
+--- a/src/gallium/drivers/v3d/patches/feedback.hpp
++++ b/src/gallium/drivers/v3d/patches/feedback.hpp
+@@ -8,7 +8,7 @@
+ namespace mesh::feedback {
+ // Follow Mesa st_program.c's NIR -> stream output translation. A generated
+ // VS can have different driver locations from the linked evaluation stage.
+-// Only accept packed dwords on stream zero, with whole active buffers.
++// Accept disjoint dword ranges on stream zero. Packing happens after link.
+ static inline bool describe(const nir_shader &s,pipe_stream_output_info &out,bool generated){
+     const auto *xfb=s.xfb_info;
+     out={};
+@@ -54,19 +54,20 @@
+     for(unsigned i=0;i<out.num_outputs;++i){
+         const auto &d=out.output[i];
+         auto &pos=cursor[d.output_buffer];
+-        if(pos!=d.dst_offset)return false;
+-        pos+=d.num_components;
++        if(pos>d.dst_offset)return false;
++        pos=d.dst_offset+d.num_components;
+     }
+     for(unsigned b=0;b<PIPE_MAX_SO_BUFFERS;b++)
+-        if(out.stride[b]!=cursor[b])return false;
++        if(out.stride[b]<cursor[b]||out.stride[b]>64)return false;
+     return true;
+ }
+ static inline bool linked(const nir_shader &s,const pipe_stream_output_info &state){
+     pipe_stream_output_info expected;
+     if(!describe(s,expected,false)||expected.num_outputs!=state.num_outputs)return false;
++    for(unsigned b=0;b<PIPE_MAX_SO_BUFFERS;b++)
++        if(state.stride[b]!=expected.stride[b])return false;
+     for(unsigned i=0;i<expected.num_outputs;++i){
+         const auto &a=expected.output[i];
+-        if(state.stride[a.output_buffer]!=expected.stride[a.output_buffer])return false;
+         bool found=false;
+         for(unsigned j=0;j<state.num_outputs;++j){
+             const auto &b=state.output[j];
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "route.hpp"
++#include "scatter.hpp"
+ #include "vertex.hpp"
+ #include "forward.hpp"
+ #include "scratch.hpp"
+@@ -206,6 +207,7 @@
+     Domain domain{};
+     unsigned input_count{};
+     unsigned stride[PIPE_MAX_SO_BUFFERS]{};
++    feedback::Scatter *sparse{};
+     bool points{};
+     ~Batch() {
+         if(!ctx) return;
+@@ -216,7 +218,7 @@
+         if(sampler) ctx->delete_sampler_state(ctx,sampler);
+     }
+     patch_result setup(pipe_context *c,const patch_state &st,control::Grid grid,
+-                       const patch_bindings &saved,Constants &used,nir_shader *orig,const Fetch &fetch,pipe_resource *index,Scratch &scratch) {
++                       const patch_bindings &saved,Constants &used,nir_shader *orig,const Fetch &fetch,pipe_resource *index,Scratch &scratch,feedback::Scatter &scatter) {
+         ctx=c;g=grid;input_count=fetch.slots;
+         auto dev=c->screen;
+         auto pre=fetch.lower(orig,g);
+@@ -266,6 +268,13 @@
+         if(!feedback::describe(*program->vertices,desc.stream_output,true)||
+            !feedback::targets(saved,desc.stream_output))return PATCH_BAD_BINDING;
+         for(unsigned i=0;i<PIPE_MAX_SO_BUFFERS;i++)stride[i]=desc.stream_output.stride[i];
++        auto layout=desc.stream_output;
++        if(feedback::compact(desc.stream_output)&&saved.target_count){
++            auto result=scatter.prepare(c,saved,layout,desc.stream_output,
++                                        grid.patches*grid.instances*index_stride);
++            if(result!=PATCH_OK)return result;
++            sparse=&scatter;
++        }
+         desc.type=PIPE_SHADER_IR_NIR;desc.ir.nir=program->vertices.release();
+         if(dev->finalize_nir) dev->finalize_nir(dev,desc.ir.nir,true);
+         vs=c->create_vs_state(c,&desc);
+@@ -273,7 +282,7 @@
+         if (!cs[0] || !cs[1] || !cs[2] || !vs || !ve) return PATCH_COMPILE;
+         return PATCH_OK;
+     }
+-    void launch(patch_state &st,const patch_bindings &saved,const Constants &used,Restore &restore,
++    bool launch(patch_state &st,const patch_bindings &saved,const Constants &used,Restore &restore,
+                 unsigned first=0,unsigned active=0) {
+         const unsigned rows=active?active:g.patches;
+         if(g.commands){
+@@ -320,11 +329,20 @@
+         pipe_draw_start_count_bias range{};
+         pipe_draw_indirect_info indirect{};
+         indirect.buffer=v[4].buffer;indirect.stride=20;indirect.draw_count=rows*g.instances;
+-        feedback::Cursor feedback;
+-        feedback.start(ctx,saved);
+-        st.forward(ctx,&info,0,&indirect,&range,1);
+-        feedback.finish(ctx,saved,stride,points?1:domain==Domain::Isoline?2:3);
++        feedback::Cursor cursor;
++        const auto mode=static_cast<enum mesa_prim>(info.mode);
++        const unsigned vertices=points?1:domain==Domain::Isoline?2:3;
++        unsigned before=0;
++        if(sparse)before=sparse->start(saved,mode);
++        else cursor.start(ctx,saved);
++        st.forward(ctx,&info,0,&indirect,&range,1);
++        if(sparse){
++            const unsigned initial=*saved.targets[0].offset;
++            if(!sparse->finish(saved,mode,before,vertices))return false;
++            if(initial!=*saved.targets[0].offset)st.dispatched+=saved.target_count;
++        }else cursor.finish(ctx,saved,stride,vertices);
+         st.batches++;st.indirect+=indirect.draw_count;st.patches+=indirect.draw_count;
++        return true;
+     }
+ };
+ 
+@@ -425,6 +443,7 @@
+                                  (draws+per_batch/patches-1)/(per_batch/patches);
+     if(count>1&&!b.submit_readers&&!ctx->flush)return PATCH_BAD_BINDING;
+     Scratch scratch;
++    feedback::Scatter scatter;
+     std::unique_ptr<Batch[]> batches(new(std::nothrow) Batch[count]);
+     if (!batches) return PATCH_ALLOC;
+     // Size through the last occupied location, including any explicit
+@@ -444,7 +463,7 @@
+             grid.inputs=source->info.outputs_written;
+             grid.mask=VARYING_BIT_POS|(draw.control->info.outputs_written&control::Grid::generic);
+             if(pos>=count) return PATCH_CAPACITY;
+-            auto status=batches[pos++].setup(ctx,draw,grid,b,used,source.get(),f,idx,scratch);
++            auto status=batches[pos++].setup(ctx,draw,grid,b,used,source.get(),f,idx,scratch,scatter);
+             if(status!=PATCH_OK) return status;
+         }
+         instance+=instances;
+@@ -469,7 +488,7 @@
+             if(page)scratch.before_reuse(ctx,b);
+             restore.compute.bind(MESA_SHADER_COMPUTE,{});
+             window.launch(state,split?idx:nullptr,page!=0);
+-            batches[0].launch(state,b,used,restore);
++            if(!batches[0].launch(state,b,used,restore))return PATCH_NO_REPLY;
+         }
+         return PATCH_OK;
+     }
+@@ -480,12 +499,12 @@
+         for(;;){
+             restore.compute.bind(MESA_SHADER_COMPUTE,{});
+             restart.launch(idx,state,cmd,split);
+-            if(initial)batches[0].launch(state,b,used,restore);
++            if(initial&&!batches[0].launch(state,b,used,restore))return PATCH_NO_REPLY;
+             const auto result=restart.reply();
+             if(result!=PATCH_OK&&result!=PATCH_IDLE)return result;
+             for(unsigned i=initial?per_batch:0;i<restart.live;i+=per_batch){
+                 if(i)scratch.before_reuse(ctx,b);
+-                batches[0].launch(state,b,used,restore,i,std::min(per_batch,restart.live-i));
++                if(!batches[0].launch(state,b,used,restore,i,std::min(per_batch,restart.live-i)))return PATCH_NO_REPLY;
+             }
+             if(result==PATCH_OK)return PATCH_OK;
+             if(initial||restart.live)scratch.before_reuse(ctx,b);
+@@ -498,7 +517,7 @@
+     }
+     for(unsigned i=0;i<count;++i){
+         if(i)scratch.before_reuse(ctx,b);
+-        batches[i].launch(state,b,used,restore);
++        if(!batches[i].launch(state,b,used,restore))return PATCH_NO_REPLY;
+     }
+     return PATCH_OK;
+ }
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -26,6 +26,7 @@
+         uint32_t *offset,*recorded;
+         unsigned bytes;
+     } targets[PIPE_MAX_SO_BUFFERS];
++    struct pipe_stream_output_target *stream[PIPE_MAX_SO_BUFFERS];
+     void *vs, *cs, *ve;
+     struct nir_shader *source;
+     struct pipe_vertex_element input[PATCH_ATTRIBUTES];
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/scatter.hpp
+@@ -0,0 +1,176 @@
++// SPDX-License-Identifier: MIT
++// Transform feedback may skip words. Hardware capture is contiguous, so
++// capture into compact private buffers, then store just the named fields.
++#pragma once
++#include "feedback.hpp"
++#include "stages.hpp"
++#include "util/u_inlines.h"
++
++namespace mesh::feedback {
++inline bool compact(pipe_stream_output_info &out) {
++    unsigned pos[PIPE_MAX_SO_BUFFERS]={};
++    for(unsigned j=0;j<out.num_outputs;++j){
++        auto &v=out.output[j];
++        v.dst_offset=pos[v.output_buffer];
++        pos[v.output_buffer]+=v.num_components;
++    }
++    bool changed=false;
++    for(unsigned i=0;i<PIPE_MAX_SO_BUFFERS;i++){
++        changed|=out.stride[i]!=pos[i];
++        out.stride[i]=pos[i];
++    }
++    return changed;
++}
++
++constexpr unsigned lanes=16;
++inline Program scatter_kernel(const nir_shader_compiler_options *opts,unsigned slot,
++                              const pipe_stream_output_info &layout,unsigned width) {
++    auto b=nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,opts,"patch_scatter");
++    auto &info=b.shader->info;
++    info.num_ssbos=2;
++    info.workgroup_size[0]=lanes;info.workgroup_size[1]=info.workgroup_size[2]=1;
++    auto c=[&](unsigned n){return nir_imm_int(&b,n);};
++    auto group=nir_channel(&b,nir_load_workgroup_id(&b),0);
++    auto lane=nir_channel(&b,nir_load_local_invocation_id(&b),0);
++    auto id=nir_iadd(&b,nir_imul_imm(&b,group,lanes),lane);
++    auto src=nir_imul_imm(&b,id,4*width);
++    auto dst=nir_imul_imm(&b,id,4*layout.stride[slot]);
++    auto size=nir_get_ssbo_size(&b,32,c(0));
++    auto valid=nir_push_if(&b,nir_ult(&b,src,size));
++    unsigned used=0;
++    for(unsigned i=0;i<layout.num_outputs;i++){
++        auto &v=layout.output[i];
++        if(v.output_buffer!=slot)continue;
++        auto at=nir_iadd_imm(&b,src,4*used);
++        auto to=nir_iadd_imm(&b,dst,4*v.dst_offset);
++        const unsigned n=v.num_components;
++        auto data=nir_load_ssbo(&b,n,32,c(0),at,.access=ACCESS_NON_WRITEABLE,.align_mul=4);
++        nir_store_ssbo(&b,data,c(1),to,.write_mask=(1u<<n)-1,
++                       .access=ACCESS_NON_READABLE,.align_mul=4);
++        used+=n;
++    }
++    assert(used==width);
++    nir_pop_if(&b,valid);
++    nir_shader_gather_info(b.shader,nir_shader_get_entrypoint(b.shader));
++    return Program(b.shader);
++}
++
++struct Scatter {
++    pipe_context *ctx{};
++    pipe_stream_output_target *original[PIPE_MAX_SO_BUFFERS]{};
++    pipe_stream_output_target *stage[PIPE_MAX_SO_BUFFERS]{};
++    void *code[PIPE_MAX_SO_BUFFERS]{};
++    unsigned packed[PIPE_MAX_SO_BUFFERS]{}, stride[PIPE_MAX_SO_BUFFERS]{};
++    unsigned limit{},available{};
++    Scatter()=default;
++    Scatter(const Scatter&)=delete;
++    Scatter& operator=(const Scatter&)=delete;
++    ~Scatter(){
++        for(auto &s:code)if(s)ctx->delete_compute_state(ctx,s);
++        for(auto &s:original)pipe_so_target_reference(&s,nullptr);
++        for(auto &s:stage)pipe_so_target_reference(&s,nullptr);
++    }
++    patch_result prepare(pipe_context *c,const patch_bindings &b,
++                         const pipe_stream_output_info &layout,
++                         const pipe_stream_output_info &dense,unsigned max_rows){
++        if(!b.target_count||b.target_count>PIPE_MAX_SO_BUFFERS||
++           !max_rows||max_rows>16u*index_stride)return PATCH_CAPACITY;
++        if(ctx){
++            for(unsigned i=0;i<b.target_count;++i)
++                if(stride[i]!=layout.stride[i]||packed[i]!=dense.stride[i])return PATCH_BAD_STAGE;
++            return max_rows>limit?PATCH_CAPACITY:PATCH_OK;
++        }
++        ctx=c;
++        if(!c->create_stream_output_target||!c->set_stream_output_targets||
++           !c->stream_output_target_destroy||!b.capture_count)return PATCH_BAD_BINDING;
++        auto dev=c->screen;
++        if(dev->caps.shader_buffer_offset_alignment>4)return PATCH_BAD_BINDING;
++        limit=available=max_rows;
++        for(unsigned i=0;i<b.target_count;++i){
++            const auto &t=b.targets[i];
++            auto dst=b.stream[i];
++            stride[i]=layout.stride[i];packed[i]=dense.stride[i];
++            if(!t.offset||!t.recorded||!dst||!dst->buffer||dst->context!=c||
++               dst->buffer->screen!=dev||dst->buffer->target!=PIPE_BUFFER||
++               dst->buffer->bind&PIPE_BIND_SHARED||dst->buffer_offset%4||
++               t.bytes!=dst->buffer_size||dst->buffer_offset>dst->buffer->width0||
++               t.bytes>dst->buffer->width0-dst->buffer_offset||
++               !packed[i]||packed[i]>stride[i]||stride[i]>64||
++               *t.offset>t.bytes/(4*stride[i]))return PATCH_BAD_BINDING;
++            available=std::min(available,t.bytes/(4*stride[i])-*t.offset);
++            pipe_so_target_reference(&original[i],dst);
++        }
++        for(unsigned i=0;i<b.target_count;++i){
++            const auto bytes=4*std::max(1u,available)*packed[i];
++            if(4ull*available*stride[i]>dev->caps.max_shader_buffer_size||
++               bytes>dev->caps.max_shader_buffer_size)return PATCH_CAPACITY;
++            auto storage=pipe_buffer_create(dev,PIPE_BIND_STREAM_OUTPUT|PIPE_BIND_SHADER_BUFFER,
++                                            PIPE_USAGE_DEFAULT,bytes);
++            if(!storage)return PATCH_ALLOC;
++            stage[i]=c->create_stream_output_target(c,storage,0,bytes);
++            pipe_resource_reference(&storage,nullptr);
++            if(!stage[i])return PATCH_ALLOC;
++            auto shader=scatter_kernel(dev->nir_options[MESA_SHADER_COMPUTE],i,layout,packed[i]);
++            pipe_compute_state desc{};
++            if(dev->finalize_nir)dev->finalize_nir(dev,shader.get(),true);
++            desc.ir_type=PIPE_SHADER_IR_NIR;desc.prog=shader.release();
++            code[i]=c->create_compute_state(c,&desc);
++            if(!code[i])return PATCH_COMPILE;
++        }
++        return PATCH_OK;
++    }
++    unsigned start(const patch_bindings &b,enum mesa_prim mode){
++        unsigned reset[PIPE_MAX_SO_BUFFERS]={};
++        unsigned rows=available;
++        const unsigned before=b.capture_count(ctx);
++        for(unsigned i=0;i<b.target_count;++i){
++            const auto &t=b.targets[i];
++            const unsigned space=t.bytes/(4*stride[i]);
++            rows=std::min(rows,space-std::min(space,*t.offset));
++            if(b.submit_readers)b.submit_readers(ctx,stage[i]->buffer);
++        }
++        // Every buffer has room for the same number of complete primitives.
++        const unsigned vertices=mode==MESA_PRIM_POINTS?1:mode==MESA_PRIM_LINES?2:3;
++        rows-=rows%vertices;
++        for(unsigned i=0;i<b.target_count;++i)stage[i]->buffer_size=4*rows*packed[i];
++        ctx->set_stream_output_targets(ctx,b.target_count,stage,reset,mode);
++        return before;
++    }
++    bool finish(const patch_bindings &b,enum mesa_prim mode,unsigned before,unsigned vertices){
++        const unsigned primitives=b.capture_count(ctx)-before;
++        unsigned resume[PIPE_MAX_SO_BUFFERS];
++        std::fill_n(resume,b.target_count,~0u);
++        ctx->set_stream_output_targets(ctx,b.target_count,original,resume,mode);
++        return store(b,uint64_t(primitives)*vertices);
++    }
++    bool store(const patch_bindings &b,uint64_t rows){
++        if(!rows)return true;
++        for(unsigned i=0;i<b.target_count;++i)
++            if(rows>stage[i]->buffer_size/(4*packed[i])||
++               rows+*b.targets[i].offset>b.targets[i].bytes/(4*stride[i]))return false;
++        if(ctx->memory_barrier)ctx->memory_barrier(ctx,PIPE_BARRIER_SHADER_BUFFER);
++        else ctx->flush(ctx,nullptr,0);
++        for(unsigned i=0;i<b.target_count;++i){
++            auto &cursor=*b.targets[i].offset;
++            auto dst=original[i];
++            if(b.submit_readers)b.submit_readers(ctx,dst->buffer);
++            pipe_shader_buffer views[]={
++                {stage[i]->buffer,0,unsigned(4*rows*packed[i])},
++                {dst->buffer,dst->buffer_offset+4*cursor*stride[i],unsigned(4*rows*stride[i])}
++            };
++            ctx->bind_compute_state(ctx,code[i]);
++            ctx->set_shader_buffers(ctx,MESA_SHADER_COMPUTE,0,2,views,2);
++            pipe_grid_info grid{};
++            grid.work_dim=1;
++            grid.block[0]=lanes;grid.block[1]=grid.block[2]=1;
++            grid.grid[0]=unsigned((rows+lanes-1)/lanes);grid.grid[1]=grid.grid[2]=1;
++            ctx->launch_grid(ctx,&grid);
++            cursor+=unsigned(rows);
++            *b.targets[i].recorded=cursor;
++        }
++        if(ctx->memory_barrier)ctx->memory_barrier(ctx,PIPE_BARRIER_ALL);
++        else ctx->flush(ctx,nullptr,0);
++        return true;
++    }
++};
++}
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -562,6 +562,7 @@
+                                 b->targets[i].offset = &so->offset;
+                                 b->targets[i].recorded = &so->recorded_vertex_count;
+                                 b->targets[i].bytes = pt->buffer_size;
++                                b->stream[i] = pt;
+                         }
+                 }
+                 b->vertex_uniform_bytes = true;

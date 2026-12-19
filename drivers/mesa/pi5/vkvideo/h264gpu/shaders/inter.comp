@@ -1,0 +1,302 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// h264gpu: inter macroblocks (and I_PCM), one workgroup per macroblock, all
+// in parallel. Quarter-pel luma (6-tap), eighth-pel chroma, explicit and
+// implicit weighted prediction, then residual.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+layout(local_size_x = 64) in;
+#include "common.glsl"
+#include "resid.glsl"
+
+shared int pred[384];
+shared uint rec[48];
+
+// Slice record (see recon.cpp)
+const uint SL_REF = 4u, SL_LW = 100u, SL_CW = 196u;
+
+// Reference picture: a frame (parity 3) or one field of it (1 top, 2 bottom),
+// addressed as every other row of the frame.
+uint ref_slot(uint sl, uint list, int r, out uint parity) {
+  uint info = slicew[sl + SL_REF + list * 48u + uint(r)];
+  parity = (info >> 8) & 3u;
+  return (info & 0xFFu) * pc.slot_words;
+}
+
+// Luma height of the reference being read (a field is half the frame).
+bool g_fieldmb;   // MBAFF field macroblock
+int g_parity;     // current field parity (field picture or MBAFF field macroblock)
+int ref_rows() { return ((pc.flags & 1u) != 0u || g_fieldmb) ? int(pc.ref_h) >> 1 : int(pc.ref_h); }
+
+int rpx(uint base, uint stride, int x, int y) {
+  x = clamp(x, 0, int(pc.ref_w) - 1);
+  y = clamp(y, 0, ref_rows() - 1);
+  return int(get_px(base, stride, x, y));
+}
+
+int tap6(int a, int b, int c, int d, int e, int f) { return a - 5 * b + 20 * c + 20 * d - 5 * e + f; }
+
+// ---- Register-window luma MC: one thread makes 4 horizontally adjacent
+// pixels of one 4x4 block (one output word, one motion vector). It loads the
+// 6 rows x 9 samples it needs (x-2..x+6, y-2..y+3 around the full-sample
+// position) as 3 words per row, shifted so that sample k is byte k.
+uint W[6][3];
+int ws(int k, int r) { return int((W[r][k >> 2] >> (8u * uint(k & 3))) & 0xFFu); }
+
+void load_window(uint base, uint st, int x, int y) {
+  int H = ref_rows(), Wd = int(pc.ref_w);
+  bool xin = x - 2 >= 0 && x + 6 < Wd;
+  [[unroll]] for (int r = 0; r < 6; r++) {
+    int yy = clamp(y - 2 + r, 0, H - 1);
+    uint row = base + uint(yy) * st;
+    if (xin) {
+      int xs = x - 2;
+      uint o = uint(xs & 3) * 8u;
+      uint a = pool[row + uint(xs >> 2)], b = pool[row + uint(xs >> 2) + 1u], c = pool[row + uint(xs >> 2) + 2u];
+      // samples x-2..x+6 are bytes (xs & 3) .. (xs & 3) + 8 <= 11: three words
+      if (o == 0u) {
+        W[r][0] = a; W[r][1] = b; W[r][2] = c;
+      } else {
+        W[r][0] = (a >> o) | (b << (32u - o));
+        W[r][1] = (b >> o) | (c << (32u - o));
+        W[r][2] = c >> o;
+      }
+    } else {
+      [[unroll]] for (int w = 0; w < 3; w++) {
+        uint v = 0u;
+        [[unroll]] for (int k = 0; k < 4; k++) {
+          int xx = clamp(x - 2 + w * 4 + k, 0, Wd - 1);
+          v |= get_px(base, st, xx, yy) << (8u * uint(k));
+        }
+        W[r][w] = v;
+      }
+    }
+  }
+}
+
+// sample at (dx, dy) relative to the pixel's full-sample position; the
+// pixel is p (0..3) samples right of the window origin + 2
+int wb1(int p, int dy) {
+  return tap6(ws(p, dy + 2), ws(p + 1, dy + 2), ws(p + 2, dy + 2), ws(p + 3, dy + 2), ws(p + 4, dy + 2), ws(p + 5, dy + 2));
+}
+int wh1(int p, int dx) {
+  int k = p + 2 + dx;
+  return tap6(ws(k, 0), ws(k, 1), ws(k, 2), ws(k, 3), ws(k, 4), ws(k, 5));
+}
+int wb(int p, int dy) { return clip255((wb1(p, dy) + 16) >> 5); }
+int wh(int p, int dx) { return clip255((wh1(p, dx) + 16) >> 5); }
+int wj(int p) {
+  // vertical 6-tap over the unrounded horizontal half samples of rows -2..3
+  int t0 = tap6(ws(p, 0), ws(p + 1, 0), ws(p + 2, 0), ws(p + 3, 0), ws(p + 4, 0), ws(p + 5, 0));
+  int t1 = tap6(ws(p, 1), ws(p + 1, 1), ws(p + 2, 1), ws(p + 3, 1), ws(p + 4, 1), ws(p + 5, 1));
+  int t2 = tap6(ws(p, 2), ws(p + 1, 2), ws(p + 2, 2), ws(p + 3, 2), ws(p + 4, 2), ws(p + 5, 2));
+  int t3 = tap6(ws(p, 3), ws(p + 1, 3), ws(p + 2, 3), ws(p + 3, 3), ws(p + 4, 3), ws(p + 5, 3));
+  int t4 = tap6(ws(p, 4), ws(p + 1, 4), ws(p + 2, 4), ws(p + 3, 4), ws(p + 4, 4), ws(p + 5, 4));
+  int t5 = tap6(ws(p, 5), ws(p + 1, 5), ws(p + 2, 5), ws(p + 3, 5), ws(p + 4, 5), ws(p + 5, 5));
+  return clip255((tap6(t0, t1, t2, t3, t4, t5) + 512) >> 10);
+}
+int G0(int p, int dx, int dy) { return ws(p + 2 + dx, dy + 2); }
+
+// H.264 8.4.2.2.1 from the window, pixel p of the thread's 4
+int mc_luma_w(int p, int fx, int fy) {
+  int G = G0(p, 0, 0);
+  if (fx == 0 && fy == 0) return G;
+  if (fy == 0) {
+    int b = wb(p, 0);
+    if (fx == 2) return b;
+    return (b + (fx == 1 ? G : G0(p, 1, 0)) + 1) >> 1;
+  }
+  if (fx == 0) {
+    int h = wh(p, 0);
+    if (fy == 2) return h;
+    return (h + (fy == 1 ? G : G0(p, 0, 1)) + 1) >> 1;
+  }
+  if (fx == 2 || fy == 2) {
+    int j = wj(p);
+    if (fx == 2 && fy == 2) return j;
+    int v;
+    if (fx == 2) v = wb(p, fy == 1 ? 0 : 1);
+    else v = wh(p, fx == 1 ? 0 : 1);
+    return (j + v + 1) >> 1;
+  }
+  int b = wb(p, fy == 1 ? 0 : 1);
+  int h = wh(p, fx == 1 ? 0 : 1);
+  return (b + h + 1) >> 1;
+}
+
+int mc_chroma(uint base, uint st, int x, int y, int mvx, int mvy) {
+  int xi = x + (mvx >> 3), yi = y + (mvy >> 3);
+  int fx = mvx & 7, fy = mvy & 7;
+  int cw = int(pc.ref_w) >> 1, ch = ref_rows() >> 1;
+  int x0 = clamp(xi, 0, cw - 1), x1 = clamp(xi + 1, 0, cw - 1);
+  int y0 = clamp(yi, 0, ch - 1), y1 = clamp(yi + 1, 0, ch - 1);
+  int A = int(get_px(base, st, x0, y0)), B = int(get_px(base, st, x1, y0));
+  int C = int(get_px(base, st, x0, y1)), D = int(get_px(base, st, x1, y1));
+  return ((8 - fx) * (8 - fy) * A + fx * (8 - fy) * B + (8 - fx) * fy * C + fx * fy * D + 32) >> 6;
+}
+
+int ref_of(uint list, uint b) {
+  uint w = rec[7u + list * 4u + (b >> 2)];
+  return (int(w << (24u - 8u * (b & 3u)))) >> 24;
+}
+ivec2 mv_of(uint list, uint b) {
+  uint w = rec[15u + list * 16u + b];
+  return ivec2((int(w) << 16) >> 16, int(w) >> 16);
+}
+int wlo(uint w) { return (int(w) << 16) >> 16; }
+int whi(uint w) { return int(w) >> 16; }
+
+int weight1(int p, int denom, int w, int o) {
+  int off = o << denom;
+  if (denom > 0) off += 1 << (denom - 1);
+  return clip255((p * w + off) >> denom);
+}
+int weight2(int p0, int p1, int denom, int w0, int w1, int o) {
+  int off = ((o + 1) | 1) << denom;
+  return clip255((p0 * w0 + p1 * w1 + off) >> (denom + 1));
+}
+
+// Weighted sample prediction (8.4.2.3) from the list predictions p0, p1.
+int weighted(uint sl, uint plane, int r0, int r1, int p0, int p1) {
+  uint f = slicew[sl];
+  uint uw = f & 3u, uwc = (f >> 2) & 1u;
+  int ld = int((f >> 4) & 7u), cd = int((f >> 8) & 7u);
+  if (r0 >= 0 && r1 >= 0) {
+    if (uw == 2u) {
+      int w0 = int(slicew[slicew[sl + 2u] + (uint(r0) * slicew[sl + 3u] + uint(r1)) * 2u + uint(g_parity)]);
+      if (w0 == 32) return (p0 + p1 + 1) >> 1;
+      return weight2(p0, p1, 5, w0, 64 - w0, 0);
+    }
+    if (uw == 1u) {
+      if (plane == 0u) {
+        uint a = slicew[sl + SL_LW + uint(r0)], c = slicew[sl + SL_LW + 48u + uint(r1)];
+        return weight2(p0, p1, ld, wlo(a), wlo(c), whi(a) + whi(c));
+      }
+      uint a = slicew[sl + SL_CW + uint(r0) * 2u + plane - 1u];
+      uint c = slicew[sl + SL_CW + (48u + uint(r1)) * 2u + plane - 1u];
+      return weight2(p0, p1, cd, wlo(a), wlo(c), whi(a) + whi(c));
+    }
+    return (p0 + p1 + 1) >> 1;
+  }
+  uint l = r0 >= 0 ? 0u : 1u;
+  int r = r0 >= 0 ? r0 : r1;
+  int v = r0 >= 0 ? p0 : p1;
+  if (uw == 1u) {
+    if (plane == 0u) {
+      uint a = slicew[sl + SL_LW + l * 48u + uint(r)];
+      return weight1(v, ld, wlo(a), whi(a));
+    }
+    if (uwc != 0u) {
+      uint a = slicew[sl + SL_CW + (l * 48u + uint(r)) * 2u + plane - 1u];
+      return weight1(v, cd, wlo(a), whi(a));
+    }
+  }
+  return v;
+}
+
+// Chroma prediction of one list at chroma position (x, y).
+int chroma_list(uint sl, uint plane, uint l, int r, uint b, int x, int y) {
+  uint par;
+  uint base = ref_slot(sl, l, r, par);
+  ivec2 mv = mv_of(l, b);
+  bool fieldref = par != 3u;
+  uint bot = par == 2u ? 1u : 0u;
+  // chroma offset when predicting from a field of opposite parity (8.4.1.4)
+  if (fieldref) mv.y += 2 * (g_parity - int(bot));
+  return mc_chroma(base + (plane == 1u ? pc.cb_off : pc.cr_off) + bot * pc.frame_cstride,
+                   pc.frame_cstride << (fieldref ? 1 : 0), x, y, mv.x, mv.y);
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  uint mb = listw[pc.list_off + gl_WorkGroupID.x];
+  if (t < 48u) rec[t] = mbrec[mb * MB_WORDS + t];
+  barrier();
+  uint flags = rec[0] & 0xFFu;
+  uint cbp = (rec[0] >> 8) & 0xFFu;
+  uint sl = rec[2];
+  uint coff = rec[3];
+  int mbx = int(rec[47] & 0xFFFFu), mby = int(rec[47] >> 16);
+  g_fieldmb = (flags & MBF_FIELD) != 0u;
+  // FFmpeg indexes implicit weights and the chroma field offset by mb_y & 1
+  // (frame macroblock rows in MBAFF, the field parity in field pictures)
+  g_parity = (pc.flags & 1u) != 0u ? int((pc.flags >> 1) & 1u) : (mby & 1);
+  ivec2 ry = mb_rows(mby, g_fieldmb, 16), rc = mb_rows(mby, g_fieldmb, 8);
+  // prediction position: field rows for a field macroblock
+  int py = g_fieldmb ? (mby >> 1) * 16 : mby * 16;
+
+  if ((flags & MBF_PCM) != 0u) {
+    // 384 bytes: 16 rows of luma, 8 rows Cb, 8 rows Cr; 96 words
+    for (uint w = t; w < 96u; w += 64u) {
+      uint v = coefw[coff + w];
+      if (w < 64u) {
+        pool[pc.cur_y + uint(ry.x + int(w >> 2) * ry.y) * pc.ystride + uint(mbx * 4) + (w & 3u)] = v;
+      } else {
+        uint c = (w - 64u) >> 4, q = (w - 64u) & 15u;
+        if (gray()) v = 0x80808080u;
+        pool[(c == 0u ? pc.cur_cb : pc.cur_cr) + uint(rc.x + int(q >> 1) * rc.y) * pc.cstride + uint(mbx * 2) + (q & 1u)] = v;
+      }
+    }
+    return;
+  }
+
+  {
+    uint y = t >> 2, xw = t & 3u;
+    uint b = (y >> 2) * 4u + xw;
+    int r0 = ref_of(0u, b), r1 = ref_of(1u, b);
+    int lp[2][4];
+    for (uint l = 0u; l < 2u; l++) {
+      int r = l == 0u ? r0 : r1;
+      for (int k = 0; k < 4; k++) lp[l][k] = 0;
+      if (r < 0) continue;
+      uint par;
+      uint base = ref_slot(sl, l, r, par);
+      bool fieldref = par != 3u;
+      ivec2 mv = mv_of(l, b);
+      load_window(base + (par == 2u ? pc.frame_ystride : 0u), pc.frame_ystride << (fieldref ? 1 : 0),
+                  mbx * 16 + int(xw) * 4 + (mv.x >> 2), py + int(y) + (mv.y >> 2));
+      [[unroll]] for (int k = 0; k < 4; k++) lp[l][k] = mc_luma_w(k, mv.x & 3, mv.y & 3);
+    }
+    for (int k = 0; k < 4; k++) pred[y * 16u + xw * 4u + uint(k)] = weighted(sl, 0u, r0, r1, lp[0][k], lp[1][k]);
+  }
+  for (uint i = t; i < 128u; i += 64u) {
+    uint c = i >> 6, q = i & 63u, x = q & 7u, y = q >> 3;
+    uint b = (y >> 1) * 4u + (x >> 1);
+    int r0 = ref_of(0u, b), r1 = ref_of(1u, b);
+    int cx = mbx * 8 + int(x), cy = (py >> 1) + int(y);
+    int p0 = r0 >= 0 ? chroma_list(sl, 1u + c, 0u, r0, b, cx, cy) : 0;
+    int p1 = r1 >= 0 ? chroma_list(sl, 1u + c, 1u, r1, b, cx, cy) : 0;
+    pred[256u + i] = gray() ? 128 : weighted(sl, 1u + c, r0, r1, p0, p1);
+  }
+  resid_clear(t);
+  barrier();
+  if (coff != 0xFFFFFFFFu) {
+    uint dset = slicew[sl + 1u];
+    uint qp = rec[1] & 0xFFu, cqp0 = (rec[1] >> 8) & 0xFFu, cqp1 = (rec[1] >> 16) & 0xFFu;
+    if ((cbp & 15u) != 0u) {
+      if ((flags & MBF_8x8DCT) != 0u)
+        resid_luma8x8(t, coff, dset, 3u, qp);
+      else
+        resid_luma4x4(t, coff, dset, 3u, qp, false);
+    }
+    if ((cbp & 0x30u) != 0u) resid_chroma(t, coff, dset, false, cqp0, cqp1);
+  }
+  // write 64 luma words and 32 chroma words
+  {
+    uint y = t >> 2, xw = t & 3u;
+    uint v = 0u;
+    for (uint k = 0u; k < 4u; k++) {
+      uint i = y * 16u + xw * 4u + k;
+      v |= uint(clip255(pred[i] + res[i])) << (8u * k);
+    }
+    pool[pc.cur_y + uint(ry.x + int(y) * ry.y) * pc.ystride + uint(mbx * 4) + xw] = v;
+  }
+  if (t < 32u) {
+    uint c = t >> 4, q = t & 15u, y = q >> 1, xw = q & 1u;
+    uint v = 0u;
+    for (uint k = 0u; k < 4u; k++) {
+      uint i = 256u + c * 64u + y * 8u + xw * 4u + k;
+      v |= uint(clip255(pred[i] + res[i])) << (8u * k);
+    }
+    pool[(c == 0u ? pc.cur_cb : pc.cur_cr) + uint(rc.x + int(y) * rc.y) * pc.cstride + uint(mbx * 2) + xw] = v;
+  }
+}

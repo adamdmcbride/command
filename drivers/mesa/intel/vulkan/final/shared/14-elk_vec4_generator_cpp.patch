@@ -1,0 +1,103 @@
+diff --git a/src/intel/compiler/elk/elk_vec4_generator.cpp b/src/intel/compiler/elk/elk_vec4_generator.cpp
+index 02af2e1..e485317 100644
+--- a/src/intel/compiler/elk/elk_vec4_generator.cpp
++++ b/src/intel/compiler/elk/elk_vec4_generator.cpp
+@@ -195,7 +195,19 @@ generate_tex(struct elk_codegen *p,
+     * to set it up explicitly and load the offset bitfield.  Otherwise, we can
+     * use an implied move from g0 to the first message register.
+     */
+-   if (inst->header_size != 0) {
++   if (inst->header_size != 0 && inst->header_prebuilt) {
++      /* DWords 0-2 were written by the IR (runtime texel offset). */
++      struct elk_reg header =
++         retype(elk_message_reg(inst->base_mrf), ELK_REGISTER_TYPE_UD);
++      elk_push_insn_state(p);
++      elk_set_default_mask_control(p, ELK_MASK_DISABLE);
++      elk_set_default_access_mode(p, ELK_ALIGN_1);
++      if (!inst->src[0].is_null())
++         elk_MOV(p, get_element_ud(header, 3), get_element_ud(src, 0));
++      else
++         elk_adjust_sampler_state_pointer(p, header, sampler_index);
++      elk_pop_insn_state(p);
++   } else if (inst->header_size != 0) {
+       if (devinfo->ver < 6 && !inst->offset) {
+          /* Set up an implied move from g0 to the MRF. */
+          src = elk_vec8_grf(0, 0);
+@@ -226,7 +238,13 @@ generate_tex(struct elk_codegen *p,
+             elk_MOV(p, get_element_ud(header, 2), elk_imm_ud(dw2));
+          }
+ 
+-         elk_adjust_sampler_state_pointer(p, header, sampler_index);
++         /* convert_to_hw_regs turns BAD_FILE into the null register. */
++         if (!inst->src[0].is_null()) {
++            /* Bindless sampler handle: absolute Sampler State Pointer. */
++            elk_MOV(p, get_element_ud(header, 3), get_element_ud(src, 0));
++         } else {
++            elk_adjust_sampler_state_pointer(p, header, sampler_index);
++         }
+          elk_pop_insn_state(p);
+       }
+    }
+@@ -261,10 +279,14 @@ generate_tex(struct elk_codegen *p,
+       uint32_t surface = surface_index.ud;
+       uint32_t sampler = sampler_index.ud;
+ 
++      /* With a bindless handle, src is the handle already written to the
++       * header (M0.3), not message data: pass null so no implied move
++       * overwrites the header.
++       */
+       elk_SAMPLE(p,
+                  dst,
+                  inst->base_mrf,
+-                 src,
++                 inst->src[0].is_null() ? src : retype(elk_null_reg(), src.type),
+                  surface,
+                  sampler % 16,
+                  msg_type,
+@@ -298,6 +320,10 @@ generate_tex(struct elk_codegen *p,
+ 
+       elk_pop_insn_state(p);
+ 
++      /* A bindless handle is not message data (see above). */
++      if (!inst->src[0].is_null())
++         src = retype(elk_null_reg(), src.type);
++
+       if (inst->base_mrf != -1)
+          elk_gfx6_resolve_implied_move(p, &src, inst->base_mrf);
+ 
+@@ -1964,7 +1990,34 @@ generate_code(struct elk_codegen *p,
+ 
+       case ELK_SHADER_OPCODE_BROADCAST:
+          assert(inst->force_writemask_all);
+-         elk_broadcast(p, dst, src[0], src[1]);
++         if (inst->src[2].file == IMM) {
++            /* Command HasVK (read_first_invocation): copy the chosen
++             * vertex's vec4 into both SIMD4x2 halves, not only the first.
++             * src[1] is 0 or 1 in the first half (FIND_LIVE_CHANNEL).
++             */
++            elk_push_insn_state(p);
++            elk_set_default_mask_control(p, ELK_MASK_DISABLE);
++            elk_set_default_exec_size(p, ELK_EXECUTE_8);
++            if (src[0].file == ELK_IMMEDIATE_VALUE || src[0].vstride == 0) {
++               elk_MOV(p, dst, retype(src[0], dst.type));
++               elk_pop_insn_state(p);
++               break;
++            }
++            elk_inst *sel_flag =
++               elk_MOV(p, retype(elk_null_reg(), ELK_REGISTER_TYPE_UD),
++                       stride(elk_swizzle(src[1], ELK_SWIZZLE_XXXX), 0, 4, 1));
++            elk_inst_set_pred_control(p->devinfo, sel_flag, ELK_PREDICATE_NONE);
++            elk_inst_set_cond_modifier(p->devinfo, sel_flag, ELK_CONDITIONAL_NZ);
++            elk_inst_set_flag_reg_nr(p->devinfo, sel_flag, 1);
++            const struct elk_reg v = retype(src[0], dst.type);
++            elk_inst *sel = elk_SEL(p, dst, stride(suboffset(v, 4), 0, 4, 1),
++                                    stride(v, 0, 4, 1));
++            elk_inst_set_pred_control(p->devinfo, sel, ELK_PREDICATE_NORMAL);
++            elk_inst_set_flag_reg_nr(p->devinfo, sel, 1);
++            elk_pop_insn_state(p);
++         } else {
++            elk_broadcast(p, dst, src[0], src[1]);
++         }
+          break;
+ 
+       case ELK_VS_OPCODE_UNPACK_FLAGS_SIMD4X2:

@@ -1,0 +1,56 @@
+Subject: [EXPERIMENT] drm/ttm: opt into Pi 5 DMA mappings on r26
+
+Adapted from Yang Bo, drm/ttm: Use dmacoherent allocations on ARM64
+https://github.com/raspberrypi/linux/commit/15ab3d18d71980f68e04cf7ea7a14e0e1fc0f539
+Base Linux 292ac9b693fa0ccb541abb54c60a8507507ce364, as patched for Command r26.
+Retain the upstream file licenses. Limit to a separate, default-off PCI test
+kernel. The non-snooping workaround applies to every TTM user on that build.
+
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -207,6 +207,14 @@
+ 	  GPU memory management subsystem for devices with multiple
+ 	  GPU memory types. Will be enabled automatically if a device driver
+ 	  uses it.
++
++config DRM_TTM_PI5_DMA
++	bool "Use DMA-coherent cached TTM mappings on the Pi 5"
++	depends on DRM_TTM && ARM64 && ARCH_BCM2835 && DRM_AMDGPU
++	help
++	  Experimental Pi 5 PCIe GPU profile for controllers without cache
++	  snooping. Affects all TTM clients on this kernel. Leave disabled
++	  for normal builds.
+
+ config DRM_EXEC
+ 	tristate
+--- a/drivers/gpu/drm/ttm/ttm_bo_util.c
++++ b/drivers/gpu/drm/ttm/ttm_bo_util.c
+@@ -380,7 +380,8 @@
+ 	if (!ttm->pages)
+ 		return -EINVAL;
+
+-	if (num_pages == 1 && ttm->caching == ttm_cached &&
++	if (!IS_ENABLED(CONFIG_DRM_TTM_PI5_DMA) &&
++	    num_pages == 1 && ttm->caching == ttm_cached &&
+ 	    !(man->use_tt && (ttm->page_flags & TTM_TT_FLAG_DECRYPTED))) {
+ 		/*
+ 		 * We're mapping a single page, and the desired
+--- a/drivers/gpu/drm/ttm/ttm_module.c
++++ b/drivers/gpu/drm/ttm/ttm_module.c
+@@ -60,9 +60,14 @@
+  */
+ pgprot_t ttm_prot_from_caching(enum ttm_caching caching, pgprot_t tmp)
+ {
+-	/* Cached mappings need no adjustment */
+-	if (caching == ttm_cached)
++	/* The Pi 5 PCIe controller lacks cache snooping. */
++	if (caching == ttm_cached) {
++#ifdef CONFIG_DRM_TTM_PI5_DMA
++		return pgprot_dmacoherent(tmp);
++#else
+ 		return tmp;
++#endif
++	}
+
+ #if defined(__i386__) || defined(__x86_64__)
+ 	if (caching == ttm_write_combined)

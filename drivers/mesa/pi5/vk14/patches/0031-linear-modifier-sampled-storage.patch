@@ -1,0 +1,495 @@
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index bc64ae9..43dc9cc 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -30,6 +30,7 @@ v3dv_entrypoints = custom_target(
+ 
+ libv3dv_files = files(
+   'v3dv_bc.c',
++  'v3dv_linear_mod.c',
+   'v3dv_bo.c',
+   'v3dv_bo.h',
+   'v3dv_cl.c',
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 1b211b0..8c8eb74 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -4102,6 +4102,7 @@ v3dv_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+ {
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+    v3dv_cmd_buffer_emit_pipeline_barrier(cmd_buffer, pDependencyInfo);
++   v3dv_linear_mod_barrier(cmd_buffer, pDependencyInfo);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 842be7a..88559fe 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -3280,6 +3280,13 @@ get_image_memory_requirements(struct v3dv_image *image,
+       .alignment = image->planes[0].alignment,
+       .size = image->non_disjoint_size ? image->non_disjoint_size + V3D_TFU_READAHEAD_SIZE : 0
+    };
++   if (image->linear_mod.enabled) {
++      /* The application's memory holds the linear layout */
++      pMemoryRequirements->memoryRequirements.alignment =
++         image->linear_mod.alignment;
++      pMemoryRequirements->memoryRequirements.size =
++         image->linear_mod.size + V3D_TFU_READAHEAD_SIZE;
++   }
+ 
+    if (planeAspect != VK_IMAGE_ASPECT_NONE) {
+       assert(image->format->plane_count > 1);
+@@ -3378,12 +3385,19 @@ set_bind_status(const void *pNext, VkResult result)
+       *status->pResult = result;
+ }
+ 
+-static void
++static VkResult
+ bind_image_memory(const VkBindImageMemoryInfo *info)
+ {
+    V3DV_FROM_HANDLE(v3dv_image, image, info->image);
+    V3DV_FROM_HANDLE(v3dv_device_memory, mem, info->memory);
+ 
++   if (image->linear_mod.enabled) {
++      struct v3dv_device *device =
++         container_of(image->vk.base.device, struct v3dv_device, vk);
++      return v3dv_linear_mod_bind(device, image, info->memory,
++                                  info->memoryOffset);
++   }
++
+    /* Valid usage:
+     *
+     *   "memoryOffset must be an integer multiple of the alignment member of
+@@ -3427,6 +3441,7 @@ bind_image_memory(const VkBindImageMemoryInfo *info)
+       image->planes[plane].mem = mem;
+       image->planes[plane].mem_offset = offset;
+    }
++   return VK_SUCCESS;
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -3523,7 +3538,12 @@ v3dv_BindImageMemory2(VkDevice _device,
+ #endif
+       } else
+       {
+-         bind_image_memory(&pBindInfos[i]);
++         VkResult result = bind_image_memory(&pBindInfos[i]);
++         if (result != VK_SUCCESS) {
++            set_bind_status(pBindInfos[i].pNext, result);
++            if (ret == VK_SUCCESS)
++               ret = result;
++         }
+       }
+    }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_formats.c b/src/broadcom/vulkan/v3dv_formats.c
+index 85cd294..98b05a6 100644
+--- a/src/broadcom/vulkan/v3dv_formats.c
++++ b/src/broadcom/vulkan/v3dv_formats.c
+@@ -139,6 +139,20 @@ format_supports_host_transfer(VkFormat vk_format)
+    return bs == 1 || bs == 2 || bs == 4 || bs == 8 || bs == 16;
+ }
+ 
++/* v3dv_linear_mod.c */
++bool
++v3dv_linear_mod_format(const struct v3dv_physical_device *pdevice,
++                       VkFormat format)
++{
++   if (vk_format_get_plane_count(format) != 1 ||
++       vk_format_aspects(format) != VK_IMAGE_ASPECT_COLOR_BIT ||
++       vk_format_is_compressed(format) || v3dv_format_is_bc_emulated(format))
++      return false;
++   const struct v3dv_format *f = v3d_X((&pdevice->devinfo), get_format)(format);
++   return f && f->plane_count == 1 &&
++          f->planes[0].tex_type != TEXTURE_DATA_FORMAT_NO;
++}
++
+ static VkFormatFeatureFlags2
+ image_format_plane_features(struct v3dv_physical_device *pdevice,
+                             VkFormat vk_format,
+@@ -408,6 +422,12 @@ v3dv_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
+       .bufferFeatures = vk_format_features2_to_features(buffer2),
+    };
+ 
++   /* DRM_FORMAT_MOD_LINEAR images can also be sampled and used for storage
++    * through a tiled copy (v3dv_linear_mod.c).
++    */
++   const VkFormatFeatureFlags2 mod_linear2 = linear2 &&
++      v3dv_linear_mod_format(pdevice, format) ? linear2 | optimal2 : linear2;
++
+    vk_foreach_struct(sType, ext, pFormatProperties->pNext) {
+       switch ((unsigned)sType) {
+       case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT: {
+@@ -421,7 +441,7 @@ v3dv_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
+                mod_props->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+                mod_props->drmFormatModifierPlaneCount = 1;
+                mod_props->drmFormatModifierTilingFeatures =
+-                  pFormatProperties->formatProperties.linearTilingFeatures;
++                  vk_format_features2_to_features(mod_linear2);
+             }
+          }
+          if (pFormatProperties->formatProperties.optimalTilingFeatures) {
+@@ -445,7 +465,7 @@ v3dv_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
+                                      &out, mod_props) {
+                mod_props->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+                mod_props->drmFormatModifierPlaneCount = 1;
+-               mod_props->drmFormatModifierTilingFeatures = linear2;
++               mod_props->drmFormatModifierTilingFeatures = mod_linear2;
+             }
+          }
+          if (optimal2) {
+@@ -823,13 +843,31 @@ v3dv_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
+       }
+    }
+ 
++   /* A DRM_FORMAT_MOD_LINEAR image that is sampled or used for storage is
++    * backed by a tiled copy (v3dv_linear_mod.c): check it as an optimal
++    * image with one level, one layer and one sample.
++    */
++   const bool linear_mod =
++      drm_format_mod_info &&
++      drm_format_mod_info->drmFormatModifier == DRM_FORMAT_MOD_LINEAR &&
++      v3dv_linear_mod_usage(base_info->type, base_info->flags,
++                            base_info->usage) &&
++      v3dv_linear_mod_format(physical_device, base_info->format);
++
+    VkResult result =
+-      get_image_format_properties(physical_device, base_info, tiling,
++      get_image_format_properties(physical_device, base_info,
++                                  linear_mod ? VK_IMAGE_TILING_OPTIMAL : tiling,
+                                   &base_props->imageFormatProperties,
+                                   ycbcr_props);
+    if (result != VK_SUCCESS)
+       goto done;
+ 
++   if (linear_mod) {
++      base_props->imageFormatProperties.maxMipLevels = 1;
++      base_props->imageFormatProperties.maxArrayLayers = 1;
++      base_props->imageFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
++   }
++
+    if (hic_props) {
+       /* Layouts don't affect how images are stored on V3D, and v3dv has no
+        * usage-dependent compression, so host transfer never costs device
+diff --git a/src/broadcom/vulkan/v3dv_image.c b/src/broadcom/vulkan/v3dv_image.c
+index 4ae73c5..342abad 100644
+--- a/src/broadcom/vulkan/v3dv_image.c
++++ b/src/broadcom/vulkan/v3dv_image.c
+@@ -533,6 +533,27 @@ v3dv_image_init(struct v3dv_device *device,
+ 
+    bool disjoint = image->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT;
+ 
++   if (tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT && !image->from_wsi &&
++       v3dv_linear_mod_wanted(device->pdevice, pCreateInfo, modifier)) {
++      /* The bound memory gets the linear layout (explicit or ours), the GPU
++       * a tiled copy (see v3dv_image.h).
++       */
++      VkResult result = v3dv_update_image_layout(device, image, modifier,
++                                                 false, explicit_mod_info);
++      if (result != VK_SUCCESS)
++         return result;
++      image->linear_mod.enabled = true;
++      image->linear_mod.row_pitch = image->planes[0].slices[0].stride;
++      image->linear_mod.offset = image->planes[0].slices[0].offset;
++      image->linear_mod.size = image->non_disjoint_size;
++      image->linear_mod.alignment = image->planes[0].alignment;
++      result = v3dv_update_image_layout(device, image,
++                                        DRM_FORMAT_MOD_BROADCOM_UIF,
++                                        false, NULL);
++      image->vk.drm_format_mod = DRM_FORMAT_MOD_LINEAR;
++      return result;
++   }
++
+    return v3dv_update_image_layout(device, image, modifier, disjoint,
+                                    explicit_mod_info);
+ }
+@@ -608,6 +629,21 @@ get_image_subresource_layout(struct v3dv_device *device,
+    const struct v3d_resource_slice *slice =
+       &image->planes[plane].slices[subresource->mipLevel];
+ 
++   if (image->linear_mod.enabled) {
++      /* The layout of the bound (linear) memory, not of the GPU's copy */
++      layout->offset = image->linear_mod.offset;
++      layout->rowPitch = image->linear_mod.row_pitch;
++      layout->depthPitch = 0;
++      layout->arrayPitch = 0;
++      layout->size = (uint64_t)image->linear_mod.row_pitch *
++                     image->planes[0].height;
++      VkSubresourceHostMemcpySize *memcpy_size =
++         vk_find_struct(layout2->pNext, SUBRESOURCE_HOST_MEMCPY_SIZE);
++      if (memcpy_size)
++         memcpy_size->size = slice->size;
++      return;
++   }
++
+    /* About why the offset below works for both disjoint and non-disjoint
+     * cases, from the Vulkan spec:
+     *
+@@ -696,6 +732,9 @@ v3dv_DestroyImage(VkDevice _device,
+    if (image->bc_twin)
+       v3dv_bc_destroy_twin(device, image);
+ 
++   if (image->linear_mod.enabled)
++      v3dv_linear_mod_destroy(device, image);
++
+    /* If we have created a shadow tiled image for this image we must also free
+     * it (along with its memory allocation).
+     */
+diff --git a/src/broadcom/vulkan/v3dv_image.h b/src/broadcom/vulkan/v3dv_image.h
+index be3a673..e113a7e 100644
+--- a/src/broadcom/vulkan/v3dv_image.h
++++ b/src/broadcom/vulkan/v3dv_image.h
+@@ -146,8 +146,41 @@ struct v3dv_image {
+    /* Image is a WSI image.
+     */
+    bool from_wsi;
++
++   /* A DRM_FORMAT_MOD_LINEAR image that is sampled, used as a storage image
++    * or as an input attachment. The V3D TMU reads and writes 2D images only
++    * when they are tiled, so the GPU works on a tiled copy in private memory
++    * (planes[0].mem), and the memory the application binds (and exports or
++    * imports) holds the linear layout. The two are copied at queue family
++    * ownership transfers to and from VK_QUEUE_FAMILY_FOREIGN_EXT/EXTERNAL and
++    * at transitions to VK_IMAGE_LAYOUT_PRESENT_SRC_KHR (v3dv_linear_mod.c).
++    */
++   struct {
++      bool enabled;
++      uint32_t row_pitch;
++      uint32_t offset;
++      uint64_t size;
++      uint32_t alignment;
++      VkBuffer buffer;  /* internal buffer over the bound linear memory */
++   } linear_mod;
+ };
+ 
++struct v3dv_physical_device;
++struct v3dv_cmd_buffer;
++bool v3dv_linear_mod_format(const struct v3dv_physical_device *pdevice,
++                            VkFormat format);
++bool v3dv_linear_mod_usage(VkImageType type, VkImageCreateFlags flags,
++                           VkImageUsageFlags usage);
++bool v3dv_linear_mod_wanted(const struct v3dv_physical_device *pdevice,
++                            const VkImageCreateInfo *info, uint64_t modifier);
++void v3dv_linear_mod_barrier(struct v3dv_cmd_buffer *cmd_buffer,
++                             const VkDependencyInfo *info);
++VkResult v3dv_linear_mod_bind(struct v3dv_device *device,
++                              struct v3dv_image *image,
++                              VkDeviceMemory memory, VkDeviceSize offset);
++void v3dv_linear_mod_destroy(struct v3dv_device *device,
++                             struct v3dv_image *image);
++
+ VkResult
+ v3dv_image_init(struct v3dv_device *device,
+                 const VkImageCreateInfo *pCreateInfo,
+diff --git a/src/broadcom/vulkan/v3dv_linear_mod.c b/src/broadcom/vulkan/v3dv_linear_mod.c
+new file mode 100644
+index 0000000..2ca67a9
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_linear_mod.c
+@@ -0,0 +1,205 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ *
++ * DRM_FORMAT_MOD_LINEAR images that are sampled, used for storage or as
++ * input attachments (see struct v3dv_image::linear_mod). The V3D TMU only
++ * reads and writes tiled 2D images, but display controllers (vc4 on the
++ * Raspberry Pi) and other devices share images as LINEAR. Compositors such as
++ * gamescope composite with compute shaders straight into LINEAR scanout
++ * images, and sample LINEAR client buffers.
++ *
++ * The GPU works on a tiled copy in private memory. The memory the application
++ * binds holds the linear layout, and the two are copied where Vulkan hands
++ * the image to or from another user: a queue family ownership transfer to or
++ * from VK_QUEUE_FAMILY_FOREIGN_EXT or VK_QUEUE_FAMILY_EXTERNAL (the same
++ * point RADV uses to make DCC images presentable). The copies are a TLB store
++ * (tiled to linear) and a TFU or TLB load (linear to tiled) of one 2D level.
++ */
++
++#include "v3dv_cmd_buffer.h"
++#include "v3dv_device.h"
++#include "v3dv_image.h"
++#include "v3dv_entrypoints.h"
++#include "vk_format.h"
++#include "drm-uapi/drm_fourcc.h"
++
++bool
++v3dv_linear_mod_usage(VkImageType type, VkImageCreateFlags flags,
++                      VkImageUsageFlags usage)
++{
++   return type == VK_IMAGE_TYPE_2D &&
++          !(flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++                     VK_IMAGE_CREATE_DISJOINT_BIT |
++                     VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)) &&
++          (usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
++                    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
++}
++
++bool
++v3dv_linear_mod_wanted(const struct v3dv_physical_device *pdevice,
++                       const VkImageCreateInfo *info, uint64_t modifier)
++{
++   return modifier == DRM_FORMAT_MOD_LINEAR &&
++          info->mipLevels == 1 && info->arrayLayers == 1 &&
++          info->samples == VK_SAMPLE_COUNT_1_BIT &&
++          v3dv_linear_mod_usage(info->imageType, info->flags, info->usage) &&
++          v3dv_linear_mod_format(pdevice, info->format);
++}
++
++VkResult
++v3dv_linear_mod_bind(struct v3dv_device *device, struct v3dv_image *image,
++                     VkDeviceMemory memory, VkDeviceSize offset)
++{
++   VkDevice dev = v3dv_device_to_handle(device);
++   assert(image->linear_mod.enabled && !image->planes[0].mem);
++
++   VkMemoryAllocateInfo alloc = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .allocationSize = image->non_disjoint_size + V3D_TFU_READAHEAD_SIZE,
++      .memoryTypeIndex = 0,
++   };
++   VkDeviceMemory tiled;
++   VkResult result = v3dv_AllocateMemory(dev, &alloc, &device->vk.alloc, &tiled);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkBufferCreateInfo bci = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .size = image->linear_mod.size,
++      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++   };
++   result = v3dv_CreateBuffer(dev, &bci, &device->vk.alloc,
++                              &image->linear_mod.buffer);
++   if (result != VK_SUCCESS) {
++      v3dv_FreeMemory(dev, tiled, &device->vk.alloc);
++      return result;
++   }
++   VkBindBufferMemoryInfo bind = {
++      .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
++      .buffer = image->linear_mod.buffer,
++      .memory = memory,
++      .memoryOffset = offset,
++   };
++   result = v3dv_BindBufferMemory2(dev, 1, &bind);
++   if (result != VK_SUCCESS) {
++      v3dv_DestroyBuffer(dev, image->linear_mod.buffer, &device->vk.alloc);
++      image->linear_mod.buffer = VK_NULL_HANDLE;
++      v3dv_FreeMemory(dev, tiled, &device->vk.alloc);
++      return result;
++   }
++
++   image->planes[0].mem = v3dv_device_memory_from_handle(tiled);
++   image->planes[0].mem_offset = 0;
++   return VK_SUCCESS;
++}
++
++void
++v3dv_linear_mod_destroy(struct v3dv_device *device, struct v3dv_image *image)
++{
++   VkDevice dev = v3dv_device_to_handle(device);
++   if (image->linear_mod.buffer)
++      v3dv_DestroyBuffer(dev, image->linear_mod.buffer, &device->vk.alloc);
++   if (image->planes[0].mem)
++      v3dv_FreeMemory(dev, v3dv_device_memory_to_handle(image->planes[0].mem),
++                      &device->vk.alloc);
++   image->linear_mod.buffer = VK_NULL_HANDLE;
++   image->planes[0].mem = NULL;
++}
++
++static bool
++foreign(uint32_t family)
++{
++   return family == VK_QUEUE_FAMILY_FOREIGN_EXT ||
++          family == VK_QUEUE_FAMILY_EXTERNAL;
++}
++
++static void
++full_barrier(struct v3dv_cmd_buffer *cmd_buffer,
++             VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
++             VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access)
++{
++   VkMemoryBarrier2 mb = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++      .srcStageMask = src_stage, .srcAccessMask = src_access,
++      .dstStageMask = dst_stage, .dstAccessMask = dst_access,
++   };
++   VkDependencyInfo dep = {
++      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++      .memoryBarrierCount = 1, .pMemoryBarriers = &mb,
++   };
++   v3dv_cmd_buffer_emit_pipeline_barrier(cmd_buffer, &dep);
++}
++
++/* Called after the barrier itself was recorded. */
++void
++v3dv_linear_mod_barrier(struct v3dv_cmd_buffer *cmd_buffer,
++                        const VkDependencyInfo *info)
++{
++   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; i++) {
++      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
++      struct v3dv_image *image = v3dv_image_from_handle(b->image);
++      if (!image || !image->linear_mod.enabled || !image->linear_mod.buffer)
++         continue;
++
++      const bool release = foreign(b->dstQueueFamilyIndex) &&
++                           !foreign(b->srcQueueFamilyIndex);
++      const bool acquire = foreign(b->srcQueueFamilyIndex) &&
++                           !foreign(b->dstQueueFamilyIndex) &&
++                           b->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
++                           b->oldLayout != VK_IMAGE_LAYOUT_PREINITIALIZED;
++      if (!release && !acquire)
++         continue;
++
++      /* Ownership transfers are not allowed inside a render pass. */
++      assert(!cmd_buffer->state.pass);
++      if (cmd_buffer->state.pass)
++         continue;
++
++      VkCommandBuffer cb = v3dv_cmd_buffer_to_handle(cmd_buffer);
++      const VkBufferImageCopy2 region = {
++         .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
++         .bufferOffset = image->linear_mod.offset,
++         .bufferRowLength = image->linear_mod.row_pitch / image->planes[0].cpp,
++         .bufferImageHeight = 0,
++         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
++         .imageOffset = { 0, 0, 0 },
++         .imageExtent = { image->vk.extent.width, image->vk.extent.height, 1 },
++      };
++
++      /* Everything before (the release half may name no destination stage,
++       * so the barrier above need not order the copy) ...
++       */
++      full_barrier(cmd_buffer,
++                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                   VK_ACCESS_2_MEMORY_WRITE_BIT,
++                   VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
++                   VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
++      if (release) {
++         const VkCopyImageToBufferInfo2 copy = {
++            .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2,
++            .srcImage = b->image,
++            .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .dstBuffer = image->linear_mod.buffer,
++            .regionCount = 1, .pRegions = &region,
++         };
++         v3dv_CmdCopyImageToBuffer2(cb, &copy);
++      } else {
++         const VkCopyBufferToImageInfo2 copy = {
++            .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
++            .srcBuffer = image->linear_mod.buffer,
++            .dstImage = b->image,
++            .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
++            .regionCount = 1, .pRegions = &region,
++         };
++         v3dv_CmdCopyBufferToImage2(cb, &copy);
++      }
++      /* ... and everything after waits for the copy. */
++      full_barrier(cmd_buffer,
++                   VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
++                   VK_ACCESS_2_TRANSFER_WRITE_BIT,
++                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
++   }
++}

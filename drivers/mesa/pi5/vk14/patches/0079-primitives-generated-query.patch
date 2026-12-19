@@ -1,0 +1,80 @@
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index e9f6a8b..024970d 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -396,6 +396,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .EXT_rasterization_order_attachment_access = true,
+       .EXT_robustness2                      = true,
+       .EXT_primitive_topology_list_restart  = true,
++      .EXT_primitives_generated_query       = true,
+       .EXT_private_data                     = true,
+       .EXT_provoking_vertex                 = true,
+       .EXT_queue_family_foreign             = true,
+@@ -841,6 +842,11 @@ get_features(const struct v3dv_physical_device *physical_device,
+ 
+       /* VK_EXT_primitive_topology_list_restart */
+       .primitiveTopologyListRestart = true,
++
++      /* VK_EXT_primitives_generated_query (on the statistics counters) */
++      .primitivesGeneratedQuery = true,
++      .primitivesGeneratedQueryWithRasterizerDiscard = true,
++      .primitivesGeneratedQueryWithNonZeroStreams = false,
+       .primitiveTopologyPatchListRestart = true,
+ 
+       /* VK_EXT_pipeline_robustness */
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index b21fba9..e41a493 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -2362,7 +2362,8 @@ pipeline_populate_v3d_key(struct v3d_key *key,
+    key->sampler_reduction = p_stage->pipeline->device->devinfo.ver >= 71 &&
+       p_stage->pipeline->device->vk.enabled_features.samplerFilterMinmax;
+    key->pipeline_stats =
+-      p_stage->pipeline->device->vk.enabled_features.pipelineStatisticsQuery;
++      p_stage->pipeline->device->vk.enabled_features.pipelineStatisticsQuery ||
++      p_stage->pipeline->device->vk.enabled_features.primitivesGeneratedQuery;
+    key->robust_image_access_2 =
+       p_stage->robustness.images == robust_image2_enabled;
+    key->null_descriptor =
+diff --git a/src/broadcom/vulkan/v3dv_query.c b/src/broadcom/vulkan/v3dv_query.c
+index 919201f..7082678 100644
+--- a/src/broadcom/vulkan/v3dv_query.c
++++ b/src/broadcom/vulkan/v3dv_query.c
+@@ -258,7 +258,15 @@ v3dv_CreateQueryPool(VkDevice _device,
+       pCreateInfo->queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ||
+       pCreateInfo->queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR ||
+       pCreateInfo->queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR;
++   /* VK_EXT_primitives_generated_query: a statistics query of the clipping
++    * invocations, which count the primitives the last pre-rasterization
++    * stage makes (also with rasterizer discard, which only disables both
++    * facings: binning and counting still run). Stream 0 only.
++    */
++   const bool pg_query =
++      pCreateInfo->queryType == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT;
+    assert(pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION ||
++          pg_query ||
+           pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP ||
+           pCreateInfo->queryType == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR ||
+           pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS ||
+@@ -272,8 +280,8 @@ v3dv_CreateQueryPool(VkDevice _device,
+    if (pool == NULL)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-   pool->query_type = as_query ? VK_QUERY_TYPE_PIPELINE_STATISTICS
+-                               : pCreateInfo->queryType;
++   pool->query_type = (as_query || pg_query) ? VK_QUERY_TYPE_PIPELINE_STATISTICS
++                                             : pCreateInfo->queryType;
+    pool->as_query_type = as_query ? pCreateInfo->queryType : 0;
+    pool->query_count = pCreateInfo->queryCount;
+ 
+@@ -330,7 +338,9 @@ v3dv_CreateQueryPool(VkDevice _device,
+       break;
+    }
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+-      pool->stats.flags = as_query ? 1 : pCreateInfo->pipelineStatistics;
++      pool->stats.flags = as_query ? 1 :
++                          pg_query ? VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT :
++                          pCreateInfo->pipelineStatistics;
+       const uint32_t bo_size = pool->query_count * V3DV_STATS_RECORD_SIZE;
+       pool->stats.bo = v3dv_bo_alloc(device, bo_size, "query:s", true,
+                                      VK_OBJECT_TYPE_QUERY_POOL,

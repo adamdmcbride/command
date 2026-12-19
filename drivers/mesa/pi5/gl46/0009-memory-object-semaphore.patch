@@ -1,0 +1,400 @@
+diff --git a/src/broadcom/common/v3d_uuid.h b/src/broadcom/common/v3d_uuid.h
+new file mode 100644
+index 0000000..e3553e9
+--- /dev/null
++++ b/src/broadcom/common/v3d_uuid.h
+@@ -0,0 +1,53 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/* Driver and device UUIDs shared by the GL (v3d) and Vulkan (v3dv) drivers,
++ * so that EXT_memory_object/EXT_semaphore users can match a GL context with
++ * the Vulkan device it shares memory with. Both drivers lay out images with
++ * the same code in one Mesa build, so the driver UUID names the Mesa build
++ * (version + git revision) and the layout scheme, not one library's build-id.
++ * The device UUID is the one v3dv already reported.
++ */
++#ifndef V3D_UUID_H
++#define V3D_UUID_H
++
++#include <stdint.h>
++#include <string.h>
++#include "git_sha1.h"
++#include "util/mesa-blake3.h"
++#include "common/v3d_device_info.h"
++
++#define V3D_UUID_SIZE 16
++
++static inline uint32_t
++v3d_uuid_pci_device_id(const struct v3d_device_info *devinfo)
++{
++        return devinfo->ver >= 71 ? 0x55701C33 /* 2712 */ : 0xBE485FD3 /* 2711 */;
++}
++
++static inline void
++v3d_get_driver_uuid(uint8_t *uuid)
++{
++        static const char id[] = "v3d-shared-layout-1 " PACKAGE_VERSION MESA_GIT_SHA1;
++        uint8_t blake3[BLAKE3_KEY_LEN];
++        _mesa_blake3_compute(id, sizeof(id) - 1, blake3);
++        memcpy(uuid, blake3, V3D_UUID_SIZE);
++}
++
++static inline void
++v3d_get_device_uuid(const struct v3d_device_info *devinfo, uint8_t *uuid)
++{
++        uint32_t vendor_id = 0x14E4; /* Broadcom */
++        uint32_t device_id = v3d_uuid_pci_device_id(devinfo);
++        blake3_hasher ctx;
++        uint8_t blake3[BLAKE3_KEY_LEN];
++        _mesa_blake3_init(&ctx);
++        _mesa_blake3_update(&ctx, &vendor_id, sizeof(vendor_id));
++        _mesa_blake3_update(&ctx, &device_id, sizeof(device_id));
++        _mesa_blake3_final(&ctx, blake3);
++        memcpy(uuid, blake3, V3D_UUID_SIZE);
++}
++
++#endif
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index b7af387..d45bc89 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -47,6 +47,7 @@
+ #include "vk_drm_syncobj.h"
+ #include "vk_util.h"
+ #include "git_sha1.h"
++#include "common/v3d_uuid.h"
+ 
+ #include "util/build_id.h"
+ #include "util/disk_cache.h"
+@@ -973,11 +974,11 @@ init_uuids(struct v3dv_physical_device *device)
+    memcpy(device->pipeline_cache_uuid, blake3, VK_UUID_SIZE);
+ 
+    /* The driver UUID is used for determining sharability of images and memory
+-    * between two Vulkan instances in separate processes.  People who want to
+-    * share memory need to also check the device UUID (below) so all this
+-    * needs to be is the build-id.
++    * between two Vulkan instances in separate processes, and with the GL
++    * driver (EXT_memory_object). It names the Mesa build and the layout
++    * scheme both drivers share (common/v3d_uuid.h).
+     */
+-   memcpy(device->driver_uuid, build_id_data(note), VK_UUID_SIZE);
++   v3d_get_driver_uuid(device->driver_uuid);
+ 
+    /* The device UUID uniquely identifies the given device within the machine.
+     * Since we never have more than one device, this doesn't need to be a real
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 990ab57..2b748e1 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -99,6 +99,7 @@ libv3d = static_library(
+     files_libv3d,
+     v3d_math,
+     v3d_xml_pack,
++    sha1_h,
+   ],
+   include_directories : [
+     inc_src, inc_include, inc_gallium, inc_gallium_aux, inc_broadcom,
+diff --git a/src/gallium/drivers/v3d/v3d_fence.c b/src/gallium/drivers/v3d/v3d_fence.c
+index 0d5ee83..bd51dce 100644
+--- a/src/gallium/drivers/v3d/v3d_fence.c
++++ b/src/gallium/drivers/v3d/v3d_fence.c
+@@ -43,9 +43,14 @@
+ #include "v3d_context.h"
+ #include "v3d_bufmgr.h"
+ 
++/* A fence is either a sync file (fd >= 0) or, for EXT_semaphore objects
++ * imported as DRM syncobj fds, a syncobj handle on drm_fd.
++ */
+ struct v3d_fence {
+         struct pipe_reference reference;
+         int fd;
++        int drm_fd;
++        uint32_t syncobj;
+ };
+ 
+ static void
+@@ -59,7 +64,10 @@ v3d_fence_reference(struct pipe_screen *pscreen,
+ 
+         if (pipe_reference(old ? &old->reference : NULL,
+                            f ? &f->reference : NULL)) {
+-                close(old->fd);
++                if (old->fd >= 0)
++                        close(old->fd);
++                if (old->syncobj)
++                        drmSyncobjDestroy(old->drm_fd, old->syncobj);
+                 free(old);
+         }
+         *p = f;
+@@ -86,6 +94,16 @@ v3d_fence_wait(struct v3d_screen *screen,
+ 
+         MESA_TRACE_FUNC();
+ 
++        if (fence->syncobj) {
++                uint64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
++                if (abs_timeout == OS_TIMEOUT_INFINITE)
++                        abs_timeout = INT64_MAX;
++                return drmSyncobjWait(fence->drm_fd, &fence->syncobj, 1,
++                                      abs_timeout,
++                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
++                                      NULL) >= 0;
++        }
++
+         ret = drmSyncobjCreate(screen->fd, 0, &syncobj);
+         if (ret) {
+                 mesa_loge("Failed to create syncobj to wait on: %d", ret);
+@@ -129,6 +147,7 @@ v3d_fence_create(struct v3d_context *v3d, int fd)
+                 return NULL;
+ 
+         f->fd = fd;
++        f->drm_fd = v3d ? v3d->fd : -1;
+         pipe_reference_init(&f->reference, 1);
+ 
+         return f;
+@@ -141,6 +160,19 @@ v3d_fence_create_fd(struct pipe_context *pctx, struct pipe_fence_handle **pf,
+         struct v3d_context *v3d = (struct v3d_context *)pctx;
+         struct v3d_fence **fence = (struct v3d_fence **)pf;
+ 
++        if (type == PIPE_FD_TYPE_SYNCOBJ) {
++                /* EXT_semaphore_fd: an opaque fd is a DRM syncobj fd. */
++                uint32_t syncobj;
++                *fence = NULL;
++                if (drmSyncobjFDToHandle(v3d->fd, fd, &syncobj))
++                        return;
++                *fence = v3d_fence_create(v3d, -1);
++                if (*fence)
++                        (*fence)->syncobj = syncobj;
++                else
++                        drmSyncobjDestroy(v3d->fd, syncobj);
++                return;
++        }
+         assert(type == PIPE_FD_TYPE_NATIVE_SYNC);
+         *fence = v3d_fence_create(v3d, fcntl(fd, F_DUPFD_CLOEXEC, 3));
+ }
+@@ -156,9 +188,50 @@ v3d_fence_server_sync(struct pipe_context *pctx,
+ 
+         MESA_TRACE_FUNC();
+ 
++        if (fence->syncobj) {
++                /* Wait for the semaphore's current payload. The exporter has
++                 * submitted the signal by the time GL waits (the spec puts
++                 * the ordering on the application), so take its sync file.
++                 */
++                int fd = -1;
++                if (drmSyncobjExportSyncFile(v3d->fd, fence->syncobj, &fd) == 0 &&
++                    fd >= 0) {
++                        sync_accumulate("v3d", &v3d->in_fence_fd, fd);
++                        close(fd);
++                }
++                return;
++        }
++
+         sync_accumulate("v3d", &v3d->in_fence_fd, fence->fd);
+ }
+ 
++/* EXT_semaphore: signal an imported syncobj once all work submitted so far
++ * has finished. Every job's out_sync is the context's out_sync, so after a
++ * flush its payload is the last job's completion.
++ */
++static void
++v3d_fence_server_signal(struct pipe_context *pctx,
++                        struct pipe_fence_handle *pfence,
++                        uint64_t value)
++{
++        struct v3d_context *v3d = (struct v3d_context *)pctx;
++        struct v3d_fence *fence = (struct v3d_fence *)pfence;
++        assert(!value);
++        assert(fence->syncobj);
++
++        MESA_TRACE_FUNC();
++
++        v3d_flush(pctx);
++        int fd = -1;
++        if (drmSyncobjExportSyncFile(v3d->fd, v3d->out_sync, &fd) == 0 && fd >= 0) {
++                drmSyncobjImportSyncFile(v3d->fd, fence->syncobj, fd);
++                close(fd);
++        } else {
++                /* Nothing was ever submitted: signal right away. */
++                drmSyncobjSignal(v3d->fd, &fence->syncobj, 1);
++        }
++}
++
+ static int
+ v3d_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *pfence)
+ {
+@@ -166,6 +239,12 @@ v3d_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *pfence)
+ 
+         MESA_TRACE_FUNC();
+ 
++        if (fence->syncobj) {
++                int fd = -1;
++                if (drmSyncobjExportSyncFile(fence->drm_fd, fence->syncobj, &fd))
++                        return -1;
++                return fd;
++        }
+         return fcntl(fence->fd, F_DUPFD_CLOEXEC, 3);
+ }
+ 
+@@ -174,6 +253,7 @@ v3d_fence_context_init(struct v3d_context *v3d)
+ {
+         v3d->base.create_fence_fd = v3d_fence_create_fd;
+         v3d->base.fence_server_sync = v3d_fence_server_sync;
++        v3d->base.fence_server_signal = v3d_fence_server_signal;
+         v3d->in_fence_fd = -1;
+ 
+         /* Since we initialize the in_fence_fd to -1 (no wait necessary),
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index 2c49702..180173c 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -1098,6 +1098,91 @@ fail:
+         return NULL;
+ }
+ 
++/* EXT_memory_object: memory exported by v3dv (or another v3d context) as a
++ * dma-buf. v3dv lays out images with the same rules as v3d_setup_slices
++ * (v3dv_image.c), with level 0 never forced to UIF, so the import uses
++ * uif_top = false. The one rule that differs is the base alignment of a
++ * linear image's mip tree (v3dv: 64 or cpp, v3d: 4096), so mipmapped linear
++ * images are refused rather than read at the wrong offsets.
++ */
++struct v3d_memory_object {
++        struct pipe_memory_object base;
++        struct v3d_bo *bo;
++};
++
++static struct pipe_memory_object *
++v3d_memobj_create_from_handle(struct pipe_screen *pscreen,
++                              struct winsys_handle *whandle, bool dedicated)
++{
++        struct v3d_screen *screen = v3d_screen(pscreen);
++        if (whandle->type != WINSYS_HANDLE_TYPE_FD)
++                return NULL;
++
++        struct v3d_memory_object *memobj = CALLOC_STRUCT(v3d_memory_object);
++        if (!memobj)
++                return NULL;
++        memobj->bo = v3d_bo_open_dmabuf(screen, whandle->handle);
++        if (!memobj->bo) {
++                free(memobj);
++                return NULL;
++        }
++        memobj->base.dedicated = dedicated;
++        return &memobj->base;
++}
++
++static void
++v3d_memobj_destroy(struct pipe_screen *pscreen, struct pipe_memory_object *pmemobj)
++{
++        struct v3d_memory_object *memobj = (struct v3d_memory_object *)pmemobj;
++        v3d_bo_unreference(&memobj->bo);
++        free(memobj);
++}
++
++static struct pipe_resource *
++v3d_resource_from_memobj(struct pipe_screen *pscreen,
++                         const struct pipe_resource *tmpl,
++                         struct pipe_memory_object *pmemobj, uint64_t offset)
++{
++        struct v3d_screen *screen = v3d_screen(pscreen);
++        struct v3d_memory_object *memobj = (struct v3d_memory_object *)pmemobj;
++
++        if (offset % 64)
++                return NULL;
++
++        struct v3d_resource *rsc = v3d_resource_setup(pscreen, tmpl);
++        if (!rsc)
++                return NULL;
++        struct pipe_resource *prsc = &rsc->base;
++
++        rsc->tiled = tmpl->target != PIPE_BUFFER &&
++                     tmpl->target != PIPE_TEXTURE_1D &&
++                     tmpl->target != PIPE_TEXTURE_1D_ARRAY &&
++                     !(tmpl->bind & PIPE_BIND_LINEAR);
++        if (!rsc->tiled && tmpl->target != PIPE_BUFFER && tmpl->last_level > 0)
++                goto fail;
++
++        rsc->internal_format = prsc->format;
++        if (!v3d_setup_slices(screen, rsc, 0, false))
++                goto fail;
++
++        if (offset) {
++                for (int i = 0; i <= prsc->last_level; i++)
++                        rsc->slices[i].offset += offset;
++        }
++        if (offset + rsc->size > memobj->bo->size)
++                goto fail;
++
++        rsc->bo = v3d_bo_reference(memobj->bo);
++        /* The contents come from the exporter: never clear them implicitly. */
++        rsc->writes = 1;
++        v3d_debug_resource_layout(rsc, "memobj");
++        return prsc;
++
++fail:
++        v3d_resource_destroy(pscreen, prsc);
++        return NULL;
++}
++
+ void
+ v3d_update_shadow_texture(struct pipe_context *pctx,
+                           struct pipe_sampler_view *pview)
+@@ -1256,6 +1341,9 @@ v3d_resource_screen_init(struct pipe_screen *pscreen)
+                 v3d_resource_create_with_modifiers;
+         pscreen->resource_create = u_transfer_helper_resource_create;
+         pscreen->resource_from_handle = v3d_resource_from_handle;
++        pscreen->memobj_create_from_handle = v3d_memobj_create_from_handle;
++        pscreen->memobj_destroy = v3d_memobj_destroy;
++        pscreen->resource_from_memobj = v3d_resource_from_memobj;
+         pscreen->resource_get_handle = v3d_resource_get_handle;
+         pscreen->resource_get_param = v3d_resource_get_param;
+         pscreen->resource_destroy = u_transfer_helper_resource_destroy;
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 568783f..b714510 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -47,6 +47,19 @@
+ #include "v3d_resource.h"
+ #include "compiler/v3d_compiler.h"
+ #include "drm-uapi/drm_fourcc.h"
++#include "common/v3d_uuid.h"
++
++static void
++v3d_screen_get_driver_uuid(struct pipe_screen *pscreen, char *uuid)
++{
++        v3d_get_driver_uuid((uint8_t *)uuid);
++}
++
++static void
++v3d_screen_get_device_uuid(struct pipe_screen *pscreen, char *uuid)
++{
++        v3d_get_device_uuid(&v3d_screen(pscreen)->devinfo, (uint8_t *)uuid);
++}
+ 
+ /* BOs live in system memory: report it as both device and staging memory,
+  * in KiB, as the UMA drivers do.
+@@ -291,6 +304,13 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->frontend_noop = true;
+         caps->string_marker = true;
+         caps->query_memory_info = true;
++        /* EXT_memory_object(_fd) and EXT_semaphore(_fd): dma-buf memory and
++         * DRM syncobj semaphores shared with v3dv (v3d_resource.c,
++         * v3d_fence.c). The layouts match because both drivers run the
++         * same slice setup on the same hardware rules.
++         */
++        caps->memobj = true;
++        caps->fence_signal = true;
+         /* textureSamplesIdenticalEXT may report false (v3d_nir_lower_ext.c). */
+         caps->shader_samples_identical = true;
+         caps->sampler_view_target = true;
+@@ -891,6 +911,8 @@ v3d_screen_create(int fd, const struct pipe_screen_config *config,
+ 
+         pscreen->get_name = v3d_screen_get_name;
+         pscreen->query_memory_info = v3d_query_memory_info;
++        pscreen->get_driver_uuid = v3d_screen_get_driver_uuid;
++        pscreen->get_device_uuid = v3d_screen_get_device_uuid;
+         pscreen->get_vendor = v3d_screen_get_vendor;
+         pscreen->get_device_vendor = v3d_screen_get_vendor;
+ #ifdef ENABLE_SHADER_CACHE

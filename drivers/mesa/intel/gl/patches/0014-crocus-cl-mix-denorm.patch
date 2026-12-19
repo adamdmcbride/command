@@ -1,0 +1,86 @@
+From 29287bceedeb6403e9f52e0805165bfc3380ef60 Mon Sep 17 00:00:00 2001
+From: intel-gl <lane@local>
+Date: Sat, 19 Dec 2026 04:13:00 -0500
+Subject: [PATCH] crocus: OpenCL mix() as x + (y - x) * a, and fp64 denormals
+ kept in kernels
+
+---
+ src/gallium/drivers/crocus/crocus_cl.cpp    | 28 +++++++++++++++++++++
+ src/gallium/drivers/crocus/crocus_cl.h      |  2 ++
+ src/gallium/drivers/crocus/crocus_program.c |  6 +++++
+ 3 files changed, 36 insertions(+)
+
+diff --git a/src/gallium/drivers/crocus/crocus_cl.cpp b/src/gallium/drivers/crocus/crocus_cl.cpp
+index 81ee46f..a87a6a0 100644
+--- a/src/gallium/drivers/crocus/crocus_cl.cpp
++++ b/src/gallium/drivers/crocus/crocus_cl.cpp
+@@ -323,8 +323,36 @@ lower_square_root(nir_builder *b, nir_alu_instr *alu, void *)
+    return true;
+ }
+ 
++/* OpenCL mix(x, y, a) is defined as x + (y - x) * a.  vtn turns it into
++ * flrp, which Gen6+ runs as the LRP instruction (a * y + (1 - a) * x): a
++ * different rounding that OpenCL-CTS commonfns/mix rejects.  Expand it into
++ * the defined expression, exact so the optimizer cannot fold it back.
++ */
++bool
++lower_mix(nir_builder *b, nir_alu_instr *alu, void *)
++{
++   if (alu->op != nir_op_flrp)
++      return false;
++   b->cursor = nir_before_instr(&alu->instr);
++   const uint32_t was_ctrl = b->fp_math_ctrl;
++   b->fp_math_ctrl = nir_fp_exact | alu->fp_math_ctrl;
++   nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
++   nir_def *y = nir_ssa_for_alu_src(b, alu, 1);
++   nir_def *a = nir_ssa_for_alu_src(b, alu, 2);
++   nir_def *r = nir_fadd(b, x, nir_fmul(b, nir_fsub(b, y, x), a));
++   b->fp_math_ctrl = was_ctrl;
++   nir_def_replace(&alu->def, r);
++   return true;
++}
++
+ } /* namespace */
+ 
++extern "C" bool
++crocus_cl_lower_mix(nir_shader *nir)
++{
++   return nir_shader_alu_pass(nir, lower_mix, nir_metadata_control_flow, nullptr);
++}
++
+ extern "C" bool
+ crocus_cl_lower_ddiv(nir_shader *nir)
+ {
+diff --git a/src/gallium/drivers/crocus/crocus_cl.h b/src/gallium/drivers/crocus/crocus_cl.h
+index c55de03..ad2ef69 100644
+--- a/src/gallium/drivers/crocus/crocus_cl.h
++++ b/src/gallium/drivers/crocus/crocus_cl.h
+@@ -53,6 +53,8 @@ void crocus_cl_destroy(struct crocus_context *ice);
+  * rounded (the generic fp64 lowering can be 1 ulp off). */
+ bool crocus_cl_lower_ddiv(struct nir_shader *nir);
+ 
++bool crocus_cl_lower_mix(struct nir_shader *nir);
++
+ /* Float add/min/max/compare-exchange atomics as cmpxchg loops (Gfx7.5 has
+  * integer atomics only).  crocus_nir_atomics.cpp. */
+ bool crocus_nir_lower_float_atomics(struct nir_shader *nir);
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index 02ba4be..25c694b 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -2954,6 +2954,12 @@ crocus_create_compute_state(struct pipe_context *ctx,
+       nir->info.stage = MESA_SHADER_COMPUTE;
+       /* OpenCL needs correctly rounded double division. */
+       crocus_cl_lower_ddiv(nir);
++      /* mix() as OpenCL defines it, not Gen's LRP rounding. */
++      crocus_cl_lower_mix(nir);
++      /* The device reports CL_FP_DENORM for doubles: keep fp64 denormals
++       * (cr0 "double precision denorm mode"); fp32 keeps flushing as reported.
++       */
++      nir->info.float_controls_execution_mode |= FLOAT_CONTROLS_DENORM_PRESERVE_FP64;
+    }
+ 
+    struct crocus_uncompiled_shader *ish =
+-- 
+2.54.0 (Apple Git-157)
+

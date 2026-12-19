@@ -1,0 +1,57 @@
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index fca92a8..dc802e4 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -517,6 +517,9 @@ v3d_shader_state_create(struct pipe_context *pctx,
+ 
+ /* Key ued with the RAM cache */
+ struct v3d_cache_key {
++        /* Ownership is shared by equivalent NIR sources across variants.
++         * Only key and the specialized blake3 participate in lookup. */
++        unsigned char source[BLAKE3_KEY_LEN];
+         struct v3d_key *key;
+         unsigned char blake3[BLAKE3_KEY_LEN];
+ };
+@@ -683,6 +686,7 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                         ralloc_size(shader, sizeof(struct v3d_cache_key));
+                 dup_cache_key->key = ralloc_memdup(shader, cache_key.key,
+                                                    key_size);
++                memcpy(dup_cache_key->source, uncompiled->blake3, BLAKE3_KEY_LEN);
+                 memcpy(dup_cache_key->blake3, cache_key.blake3 ,sizeof(dup_cache_key->blake3));
+                 _mesa_hash_table_insert(ht, dup_cache_key, shader);
+         }
+@@ -1273,11 +1277,22 @@ v3d_shader_state_delete(struct pipe_context *pctx, void *hwcso)
+         struct v3d_uncompiled_shader *so = hwcso;
+         nir_shader *s = so->base.ir.nir;
+ 
++        /* Deleting a duplicate must not invalidate the active program. */
++        const struct v3d_uncompiled_shader *bound = NULL;
++        switch (s->info.stage) {
++        case MESA_SHADER_FRAGMENT: bound = v3d->prog.bind_fs; break;
++        case MESA_SHADER_VERTEX: bound = v3d->prog.bind_vs; break;
++        case MESA_SHADER_GEOMETRY: bound = v3d->prog.bind_gs; break;
++        case MESA_SHADER_COMPUTE: bound = v3d->prog.bind_compute; break;
++        default: break;
++        }
++        const bool shared = bound && bound != so &&
++                            !memcmp(bound->blake3, so->blake3, BLAKE3_KEY_LEN);
+         hash_table_foreach(v3d->prog.cache[s->info.stage], entry) {
+                 const struct v3d_cache_key *cache_key = entry->key;
+                 struct v3d_compiled_shader *shader = entry->data;
+ 
+-                if (memcmp(cache_key->blake3, so->blake3, BLAKE3_KEY_LEN) != 0)
++                if (shared || memcmp(cache_key->source, so->blake3, BLAKE3_KEY_LEN) != 0)
+                         continue;
+ 
+                 if (v3d->prog.fs == shader)
+@@ -1286,6 +1301,10 @@ v3d_shader_state_delete(struct pipe_context *pctx, void *hwcso)
+                         v3d->prog.vs = NULL;
+                 if (v3d->prog.cs == shader)
+                         v3d->prog.cs = NULL;
++                if (v3d->prog.gs == shader)
++                        v3d->prog.gs = NULL;
++                if (v3d->prog.gs_bin == shader)
++                        v3d->prog.gs_bin = NULL;
+                 if (v3d->prog.compute == shader)
+                         v3d->prog.compute = NULL;
+ 

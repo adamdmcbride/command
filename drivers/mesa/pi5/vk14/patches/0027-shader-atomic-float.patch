@@ -1,0 +1,147 @@
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 9dd5358..1e14a48 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -316,6 +316,8 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .EXT_extended_dynamic_state           = true,
+       .EXT_extended_dynamic_state2          = true,
+       .EXT_vertex_input_dynamic_state       = device->devinfo.ver >= 71,
++      .EXT_shader_atomic_float              = true,
++      .EXT_shader_atomic_float2             = true,
+       .EXT_external_memory_dma_buf          = true,
+ #ifdef V3DV_USE_WSI_PLATFORM
+       .EXT_hdr_metadata                     = true,
+@@ -607,6 +609,19 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .rasterizationOrderDepthAttachmentAccess = true,
+       .rasterizationOrderStencilAttachmentAccess = true,
+ 
++      /* VK_EXT_shader_atomic_float(2): exchange natively, add/min/max as a
++       * compare-and-swap loop (32-bit only)
++       */
++      .shaderBufferFloat32Atomics = true,
++      .shaderBufferFloat32AtomicAdd = true,
++      .shaderSharedFloat32Atomics = true,
++      .shaderSharedFloat32AtomicAdd = true,
++      .shaderImageFloat32Atomics = true,
++      .shaderImageFloat32AtomicAdd = true,
++      .shaderBufferFloat32AtomicMinMax = true,
++      .shaderSharedFloat32AtomicMinMax = true,
++      .shaderImageFloat32AtomicMinMax = true,
++
+       /* VK_EXT_extended_dynamic_state */
+       .extendedDynamicState = true,
+ 
+diff --git a/src/broadcom/vulkan/v3dv_formats.c b/src/broadcom/vulkan/v3dv_formats.c
+index 9893d6d..85cd294 100644
+--- a/src/broadcom/vulkan/v3dv_formats.c
++++ b/src/broadcom/vulkan/v3dv_formats.c
+@@ -207,7 +207,8 @@ image_format_plane_features(struct v3dv_physical_device *pdevice,
+                   VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+          if (v3d_format_supports_store_without_format(vk_format_to_pipe_format(vk_format)))
+             flags |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+-         if (desc->nr_channels == 1 && vk_format_is_int(vk_format))
++         if (desc->nr_channels == 1 && (vk_format_is_int(vk_format) ||
++                                        vk_format == VK_FORMAT_R32_SFLOAT))
+             flags |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
+       } else if (vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                  vk_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index ff4689d..4804fde 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -386,6 +386,86 @@ lower_tlb_input_attachments(nir_shader *nir, struct v3dv_subpass *subpass)
+                               nir_metadata_control_flow, subpass);
+ }
+ 
++/* VK_EXT_shader_atomic_float(2): V3D's TMU has no float atomic add, min or
++ * max, so they become a compare-and-swap loop on the bits:
++ *    cur = cmpxchg(p, 0, 0)          (an atomic read)
++ *    loop { r = cmpxchg(p, cur, op(cur, data)); if (r == cur) break; cur = r; }
++ * Exchange, load and store need nothing (the TMU moves the bits).
++ */
++static nir_def *
++emit_atomic_swap(nir_builder *b, nir_intrinsic_instr *intr, nir_intrinsic_op swap,
++                 nir_def *cmp, nir_def *data)
++{
++   const unsigned n = nir_intrinsic_infos[intr->intrinsic].num_srcs;
++   nir_intrinsic_instr *s = nir_intrinsic_instr_create(b->shader, swap);
++   for (unsigned i = 0; i < n - 1; i++)
++      s->src[i] = nir_src_for_ssa(intr->src[i].ssa);
++   s->src[n - 1] = nir_src_for_ssa(cmp);
++   s->src[n] = nir_src_for_ssa(data);
++   STATIC_ASSERT(sizeof(s->const_index) == sizeof(intr->const_index));
++   memcpy(s->const_index, intr->const_index, sizeof(s->const_index));
++   nir_intrinsic_set_atomic_op(s, nir_atomic_op_cmpxchg);
++   s->num_components = intr->num_components;
++   nir_def_init(&s->instr, &s->def, 1, 32);
++   nir_builder_instr_insert(b, &s->instr);
++   return &s->def;
++}
++
++static bool
++lower_float_atomic_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   nir_intrinsic_op swap;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_deref_atomic:
++      swap = nir_intrinsic_deref_atomic_swap;
++      break;
++   case nir_intrinsic_image_deref_atomic:
++      swap = nir_intrinsic_image_deref_atomic_swap;
++      break;
++   default:
++      return false;
++   }
++   const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
++   if (op != nir_atomic_op_fadd && op != nir_atomic_op_fmin &&
++       op != nir_atomic_op_fmax)
++      return false;
++   if (intr->def.bit_size != 32)
++      return false;
++
++   const unsigned n = nir_intrinsic_infos[intr->intrinsic].num_srcs;
++   nir_def *value = intr->src[n - 1].ssa;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_variable *cur =
++      nir_local_variable_create(b->impl, glsl_uint_type(), "float_atomic");
++   nir_def *zero = nir_imm_int(b, 0);
++   nir_store_var(b, cur, emit_atomic_swap(b, intr, swap, zero, zero), 1);
++   nir_push_loop(b);
++   {
++      nir_def *c = nir_load_var(b, cur);
++      nir_def *v = op == nir_atomic_op_fadd ? nir_fadd(b, c, value) :
++                   op == nir_atomic_op_fmin ? nir_fmin(b, c, value) :
++                                              nir_fmax(b, c, value);
++      nir_def *r = emit_atomic_swap(b, intr, swap, c, v);
++      nir_store_var(b, cur, r, 1);
++      nir_break_if(b, nir_ieq(b, r, c));
++   }
++   nir_pop_loop(b, NULL);
++   nir_def_replace(&intr->def, nir_load_var(b, cur));
++   return true;
++}
++
++static bool
++lower_float_atomics(nir_shader *nir)
++{
++   bool progress = nir_shader_intrinsics_pass(nir, lower_float_atomic_instr,
++                                              nir_metadata_none, NULL);
++   if (progress) {
++      nir_foreach_function_impl(impl, nir)
++         nir_rematerialize_derefs_in_use_blocks_impl(impl);
++   }
++   return progress;
++}
++
+ static void
+ preprocess_nir(nir_shader *nir)
+ {
+@@ -434,6 +514,8 @@ preprocess_nir(nir_shader *nir)
+ 
+    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
+ 
++   NIR_PASS(_, nir, lower_float_atomics);
++
+    v3d_optimize_nir(NULL, nir);
+ 
+    NIR_PASS(_, nir, nir_lower_explicit_io,

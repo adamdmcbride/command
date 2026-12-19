@@ -1,0 +1,422 @@
+From e5e22b1d2375b033bead820f81b1b787bd406b86 Mon Sep 17 00:00:00 2001
+From: claude <claude@local>
+Date: Sat, 19 Dec 2026 11:06:01 -0500
+Subject: [PATCH] v3d: EXT_shader_pixel_local_storage (hidden RGBA32UI render
+ target, coherent TLB reads)
+
+---
+ src/gallium/drivers/v3d/meson.build   |   1 +
+ src/gallium/drivers/v3d/v3d_context.c |   1 +
+ src/gallium/drivers/v3d/v3d_context.h |   5 +
+ src/gallium/drivers/v3d/v3d_pls.cpp   | 204 ++++++++++++++++++++++++++
+ src/gallium/drivers/v3d/v3d_pls.h     |  48 ++++++
+ src/gallium/drivers/v3d/v3d_program.c |   5 +-
+ src/gallium/drivers/v3d/v3d_screen.c  |   6 +
+ src/gallium/drivers/v3d/v3dx_draw.c   |   7 +
+ src/gallium/drivers/v3d/v3dx_emit.c   |   5 +-
+ 9 files changed, 280 insertions(+), 2 deletions(-)
+ create mode 100644 src/gallium/drivers/v3d/v3d_pls.cpp
+ create mode 100644 src/gallium/drivers/v3d/v3d_pls.h
+
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 5f80d3f..fe2c088 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -13,6 +13,7 @@ files_libv3d = files(
+   'fixed_compute.cpp',
+   'shader_clock.cpp',
+   'yuv_target.cpp',
++  'v3d_pls.cpp',
+   'v3d_fault.cpp',
+   'images.cpp',
+   'cl_samplers.c',
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index ad51e63..be36c33 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -330,6 +330,7 @@ v3d_context_destroy(struct pipe_context *pctx)
+ 
+         v3d_flush(pctx);
+         v3d_yuv_context_destroy(&v3d->yuv);
++        v3d_pls_destroy(&v3d->pls);
+ 
+         if (v3d->cl_default_sampler)
+                 pctx->delete_sampler_state(pctx, v3d->cl_default_sampler);
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 07c2082..7e0c04a 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -45,6 +45,7 @@
+ #include "drm-uapi/v3d_drm.h"
+ #include "v3d_screen.h"
+ #include "yuv_target.h"
++#include "v3d_pls.h"
+ #include "broadcom/common/v3d_limits.h"
+ #include "broadcom/common/v3d_util.h"
+ 
+@@ -282,6 +283,8 @@ struct v3d_uncompiled_shader {
+          * shaders, one per input primitive class (v3d_multiview_gs()).
+          */
+         struct v3d_uncompiled_shader *multiview_gs[5];
++        /* Fragment shader uses pixel local storage (v3d_pls.cpp). */
++        bool uses_pls;
+         /* For caching */
+         unsigned char blake3[BLAKE3_KEY_LEN];
+ };
+@@ -679,6 +682,8 @@ struct v3d_context {
+         struct slab_child_pool transfer_pool;
+         struct blitter_context *blitter;
+         struct v3d_yuv_context yuv;
++        /* EXT_shader_pixel_local_storage (v3d_pls.cpp) */
++        struct v3d_pls_context pls;
+ 
+         /** bitfield of V3D_DIRTY_* */
+         uint64_t dirty;
+diff --git a/src/gallium/drivers/v3d/v3d_pls.cpp b/src/gallium/drivers/v3d/v3d_pls.cpp
+new file mode 100644
+index 0000000..3d507d4
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_pls.cpp
+@@ -0,0 +1,204 @@
++/*
++ * EXT_shader_pixel_local_storage on V3D 7.1.
++ * Copyright 2026 Command OS contributors. SPDX-License-Identifier: MIT
++ *
++ * V3D has no tile memory outside the TLB, but its TLB reads are coherent (the driver exposes coherent framebuffer
++ * fetch) and it renders up to 8 colour targets. PLS is kept in a hidden 128-bit (RGBA32UI) render target, slot 1:
++ *  - a fragment shader loads all four 32-bit words with one TLB read, converts each variable from its layout
++ *    format, and at the end packs and writes all four words (words it did not change are written back unchanged);
++ *  - inside a job the target lives in the TLB; between jobs it is stored and loaded like any colour buffer, so
++ *    PLS survives job splits;
++ *  - blending and colour masks never apply to it.
++ * The spec only lets PLS be enabled single-sampled with colour attachment 0 alone, so slot 1 is free.
++ */
++
++#include "v3d_pls.h"
++
++#include "compiler/nir/nir.h"
++#include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_format_convert.h"
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "util/log.h"
++#include "util/u_inlines.h"
++
++#include <cstring>
++
++static unsigned
++pls_slot_size(const struct glsl_type *type, bool)
++{
++        return glsl_count_attribute_slots(type, false);
++}
++
++namespace {
++
++struct pls_lowering {
++        nir_variable *out = nullptr; /* uvec4 FRAG_RESULT_DATA0 + V3D_PLS_RT */
++        nir_def *words = nullptr;    /* the four words as read at shader start */
++        nir_def *written[4] = {};    /* words after the shader's stores */
++        nir_intrinsic_instr *last_store = nullptr;
++};
++
++nir_def *
++word_index(nir_builder *b, nir_intrinsic_instr *intr)
++{
++        const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++        return nir_iadd_imm(b, nir_get_io_offset_src(intr)->ssa, sem.location - FRAG_RESULT_DATA0);
++}
++
++nir_def *
++select_word(nir_builder *b, nir_def *words, nir_def *index)
++{
++        nir_def *w = nir_channel(b, words, 3);
++        for (int k = 2; k >= 0; k--)
++                w = nir_bcsel(b, nir_ieq_imm(b, index, k), nir_channel(b, words, k), w);
++        return w;
++}
++
++bool
++lower_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++        auto *st = static_cast<pls_lowering *>(data);
++        if (intr->intrinsic != nir_intrinsic_load_pixel_local &&
++            intr->intrinsic != nir_intrinsic_store_pixel_local)
++                return false;
++
++        b->cursor = nir_before_instr(&intr->instr);
++        const enum pipe_format fmt = nir_intrinsic_format(intr);
++        nir_def *index = word_index(b, intr);
++
++        if (intr->intrinsic == nir_intrinsic_load_pixel_local) {
++                nir_def *w = select_word(b, st->words, index);
++                nir_def *rgba = nir_format_unpack_rgba(b, w, fmt);
++                nir_def *v = nir_trim_vector(b, rgba, intr->def.num_components);
++                if (v->bit_size != intr->def.bit_size)
++                        v = intr->def.bit_size == 16 ? nir_f2f16(b, v) : nir_f2f32(b, v);
++                nir_def_replace(&intr->def, v);
++                return true;
++        }
++
++        nir_def *val = intr->src[0].ssa;
++        if (val->bit_size == 16)
++                val = nir_type_convert(b, val, nir_intrinsic_src_type(intr),
++                                       (nir_alu_type)(nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) | 32),
++                                       nir_rounding_mode_undef);
++        nir_def *rgba = nir_pad_vector_imm_int(b, val, 0, 4);
++        nir_def *packed = nir_channel(b, nir_format_pack_rgba(b, fmt, rgba), 0);
++        for (unsigned k = 0; k < 4; k++)
++                st->written[k] = nir_bcsel(b, nir_ieq_imm(b, index, k), packed, st->written[k]);
++        st->last_store = intr;
++        nir_instr_remove(&intr->instr);
++        return true;
++}
++
++} /* namespace */
++
++extern "C" bool
++v3d_nir_lower_pls(nir_shader *s)
++{
++        if (s->info.stage != MESA_SHADER_FRAGMENT || !s->info.fs.accesses_pixel_local_storage)
++                return false;
++
++        /* As panfrost: one load of every PLS variable at the start, one store at the end. */
++        NIR_PASS(_, s, nir_remove_dead_variables, nir_var_mem_pixel_local, NULL);
++        NIR_PASS(_, s, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(s), nir_var_mem_pixel_local);
++        NIR_PASS(_, s, nir_lower_var_copies);
++        NIR_PASS(_, s, nir_lower_global_vars_to_local);
++        NIR_PASS(_, s, nir_lower_io, nir_var_mem_pixel_local, pls_slot_size, (nir_lower_io_options)0);
++
++        nir_function_impl *impl = nir_shader_get_entrypoint(s);
++        nir_builder b = nir_builder_at(nir_before_impl(impl));
++        pls_lowering st;
++        /* One coherent TLB read of the whole PLS target (sample 0: PLS is single-sampled). */
++        st.words = nir_load_tlb_color_brcm(&b, 4, 32, nir_imm_int(&b, V3D_PLS_RT), .base = 0, .component = 0);
++        for (unsigned k = 0; k < 4; k++)
++                st.written[k] = nir_channel(&b, st.words, k);
++
++        nir_shader_intrinsics_pass(s, lower_intr, nir_metadata_control_flow, &st);
++
++        if (st.last_store) {
++                int next = 0;
++                nir_foreach_shader_out_variable(var, s)
++                        next = MAX2(next, (int)var->data.driver_location + 1);
++                st.out = nir_variable_create(s, nir_var_shader_out, glsl_uvec4_type(), "command_pls");
++                st.out->data.location = FRAG_RESULT_DATA0 + V3D_PLS_RT;
++                st.out->data.driver_location = next;
++                /* The stores were all at the end of the shader (lower_io_vars_to_temporaries), so the write goes
++                 * after the last one. */
++                b.cursor = nir_after_impl(impl);
++                nir_store_var(&b, st.out, nir_vec(&b, st.written, 4), 0xf);
++        }
++
++        NIR_PASS(_, s, nir_lower_vars_to_ssa);
++        NIR_PASS(_, s, nir_opt_dce);
++        NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);
++        nir_shader_gather_info(s, impl);
++        /* Same ordering and early-Z rules as framebuffer fetch. */
++        s->info.fs.uses_fbfetch_output = true;
++        return true;
++}
++
++extern "C" bool
++v3d_pls_before_draw(struct pipe_context *pctx, struct v3d_pls_context *pls,
++                    const struct pipe_framebuffer_state *fb, bool fs_uses_pls, bool *installed)
++{
++        *installed = false;
++        if (!fs_uses_pls)
++                return true;
++        if (pls->res && fb->nr_cbufs > V3D_PLS_RT && fb->cbufs[V3D_PLS_RT].texture == pls->res &&
++            pls->res->width0 == fb->width && pls->res->height0 == fb->height)
++                return true;
++
++        const struct pipe_resource *c0 = fb->nr_cbufs ? fb->cbufs[0].texture : nullptr;
++        if (fb->samples > 1 || (c0 && c0->nr_samples > 1) ||
++            (fb->nr_cbufs > V3D_PLS_RT && fb->cbufs[V3D_PLS_RT].texture) || !fb->width || !fb->height) {
++                mesa_loge("v3d: pixel local storage draw with a framebuffer the extension does not allow");
++                return false;
++        }
++
++        if (!pls->res || pls->res->width0 != fb->width || pls->res->height0 != fb->height) {
++                pipe_resource_reference(&pls->res, NULL);
++                struct pipe_resource tmpl = {};
++                tmpl.target = PIPE_TEXTURE_2D;
++                tmpl.format = PIPE_FORMAT_R32G32B32A32_UINT;
++                tmpl.width0 = fb->width;
++                tmpl.height0 = fb->height;
++                tmpl.depth0 = 1;
++                tmpl.array_size = 1;
++                tmpl.bind = PIPE_BIND_RENDER_TARGET;
++                tmpl.usage = PIPE_USAGE_DEFAULT;
++                pls->res = pctx->screen->resource_create(pctx->screen, &tmpl);
++                if (!pls->res) {
++                        mesa_loge("v3d: no memory for pixel local storage");
++                        return false;
++                }
++        }
++
++        struct pipe_framebuffer_state with = *fb; /* shallow: set_framebuffer_state takes its own references */
++        struct pipe_surface &s = with.cbufs[V3D_PLS_RT];
++        memset(&s, 0, sizeof(s));
++        s.texture = pls->res;
++        s.format = PIPE_FORMAT_R32G32B32A32_UINT;
++        if (with.nr_cbufs <= V3D_PLS_RT) {
++                for (unsigned i = with.nr_cbufs; i < V3D_PLS_RT; i++)
++                        memset(&with.cbufs[i], 0, sizeof(with.cbufs[i]));
++                with.nr_cbufs = V3D_PLS_RT + 1;
++        }
++        pctx->set_framebuffer_state(pctx, &with);
++        *installed = true;
++        return true;
++}
++
++extern "C" uint32_t
++v3d_pls_rt_mask(const struct v3d_pls_context *pls, const struct pipe_framebuffer_state *fb)
++{
++        return pls->res && fb->nr_cbufs > V3D_PLS_RT && fb->cbufs[V3D_PLS_RT].texture == pls->res ?
++               1u << V3D_PLS_RT : 0;
++}
++
++extern "C" void
++v3d_pls_destroy(struct v3d_pls_context *pls)
++{
++        pipe_resource_reference(&pls->res, NULL);
++}
+diff --git a/src/gallium/drivers/v3d/v3d_pls.h b/src/gallium/drivers/v3d/v3d_pls.h
+new file mode 100644
+index 0000000..424e05c
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_pls.h
+@@ -0,0 +1,48 @@
++/*
++ * EXT_shader_pixel_local_storage on V3D 7.1.
++ * Copyright 2026 Command OS contributors. SPDX-License-Identifier: MIT
++ */
++#ifndef V3D_PLS_H
++#define V3D_PLS_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct nir_shader;
++struct pipe_context;
++struct pipe_framebuffer_state;
++struct pipe_resource;
++
++/* Render target that holds the 16 bytes of pixel local storage (RGBA32UI). PLS may only be enabled with colour
++ * attachment 0 alone and single-sampled, so slot 1 is always free while it is on. */
++#define V3D_PLS_RT 1
++#define V3D_PLS_BYTES 16
++
++struct v3d_pls_context {
++        struct pipe_resource *res; /* backing store; the TLB holds it inside a job */
++};
++
++/* Fragment shaders: PLS variables become reads of the PLS render target through the TLB (coherent, like
++ * framebuffer fetch) and one write of all four words at the end. Returns true if the shader uses PLS. */
++bool v3d_nir_lower_pls(struct nir_shader *s);
++
++/* Before a draw whose fragment shader uses PLS: bind the PLS render target as colour buffer 1 (it stays bound
++ * until the state tracker sets a new framebuffer). Returns false if the draw must be dropped. *installed is set
++ * when the framebuffer changed, so the caller re-emits blend state. */
++bool v3d_pls_before_draw(struct pipe_context *pctx, struct v3d_pls_context *pls,
++                         const struct pipe_framebuffer_state *fb, bool fs_uses_pls, bool *installed);
++
++/* Bit of the PLS render target in fb, or 0: blending and colour masks do not apply to it. */
++uint32_t v3d_pls_rt_mask(const struct v3d_pls_context *pls, const struct pipe_framebuffer_state *fb);
++
++void v3d_pls_destroy(struct v3d_pls_context *pls);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 256c2b0..176f812 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -413,6 +413,9 @@ command_uncompiled(struct pipe_context *pctx,
+                 NIR_PASS(_, s, nir_lower_fragcolor, max_rb);
+         }
+ 
++        if (s->info.stage == MESA_SHADER_FRAGMENT)
++                so->uses_pls = v3d_nir_lower_pls(s);
++
+         if (s->info.stage != MESA_SHADER_VERTEX &&
+             s->info.stage != MESA_SHADER_TESS_CTRL &&
+             s->info.stage != MESA_SHADER_TESS_EVAL &&
+@@ -960,7 +963,7 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+ 
+         key->swap_color_rb = v3d->swap_color_rb;
+         key->can_earlyz_with_discard = s->info.fs.uses_discard &&
+-                !s->info.fs.uses_fbfetch_output &&
++                !s->info.fs.uses_fbfetch_output && !v3d->prog.bind_fs->uses_pls &&
+                 (!v3d->zsa || !job->zsbuf.texture ||
+                  !util_writes_depth_stencil(&v3d->zsa->base)) &&
+                 !(v3d->active_queries && v3d->current_oq);
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 5f6f244..f84d1b1 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -406,6 +406,12 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->max_render_targets = screen->devinfo.max_render_targets;
+         caps->fbfetch = caps->max_render_targets;
+         caps->fbfetch_coherent = true;
++        /* EXT_shader_pixel_local_storage: a hidden 128-bit render target read through the coherent TLB
++         * (v3d_pls.cpp). */
++        if (screen->devinfo.ver >= 71) {
++                caps->shader_pixel_local_storage_size = V3D_PLS_BYTES;
++                caps->shader_pixel_local_storage_fast_size = V3D_PLS_BYTES;
++        }
+         caps->max_dual_source_render_targets = 1;
+ 
+         caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index c4a2eea..a99dc89 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1586,6 +1586,13 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ 
+         struct v3d_context *yuv_v3d = v3d_context(pctx);
+         v3d_yuv_before_draw(pctx, &yuv_v3d->yuv, yuv_v3d->blitter->running);
++        bool pls_installed;
++        if (!v3d_pls_before_draw(pctx, &yuv_v3d->pls, &yuv_v3d->framebuffer,
++                                 yuv_v3d->prog.bind_fs && yuv_v3d->prog.bind_fs->uses_pls,
++                                 &pls_installed))
++                return;
++        if (pls_installed)
++                yuv_v3d->dirty |= V3D_DIRTY_BLEND;
+ 
+         /* Transform feedback supplies the vertex count only. The CPU
+          * instance count remains authoritative, unlike a command buffer. */
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index a532093..27c2ca3 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -543,7 +543,8 @@ v3dX(emit_state)(struct pipe_context *pctx)
+ 
+                 if (blend->blend_enables && !blend->use_software && !v3d->framebuffer_soft_blend) {
+                         cl_emit(&job->bcl, BLEND_ENABLES, enables) {
+-                                enables.mask = blend->blend_enables;
++                                enables.mask = blend->blend_enables &
++                                               ~v3d_pls_rt_mask(&v3d->pls, &v3d->framebuffer);
+                         }
+ 
+                         const uint32_t max_rts =
+@@ -596,6 +597,8 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                                                                    blend->rt[0].colormask,
+                                                                    blend->rt[rt].colormask);
+ 
++                                if (v3d_pls_rt_mask(&v3d->pls, &v3d->framebuffer) & (1 << i))
++                                        rt_mask = 0xf; /* pixel local storage: never masked */
+                                 mask.mask |= translate_colormask(v3d, rt_mask,
+                                                                  i) << (4 * i);
+                         }
+-- 
+2.54.0 (Apple Git-157)
+

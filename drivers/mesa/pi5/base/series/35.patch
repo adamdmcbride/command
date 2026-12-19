@@ -1,0 +1,211 @@
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -12,6 +12,8 @@
+   'v3d_bufmgr.h',
+   'v3d_cl.c',
+   'v3d_cl.h',
++  'v3d_feedback_query.cpp',
++  'v3d_feedback_query.h',
+   'v3d_stride.cpp',
+   'v3d_stride.h',
+   'v3d_clear_plan.cpp',
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_feedback_query.cpp
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: MIT
++#include "v3d_feedback_query.h"
++
++// Count jobs reporting overflow, not generated minus written primitives.
++// A paused draw may generate geometry with no capture at all.
++void v3d_feedback_event(v3d_feedback_totals *s, bool enabled, unsigned draws,
++                        bool valid, uint32_t overflow)
++{
++    if (!enabled || !draws)
++        return;
++    if (!valid)
++        ++s->errors;
++    else if (overflow)
++        ++s->events;
++}
++
++bool v3d_feedback_begin(v3d_feedback_query *q, const v3d_feedback_totals *s)
++{
++    if (q->active)
++        return false;
++    *q = {*s, true, false, false};
++    return true;
++}
++
++bool v3d_feedback_end(v3d_feedback_query *q, const v3d_feedback_totals *s)
++{
++    if (!q->active)
++        return false;
++    q->active = false;
++    q->ready = q->begin.errors == s->errors;
++    q->overflow = q->ready && q->begin.events != s->events;
++    return q->ready;
++}
++
++bool v3d_feedback_result(const v3d_feedback_query *q, bool *out)
++{
++    if (!q->ready || q->active)
++        return false;
++    *out = q->overflow;
++    return true;
++}
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_feedback_query.h
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++
++struct v3d_feedback_totals {
++    uint64_t events, errors;
++};
++struct v3d_feedback_query {
++    struct v3d_feedback_totals begin;
++    bool active, ready, overflow;
++};
++#ifdef __cplusplus
++extern "C" {
++#endif
++void v3d_feedback_event(struct v3d_feedback_totals *, bool, unsigned, bool, uint32_t);
++bool v3d_feedback_begin(struct v3d_feedback_query *, const struct v3d_feedback_totals *);
++bool v3d_feedback_end(struct v3d_feedback_query *, const struct v3d_feedback_totals *);
++bool v3d_feedback_result(const struct v3d_feedback_query *, bool *);
++#ifdef __cplusplus
++}
++#endif
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -33,6 +33,7 @@
+ 
+ #include "pipe/p_context.h"
+ #include "patches/dispatch.h"
++#include "v3d_feedback_query.h"
+ #include "pipe/p_state.h"
+ #include "util/bitset.h"
+ #include "util/slab.h"
+@@ -714,6 +715,7 @@
+          */
+         bool sync_on_last_compute_job;
+ 
++        struct v3d_feedback_totals feedback_totals;
+         uint32_t tf_prims_generated;
+         uint32_t prims_generated;
+         bool prim_restart;
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -520,15 +520,20 @@
+         mesa_log_stream_destroy(stream);
+ }
+ 
+-static void
+-v3d_read_and_accumulate_primitive_counters(struct v3d_context *v3d)
++static bool
++v3d_read_and_accumulate_primitive_counters(struct v3d_context *v3d,
++                                           uint32_t *overflow)
+ {
+         assert(v3d->prim_counts);
+ 
+         perf_debug("stalling on TF counts readback\n");
+         struct v3d_resource *rsc = v3d_resource(v3d->prim_counts);
+         if (v3d_bo_wait(rsc->bo, OS_TIMEOUT_INFINITE, "prim-counts")) {
+-                uint32_t *map = v3d_bo_map(rsc->bo) + v3d->prim_counts_offset;
++                uint8_t *base = v3d_bo_map(rsc->bo);
++                if (!base)
++                        return false;
++                uint32_t *map = (uint32_t *)(base + v3d->prim_counts_offset);
++                *overflow = map[V3D_PRIM_COUNTS_TF_OVERFLOW];
+                 v3d->tf_prims_generated += map[V3D_PRIM_COUNTS_TF_WRITTEN];
+                 /* When we only have a vertex shader with no primitive
+                  * restart, we determine the primitive count in the CPU so
+@@ -546,7 +551,9 @@
+                                         vertices_written;
+                         }
+                 }
++                return true;
+         }
++        return false;
+ }
+ 
+ static void
+@@ -739,9 +746,13 @@
+                  * the GPU counters.
+                  */
+                 if (job->needs_primitives_generated ||
+-                    (v3d->streamout.num_targets &&
+-                     job->tf_draw_calls_queued > 0))
+-                        v3d_read_and_accumulate_primitive_counters(v3d);
++                    (job->tf_enabled && job->tf_draw_calls_queued)) {
++                        uint32_t overflow = 0;
++                        bool valid = !ret &&
++                                v3d_read_and_accumulate_primitive_counters(v3d, &overflow);
++                        v3d_feedback_event(&v3d->feedback_totals, job->tf_enabled,
++                                           job->tf_draw_calls_queued, valid, overflow);
++                }
+         }
+ 
+ done:
+--- a/src/gallium/drivers/v3d/v3d_query_pipe.c
++++ b/src/gallium/drivers/v3d/v3d_query_pipe.c
+@@ -60,6 +60,7 @@
+         /* These are used for primitive queries */
+         uint32_t start, end;
+         struct patch_counter generated;
++        struct v3d_feedback_query overflow;
+ 
+         /* these fields are used for timestamp queries */
+         uint64_t time_result;
+@@ -94,6 +95,11 @@
+         struct v3d_query_pipe *pquery = (struct v3d_query_pipe *)query;
+ 
+         switch (pquery->type) {
++        case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
++        case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
++                /* Retire queued TF writes across framebuffer switches. */
++                v3d_flush(&v3d->base);
++                return v3d_feedback_begin(&pquery->overflow, &v3d->feedback_totals);
+         case PIPE_QUERY_PRIMITIVES_GENERATED:
+                 /* If we are using PRIMITIVE_COUNTS_FEEDBACK to retrieve
+                  * primitive counts from the GPU (which we need when a GS
+@@ -174,6 +180,11 @@
+         struct v3d_query_pipe *pquery = (struct v3d_query_pipe *)query;
+ 
+         switch (pquery->type) {
++        case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
++        case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
++                /* Retire queued TF writes across framebuffer switches. */
++                v3d_flush(&v3d->base);
++                return v3d_feedback_end(&pquery->overflow, &v3d->feedback_totals);
+         case PIPE_QUERY_PRIMITIVES_GENERATED:
+                 /* If we are using PRIMITIVE_COUNTS_FEEDBACK to retrieve
+                  * primitive counts from the GPU (which we need when a GS
+@@ -283,6 +294,9 @@
+         case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+                 vresult->b = pquery->result != 0;
+                 break;
++        case PIPE_QUERY_SO_OVERFLOW_PREDICATE:
++        case PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE:
++                return v3d_feedback_result(&pquery->overflow, &vresult->b);
+         case PIPE_QUERY_PRIMITIVES_GENERATED:
+                 if (pquery->generated.buffer) {
+                         /* Mesh CSD is submitted immediately. The private BO
+@@ -331,7 +345,15 @@
+         if (query_type >= PIPE_QUERY_DRIVER_SPECIFIC)
+                 return NULL;
+ 
++        if (query_type == PIPE_QUERY_SO_OVERFLOW_PREDICATE ||
++            query_type == PIPE_QUERY_SO_OVERFLOW_ANY_PREDICATE) {
++                const struct v3d_device_info *dev = &v3d->screen->devinfo;
++                if (index != 0 || dev->ver != 71 || dev->rev != 10 || dev->compat_rev != 2)
++                        return NULL;
++        }
+         struct v3d_query_pipe *pquery = calloc(1, sizeof(*pquery));
++        if (!pquery)
++                return NULL;
+         struct v3d_query *query = &pquery->base;
+ 
+         pquery->type = query_type;

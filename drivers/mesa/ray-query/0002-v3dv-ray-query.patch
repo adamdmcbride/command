@@ -1,0 +1,170 @@
+--- a/src/gallium/frontends/lavapipe/lvp_acceleration_structure.h
++++ b/src/gallium/frontends/lavapipe/lvp_acceleration_structure.h
+@@ -8,7 +8,10 @@
+ #ifndef LVP_ACCELERATION_STRUCTURE_H
+ #define LVP_ACCELERATION_STRUCTURE_H
+ 
+-#include "lvp_private.h"
++struct lvp_device;
++
++#define LVP_MAX_TLAS_DEPTH 24
++#define LVP_MAX_BLAS_DEPTH 29
+ #include "bvh/vk_bvh_defines.h"
+ 
+ #define LVP_GEOMETRY_OPAQUE (1u << 31)
+--- a/src/gallium/frontends/lavapipe/lvp_private.h
++++ b/src/gallium/frontends/lavapipe/lvp_private.h
+@@ -112,9 +112,6 @@
+ #define MAX_DGC_TOKENS 16
+ #define LVP_MAX_PLANE_COUNT 3
+ 
+-#define LVP_MAX_TLAS_DEPTH 24
+-#define LVP_MAX_BLAS_DEPTH 29
+-
+ #ifdef _WIN32
+ #define lvp_printflike(a, b)
+ #else
+--- a/src/gallium/frontends/lavapipe/nir/lvp_nir_ray_tracing.c
++++ b/src/gallium/frontends/lavapipe/nir/lvp_nir_ray_tracing.c
+@@ -7,7 +7,6 @@
+ #include "lvp_nir.h"
+ #include "command_ray.h"
+ #include "lvp_acceleration_structure.h"
+-#include "lvp_private.h"
+ 
+ #include "compiler/spirv/spirv.h"
+ 
+@@ -497,7 +496,9 @@
+       nir_def *bvh_node = nir_load_deref(b, args->vars.current_node);
+       nir_store_deref(b, args->vars.current_node, nir_imm_int(b, LVP_BVH_INVALID_NODE), 0x1);
+ 
+-      nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, nir_iand_imm(b, bvh_node, ~3u)));
++      nir_def *base = nir_load_deref(b, args->vars.bvh_base);
++      nir_def *offset = nir_iand_imm(b, bvh_node, ~3u);
++      nir_def *node_addr = nir_iadd(b, base, nir_u2uN(b, offset, base->bit_size));
+ 
+       nir_def *node_data[LVP_BVH_NODE_PREFETCH_SIZE / 4];
+       for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i++)
+@@ -534,6 +535,7 @@
+                nir_pop_if(b, NULL);
+ 
+                nir_store_deref(b, args->vars.bvh_base,
++                               base->bit_size == 32 ? node_data[0] :
+                                nir_pack_64_2x32_split(b, node_data[0], node_data[1]), 1);
+ 
+                nir_store_deref(b, args->vars.stack_base, nir_load_deref(b, args->vars.stack_ptr), 0x1);
+--- a/src/gallium/frontends/lavapipe/nir/lvp_nir_lower_ray_queries.c
++++ b/src/gallium/frontends/lavapipe/nir/lvp_nir_lower_ray_queries.c
+@@ -5,12 +5,21 @@
+ 
+ #include "lvp_nir.h"
+ #include "lvp_acceleration_structure.h"
+-#include "lvp_private.h"
+ 
+ #include "spirv/spirv.h"
+ 
+ #include "util/hash_table.h"
+ 
++static const struct glsl_type *
++rq_address_type(void)
++{
++#ifdef COMMAND_V3D_RQ
++   return glsl_uint_type();
++#else
++   return glsl_uint64_t_type();
++#endif
++}
++
+ typedef struct {
+    nir_variable *variable;
+    unsigned array_length;
+@@ -165,7 +174,7 @@
+       rq_variable_create(ctx, shader, array_length, vec3_type, VAR_NAME("_direction"));
+ 
+    result.bvh_base =
+-      rq_variable_create(ctx, shader, array_length, glsl_uint64_t_type(), VAR_NAME("_bvh_base"));
++      rq_variable_create(ctx, shader, array_length, rq_address_type(), VAR_NAME("_bvh_base"));
+    result.current_node =
+       rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_current_node"));
+    result.stack_base =
+@@ -185,12 +194,12 @@
+    const struct glsl_type *vec2_type = glsl_vector_type(GLSL_TYPE_FLOAT, 2);
+ 
+    result.primitive_addr =
+-      rq_variable_create(ctx, shader, array_length, glsl_uint64_t_type(), VAR_NAME("_primitive_addr"));
++      rq_variable_create(ctx, shader, array_length, rq_address_type(), VAR_NAME("_primitive_addr"));
+    result.primitive_id =
+       rq_variable_create(ctx, shader, array_length, glsl_uint_type(), VAR_NAME("_primitive_id"));
+    result.geometry_id_and_flags = rq_variable_create(ctx, shader, array_length, glsl_uint_type(),
+                                                      VAR_NAME("_geometry_id_and_flags"));
+-   result.instance_addr = rq_variable_create(ctx, shader, array_length, glsl_uint64_t_type(),
++   result.instance_addr = rq_variable_create(ctx, shader, array_length, rq_address_type(),
+                                              VAR_NAME("_instance_addr"));
+    result.intersection_type = rq_variable_create(ctx, shader, array_length, glsl_uint_type(),
+                                                  VAR_NAME("_intersection_type"));
+@@ -214,7 +223,7 @@
+    void *ctx = dst;
+    const struct glsl_type *vec3_type = glsl_vector_type(GLSL_TYPE_FLOAT, 3);
+ 
+-   dst->root_bvh_base = rq_variable_create(dst, shader, array_length, glsl_uint64_t_type(),
++   dst->root_bvh_base = rq_variable_create(dst, shader, array_length, rq_address_type(),
+                                            VAR_NAME("_root_bvh_base"));
+    dst->flags = rq_variable_create(dst, shader, array_length, glsl_uint_type(), VAR_NAME("_flags"));
+    dst->cull_mask =
+@@ -330,6 +339,10 @@
+                 0x1);
+ 
+    nir_def *accel_struct = instr->src[1].ssa;
++#ifdef COMMAND_V3D_RQ
++   /* V3DV global addressing uses the low word of the Vulkan address. */
++   accel_struct = nir_unpack_64_2x32_split_x(b, accel_struct);
++#endif
+ 
+    rq_store_var(b, index, vars->root_bvh_base, accel_struct, 0x1);
+    rq_store_var(b, index, vars->trav.bvh_base, accel_struct, 1);
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -96,7 +96,12 @@
+ 
+ v3d_versions = ['42', '71']
+ 
+-v3dv_flags = [v3d_simulator_arg]
++v3dv_flags = [v3d_simulator_arg, '-DCOMMAND_V3D_RQ']
++libv3dv_files += files(
++  '../../gallium/frontends/lavapipe/command_ray.cpp',
++  '../../gallium/frontends/lavapipe/nir/lvp_nir_ray_tracing.c',
++  '../../gallium/frontends/lavapipe/nir/lvp_nir_lower_ray_queries.c',
++)
+ 
+ v3dv_deps = [
+   dep_dl,
+@@ -145,6 +150,7 @@
+   [libv3dv_files, v3dv_entrypoints, v3dv_tracepoints, v3dv_drirc, sha1_h],
+   include_directories : [
+     inc_include, inc_src, inc_broadcom, inc_util,
++    include_directories('../../gallium/frontends/lavapipe'),
+   ],
+   link_with : [
+     libbroadcom_cle,
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -37,6 +37,7 @@
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/nir/nir_lower_blend.h"
+ #include "nir/nir_serialize.h"
++#include "command_ray.h"
+ 
+ #include "util/format/u_format.h"
+ #include "util/shader_stats.h"
+@@ -370,6 +371,11 @@
+       .primitive_id = nir->info.stage == MESA_SHADER_FRAGMENT,
+    };
+    NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sysvals_to_varyings);
++
++   /* Private compiler bring-up using device addresses. No public KHR
++    * feature bits until descriptor and build commands are implemented. */
++   if (command_lower_queries(nir, "v3dv", nir_address_format_32bit_index_offset))
++      NIR_PASS(_, nir, nir_lower_int64);
+ 
+    /* Vulkan uses the separate-shader linking model */
+    nir->info.separate_shader = true;

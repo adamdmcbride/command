@@ -1,0 +1,225 @@
+diff --git a/src/mesa/main/texgetimage.c b/src/mesa/main/texgetimage.c
+index e8db51727ea..300bc2a3de2 100644
+--- a/src/mesa/main/texgetimage.c
++++ b/src/mesa/main/texgetimage.c
+@@ -809,12 +809,16 @@ get_compressed_texsubimage_sw(struct gl_context *ctx,
+ 
+    dest += store.SkipBytes;
+ 
++   /* With 3D blocks a copied slice is one slab of block-depth texel slices. */
++   GLuint bw, bh, bd;
++   _mesa_get_format_block_size_3d(texImage->TexFormat, &bw, &bh, &bd);
++
+    for (slice = 0; slice < store.CopySlices; slice++) {
+       GLint srcRowStride;
+       GLubyte *src;
+ 
+       /* map src texture buffer */
+-      st_MapTextureImage(ctx, texImage, zoffset + slice,
++      st_MapTextureImage(ctx, texImage, zoffset + slice * bd,
+                          xoffset, yoffset, width, height,
+                          GL_MAP_READ_BIT, &src, &srcRowStride);
+ 
+@@ -826,7 +830,7 @@ get_compressed_texsubimage_sw(struct gl_context *ctx,
+             src += srcRowStride;
+          }
+ 
+-         st_UnmapTextureImage(ctx, texImage, zoffset + slice);
++         st_UnmapTextureImage(ctx, texImage, zoffset + slice * bd);
+ 
+          /* Advance to next slice */
+          dest += (size_t)store.TotalBytesPerRow *
+diff --git a/src/mesa/main/texstore.c b/src/mesa/main/texstore.c
+index e357941aaf7..681b7b3462f 100644
+--- a/src/mesa/main/texstore.c
++++ b/src/mesa/main/texstore.c
+@@ -1253,9 +1253,14 @@ _mesa_store_compressed_texsubimage(struct gl_context *ctx, GLuint dims,
+ 
+    src = (const GLubyte *) data + store.SkipBytes;
+ 
++   /* With 3D blocks (ASTC 3x3x3 ...) a copied slice is one slab of blocks,
++    * block-depth texel slices deep. */
++   GLuint bw, bh, bd;
++   _mesa_get_format_block_size_3d(texImage->TexFormat, &bw, &bh, &bd);
++
+    for (slice = 0; slice < store.CopySlices; slice++) {
+       /* Map dest texture buffer */
+-      st_MapTextureImage(ctx, texImage, slice + zoffset,
++      st_MapTextureImage(ctx, texImage, zoffset + slice * bd,
+                          xoffset, yoffset, width, height,
+                          GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT,
+                          &dstMap, &dstRowStride);
+@@ -1276,7 +1281,7 @@ _mesa_store_compressed_texsubimage(struct gl_context *ctx, GLuint dims,
+             }
+          }
+ 
+-         st_UnmapTextureImage(ctx, texImage, slice + zoffset);
++         st_UnmapTextureImage(ctx, texImage, zoffset + slice * bd);
+ 
+          /* advance to next slice */
+          src += (size_t)store.TotalBytesPerRow *
+diff --git a/src/mesa/state_tracker/st_cb_texture.c b/src/mesa/state_tracker/st_cb_texture.c
+index 67039562dc3..208a73d665a 100644
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -509,6 +509,14 @@ st_astc_format_fallback(const struct st_context *st, mesa_format format)
+    return !st->has_astc_2d_ldr;
+ }
+ 
++/** Is this a 3D-block ASTC format (OES_texture_compression_astc)? */
++bool
++st_astc_3d_format(mesa_format format)
++{
++   return _mesa_get_format_layout(format) == MESA_FORMAT_LAYOUT_ASTC &&
++          util_format_get_blockdepth((enum pipe_format)format) > 1;
++}
++
+ bool
+ st_compressed_format_fallback(struct st_context *st, mesa_format format)
+ {
+@@ -530,6 +538,8 @@ st_compressed_format_fallback(struct st_context *st, mesa_format format)
+    case MESA_FORMAT_LAYOUT_ATC:
+       return !st->has_atc;
+    case MESA_FORMAT_LAYOUT_ASTC:
++      if (st_astc_3d_format(format))
++         return st->astc_3d_cpu;
+       return st_astc_format_fallback(st, format);
+    default:
+       return false;
+@@ -623,8 +633,9 @@ st_MapTextureImage(struct gl_context *ctx,
+       if (transfer_flags & PIPE_MAP_WRITE)
+          u_box_2d_zslice(x, y, z, w, h, &itransfer->box);
+ 
+-      unsigned blk_w, blk_h;
+-      _mesa_get_format_block_size(texImage->TexFormat, &blk_w, &blk_h);
++      unsigned blk_w, blk_h, blk_d;
++      _mesa_get_format_block_size_3d(texImage->TexFormat, &blk_w, &blk_h,
++                                     &blk_d);
+ 
+       unsigned y_blocks = DIV_ROUND_UP(texImage->Height2, blk_h);
+       unsigned stride = *rowStrideOut = itransfer->temp_stride =
+@@ -634,7 +645,7 @@ st_MapTextureImage(struct gl_context *ctx,
+       assert(texImage->compressed_data);
+       *mapOut = itransfer->temp_data =
+          texImage->compressed_data->ptr +
+-         ((size_t)z * y_blocks + (y / blk_h)) * stride +
++         ((size_t)(z / blk_d) * y_blocks + (y / blk_h)) * stride +
+          (x / blk_w) * block_size;
+ 
+       if ((transfer_flags & PIPE_MAP_WRITE) &&
+@@ -767,6 +778,36 @@ st_UnmapTextureImage(struct gl_context *ctx,
+             return;
+          }
+ 
++         if (st_astc_3d_format(texImage->TexFormat)) {
++            /* One slab of 3D blocks: decode its block-depth texel slices. */
++            unsigned bw, bh, bd;
++            _mesa_get_format_block_size_3d(texImage->TexFormat, &bw, &bh, &bd);
++            const unsigned nz = MIN2(bd, texImage->Depth - slice);
++            const bool srgb = _mesa_is_format_srgb(texImage->TexFormat);
++            struct pipe_transfer *transfer;
++            GLubyte *map = st_texture_image_map(st, texImage,
++                                                PIPE_MAP_WRITE |
++                                                PIPE_MAP_DISCARD_RANGE,
++                                                itransfer->box.x,
++                                                itransfer->box.y, slice,
++                                                itransfer->box.width,
++                                                itransfer->box.height, nz,
++                                                &transfer);
++            if (!map ||
++                !util_astc_decode(itransfer->temp_data, itransfer->temp_stride,
++                                  0, itransfer->box.width,
++                                  itransfer->box.height, nz, bw, bh, bd,
++                                  srgb, !srgb, map, transfer->stride,
++                                  transfer->layer_stride))
++               _mesa_error(ctx, GL_OUT_OF_MEMORY, "ASTC 3D decode");
++            if (map)
++               st_texture_image_unmap(st, texImage, slice);
++            memset(&itransfer->box, 0, sizeof(struct pipe_box));
++            itransfer->temp_data = NULL;
++            itransfer->temp_stride = 0;
++            return;
++         }
++
+          /* Toggle logging for the different unmap paths. */
+          const bool log_unmap_time = false;
+          const int64_t unmap_start_us = log_unmap_time ? os_time_get() : 0;
+diff --git a/src/mesa/state_tracker/st_context.c b/src/mesa/state_tracker/st_context.c
+index b60a4acd81e..3c010a3ed50 100644
+--- a/src/mesa/state_tracker/st_context.c
++++ b/src/mesa/state_tracker/st_context.c
+@@ -652,6 +652,10 @@ st_create_context_priv(struct gl_context *ctx, struct pipe_context *pipe,
+       !screen->is_format_supported(screen, PIPE_FORMAT_ASTC_4x4_FLOAT,
+                                    PIPE_TEXTURE_2D, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW);
++   st->astc_3d_cpu = ctx->Extensions.OES_texture_compression_astc &&
++      !screen->is_format_supported(screen, PIPE_FORMAT_ASTC_3x3x3,
++                                   PIPE_TEXTURE_3D, 0, 0,
++                                   PIPE_BIND_SAMPLER_VIEW);
+ 
+    /* GLES 2/3 doesn't expose alpha test, user clip planes, polygon stipple, or
+     * two-sided color, so those lowers shouldn't disable the one-variant fast
+diff --git a/src/mesa/state_tracker/st_context.h b/src/mesa/state_tracker/st_context.h
+index e5117f0550a..df8be2cf2d7 100644
+--- a/src/mesa/state_tracker/st_context.h
++++ b/src/mesa/state_tracker/st_context.h
+@@ -152,6 +152,8 @@ struct st_context
+    bool has_astc_5x5_ldr;
+    /** KHR_texture_compression_astc_hdr through an RGBA16F shadow (st_texture.h) */
+    bool astc_hdr_cpu;
++   /** OES_texture_compression_astc 3D blocks through the CPU decoder */
++   bool astc_3d_cpu;
+    bool has_s3tc;
+    bool has_rgtc;
+    bool has_latc;
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index cb672021d96..5532fb48b8c 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1229,6 +1229,17 @@ void st_init_extensions(struct pipe_screen *screen,
+                                    PIPE_TEXTURE_2D, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW))
+       extensions->KHR_texture_compression_astc_hdr = GL_TRUE;
++   /* OES_texture_compression_astc (3D blocks, HDR profile) on the same CPU
++    * decoder unless the driver samples 3D ASTC: decoded on upload to RGBA16F
++    * (linear formats) or RGBA8 sRGB (sRGB formats). */
++   if (extensions->KHR_texture_compression_astc_hdr &&
++       screen->is_format_supported(screen, PIPE_FORMAT_R16G16B16A16_FLOAT,
++                                   PIPE_TEXTURE_3D, 0, 0,
++                                   PIPE_BIND_SAMPLER_VIEW) &&
++       screen->is_format_supported(screen, PIPE_FORMAT_R8G8B8A8_SRGB,
++                                   PIPE_TEXTURE_3D, 0, 0,
++                                   PIPE_BIND_SAMPLER_VIEW))
++      extensions->OES_texture_compression_astc = GL_TRUE;
+    if (options->allow_compressed_fallback)
+       init_format_extensions(screen, extensions,
+                              texture_mapping_compressed_fallback,
+diff --git a/src/mesa/state_tracker/st_format.c b/src/mesa/state_tracker/st_format.c
+index e15c0c177ca..00b5844769b 100644
+--- a/src/mesa/state_tracker/st_format.c
++++ b/src/mesa/state_tracker/st_format.c
+@@ -119,6 +119,10 @@ st_mesa_format_to_pipe_format(const struct st_context *st,
+          return ldr;
+    }
+ 
++   if (st->astc_3d_cpu && st_astc_3d_format(mesaFormat))
++      return _mesa_is_format_srgb(mesaFormat) ? PIPE_FORMAT_R8G8B8A8_SRGB :
++                                                PIPE_FORMAT_R16G16B16A16_FLOAT;
++
+    if (st_astc_format_fallback(st, mesaFormat)) {
+       const bool is_5x5 = mesaFormat == PIPE_FORMAT_ASTC_5x5 ||
+                           mesaFormat == PIPE_FORMAT_ASTC_5x5_SRGB;
+diff --git a/src/mesa/state_tracker/st_texture.h b/src/mesa/state_tracker/st_texture.h
+index 612fd50a5dc..c063bd0128c 100644
+--- a/src/mesa/state_tracker/st_texture.h
++++ b/src/mesa/state_tracker/st_texture.h
+@@ -279,6 +279,9 @@ struct st_astc_shadow {
+ enum pipe_format
+ st_astc_ldr_pipe_format(mesa_format format);
+ 
++bool
++st_astc_3d_format(mesa_format format);
++
+ void
+ st_astc_shadow_reference(struct st_astc_shadow **ptr,
+                          struct st_astc_shadow *shadow);

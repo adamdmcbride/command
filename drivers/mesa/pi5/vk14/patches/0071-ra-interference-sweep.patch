@@ -1,0 +1,360 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index e14d336..5f51d76 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -14,6 +14,7 @@ libbroadcom_compiler_files = files(
+   'vir_opt_redundant_setnnmode.c',
+   'vir_opt_small_immediates.c',
+   'vir_register_allocate.c',
++  'v3d_ra_interference.cpp',
+   'vir_to_qpu.c',
+   'qpu_schedule.c',
+   'qpu_validate.c',
+diff --git a/src/broadcom/compiler/v3d_ra_interference.cpp b/src/broadcom/compiler/v3d_ra_interference.cpp
+new file mode 100644
+index 0000000..5359c8e
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_ra_interference.cpp
+@@ -0,0 +1,145 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Interference edges for the register allocator from live intervals, found
++ * with a sweep over the intervals in start order instead of testing every
++ * pair of temps (O(temps * pressure) instead of O(temps^2): Quake II RTX's
++ * ray tracing shaders have ~20k temps, so each graph build tested ~200M pairs).
++ *
++ * The edges are added in exactly the order of the pairwise loops they
++ * replace (i ascending; for each i its j edges ascending, then its extra
++ * edge), so the graph, its adjacency lists and the allocation are unchanged.
++ */
++#include "v3d_ra_interference.h"
++#include "util/register_allocate.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++
++namespace {
++
++inline bool
++overlap(int32_t s0, int32_t e0, int32_t s1, int32_t e1)
++{
++        /* overlap as interferes() tested: !(si >= ej || sj >= ei) */
++        return !(s0 >= e1 || s1 >= e0);
++}
++
++} // namespace
++
++extern "C" void
++v3d_ra_add_interferences(struct ra_graph *g, const int32_t *start,
++                         const int32_t *end, uint32_t num_temps,
++                         uint32_t node_offset, uint32_t first_new,
++                         int32_t extra)
++{
++        /* Pairs (i, j), i < j, j >= first_new, whose intervals overlap. */
++        std::vector<uint32_t> order;
++        order.reserve(num_temps);
++        for (uint32_t t = 0; t < num_temps; t++)
++                order.push_back(t);
++        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
++                return start[a] != start[b] ? start[a] < start[b] : a < b;
++        });
++
++        std::vector<uint32_t> pa, pb;           /* pair (pa[k], pb[k]), pa < pb */
++        std::vector<uint32_t> active_all, active_new;
++        for (uint32_t x : order) {
++                const bool x_new = x >= first_new;
++                if (x_new) {
++                        /* test against everything still live, dropping the expired */
++                        size_t keep = 0;
++                        for (uint32_t y : active_all) {
++                                if (end[y] <= start[x])
++                                        continue;
++                                active_all[keep++] = y;
++                                if (overlap(start[x], end[x], start[y], end[y])) {
++                                        pa.push_back(std::min(x, y));
++                                        pb.push_back(std::max(x, y));
++                                }
++                        }
++                        active_all.resize(keep);
++                } else {
++                        /* an old temp only pairs with new ones */
++                        size_t keep = 0;
++                        for (uint32_t y : active_new) {
++                                if (end[y] <= start[x])
++                                        continue;
++                                active_new[keep++] = y;
++                                if (overlap(start[x], end[x], start[y], end[y])) {
++                                        pa.push_back(std::min(x, y));
++                                        pb.push_back(std::max(x, y));
++                                }
++                        }
++                        active_new.resize(keep);
++                }
++                active_all.push_back(x);
++                if (x_new)
++                        active_new.push_back(x);
++        }
++
++        /* (i, extra) for every i != extra overlapping it, after i's j edges */
++        const uint32_t EXTRA = UINT32_MAX;
++        if (extra >= 0) {
++                const uint32_t e = (uint32_t)extra;
++                for (uint32_t i = 0; i < num_temps; i++) {
++                        if (i != e && overlap(start[i], end[i], start[e], end[e])) {
++                                pa.push_back(i);
++                                pb.push_back(EXTRA);
++                        }
++                }
++        }
++
++        /* bucket by i, then j ascending within each bucket */
++        std::vector<uint32_t> first(num_temps + 1, 0);
++        for (uint32_t i : pa)
++                first[i + 1]++;
++        for (uint32_t i = 0; i < num_temps; i++)
++                first[i + 1] += first[i];
++        std::vector<uint32_t> fill(first.begin(), first.end() - 1);
++        std::vector<uint32_t> second(pa.size());
++        for (size_t k = 0; k < pa.size(); k++)
++                second[fill[pa[k]]++] = pb[k];
++
++        for (uint32_t i = 0; i < num_temps; i++) {
++                uint32_t *b = second.data() + first[i];
++                uint32_t *e = second.data() + first[i + 1];
++                std::sort(b, e);
++                for (uint32_t *j = b; j != e; j++) {
++                        const uint32_t other = *j == EXTRA ? (uint32_t)extra : *j;
++                        ra_add_node_interference(g, i + node_offset,
++                                                 other + node_offset);
++                }
++        }
++}
++
++extern "C" void
++v3d_live_extend_block(int32_t *start, int32_t *end, uint32_t num_vars,
++                      const uint32_t *live_in, const uint32_t *defin,
++                      const uint32_t *live_out, const uint32_t *defout,
++                      int32_t start_ip, int32_t end_ip)
++{
++        /* Word-wise over the temps live into (out of) the block and defined
++         * on entry (exit): the same min/max updates as testing every temp's
++         * bits, in another order, which min/max do not depend on.
++         */
++        const uint32_t words = (num_vars + 31) / 32;
++        for (int pass = 0; pass < 2; pass++) {
++                const uint32_t *a = pass ? live_out : live_in;
++                const uint32_t *b = pass ? defout : defin;
++                const int32_t ip = pass ? end_ip : start_ip;
++                for (uint32_t w = 0; w < words; w++) {
++                        uint32_t m = a[w] & b[w];
++                        while (m) {
++                                const uint32_t i = w * 32 + __builtin_ctz(m);
++                                m &= m - 1;
++                                if (i >= num_vars || end[i] == -1)
++                                        continue;
++                                start[i] = std::min(start[i], ip);
++                                end[i] = std::max(end[i], ip);
++                        }
++                }
++        }
++}
+diff --git a/src/broadcom/compiler/v3d_ra_interference.h b/src/broadcom/compiler/v3d_ra_interference.h
+new file mode 100644
+index 0000000..c4a7382
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_ra_interference.h
+@@ -0,0 +1,43 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef V3D_RA_INTERFERENCE_H
++#define V3D_RA_INTERFERENCE_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct ra_graph;
++
++/* Adds an interference edge (node_offset + i, node_offset + j) for every pair
++ * of temps i < j with j >= first_new whose live intervals [start, end)
++ * overlap, then for every i != extra overlapping temp extra (extra >= 0),
++ * in the order of the loops
++ *    for (i = 0; i < num_temps; i++) {
++ *       for (j = MAX2(i + 1, first_new); j < num_temps; j++) if overlap: add (i, j)
++ *       if (extra >= 0 && i != extra && overlap(i, extra)) add (i, extra)
++ *    }
++ */
++void v3d_ra_add_interferences(struct ra_graph *g, const int32_t *start,
++                              const int32_t *end, uint32_t num_temps,
++                              uint32_t node_offset, uint32_t first_new,
++                              int32_t extra);
++
++/* For every temp i < num_vars with end[i] != -1: extends [start, end] to
++ * start_ip if it is live into the block and defined on entry (live_in & defin),
++ * and to end_ip if live out of it and defined on exit (live_out & defout).
++ */
++void v3d_live_extend_block(int32_t *start, int32_t *end, uint32_t num_vars,
++                           const uint32_t *live_in, const uint32_t *defin,
++                           const uint32_t *live_out, const uint32_t *defout,
++                           int32_t start_ip, int32_t end_ip);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/broadcom/compiler/vir_live_variables.c b/src/broadcom/compiler/vir_live_variables.c
+index e91abd4..20ae642 100644
+--- a/src/broadcom/compiler/vir_live_variables.c
++++ b/src/broadcom/compiler/vir_live_variables.c
+@@ -27,6 +27,7 @@
+ #include "util/ralloc.h"
+ #include "util/register_allocate.h"
+ #include "v3d_compiler.h"
++#include "v3d_ra_interference.h"
+ 
+ /* Keeps track of conditional / partial writes in a block */
+ struct partial_update_state {
+@@ -387,31 +388,14 @@ vir_live_variables_defin_defout_dataflow(struct v3d_compile *c, int bitset_words
+ static void
+ vir_compute_start_end(struct v3d_compile *c, int num_vars)
+ {
++        /* Temps without a valid range (temp_end == -1) are not used at all
++         * and are left alone.
++         */
+         vir_for_each_block(block, c) {
+-                for (int i = 0; i < num_vars; i++) {
+-                        /* We should've computed valid ranges for any temps used by
+-                         * the program by the time we get here. If a temp doesn't
+-                         *  have a valid range it means  it is not used at all.
+-                         */
+-                        if (c->temp_end[i] == -1)
+-                                continue;
+-
+-                        if (BITSET_TEST(block->live_in, i) &&
+-                            BITSET_TEST(block->defin, i)) {
+-                                c->temp_start[i] = MIN2(c->temp_start[i],
+-                                                        block->start_ip);
+-                                c->temp_end[i] = MAX2(c->temp_end[i],
+-                                                      block->start_ip);
+-                        }
+-
+-                        if (BITSET_TEST(block->live_out, i) &&
+-                            BITSET_TEST(block->defout, i)) {
+-                                c->temp_start[i] = MIN2(c->temp_start[i],
+-                                                        block->end_ip);
+-                                c->temp_end[i] = MAX2(c->temp_end[i],
+-                                                      block->end_ip);
+-                        }
+-                }
++                v3d_live_extend_block(c->temp_start, c->temp_end, num_vars,
++                                      block->live_in, block->defin,
++                                      block->live_out, block->defout,
++                                      block->start_ip, block->end_ip);
+         }
+ }
+ 
+diff --git a/src/broadcom/compiler/vir_register_allocate.c b/src/broadcom/compiler/vir_register_allocate.c
+index e7924a6..688a4f4 100644
+--- a/src/broadcom/compiler/vir_register_allocate.c
++++ b/src/broadcom/compiler/vir_register_allocate.c
+@@ -25,6 +25,7 @@
+ #include "util/register_allocate.h"
+ #include "common/v3d_device_info.h"
+ #include "v3d_compiler.h"
++#include "v3d_ra_interference.h"
+ 
+ #define ACC_INDEX     0
+ #define ACC_COUNT     6
+@@ -682,12 +683,6 @@ v3d_emit_tmu_spill(struct v3d_compile *c,
+         c->tmu_dirty_rcl = true;
+ }
+ 
+-static inline bool
+-interferes(int32_t t0_start, int32_t t0_end, int32_t t1_start, int32_t t1_end)
+-{
+-        return !(t0_start >= t1_end || t1_start >= t0_end);
+-}
+-
+ /* Spill graph update:
+  *
+  * - Spill rewriting preserves the CFG and the relative order of unspilled
+@@ -713,13 +708,11 @@ v3d_update_spill_graph(struct v3d_compile *c,
+         assert(c->live_intervals_valid);
+ 
+         uint32_t sb_temp = 0;
+-        uint32_t sb_node = 0;
+         bool update_spill_base_edges = false;
+         if (spill_base_edges_dirty) {
+                 assert(c->spill_base.file == QFILE_TEMP);
+                 assert(c->spill_base.index < c->num_temps);
+                 sb_temp = c->spill_base.index;
+-                sb_node = temp_to_node(c, sb_temp);
+                 assert(c->temp_end[sb_temp] != -1);
+ 
+                 /* We only need a separate edge update when spill_base predates
+@@ -736,26 +729,17 @@ v3d_update_spill_graph(struct v3d_compile *c,
+         for (uint32_t i = 0; i < c->num_temps; i++) {
+                 if (c->temp_end[i] == -1)
+                         continue;
+-
+-                uint32_t node_i = temp_to_node(c, i);
+-                c->nodes.info[node_i].priority =
++                c->nodes.info[temp_to_node(c, i)].priority =
+                         c->temp_end[i] - c->temp_start[i];
+-
+-                for (uint32_t j = MAX2(i + 1, first_new_temp);
+-                     j < c->num_temps; j++) {
+-                        if (interferes(c->temp_start[i], c->temp_end[i],
+-                                       c->temp_start[j], c->temp_end[j])) {
+-                                uint32_t node_j = temp_to_node(c, j);
+-                                ra_add_node_interference(c->g, node_i, node_j);
+-                        }
+-                }
+-
+-                if (update_spill_base_edges && i != sb_temp &&
+-                    interferes(c->temp_start[i], c->temp_end[i],
+-                               c->temp_start[sb_temp], c->temp_end[sb_temp])) {
+-                        ra_add_node_interference(c->g, node_i, sb_node);
+-                }
+         }
++        /* Same edges, in the same order, as testing each pair (i, j) with
++         * j >= max(i + 1, first_new_temp), then i against the spill base;
++         * temps with temp_end == -1 overlap nothing.
++         */
++        v3d_ra_add_interferences(c->g, c->temp_start, c->temp_end,
++                                 c->num_temps, temp_to_node(c, 0),
++                                 first_new_temp,
++                                 update_spill_base_edges ? (int32_t)sb_temp : -1);
+ }
+ 
+ static void
+@@ -1678,16 +1662,12 @@ v3d_register_allocate(struct v3d_compile *c)
+                  */
+                 if (c->temp_start[i] > c->temp_end[i])
+                         c->nodes.info[temp_to_node(c, i)].unused = true;
+-
+-                for (uint32_t j = i + 1; j < c->num_temps; j++) {
+-                        if (interferes(c->temp_start[i], c->temp_end[i],
+-                                       c->temp_start[j], c->temp_end[j])) {
+-                                ra_add_node_interference(c->g,
+-                                                         temp_to_node(c, i),
+-                                                         temp_to_node(c, j));
+-                        }
+-                }
+         }
++        /* Every overlapping pair (i < j), added in the order the pairwise
++         * loop added them, without testing all n^2 pairs.
++         */
++        v3d_ra_add_interferences(c->g, c->temp_start, c->temp_end,
++                                 c->num_temps, temp_to_node(c, 0), 0, -1);
+ 
+         /* Debug option to force a bit of TMU spilling, for running
+          * across conformance tests to make sure that spilling works.

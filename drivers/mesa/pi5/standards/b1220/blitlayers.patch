@@ -1,0 +1,270 @@
+From c794b5e21282d3fee7696478a04075ba391b560b Mon Sep 17 00:00:00 2001
+From: claude <claude@local>
+Date: Sat, 19 Dec 2026 10:06:14 -0500
+Subject: [PATCH] EXT_framebuffer_blit_layers
+
+---
+ src/mesa/glapi/glapi/gen/gl_API.xml     | 30 ++++++++
+ src/mesa/glapi/glapi/gen/static_data.py |  2 +
+ src/mesa/main/blit.c                    | 19 +++--
+ src/mesa/main/blit_layers.cpp           | 96 +++++++++++++++++++++++++
+ src/mesa/main/extensions_table.h        |  1 +
+ src/mesa/main/mtypes.h                  |  3 +
+ src/mesa/meson.build                    |  1 +
+ 7 files changed, 148 insertions(+), 4 deletions(-)
+ create mode 100644 src/mesa/main/blit_layers.cpp
+
+diff --git a/src/mesa/glapi/glapi/gen/gl_API.xml b/src/mesa/glapi/glapi/gen/gl_API.xml
+index 5e27559..ed4ff34 100644
+--- a/src/mesa/glapi/glapi/gen/gl_API.xml
++++ b/src/mesa/glapi/glapi/gen/gl_API.xml
+@@ -10863,6 +10863,36 @@
+   </function>
+ </category>
+ 
++<category name="GL_EXT_framebuffer_blit_layers">
++  <function name="BlitFramebufferLayersEXT" es2="3.0">
++    <param name="srcX0" type="GLint"/>
++    <param name="srcY0" type="GLint"/>
++    <param name="srcX1" type="GLint"/>
++    <param name="srcY1" type="GLint"/>
++    <param name="dstX0" type="GLint"/>
++    <param name="dstY0" type="GLint"/>
++    <param name="dstX1" type="GLint"/>
++    <param name="dstY1" type="GLint"/>
++    <param name="mask" type="GLbitfield"/>
++    <param name="filter" type="GLenum"/>
++  </function>
++
++  <function name="BlitFramebufferLayerEXT" es2="3.0">
++    <param name="srcX0" type="GLint"/>
++    <param name="srcY0" type="GLint"/>
++    <param name="srcX1" type="GLint"/>
++    <param name="srcY1" type="GLint"/>
++    <param name="srcLayer" type="GLint"/>
++    <param name="dstX0" type="GLint"/>
++    <param name="dstY0" type="GLint"/>
++    <param name="dstX1" type="GLint"/>
++    <param name="dstY1" type="GLint"/>
++    <param name="dstLayer" type="GLint"/>
++    <param name="mask" type="GLbitfield"/>
++    <param name="filter" type="GLenum"/>
++  </function>
++</category>
++
+ <category name="GL_EXT_debug_marker" number="440">
+   <function name="InsertEventMarkerEXT" es1="1.1" es2="2.0">
+     <param name="length" type="GLsizei"/>
+diff --git a/src/mesa/glapi/glapi/gen/static_data.py b/src/mesa/glapi/glapi/gen/static_data.py
+index cbd16bd..c99ed71 100644
+--- a/src/mesa/glapi/glapi/gen/static_data.py
++++ b/src/mesa/glapi/glapi/gen/static_data.py
+@@ -1672,6 +1672,8 @@ all_functions = [
+     "InsertEventMarkerEXT",
+     "PushGroupMarkerEXT",
+     "PopGroupMarkerEXT",
++    "BlitFramebufferLayersEXT",
++    "BlitFramebufferLayerEXT",
+ ]
+ 
+ offsets = {}
+diff --git a/src/mesa/main/blit.c b/src/mesa/main/blit.c
+index e17a891..3bf7e58 100644
+--- a/src/mesa/main/blit.c
++++ b/src/mesa/main/blit.c
+@@ -403,6 +403,17 @@ blit_info_from_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *srcR
+    }
+ }
+ 
++static void
++pipe_blit_layer(struct gl_context *ctx, struct pipe_blit_info *blit)
++{
++   /* EXT_framebuffer_blit_layers (blit_layers.cpp) selects the layer through these offsets. */
++   blit->src.box.z += ctx->BlitLayerSrc;
++   blit->dst.box.z += ctx->BlitLayerDst;
++   ctx->pipe->blit(ctx->pipe, blit);
++   blit->src.box.z -= ctx->BlitLayerSrc;
++   blit->dst.box.z -= ctx->BlitLayerDst;
++}
++
+ static void
+ do_blit_framebuffer(struct gl_context *ctx,
+                     struct gl_framebuffer *readFB,
+@@ -599,7 +610,7 @@ do_blit_framebuffer(struct gl_context *ctx,
+                   }
+                }
+             }
+-            ctx->pipe->blit(ctx->pipe, &blit);
++            pipe_blit_layer(ctx, &blit);
+             dstRb->defined = true; /* front buffer tracking */
+          }
+       }
+@@ -634,7 +645,7 @@ do_blit_framebuffer(struct gl_context *ctx,
+          if (mask & GL_STENCIL_BUFFER_BIT)
+             blit.mask |= PIPE_MASK_S;
+ 
+-         ctx->pipe->blit(ctx->pipe, &blit);
++         pipe_blit_layer(ctx, &blit);
+       }
+       else {
+          /* blitting depth and stencil separately */
+@@ -642,14 +653,14 @@ do_blit_framebuffer(struct gl_context *ctx,
+          if (mask & GL_DEPTH_BUFFER_BIT) {
+             blit.mask = PIPE_MASK_Z;
+ 
+-            ctx->pipe->blit(ctx->pipe, &blit);
++            pipe_blit_layer(ctx, &blit);
+          }
+ 
+          if (mask & GL_STENCIL_BUFFER_BIT) {
+             blit.mask = PIPE_MASK_S;
+             blit_info_from_renderbuffer(ctx, srcStencilRb, dstStencilRb, &blit);
+ 
+-            ctx->pipe->blit(ctx->pipe, &blit);
++            pipe_blit_layer(ctx, &blit);
+          }
+       }
+    }
+diff --git a/src/mesa/main/blit_layers.cpp b/src/mesa/main/blit_layers.cpp
+new file mode 100644
+index 0000000..bf2188f
+--- /dev/null
++++ b/src/mesa/main/blit_layers.cpp
+@@ -0,0 +1,96 @@
++/*
++ * EXT_framebuffer_blit_layers: BlitFramebuffer over every layer, or between one chosen layer of each framebuffer.
++ * Copyright 2026 Command OS contributors. SPDX-License-Identifier: MIT
++ *
++ * Layers are counted inside the attachment: for a layered attachment (FramebufferTexture on an array, cube or 3D
++ * texture) that is the texture layer; a non-layered attachment has only layer 0. The blit itself is the ordinary
++ * BlitFramebuffer path (same validation, clipping, formats and filters); blit.c adds ctx->BlitLayerSrc/Dst to the
++ * pipe_blit_info layer just before each pipe->blit, so the GPU blitter does the work.
++ */
++
++#include "context.h"
++#include "mtypes.h"
++#include "api_exec_decl.h"
++extern "C" {
++#include "framebuffer.h"
++}
++
++namespace {
++
++GLint
++fb_layers(const struct gl_framebuffer *fb)
++{
++   /* MaxNumLayers is set by the completeness check for layered framebuffers and is 0 otherwise. */
++   return fb->MaxNumLayers ? (GLint)fb->MaxNumLayers : 1;
++}
++
++struct layer_scope {
++   struct gl_context *ctx;
++   layer_scope(struct gl_context *c, GLint src, GLint dst) : ctx(c)
++   {
++      ctx->BlitLayerSrc = src;
++      ctx->BlitLayerDst = dst;
++   }
++   ~layer_scope()
++   {
++      ctx->BlitLayerSrc = 0;
++      ctx->BlitLayerDst = 0;
++   }
++};
++
++bool
++check_fbs(struct gl_context *ctx, const char *func)
++{
++   /* Layer counts are only known for complete framebuffers. */
++   _mesa_update_framebuffer(ctx, ctx->ReadBuffer, ctx->DrawBuffer);
++   if (ctx->ReadBuffer->_Status != GL_FRAMEBUFFER_COMPLETE_EXT ||
++       ctx->DrawBuffer->_Status != GL_FRAMEBUFFER_COMPLETE_EXT) {
++      _mesa_error(ctx, GL_INVALID_FRAMEBUFFER_OPERATION_EXT, "%s(incomplete framebuffer)", func);
++      return false;
++   }
++   return true;
++}
++
++}
++
++extern "C" void GLAPIENTRY
++_mesa_BlitFramebufferLayersEXT(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
++                               GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
++                               GLbitfield mask, GLenum filter)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   const char *func = "glBlitFramebufferLayersEXT";
++   if (!check_fbs(ctx, func))
++      return;
++   const GLint n = fb_layers(ctx->ReadBuffer);
++   if (n != fb_layers(ctx->DrawBuffer)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(read and draw framebuffers have different layer counts)", func);
++      return;
++   }
++   for (GLint layer = 0; layer < n; layer++) {
++      const GLenum before = ctx->ErrorValue;
++      layer_scope scope(ctx, layer, layer);
++      _mesa_BlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
++      if (ctx->ErrorValue != before)
++         return; /* the first failing layer reports the error; the rest would only repeat it */
++   }
++}
++
++extern "C" void GLAPIENTRY
++_mesa_BlitFramebufferLayerEXT(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint srcLayer,
++                              GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLint dstLayer,
++                              GLbitfield mask, GLenum filter)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   const char *func = "glBlitFramebufferLayerEXT";
++   if (!check_fbs(ctx, func))
++      return;
++   const GLint max = (GLint)ctx->Const.MaxArrayTextureLayers;
++   if (srcLayer < 0 || dstLayer < 0 || srcLayer > max - 1 || dstLayer > max - 1 ||
++       srcLayer >= fb_layers(ctx->ReadBuffer) || dstLayer >= fb_layers(ctx->DrawBuffer)) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(layer out of range)", func);
++      return;
++   }
++   layer_scope scope(ctx, srcLayer, dstLayer);
++   _mesa_BlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
++}
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index d5a7603..ae7ae9b 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -255,6 +255,7 @@ EXT(EXT_float_blend                         , EXT_float_blend
+ EXT(EXT_fog_coord                           , dummy_true                             , GLL,  x ,  x ,  x , 1999)
+ EXT(EXT_frag_depth                          , EXT_frag_depth                         ,  x ,  x ,  x , ES2, 2010)
+ EXT(EXT_framebuffer_blit                    , dummy_true                             , GLL, GLC,  x ,  x , 2005)
++EXT(EXT_framebuffer_blit_layers             , dummy_true                             , GLL, GLC,  x ,  30, 2023)
+ EXT(EXT_framebuffer_multisample             , EXT_framebuffer_multisample            , GLL, GLC,  x ,  x , 2005)
+ EXT(EXT_framebuffer_multisample_blit_scaled , EXT_framebuffer_multisample_blit_scaled, GLL, GLC,  x ,  x , 2011)
+ EXT(EXT_framebuffer_object                  , dummy_true                             , GLL, GLC,  x ,  x , 2000)
+diff --git a/src/mesa/main/mtypes.h b/src/mesa/main/mtypes.h
+index 3e51f9a..b984e7f 100644
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -3363,6 +3363,9 @@ struct gl_context
+    /** Core/Driver constants */
+    struct gl_constants Const;
+ 
++   /** EXT_framebuffer_blit_layers: layer offsets added to the next blit (0 = plain BlitFramebuffer). */
++   GLint BlitLayerSrc, BlitLayerDst;
++
+    /**
+     * Bitmask of valid primitive types supported by this context type,
+     * GL version, and extensions, not taking current states into account.
+diff --git a/src/mesa/meson.build b/src/mesa/meson.build
+index fba2304..8bee7f1 100644
+--- a/src/mesa/meson.build
++++ b/src/mesa/meson.build
+@@ -135,6 +135,7 @@ files_libmesa = files(
+   'main/multisample.h',
+   'main/objectlabel.c',
+   'main/debug_marker.cpp',
++  'main/blit_layers.cpp',
+   'main/pack.c',
+   'main/pack.h',
+   'main/pbo.c',
+-- 
+2.54.0 (Apple Git-157)
+

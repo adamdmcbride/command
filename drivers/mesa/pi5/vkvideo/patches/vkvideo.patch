@@ -1,0 +1,4150 @@
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index e7479f5..cd192a3 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -59,6 +59,11 @@ libv3dv_files = files(
+   'v3dv_query.h',
+   'v3dv_queue.c',
+   'v3dv_uniforms.c',
++  'v3dv_video.cpp',
++  'v3dv_video.h',
++  'v3dv_video_h265.cpp',
++  'v3dv_video_mem.cpp',
++  'v3dv_video_priv.h',
+   'v3dv_version_dispatch.h',
+   'v3dv_wsi.c',
+ ) + [v3d_xml_pack]
+@@ -129,6 +134,7 @@ libvulkan_broadcom = shared_library(
+   ],
+   dependencies : v3dv_deps,
+   c_args : v3dv_flags,
++  cpp_args : v3dv_flags,
+   link_args : [vulkan_icd_link_args, ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections],
+   link_depends : vulkan_icd_link_depends,
+   gnu_symbol_visibility : 'hidden',
+diff --git a/src/broadcom/vulkan/v3dv_bo.h b/src/broadcom/vulkan/v3dv_bo.h
+index abd56bf..5009898 100644
+--- a/src/broadcom/vulkan/v3dv_bo.h
++++ b/src/broadcom/vulkan/v3dv_bo.h
+@@ -66,6 +66,11 @@ struct v3dv_bo {
+ 
+    /** If this BO has been imported */
+    bool is_import;
++
++   /* Host memory with no V3D BO behind it (V3DV_MEMORY_TYPE_HOST_CACHED):
++    * handle is 0 and map is an anonymous mapping owned by the BO.
++    */
++   bool host_only;
+    bool is_self_import;
+ 
+    /**
+diff --git a/src/broadcom/vulkan/v3dv_cl.h b/src/broadcom/vulkan/v3dv_cl.h
+index bbace41..d3516ac 100644
+--- a/src/broadcom/vulkan/v3dv_cl.h
++++ b/src/broadcom/vulkan/v3dv_cl.h
+@@ -29,6 +29,10 @@
+ #include "util/list.h"
+ #include "util/macros.h"
+ 
++#ifdef __cplusplus
++extern "C" {
++#endif
++
+ struct v3dv_bo;
+ struct v3dv_job;
+ struct v3dv_cl;
+@@ -247,4 +251,8 @@ cl_pack_emit_reloc(struct v3dv_cl *cl, const struct v3dv_cl_reloc *reloc)
+                 _loop_terminate = NULL;                          \
+         }))                                                      \
+ 
++#ifdef __cplusplus
++}
++#endif
++
+ #endif /* V3DV_CL_H */
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index dd774d5..c7d3672 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -222,6 +222,9 @@ v3dv_job_destroy(struct v3dv_job *job)
+       case V3DV_JOB_TYPE_GPU_CSD:
+          job_destroy_gpu_csd_resources(job);
+          break;
++      case V3DV_JOB_TYPE_CPU_VIDEO:
++         v3dv_video_job_free(job);
++         break;
+       default:
+          break;
+       }
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 7f0511b..1594276 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -33,6 +33,11 @@
+ #include "vk_command_pool.h"
+ #include "vk_sync.h"
+ #include "util/set.h"
++#include "v3dv_video.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
+ 
+ struct v3dv_buffer;
+ struct v3dv_descriptor_set;
+@@ -86,6 +91,7 @@ enum v3dv_job_type {
+    V3DV_JOB_TYPE_CPU_COPY_QUERY_RESULTS,
+    V3DV_JOB_TYPE_CPU_CSD_INDIRECT,
+    V3DV_JOB_TYPE_CPU_TIMESTAMP_QUERY,
++   V3DV_JOB_TYPE_CPU_VIDEO,
+ };
+ 
+ struct v3dv_reset_query_cpu_job_info {
+@@ -274,6 +280,7 @@ struct v3dv_job {
+       struct v3dv_copy_query_results_cpu_job_info   query_copy_results;
+       struct v3dv_csd_indirect_cpu_job_info         csd_indirect;
+       struct v3dv_timestamp_query_cpu_job_info      query_timestamp;
++      struct v3dv_video_job                        *video;
+    } cpu;
+ 
+    /* Job specs for TFU jobs */
+@@ -409,6 +416,9 @@ struct v3dv_barrier_state {
+ };
+ 
+ struct v3dv_cmd_buffer_state {
++   /* Video coding scope (vkCmdBeginVideoCodingKHR) */
++   struct v3dv_video_cmd_state video;
++
+    struct v3dv_render_pass *pass;
+    struct v3dv_framebuffer *framebuffer;
+ 
+@@ -833,4 +843,8 @@ job_get_cmd_buffer_vk_handle(struct v3dv_job *job)
+      vk_object_to_u64_handle(&job->cmd_buffer->vk.base) : 0;
+ }
+ 
++#ifdef __cplusplus
++}
++#endif
++
+ #endif /* V3DV_CMD_BUFFER_H */
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index b7af387..b0123cc 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -1704,8 +1704,12 @@ create_physical_device(struct v3dv_instance *instance,
+    device->sync_types[2] = NULL;
+    device->vk.supported_sync_types = device->sync_types;
+ 
++   v3dv_video_probe(device);
++   v3dv_video_mem_add_types(device, mem);
+    get_device_extensions(device, &device->vk.supported_extensions);
++   v3dv_video_get_device_extensions(device, &device->vk.supported_extensions);
+    get_features(device, &device->vk.supported_features);
++   v3dv_video_get_features(device, &device->vk.supported_features);
+    get_device_properties(device, &device->vk.properties);
+ 
+    result = v3dv_wsi_init(device);
+@@ -1953,6 +1957,7 @@ v3dv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
+                                              uint32_t *pQueueFamilyPropertyCount,
+                                              VkQueueFamilyProperties2 *pQueueFamilyProperties)
+ {
++   V3DV_FROM_HANDLE(v3dv_physical_device, pdevice, physicalDevice);
+    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2, out,
+                           pQueueFamilyProperties, pQueueFamilyPropertyCount);
+ 
+@@ -1976,6 +1981,12 @@ v3dv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
+          }
+       }
+    }
++
++   /* Video decode family (index 1), when a decoder is present. */
++   for (uint32_t f = 0; f < v3dv_video_queue_family_count(pdevice); f++) {
++      vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p)
++         v3dv_video_fill_queue_family(pdevice, 1 + f, p);
++   }
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -2219,7 +2230,8 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
+    /* Check requested queues */
+    uint32_t total_queues = 0;
+    for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
+-      assert(pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex == 0);
++      assert(pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex <
++             1 + v3dv_video_queue_family_count(physical_device));
+       assert(pCreateInfo->pQueueCreateInfos[i].queueCount <= V3DV_MAX_QUEUES);
+       if (pCreateInfo->pQueueCreateInfos[i].flags != 0)
+          return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
+@@ -2234,7 +2246,7 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
+          return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
+       total_queues += pCreateInfo->pQueueCreateInfos[i].queueCount;
+    }
+-   assert(total_queues <= V3DV_MAX_QUEUES);
++   assert(total_queues <= V3DV_MAX_QUEUES + 1);
+ 
+    device = vk_zalloc2(&physical_device->vk.instance->alloc, pAllocator,
+                        sizeof(*device), 8,
+@@ -2488,13 +2500,18 @@ device_free(struct v3dv_device *device, struct v3dv_device_memory *mem)
+ 
+    p_atomic_add(&process_heap_used, -((int64_t)mem->bo->size));
+ 
++   if (v3dv_video_mem_free(device, mem))
++      return;
+    v3dv_bo_free(device, mem->bo, vk_object_to_u64_handle(&mem->vk.base));
++   v3dv_video_mem_close_cached(mem);
+ }
+ 
+ static void
+ device_unmap(struct v3dv_device *device, struct v3dv_device_memory *mem)
+ {
+    assert(mem && mem->bo->map && mem->bo->map_size > 0);
++   if (v3dv_video_mem_keeps_map(mem))
++      return;
+    v3dv_bo_unmap(device, mem->bo);
+ }
+ 
+@@ -2729,6 +2746,8 @@ v3dv_AllocateMemory(VkDevice _device,
+    assert(pAllocateInfo->memoryTypeIndex < pdevice->memory.memoryTypeCount);
+    mem->type = &pdevice->memory.memoryTypes[pAllocateInfo->memoryTypeIndex];
+    mem->is_for_wsi = false;
++   mem->cached_dmabuf_fd = -1;
++   mem->cached_memfd = -1;
+ 
+    const struct wsi_memory_allocate_info *wsi_info = NULL;
+    const VkImportMemoryFdInfoKHR *fd_info = NULL;
+@@ -2765,8 +2784,20 @@ v3dv_AllocateMemory(VkDevice _device,
+    }
+ 
+    VkResult result;
+-
+-   if (wsi_info) {
++   const bool host_only = pAllocateInfo->memoryTypeIndex ==
++                          V3DV_MEMORY_TYPE_HOST_CACHED;
++
++   if (v3dv_video_mem_is_cached_type(pAllocateInfo->memoryTypeIndex)) {
++      /* Never offered for external or WSI memory. */
++      if (wsi_info || (fd_info && fd_info->handleType) ||
++          mem->vk.ahardware_buffer || mem->vk.export_handle_types)
++         result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      else if (host_only)
++         result = v3dv_video_mem_alloc_host(device, mem, alloc_size);
++      else
++         result = v3dv_video_mem_alloc_cached(device, mem, alloc_size,
++                                              device_import_bo);
++   } else if (wsi_info) {
+       result = device_alloc_for_wsi(device, pAllocator, mem, alloc_size);
+    } else if (fd_info && fd_info->handleType) {
+       assert(fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+@@ -2812,7 +2843,7 @@ v3dv_AllocateMemory(VkDevice _device,
+     * accessed through this mechanism since they don't even have to be bound
+     * through descriptor state.
+     */
+-   if (flags_info &&
++   if (flags_info && !host_only &&
+        (flags_info->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)) {
+       mem->is_for_device_address = true;
+       device_add_device_address_bo(device, mem->bo);
+@@ -2871,6 +2902,10 @@ v3dv_FlushMappedMemoryRanges(VkDevice _device,
+                              uint32_t memoryRangeCount,
+                              const VkMappedMemoryRange *pMemoryRanges)
+ {
++   for (uint32_t i = 0; i < memoryRangeCount; i++) {
++      V3DV_FROM_HANDLE(v3dv_device_memory, mem, pMemoryRanges[i].memory);
++      v3dv_video_mem_sync(mem, true);
++   }
+    return VK_SUCCESS;
+ }
+ 
+@@ -2879,6 +2914,10 @@ v3dv_InvalidateMappedMemoryRanges(VkDevice _device,
+                                   uint32_t memoryRangeCount,
+                                   const VkMappedMemoryRange *pMemoryRanges)
+ {
++   for (uint32_t i = 0; i < memoryRangeCount; i++) {
++      V3DV_FROM_HANDLE(v3dv_device_memory, mem, pMemoryRanges[i].memory);
++      v3dv_video_mem_sync(mem, false);
++   }
+    return VK_SUCCESS;
+ }
+ 
+@@ -2897,6 +2936,15 @@ get_image_memory_requirements(struct v3dv_image *image,
+       .size = image->non_disjoint_size ? image->non_disjoint_size + V3D_TFU_READAHEAD_SIZE : 0
+    };
+ 
++   /* Video DPB pictures live in the decoder's own buffers; a DPB-only image
++    * is never read or written by V3D, so it needs almost no memory.
++    */
++   if (v3dv_video_image_is_dpb_only(image->vk.usage)) {
++      pMemoryRequirements->memoryRequirements.size = 4096;
++      pMemoryRequirements->memoryRequirements.alignment = 4096;
++      goto mem_reqs_ext;
++   }
++
+    if (planeAspect != VK_IMAGE_ASPECT_NONE) {
+       assert(image->format->plane_count > 1);
+       /* Disjoint images should have a 0 non_disjoint_size */
+@@ -2910,6 +2958,7 @@ get_image_memory_requirements(struct v3dv_image *image,
+       mem_reqs->size = image->planes[plane].size + V3D_TFU_READAHEAD_SIZE;
+    }
+ 
++mem_reqs_ext:
+    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+       switch (sType) {
+       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
+@@ -3155,10 +3204,14 @@ v3dv_buffer_init(struct v3dv_device *device,
+    buffer->size = pCreateInfo->size;
+    buffer->usage = vk_buffer_usage_flags(pCreateInfo);
+    buffer->alignment = alignment;
++   buffer->not_external =
++      !vk_find_struct_const(pCreateInfo->pNext,
++                            EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+ }
+ 
+ static void
+-get_buffer_memory_requirements(struct v3dv_buffer *buffer,
++get_buffer_memory_requirements(const struct v3dv_device *device,
++                               struct v3dv_buffer *buffer,
+                                VkMemoryRequirements2 *pMemoryRequirements)
+ {
+    /* UBO and SSBO may be read using ldunifa, which prefetches the next 4
+@@ -3180,6 +3233,8 @@ get_buffer_memory_requirements(struct v3dv_buffer *buffer,
+       .alignment = buffer->alignment,
+       .size = align64(buffer->size + V3D_TFU_READAHEAD_SIZE, buffer->alignment),
+    };
++   pMemoryRequirements->memoryRequirements.memoryTypeBits |=
++      v3dv_video_buffer_memory_types(device, buffer);
+ 
+    vk_foreach_struct(sType, ext, pMemoryRequirements->pNext) {
+       switch (sType) {
+@@ -3198,12 +3253,13 @@ get_buffer_memory_requirements(struct v3dv_buffer *buffer,
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+-v3dv_GetBufferMemoryRequirements2(VkDevice device,
++v3dv_GetBufferMemoryRequirements2(VkDevice _device,
+                                   const VkBufferMemoryRequirementsInfo2 *pInfo,
+                                   VkMemoryRequirements2 *pMemoryRequirements)
+ {
++   V3DV_FROM_HANDLE(v3dv_device, device, _device);
+    V3DV_FROM_HANDLE(v3dv_buffer, buffer, pInfo->buffer);
+-   get_buffer_memory_requirements(buffer, pMemoryRequirements);
++   get_buffer_memory_requirements(device, buffer, pMemoryRequirements);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -3216,7 +3272,7 @@ v3dv_GetDeviceBufferMemoryRequirements(
+ 
+    struct v3dv_buffer buffer = { 0 };
+    v3dv_buffer_init(device, pInfo->pCreateInfo, &buffer, V3D_NON_COHERENT_ATOM_SIZE);
+-   get_buffer_memory_requirements(&buffer, pMemoryRequirements);
++   get_buffer_memory_requirements(device, &buffer, pMemoryRequirements);
+ }
+ 
+ void
+@@ -3472,8 +3528,8 @@ v3dv_GetMemoryFdPropertiesKHR(VkDevice _device,
+ 
+    switch (handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+-      pMemoryFdProperties->memoryTypeBits =
+-         (1 << pdevice->memory.memoryTypeCount) - 1;
++      /* Imported memory is always a V3D BO: never the host-only type. */
++      pMemoryFdProperties->memoryTypeBits = 0x1;
+       return VK_SUCCESS;
+    default:
+       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+diff --git a/src/broadcom/vulkan/v3dv_device.h b/src/broadcom/vulkan/v3dv_device.h
+index 5092e01..d9f93cc 100644
+--- a/src/broadcom/vulkan/v3dv_device.h
++++ b/src/broadcom/vulkan/v3dv_device.h
+@@ -39,6 +39,7 @@
+ #include "wsi_common.h"
+ #include "util/sparse_array.h"
+ #include "v3dv_drirc.h"
++#include "v3dv_video.h"
+ 
+ struct v3dv_event;
+ struct v3dv_format;
+@@ -50,6 +51,17 @@ struct v3d_compiler;
+ struct v3d_perfcntrs;
+ struct v3d_simulator_file;
+ 
++/* Memory type 1 exists only with video decode: cached host memory for
++ * bitstream buffers (see v3dv_physical_device_init).
++ */
++#define V3DV_MEMORY_TYPE_HOST_CACHED 1
++/* Host-cached, non-coherent memory the V3D can use: udmabuf pages (memfd)
++ * imported as a V3D BO, CPU-mapped cached through the memfd, kept in step
++ * with DMA_BUF_IOCTL_SYNC on flush/invalidate. For buffers that the CPU
++ * reads back (FFmpeg's frame download asks for HOST_CACHED).
++ */
++#define V3DV_MEMORY_TYPE_GPU_CACHED 2
++
+ struct v3dv_physical_device {
+    struct vk_physical_device vk;
+ 
+@@ -101,6 +113,9 @@ struct v3dv_physical_device {
+    uint32_t next_program_id;
+ 
+    bool merge_jobs;
++   /* Vulkan Video decode through a V4L2 stateless decoder. */
++   struct v3dv_video_caps video;
++
+    bool is_shim;
+ };
+ 
+@@ -405,6 +420,9 @@ struct v3dv_device_memory {
+    const VkMemoryType *type;
+    bool is_for_wsi;
+    bool is_for_device_address;
++   /* V3DV_MEMORY_TYPE_GPU_CACHED: the udmabuf and its memfd, else -1. */
++   int cached_dmabuf_fd;
++   int cached_memfd;
+ };
+ 
+ uint32_t v3dv_physical_device_vendor_id(const struct v3dv_physical_device *dev);
+diff --git a/src/broadcom/vulkan/v3dv_formats.c b/src/broadcom/vulkan/v3dv_formats.c
+index 10e7ede..60bc449 100644
+--- a/src/broadcom/vulkan/v3dv_formats.c
++++ b/src/broadcom/vulkan/v3dv_formats.c
+@@ -97,6 +97,12 @@ v3dv_format_swizzle_needs_reverse(const uint8_t *swizzle)
+  * Even when copying multi-plane images, we are copying per-plane, so the
+  * compatible TFU format will be single-plane.
+  */
++uint32_t
++v3dv_video_plane_tex_type(const struct v3dv_format *format, uint8_t plane)
++{
++   return format->planes[plane].tex_type;
++}
++
+ const struct v3dv_format *
+ v3dv_get_compatible_tfu_format(struct v3dv_device *device,
+                                uint32_t bpp,
+@@ -270,6 +276,8 @@ image_format_features(struct v3dv_physical_device *pdevice,
+       flags &= ~disallowed_ycbcr_image_features;
+    }
+ 
++   flags |= v3dv_video_format_features(pdevice, vk_format, tiling);
++
+    if (flags & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT &&
+        v3dv_format->supports_filtering) {
+       flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+@@ -496,6 +504,20 @@ get_image_format_properties(
+       }
+    }
+ 
++   if ((image_usage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR) &&
++       !(format_feature_flags & VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR))
++      goto unsupported;
++
++   if ((image_usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR) &&
++       !(format_feature_flags & VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR))
++      goto unsupported;
++
++   if (image_usage & (VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR |
++                      VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
++                      VK_IMAGE_USAGE_VIDEO_ENCODE_DST_BIT_KHR |
++                      VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR))
++      goto unsupported;
++
+    if (image_usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT) {
+       if (!(format_feature_flags &
+             VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT)) {
+@@ -659,6 +681,11 @@ get_image_format_properties(
+       pImageFormatProperties->maxMipLevels = 1;
+       pImageFormatProperties->maxArrayLayers = 1;
+       pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
++      /* Video DPB-only images are placeholders (the pictures live in the
++       * decoder's buffers), so a layered DPB costs nothing.
++       */
++      if (v3dv_video_image_is_dpb_only(image_usage))
++         pImageFormatProperties->maxArrayLayers = V3DV_VIDEO_MAX_DPB_LAYERS;
+    }
+ 
+    pImageFormatProperties->maxResourceSize = 0xffffffff; /* 32-bit allocation */
+diff --git a/src/broadcom/vulkan/v3dv_image.c b/src/broadcom/vulkan/v3dv_image.c
+index 62565eb..3f011d1 100644
+--- a/src/broadcom/vulkan/v3dv_image.c
++++ b/src/broadcom/vulkan/v3dv_image.c
+@@ -156,6 +156,7 @@ v3d_setup_plane_slices(struct v3dv_device *device, struct v3dv_image *image,
+       offset = plane_offset;
+    }
+    assert(plane_offset % 64 == 0);
++   const uint32_t plane_start = offset;
+ 
+    for (int32_t i = image->vk.mip_levels - 1; i >= 0; i--) {
+       struct v3d_resource_slice *slice = &image->planes[plane].slices[i];
+@@ -312,10 +313,14 @@ v3d_setup_plane_slices(struct v3dv_device *device, struct v3dv_image *image,
+    /* Arrays and cube textures have a stride which is the distance from
+     * one full mipmap tree to the next (64b aligned).  For 3D textures,
+     * we need to program the stride between slices of miplevel 0.
++    *
++    * The stride is measured from the start of this plane: in a non-disjoint
++    * multi-planar array (a layered video DPB) the later planes start after
++    * all layers of the earlier ones.
+     */
+    if (image->vk.image_type != VK_IMAGE_TYPE_3D) {
+       image->planes[plane].cube_map_stride =
+-         align(image->planes[plane].slices[0].offset +
++         align(image->planes[plane].slices[0].offset - plane_start +
+                image->planes[plane].slices[0].size, 64);
+ 
+       if (plane_layouts && image->vk.array_layers > 1) {
+@@ -584,6 +589,9 @@ v3dv_CreateImage(VkDevice _device,
+                  VkImage *pImage)
+ {
+    V3DV_FROM_HANDLE(v3dv_device, device, _device);
++   VkResult result = v3dv_video_check_image(device, pCreateInfo);
++   if (result != VK_SUCCESS)
++      return vk_error(device, result);
+    return create_image(device, pCreateInfo, pAllocator, pImage);
+ }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_image.h b/src/broadcom/vulkan/v3dv_image.h
+index 2960683..0bec6ec 100644
+--- a/src/broadcom/vulkan/v3dv_image.h
++++ b/src/broadcom/vulkan/v3dv_image.h
+@@ -29,6 +29,10 @@
+ #include "common/v3d_limits.h"
+ #include "common/v3d_tiling.h"
+ 
++#ifdef __cplusplus
++extern "C" {
++#endif
++
+ struct v3dv_device;
+ struct v3dv_device_memory;
+ struct v3dv_format;
+@@ -218,6 +222,10 @@ struct v3dv_buffer {
+    VkDeviceSize size;
+    VkBufferUsageFlagBits2KHR usage;
+    uint32_t alignment;
++   /* Not external: may use the host-only cached memory type if its usage
++    * allows (v3dv_video_buffer_host_memory_ok).
++    */
++   bool not_external;
+ 
+    struct v3dv_device_memory *mem;
+    VkDeviceSize mem_offset;
+@@ -275,4 +283,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_image, vk.base, VkImage,
+ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_image_view, vk.base, VkImageView,
+                                VK_OBJECT_TYPE_IMAGE_VIEW)
+ 
++#ifdef __cplusplus
++}
++#endif
++
+ #endif /* V3DV_IMAGE_H */
+diff --git a/src/broadcom/vulkan/v3dv_meta_copy.c b/src/broadcom/vulkan/v3dv_meta_copy.c
+index 744529f..2518340 100644
+--- a/src/broadcom/vulkan/v3dv_meta_copy.c
++++ b/src/broadcom/vulkan/v3dv_meta_copy.c
+@@ -302,12 +302,15 @@ get_compatible_tlb_format(VkFormat format)
+    case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+       return VK_FORMAT_A8B8G8R8_UINT_PACK32;
+ 
++   /* The 10-bit planes keep their 6 padding bits through a copy. */
+    case VK_FORMAT_R16_UNORM:
+    case VK_FORMAT_R16_SNORM:
++   case VK_FORMAT_R10X6_UNORM_PACK16:
+       return VK_FORMAT_R16_UINT;
+ 
+    case VK_FORMAT_R16G16_UNORM:
+    case VK_FORMAT_R16G16_SNORM:
++   case VK_FORMAT_R10X6G10X6_UNORM_2PACK16:
+       return VK_FORMAT_R16G16_UINT;
+ 
+    case VK_FORMAT_R16G16B16A16_UNORM:
+diff --git a/src/broadcom/vulkan/v3dv_query.c b/src/broadcom/vulkan/v3dv_query.c
+index e290da8..4cac11f 100644
+--- a/src/broadcom/vulkan/v3dv_query.c
++++ b/src/broadcom/vulkan/v3dv_query.c
+@@ -252,7 +252,8 @@ v3dv_CreateQueryPool(VkDevice _device,
+ 
+    assert(pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION ||
+           pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP ||
+-          pCreateInfo->queryType == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR);
++          pCreateInfo->queryType == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR ||
++          pCreateInfo->queryType == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR);
+    assert(pCreateInfo->queryCount > 0);
+ 
+    struct v3dv_query_pool *pool =
+@@ -334,6 +335,8 @@ v3dv_CreateQueryPool(VkDevice _device,
+       }
+       break;
+    }
++   case VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR:
++      break;
+    default:
+       UNREACHABLE("Unsupported query type");
+    }
+@@ -366,6 +369,11 @@ v3dv_CreateQueryPool(VkDevice _device,
+          kperfmon_create(device, pool, query_idx);
+          break;
+          }
++      case VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR:
++         result = v3dv_video_query_init(device, &pool->queries[query_idx]);
++         if (result != VK_SUCCESS)
++            goto fail;
++         break;
+       default:
+          UNREACHABLE("Unsupported query type");
+       }
+@@ -381,6 +389,11 @@ v3dv_CreateQueryPool(VkDevice _device,
+    return VK_SUCCESS;
+ 
+ fail:
++   if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
++      for (uint32_t j = 0; j < query_idx; j++)
++         v3dv_video_query_finish(device, &pool->queries[j]);
++   }
++
+    if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+       for (uint32_t j = 0; j < query_idx; j++)
+          vk_sync_destroy(&device->vk, pool->queries[j].timestamp.sync);
+@@ -425,6 +438,11 @@ v3dv_DestroyQueryPool(VkDevice _device,
+          vk_sync_destroy(&device->vk, pool->queries[i].timestamp.sync);
+    }
+ 
++   if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
++      for (uint32_t i = 0; i < pool->query_count; i++)
++         v3dv_video_query_finish(device, &pool->queries[i]);
++   }
++
+    if (pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR) {
+       for (uint32_t i = 0; i < pool->query_count; i++) {
+          kperfmon_destroy(device, pool, i);
+@@ -476,6 +494,9 @@ query_wait_available(struct v3dv_device *device,
+       return VK_SUCCESS;
+    }
+ 
++   if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR)
++      return v3dv_video_query_wait(device, q, true);
++
+    if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+       if (vk_sync_wait(&device->vk, q->timestamp.sync,
+                        0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX) != VK_SUCCESS) {
+@@ -551,6 +572,9 @@ query_check_available(struct v3dv_device *device,
+       return VK_SUCCESS;
+    }
+ 
++   if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR)
++      return v3dv_video_query_wait(device, q, false);
++
+    /* For other queries we need to check if the queue has submitted the query
+     * for execution at all.
+     */
+@@ -691,6 +715,8 @@ write_query_result(struct v3dv_device *device,
+    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
+       return write_performance_query_result(device, pool, query, do_64bit,
+                                             data, slot);
++   case VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR:
++      return VK_SUCCESS; /* no result values, only the status */
+    default:
+       UNREACHABLE("Unsupported query type");
+    }
+@@ -705,6 +731,8 @@ get_query_result_count(struct v3dv_query_pool *pool)
+       return 1;
+    case VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR:
+       return pool->perfmon.ncounters;
++   case VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR:
++      return 0;
+    default:
+       UNREACHABLE("Unsupported query type");
+    }
+@@ -758,6 +786,12 @@ v3dv_get_query_pool_results_cpu(struct v3dv_device *device,
+       if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)
+          write_to_buffer(data, slot++, do_64bit, available ? 1u : 0u);
+ 
++      /* VkQueryResultStatusKHR: NOT_READY (0) while unavailable. */
++      if (flags & VK_QUERY_RESULT_WITH_STATUS_BIT_KHR) {
++         write_to_buffer(data, slot++, do_64bit,
++                         v3dv_video_query_status(pool, i, available));
++      }
++
+       if (!write_result && result != VK_ERROR_DEVICE_LOST)
+          result = VK_NOT_READY;
+ 
+@@ -1270,6 +1304,15 @@ v3dv_CmdBeginQuery(VkCommandBuffer commandBuffer,
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+    V3DV_FROM_HANDLE(v3dv_query_pool, pool, queryPool);
+ 
++   /* Video result status: the next decode in this video coding scope
++    * writes it.
++    */
++   if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
++      cmd_buffer->state.video.query_pool = pool;
++      cmd_buffer->state.video.query = query;
++      return;
++   }
++
+    v3dv_cmd_buffer_begin_query(cmd_buffer, pool, query, flags);
+ }
+ 
+@@ -1281,6 +1324,11 @@ v3dv_CmdEndQuery(VkCommandBuffer commandBuffer,
+    V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
+    V3DV_FROM_HANDLE(v3dv_query_pool, pool, queryPool);
+ 
++   if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
++      cmd_buffer->state.video.query_pool = NULL;
++      return;
++   }
++
+    v3dv_cmd_buffer_end_query(cmd_buffer, pool, query);
+ }
+ 
+@@ -1292,6 +1340,13 @@ v3dv_reset_query_pool_cpu(struct v3dv_device *device,
+ {
+    mtx_lock(&device->query_mutex);
+ 
++   if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
++      for (uint32_t i = first; i < first + count; i++)
++         v3dv_video_query_reset(device, &pool->queries[i]);
++      mtx_unlock(&device->query_mutex);
++      return;
++   }
++
+    if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+       assert(first + count <= pool->query_count);
+ 
+diff --git a/src/broadcom/vulkan/v3dv_query.h b/src/broadcom/vulkan/v3dv_query.h
+index 9e59d91..2196e5c 100644
+--- a/src/broadcom/vulkan/v3dv_query.h
++++ b/src/broadcom/vulkan/v3dv_query.h
+@@ -65,6 +65,14 @@ struct v3dv_query {
+ 
+       /* Used by performance queries */
+       struct v3dv_perf_query perf;
++
++      /* Used by video result status queries: written and signalled by the
++       * decode job on the CPU (v3dv_video_query_end).
++       */
++      struct {
++         struct vk_sync *sync;
++         int32_t status;
++      } video;
+    };
+ };
+ 
+diff --git a/src/broadcom/vulkan/v3dv_queue.c b/src/broadcom/vulkan/v3dv_queue.c
+index cdfdcbd..7c80c76 100644
+--- a/src/broadcom/vulkan/v3dv_queue.c
++++ b/src/broadcom/vulkan/v3dv_queue.c
+@@ -202,6 +202,33 @@ set_multisync(struct v3d_multisync *ms,
+    return ret;
+ }
+ 
++/* Waits on the CPU for everything a CPU-side job depends on (used by work
++ * done entirely in userspace, such as video result status queries).
++ */
++static VkResult
++cpu_wait_in_syncs(struct v3dv_queue *queue, struct v3dv_job *job,
++                  struct v3dv_submit_sync_info *sync_info, uint32_t *n_out)
++{
++   struct v3dv_device *device = queue->device;
++   uint32_t max_syncs = sync_info->wait_count + V3DV_QUEUE_COUNT;
++   STACK_ARRAY(uint32_t, handles, max_syncs);
++   uint32_t n = gather_in_syncs(queue, job, V3DV_QUEUE_CPU, NULL, 0,
++                                sync_info, handles);
++   int ret = 0;
++   if (n > 0 && !device->pdevice->is_shim) {
++      ret = drmSyncobjWait(device->fd, handles, n, INT64_MAX,
++                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
++                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
++   }
++   STACK_ARRAY_FINISH(handles);
++   queue->last_job_syncs.first[V3DV_QUEUE_CPU] = false;
++   if (n_out)
++      *n_out = n;
++   if (ret)
++      return vk_queue_set_lost(&queue->vk, "CPU job wait failed: %m");
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ handle_reset_query_cpu_job(struct v3dv_queue *queue,
+                            struct v3dv_job *job,
+@@ -212,6 +239,14 @@ handle_reset_query_cpu_job(struct v3dv_queue *queue,
+    struct v3dv_reset_query_cpu_job_info *info = &job->cpu.query_reset;
+    assert(info->pool);
+ 
++   if (info->pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
++      job->serialize = V3DV_BARRIER_ALL;
++      VkResult result = cpu_wait_in_syncs(queue, job, sync_info, NULL);
++      if (result == VK_SUCCESS)
++         v3dv_reset_query_pool_cpu(device, info->pool, info->first, info->count);
++      return result;
++   }
++
+    assert(info->pool->query_type != VK_QUERY_TYPE_OCCLUSION);
+    assert(info->first + info->count <= info->pool->query_count);
+ 
+@@ -416,6 +451,22 @@ handle_copy_query_results_cpu_job(struct v3dv_queue *queue,
+    struct v3dv_copy_query_results_cpu_job_info *info =
+       &job->cpu.query_copy_results;
+ 
++   if (info->pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
++      job->serialize = V3DV_BARRIER_ALL;
++      VkResult result = cpu_wait_in_syncs(queue, job, sync_info, NULL);
++      if (result != VK_SUCCESS)
++         return result;
++      struct v3dv_bo *dst = info->dst->mem->bo;
++      if (!dst->map && !v3dv_bo_map(device, dst, dst->size))
++         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++      result = v3dv_get_query_pool_results_cpu(device, info->pool, info->first,
++                                               info->count,
++                                               (uint8_t *)dst->map +
++                                               info->dst->mem_offset + info->offset,
++                                               info->stride, info->flags);
++      return result == VK_NOT_READY ? VK_SUCCESS : result;
++   }
++
+    assert(info->pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR ||
+           info->pool->query_type == VK_QUERY_TYPE_TIMESTAMP);
+ 
+@@ -942,6 +993,52 @@ handle_csd_job(struct v3dv_queue *queue,
+    return VK_SUCCESS;
+ }
+ 
++/* Vulkan Video decode: the decode runs on the V4L2 decoder from this
++ * (submit) thread once every dependency has completed, then up to two TFU
++ * jobs convert the decoded picture into the output image. Those TFU jobs
++ * signal the queue's TFU sync like any other TFU job.
++ */
++static VkResult
++handle_video_job(struct v3dv_queue *queue,
++                 struct v3dv_job *job,
++                 struct v3dv_submit_sync_info *sync_info)
++{
++   MESA_TRACE_FUNC();
++   struct v3dv_device *device = queue->device;
++
++   /* A decode depends only on its explicit waits: the decode queue runs
++    * nothing but video jobs, whose CPU part is synchronous, and their TFU
++    * jobs write output images that no later decode reads (the decoder
++    * references its own buffers, never the images). Not serialising on the
++    * previous TFU job lets the next decode overlap it; the decode code
++    * protects the capture buffers.
++    */
++   job->serialize = 0;
++   uint32_t n_in = 0;
++   const int64_t t0 = v3dv_video_trace_now();
++   VkResult result = cpu_wait_in_syncs(queue, job, sync_info, &n_in);
++   v3dv_video_trace_wait(t0, n_in);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct drm_v3d_submit_tfu tfu[2];
++   uint32_t tfu_count =
++      v3dv_video_run_decode_job(device, job, tfu,
++                                queue->last_job_syncs.syncs[V3DV_QUEUE_TFU],
++                                &result);
++   if (result != VK_SUCCESS)
++      return vk_queue_set_lost(&queue->vk, "video decode failed%s",
++                               result == VK_ERROR_OUT_OF_DEVICE_MEMORY ?
++                               ": out of decoder memory" : "");
++   for (uint32_t i = 0; i < tfu_count && result == VK_SUCCESS; i++) {
++      job->tfu = tfu[i];
++      result = handle_tfu_job(queue, job, sync_info);
++   }
++   if (result == VK_SUCCESS && tfu_count)
++      v3dv_video_trace_tfu(device, queue->last_job_syncs.syncs[V3DV_QUEUE_TFU]);
++   return result;
++}
++
+ static void
+ queue_apply_barrier_state(struct v3dv_job *job,
+                           struct v3dv_barrier_state *barrier)
+@@ -991,6 +1088,8 @@ queue_handle_job(struct v3dv_queue *queue,
+       return handle_csd_indirect_cpu_job(queue, job, sync_info);
+    case V3DV_JOB_TYPE_CPU_TIMESTAMP_QUERY:
+       return handle_timestamp_query_cpu_job(queue, job, sync_info);
++   case V3DV_JOB_TYPE_CPU_VIDEO:
++      return handle_video_job(queue, job, sync_info);
+    default:
+       UNREACHABLE("Unhandled job type");
+    }
+@@ -1046,9 +1145,8 @@ ioctl_error:
+    return VK_ERROR_DEVICE_LOST;
+ }
+ 
+-VkResult
+-v3dv_queue_driver_submit(struct vk_queue *vk_queue,
+-                         struct vk_queue_submit *submit)
++static VkResult
++queue_driver_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+ {
+    MESA_TRACE_FUNC();
+    struct v3dv_queue *queue = container_of(vk_queue, struct v3dv_queue, vk);
+@@ -1161,6 +1259,17 @@ v3dv_queue_driver_submit(struct vk_queue *vk_queue,
+    return VK_SUCCESS;
+ }
+ 
++VkResult
++v3dv_queue_driver_submit(struct vk_queue *vk_queue,
++                         struct vk_queue_submit *submit)
++{
++   struct v3dv_queue *queue = container_of(vk_queue, struct v3dv_queue, vk);
++   /* Submissions queued before the device was lost run no work. */
++   VkResult result = vk_device_is_lost(&queue->device->vk) ?
++                     VK_ERROR_DEVICE_LOST : queue_driver_submit(vk_queue, submit);
++   return v3dv_queue_finish_lost_submit(queue->device, submit, result);
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ v3dv_QueueBindSparse(VkQueue _queue,
+                      uint32_t bindInfoCount,
+diff --git a/src/broadcom/vulkan/v3dv_video.cpp b/src/broadcom/vulkan/v3dv_video.cpp
+new file mode 100644
+index 0000000..c52cc28
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_video.cpp
+@@ -0,0 +1,1993 @@
++/*
++ * Copyright © 2026 Command contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Vulkan Video decode for V3DV on the Raspberry Pi 5.
++ *
++ * V3D has no video engine. The Pi 5 has a separate HEVC decoder block
++ * (rpi-hevc-dec, a V4L2 stateless decoder). This file exposes it through a
++ * video-decode queue family:
++ *
++ *  - The DPB lives in the decoder's own V4L2 CAPTURE buffers (Broadcom
++ *    SAND128 layout, physically contiguous). Each DPB slot maps to one
++ *    buffer; references are found by the decoder through V4L2 timestamps.
++ *    The DPB VkImages are never read or written, so a DPB-only image is a
++ *    placeholder, and an image that is both DPB and output (COINCIDE) is
++ *    simply an output image.
++ *  - After each decode, the V3D TFU converts the SAND128 picture into the
++ *    application's output image in hardware. The TMU cannot sample SAND128,
++ *    so a conversion is unavoidable; no CPU touches the pixels.
++ *  - Decodes run as CPU jobs on the decode queue's submit thread; the TFU
++ *    jobs signal the queue's TFU sync, so normal Vulkan semaphores and
++ *    fences cover the whole operation.
++ */
++
++#include "v3dv_video.h"
++#include "v3dv_video_priv.h"
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <poll.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <mutex>
++#include <linux/media.h>
++#include <xf86drm.h>
++
++/* broadcom/common/v3d_tiling.h has no C++ guards; declaring its function
++ * with C linkage first makes the header's declaration inherit it.
++ */
++extern "C" uint32_t v3d_utile_height(int cpp);
++
++/* No extern "C" around includes (Mesa's no_extern_c.h forbids it): the
++ * v3dv functions this unit calls are declared with C linkage in
++ * v3dv_cl.h, v3dv_cmd_buffer.h and v3dv_image.h, the entrypoints in the generated
++ * v3dv_entrypoints.h, and the hooks in v3dv_video.h.
++ */
++#include "v3dv_device.h"
++#include "v3dv_cmd_buffer.h"
++#include "v3dv_image.h"
++#include "v3dv_query.h"
++#include "v3dv_entrypoints.h"
++#include "vk_common_entrypoints.h"
++#include "drm-uapi/v3d_drm.h"
++#include "broadcom/common/v3d_tfu.h"
++#include "broadcom/common/v3d_tiling.h"
++#include "util/bitscan.h"
++#include "util/log.h"
++#include "util/os_misc.h"
++#include "util/os_time.h"
++#include "util/u_debug.h"
++#include "util/stack_array.h"
++#include "util/u_math.h"
++#include "vk_alloc.h"
++#include "vk_log.h"
++#include "vk_util.h"
++#include "vk_video.h"
++
++#define V3DV_VIDEO_MAX_BUFS 32
++
++/* ---------------------------------------------------------------------- */
++/* Small V4L2 helpers                                                      */
++
++static int
++xioctl(int fd, unsigned long req, void *arg)
++{
++   int r;
++   do {
++      r = ioctl(fd, req, arg);
++   } while (r == -1 && errno == EINTR);
++   return r;
++}
++
++static bool
++fmt_supported(int fd, uint32_t type, uint32_t fourcc)
++{
++   for (uint32_t i = 0; i < 64; i++) {
++      struct v4l2_fmtdesc d = { .index = i, .type = type };
++      if (xioctl(fd, VIDIOC_ENUM_FMT, &d))
++         return false;
++      if (d.pixelformat == fourcc)
++         return true;
++   }
++   return false;
++}
++
++static int
++find_media_device(const char *bus_info, char *path, size_t path_size)
++{
++   for (int i = 0; i < 16; i++) {
++      char p[32];
++      snprintf(p, sizeof(p), "/dev/media%d", i);
++      int fd = open(p, O_RDWR | O_CLOEXEC);
++      if (fd < 0)
++         continue;
++      struct media_device_info info = {0};
++      bool match = xioctl(fd, MEDIA_IOC_DEVICE_INFO, &info) == 0 &&
++                   strncmp(info.bus_info, bus_info, sizeof(info.bus_info)) == 0;
++      close(fd);
++      if (match) {
++         snprintf(path, path_size, "%s", p);
++         return 0;
++      }
++   }
++   return -1;
++}
++
++void
++v3dv_video_probe(struct v3dv_physical_device *pdevice)
++{
++   struct v3dv_video_caps *caps = &pdevice->video;
++   memset(caps, 0, sizeof(*caps));
++
++   /* Only V3D 7.1 (Pi 5) has a TFU that reads SAND128. */
++   if (pdevice->devinfo.ver < 71)
++      return;
++
++   const char *env = os_get_option("V3DV_VIDEO");
++   if (env && (!strcmp(env, "0") || !strcmp(env, "off")))
++      return;
++   if (env && (!strcmp(env, "fake") || !strcmp(env, "force"))) {
++      caps->available = true;
++      caps->fake = true;
++      caps->main10 = true;
++      caps->max_width = 4096;
++      caps->max_height = 4096;
++      return;
++   }
++
++   for (int i = 0; i < 64 && !caps->available; i++) {
++      char p[32];
++      snprintf(p, sizeof(p), "/dev/video%d", i);
++      int fd = open(p, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++      if (fd < 0)
++         continue;
++
++      struct v4l2_capability cap = {0};
++      if (xioctl(fd, VIDIOC_QUERYCAP, &cap) ||
++          !((cap.capabilities & V4L2_CAP_DEVICE_CAPS ? cap.device_caps
++                                                      : cap.capabilities) &
++            V4L2_CAP_VIDEO_M2M_MPLANE) ||
++          !fmt_supported(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
++                         V4L2_PIX_FMT_HEVC_SLICE) ||
++          !fmt_supported(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
++                         V4L2_PIX_FMT_NV12MT_COL128)) {
++         close(fd);
++         continue;
++      }
++
++      caps->main10 = fmt_supported(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
++                                   V4L2_PIX_FMT_NV12MT_10_COL128);
++      caps->max_width = 4096;
++      caps->max_height = 4096;
++      struct v4l2_frmsizeenum fs = { .pixel_format = V4L2_PIX_FMT_HEVC_SLICE };
++      if (xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fs) == 0) {
++         if (fs.type == V4L2_FRMSIZE_TYPE_DISCRETE) {
++            caps->max_width = fs.discrete.width;
++            caps->max_height = fs.discrete.height;
++         } else {
++            caps->max_width = fs.stepwise.max_width;
++            caps->max_height = fs.stepwise.max_height;
++         }
++      }
++      close(fd);
++
++      if (find_media_device((const char *)cap.bus_info, caps->media_path,
++                            sizeof(caps->media_path)))
++         continue;
++      snprintf(caps->video_path, sizeof(caps->video_path), "%s", p);
++      caps->available = true;
++   }
++}
++
++void
++v3dv_video_get_device_extensions(const struct v3dv_physical_device *pdevice,
++                                 struct vk_device_extension_table *ext)
++{
++   if (!pdevice->video.available)
++      return;
++   ext->KHR_video_queue = true;
++   ext->KHR_video_decode_queue = true;
++   ext->KHR_video_decode_h265 = true;
++   ext->KHR_video_maintenance1 = true;
++   ext->KHR_video_maintenance2 = true;
++}
++
++void
++v3dv_video_get_features(const struct v3dv_physical_device *pdevice,
++                        struct vk_features *f)
++{
++   if (!pdevice->video.available)
++      return;
++   /* Profile-independent resources need nothing from us: bitstream buffers
++    * are copied by the CPU and pictures are plain images. Inline result
++    * status queries are written by the decode job like begun ones.
++    */
++   f->videoMaintenance1 = true;
++   /* Inline SPS/PPS: v3dv_CmdDecodeVideoKHR takes them before the bound
++    * session parameters.
++    */
++   f->videoMaintenance2 = true;
++   /* Layouts mean nothing to the decode path: DPB pictures live in the
++    * decoder's buffers and the TFU writes the output image.
++    */
++   f->unifiedImageLayoutsVideo = pdevice->vk.supported_features.unifiedImageLayouts;
++}
++
++uint32_t
++v3dv_video_queue_family_count(const struct v3dv_physical_device *pdevice)
++{
++   return pdevice->video.available ? 1 : 0;
++}
++
++void
++v3dv_video_fill_queue_family(const struct v3dv_physical_device *pdevice,
++                             uint32_t family,
++                             VkQueueFamilyProperties2 *props)
++{
++   props->queueFamilyProperties = VkQueueFamilyProperties {
++      .queueFlags = VK_QUEUE_VIDEO_DECODE_BIT_KHR,
++      .queueCount = 1,
++      .timestampValidBits = 0,
++      .minImageTransferGranularity = { 1, 1, 1 },
++   };
++   vk_foreach_struct(sType, ext, props->pNext) {
++      switch ((unsigned)sType) {
++      case VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR: {
++         VkQueueFamilyVideoPropertiesKHR *v = reinterpret_cast<VkQueueFamilyVideoPropertiesKHR *>(ext);
++         v->videoCodecOperations = VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_QUEUE_FAMILY_QUERY_RESULT_STATUS_PROPERTIES_KHR: {
++         VkQueueFamilyQueryResultStatusPropertiesKHR *q = reinterpret_cast<VkQueueFamilyQueryResultStatusPropertiesKHR *>(ext);
++         q->queryResultStatusSupport = true;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES: {
++         VkQueueFamilyGlobalPriorityProperties *p = reinterpret_cast<VkQueueFamilyGlobalPriorityProperties *>(ext);
++         p->priorityCount = 1;
++         p->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
++         break;
++      }
++      default:
++         break;
++      }
++   }
++}
++
++static bool
++is_video_format(const struct v3dv_physical_device *pdevice, VkFormat format)
++{
++   return format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
++          (pdevice->video.main10 &&
++           format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);
++}
++
++VkFormatFeatureFlags2
++v3dv_video_format_features(const struct v3dv_physical_device *pdevice,
++                           VkFormat format, VkImageTiling tiling)
++{
++   if (!pdevice->video.available || tiling != VK_IMAGE_TILING_OPTIMAL ||
++       !is_video_format(pdevice, format))
++      return 0;
++   return VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR |
++          VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR;
++}
++
++bool
++v3dv_video_image_is_dpb_only(VkImageUsageFlags usage)
++{
++   return (usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR) &&
++          !(usage & ~(VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR |
++                      VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR));
++}
++
++/* ---------------------------------------------------------------------- */
++/* Capabilities                                                           */
++
++static VkResult
++check_profile(const struct v3dv_physical_device *pdevice,
++              const VkVideoProfileInfoKHR *p, bool *ten_bit)
++{
++   if (!pdevice->video.available)
++      return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
++   if (p->videoCodecOperation != VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR)
++      return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
++
++   const VkVideoDecodeH265ProfileInfoKHR *h265 =
++      vk_find_struct_const(p->pNext, VIDEO_DECODE_H265_PROFILE_INFO_KHR);
++   if (!h265)
++      return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
++
++   if (p->chromaSubsampling != VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR ||
++       p->lumaBitDepth != p->chromaBitDepth)
++      return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
++
++   switch (h265->stdProfileIdc) {
++   case STD_VIDEO_H265_PROFILE_IDC_MAIN:
++   case STD_VIDEO_H265_PROFILE_IDC_MAIN_STILL_PICTURE:
++      if (p->lumaBitDepth != VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR)
++         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
++      break;
++   case STD_VIDEO_H265_PROFILE_IDC_MAIN_10:
++      if (p->lumaBitDepth != VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR &&
++          !(p->lumaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR &&
++            pdevice->video.main10))
++         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
++      break;
++   default:
++      return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
++   }
++
++   if (ten_bit)
++      *ten_bit = p->lumaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR;
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
++                                           const VkVideoProfileInfoKHR *pVideoProfile,
++                                           VkVideoCapabilitiesKHR *pCapabilities)
++{
++   V3DV_FROM_HANDLE(v3dv_physical_device, pdevice, physicalDevice);
++
++   VkResult result = check_profile(pdevice, pVideoProfile, NULL);
++   if (result != VK_SUCCESS)
++      return result;
++
++   pCapabilities->flags = VK_VIDEO_CAPABILITY_SEPARATE_REFERENCE_IMAGES_BIT_KHR;
++   pCapabilities->minBitstreamBufferOffsetAlignment = 1;
++   pCapabilities->minBitstreamBufferSizeAlignment = 1;
++   pCapabilities->pictureAccessGranularity = VkExtent2D { 16, 16 };
++   pCapabilities->minCodedExtent = VkExtent2D { 16, 16 };
++   pCapabilities->maxCodedExtent = VkExtent2D {
++      pdevice->video.max_width, pdevice->video.max_height
++   };
++   pCapabilities->maxDpbSlots = V3DV_VIDEO_MAX_DPB_SLOTS;
++   pCapabilities->maxActiveReferencePictures = V3DV_VIDEO_MAX_ACTIVE_REFS;
++   snprintf(pCapabilities->stdHeaderVersion.extensionName,
++            sizeof(pCapabilities->stdHeaderVersion.extensionName), "%s",
++            VK_STD_VULKAN_VIDEO_CODEC_H265_DECODE_EXTENSION_NAME);
++   pCapabilities->stdHeaderVersion.specVersion =
++      VK_STD_VULKAN_VIDEO_CODEC_H265_DECODE_SPEC_VERSION;
++
++   vk_foreach_struct(sType, ext, pCapabilities->pNext) {
++      switch ((unsigned)sType) {
++      case VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR: {
++         VkVideoDecodeCapabilitiesKHR *d = reinterpret_cast<VkVideoDecodeCapabilitiesKHR *>(ext);
++         /* The pictures the decoder references are its own buffers, so
++          * an output image can be a reference picture too.
++          */
++         d->flags = VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_DISTINCT_BIT_KHR |
++                    VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR: {
++         VkVideoDecodeH265CapabilitiesKHR *h = reinterpret_cast<VkVideoDecodeH265CapabilitiesKHR *>(ext);
++         h->maxLevelIdc = STD_VIDEO_H265_LEVEL_IDC_5_1;
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_GetPhysicalDeviceVideoFormatPropertiesKHR(VkPhysicalDevice physicalDevice,
++                                               const VkPhysicalDeviceVideoFormatInfoKHR *pVideoFormatInfo,
++                                               uint32_t *pVideoFormatPropertyCount,
++                                               VkVideoFormatPropertiesKHR *pVideoFormatProperties)
++{
++   V3DV_FROM_HANDLE(v3dv_physical_device, pdevice, physicalDevice);
++   VK_OUTARRAY_MAKE_TYPED(VkVideoFormatPropertiesKHR, out,
++                          pVideoFormatProperties, pVideoFormatPropertyCount);
++
++   const VkVideoProfileListInfoKHR *list =
++      vk_find_struct_const(pVideoFormatInfo->pNext, VIDEO_PROFILE_LIST_INFO_KHR);
++   if (!list || list->profileCount == 0)
++      return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
++
++   bool ten_bit = false;
++   for (uint32_t i = 0; i < list->profileCount; i++) {
++      bool t;
++      VkResult result = check_profile(pdevice, &list->pProfiles[i], &t);
++      if (result != VK_SUCCESS)
++         return result;
++      if (i > 0 && t != ten_bit)
++         return VK_ERROR_FORMAT_NOT_SUPPORTED;
++      ten_bit = t;
++   }
++
++   const VkImageUsageFlags usage = pVideoFormatInfo->imageUsage;
++   const bool dpb = usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
++   const bool dst = usage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR;
++   /* DPB without output: a placeholder, which supports nothing else. */
++   if (dpb && !dst && (usage & ~(VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR |
++                                 VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR)))
++      return VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR;
++   if (!dpb && !dst)
++      return VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR;
++
++   vk_outarray_append_typed(VkVideoFormatPropertiesKHR, &out, p) {
++      p->format = ten_bit ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
++                          : VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
++      p->componentMapping = VkComponentMapping {
++         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
++         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
++      };
++      p->imageCreateFlags = dst ? (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
++                                   VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
++                                   VK_IMAGE_CREATE_DISJOINT_BIT) : 0;
++      p->imageType = VK_IMAGE_TYPE_2D;
++      p->imageTiling = VK_IMAGE_TILING_OPTIMAL;
++      p->imageUsageFlags = !dst ? VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR :
++                           (VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
++                            (dpb ? VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR : 0) |
++                            VK_IMAGE_USAGE_SAMPLED_BIT |
++                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                            VK_IMAGE_USAGE_TRANSFER_DST_BIT);
++   }
++
++   return vk_outarray_status(&out);
++}
++
++/* ---------------------------------------------------------------------- */
++/* Session                                                                */
++
++struct v3dv_video_buf {
++   bool valid;
++   uint32_t index;
++   int dmabuf[2];
++   uint32_t gem[2];
++   uint32_t addr[2];
++   uint32_t length[2];
++   int8_t slot;
++   uint64_t ts_ns;
++   uint64_t tfu_seq; /* last decode whose TFU reads this buffer, 0: none */
++};
++
++struct v3dv_video_session {
++   struct vk_video_session vk;
++   struct v3dv_device *device;
++
++   int vfd, mfd, req_fd;
++   bool streaming;
++   bool broken;
++   uint32_t width, height, bit_depth;
++   uint32_t col_height;
++   uint32_t cap_fourcc;
++   struct v4l2_format cap_fmt;
++
++   void *out_map;
++   uint32_t out_length;
++
++   struct v3dv_video_buf bufs[V3DV_VIDEO_MAX_BUFS];
++   int8_t slot_buf[V3DV_VIDEO_MAX_DPB_SLOTS];
++   bool evict_warned;
++   uint64_t ts_counter;
++   /* TFU jobs reading capture buffers: the last one submitted, and the last
++    * one known to be complete (TFU jobs complete in order).
++    */
++   uint64_t tfu_seq, tfu_done_seq;
++   unsigned warn_count;
++   unsigned nbufs; /* live capture buffers */
++};
++
++VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_video_session, vk.base, VkVideoSessionKHR,
++                               VK_OBJECT_TYPE_VIDEO_SESSION_KHR)
++
++static int64_t
++video_buf_limit()
++{
++   static const int64_t limit = debug_get_num_option("V3DV_VIDEO_BUF_LIMIT", 0);
++   return limit;
++}
++
++#define video_warn(s, ...) do {                                \
++   if ((s)->warn_count++ < 8)                                  \
++      mesa_loge("v3dv video: " __VA_ARGS__);                   \
++} while (0)
++
++static void
++buf_free(struct v3dv_video_session *s, struct v3dv_video_buf *b)
++{
++   if (b->valid)
++      s->nbufs--;
++   for (unsigned p = 0; p < 2; p++) {
++      if (b->gem[p]) {
++         struct drm_gem_close c = { .handle = b->gem[p] };
++         drmIoctl(s->device->fd, DRM_IOCTL_GEM_CLOSE, &c);
++      }
++      if (b->dmabuf[p] >= 0)
++         close(b->dmabuf[p]);
++   }
++   memset(b, 0, sizeof(*b));
++   b->dmabuf[0] = b->dmabuf[1] = -1;
++   b->slot = -1;
++}
++
++static void
++stream_stop(struct v3dv_video_session *s)
++{
++   if (s->streaming) {
++      int type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++      xioctl(s->vfd, VIDIOC_STREAMOFF, &type);
++      type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++      xioctl(s->vfd, VIDIOC_STREAMOFF, &type);
++      s->streaming = false;
++   }
++   for (unsigned i = 0; i < V3DV_VIDEO_MAX_BUFS; i++) {
++      if (s->bufs[i].valid)
++         buf_free(s, &s->bufs[i]);
++   }
++   struct v4l2_requestbuffers rb = {
++      .count = 0,
++      .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
++      .memory = V4L2_MEMORY_MMAP,
++   };
++   xioctl(s->vfd, VIDIOC_REQBUFS, &rb);
++   if (s->out_map) {
++      munmap(s->out_map, s->out_length);
++      s->out_map = NULL;
++   }
++   rb.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++   xioctl(s->vfd, VIDIOC_REQBUFS, &rb);
++   memset(s->slot_buf, -1, sizeof(s->slot_buf));
++   s->width = s->height = s->bit_depth = 0;
++}
++
++static bool
++set_ctrl(struct v3dv_video_session *s, uint32_t id, void *ptr, uint32_t size,
++         int32_t value)
++{
++   struct v4l2_ext_control c = { .id = id };
++   if (ptr) {
++      c.ptr = ptr;
++      c.size = size;
++   } else {
++      c.value = value;
++   }
++   struct v4l2_ext_controls cs = {
++      .which = V4L2_CTRL_WHICH_CUR_VAL,
++      .count = 1,
++      .controls = &c,
++   };
++   return xioctl(s->vfd, VIDIOC_S_EXT_CTRLS, &cs) == 0;
++}
++
++static int
++buf_create(struct v3dv_video_session *s)
++{
++   unsigned slot;
++   for (slot = 0; slot < V3DV_VIDEO_MAX_BUFS; slot++) {
++      if (!s->bufs[slot].valid)
++         break;
++   }
++   if (slot == V3DV_VIDEO_MAX_BUFS)
++      return -1;
++
++   /* Test hook: V3DV_VIDEO_BUF_LIMIT=N makes buffer N+1 fail as if the
++    * decoder's memory were exhausted.
++    */
++   const int64_t buf_limit = video_buf_limit();
++   if (buf_limit > 0 && s->nbufs >= buf_limit) {
++      errno = ENOMEM;
++      video_warn(s, "CREATE_BUFS failed: %s (V3DV_VIDEO_BUF_LIMIT=%d)\n", strerror(errno),
++                 (int)buf_limit);
++      return -1;
++   }
++
++   struct v4l2_create_buffers cb = {
++      .count = 1,
++      .memory = V4L2_MEMORY_MMAP,
++      .format = s->cap_fmt,
++   };
++   if (xioctl(s->vfd, VIDIOC_CREATE_BUFS, &cb) || cb.count != 1) {
++      video_warn(s, "CREATE_BUFS failed: %s\n", strerror(errno));
++      return -1;
++   }
++
++   struct v3dv_video_buf *b = &s->bufs[slot];
++   memset(b, 0, sizeof(*b));
++   b->dmabuf[0] = b->dmabuf[1] = -1;
++   b->slot = -1;
++   b->index = cb.index;
++
++   struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
++   struct v4l2_buffer qb = {
++      .index = cb.index,
++      .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
++      .memory = V4L2_MEMORY_MMAP,
++      .m = { .planes = planes },
++      .length = VIDEO_MAX_PLANES,
++   };
++   if (xioctl(s->vfd, VIDIOC_QUERYBUF, &qb) || qb.length != 2)
++      goto fail;
++
++   for (unsigned p = 0; p < 2; p++) {
++      b->length[p] = planes[p].length;
++      struct v4l2_exportbuffer eb = {
++         .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
++         .index = cb.index,
++         .plane = p,
++         .flags = O_RDWR | O_CLOEXEC,
++      };
++      if (xioctl(s->vfd, VIDIOC_EXPBUF, &eb))
++         goto fail;
++      b->dmabuf[p] = eb.fd;
++      if (drmPrimeFDToHandle(s->device->fd, eb.fd, &b->gem[p]))
++         goto fail;
++      struct drm_v3d_get_bo_offset go = { .handle = b->gem[p] };
++      if (drmIoctl(s->device->fd, DRM_IOCTL_V3D_GET_BO_OFFSET, &go))
++         goto fail;
++      b->addr[p] = go.offset;
++      /* The TFU needs a 1 KB aligned SAND source. */
++      if (b->addr[p] % 1024)
++         goto fail;
++   }
++   b->valid = true;
++   s->nbufs++;
++   return slot;
++
++fail:
++   video_warn(s, "capture buffer import failed: %s\n", strerror(errno));
++   buf_free(s, b);
++   return -1;
++}
++
++/* Sets *oom when the step that failed was an allocation (the decoder's
++ * CMA memory is exhausted): the picture cannot be decoded then, which is
++ * not a fault of the stream.
++ */
++static bool
++stream_configure(struct v3dv_video_session *s,
++                 const struct v4l2_ctrl_hevc_sps *sps, bool *oom)
++{
++   *oom = false;
++   const uint32_t w = sps->pic_width_in_luma_samples;
++   const uint32_t h = sps->pic_height_in_luma_samples;
++   const uint32_t depth = sps->bit_depth_luma_minus8 + 8;
++
++   if (s->streaming && s->width == w && s->height == h && s->bit_depth == depth)
++      return true;
++
++   stream_stop(s);
++
++   uint32_t out_size = align64(MAX2(w * h * 3 / 4, 1024 * 1024), 4096);
++   out_size = MIN2(out_size, 32 * 1024 * 1024);
++
++   struct v4l2_format f = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE };
++   f.fmt.pix_mp.width = w;
++   f.fmt.pix_mp.height = h;
++   f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_HEVC_SLICE;
++   f.fmt.pix_mp.num_planes = 1;
++   f.fmt.pix_mp.plane_fmt[0].sizeimage = out_size;
++   if (xioctl(s->vfd, VIDIOC_S_FMT, &f)) {
++      video_warn(s, "S_FMT OUTPUT %ux%u failed: %s\n", w, h, strerror(errno));
++      return false;
++   }
++
++   /* The capture format follows the SPS, so set it first. */
++   struct v4l2_ctrl_hevc_sps sps_copy = *sps;
++   if (!set_ctrl(s, V4L2_CID_STATELESS_HEVC_SPS, &sps_copy, sizeof(sps_copy), 0)) {
++      video_warn(s, "SPS control failed: %s\n", strerror(errno));
++      return false;
++   }
++
++   s->cap_fourcc = depth == 10 ? V4L2_PIX_FMT_NV12MT_10_COL128
++                               : V4L2_PIX_FMT_NV12MT_COL128;
++   struct v4l2_format cf = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
++   cf.fmt.pix_mp.width = w;
++   /* The chroma column height is half the luma one; the TFU needs both to
++    * be multiples of 8 lines.
++    */
++   cf.fmt.pix_mp.height = align64(h, 16);
++   cf.fmt.pix_mp.pixelformat = s->cap_fourcc;
++   cf.fmt.pix_mp.num_planes = 2;
++   if (xioctl(s->vfd, VIDIOC_S_FMT, &cf) ||
++       cf.fmt.pix_mp.pixelformat != s->cap_fourcc ||
++       cf.fmt.pix_mp.num_planes != 2 ||
++       cf.fmt.pix_mp.height % 16 != 0 ||
++       cf.fmt.pix_mp.height > 0x7fff) {
++      video_warn(s, "S_FMT CAPTURE failed (%s), got %.4s %u planes h=%u\n",
++                 strerror(errno), (char *)&cf.fmt.pix_mp.pixelformat,
++                 cf.fmt.pix_mp.num_planes, cf.fmt.pix_mp.height);
++      return false;
++   }
++   s->cap_fmt = cf;
++   s->col_height = cf.fmt.pix_mp.height;
++
++   struct v4l2_requestbuffers rb = {
++      .count = 1,
++      .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
++      .memory = V4L2_MEMORY_MMAP,
++   };
++   if (xioctl(s->vfd, VIDIOC_REQBUFS, &rb) || rb.count < 1) {
++      *oom = errno == ENOMEM || rb.count < 1;
++      video_warn(s, "REQBUFS OUTPUT failed: %s\n", strerror(errno));
++      return false;
++   }
++   struct v4l2_plane plane = {0};
++   struct v4l2_buffer qb = {
++      .index = 0,
++      .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
++      .memory = V4L2_MEMORY_MMAP,
++      .m = { .planes = &plane },
++      .length = 1,
++   };
++   if (xioctl(s->vfd, VIDIOC_QUERYBUF, &qb))
++      return false;
++   s->out_length = plane.length;
++   s->out_map = mmap(NULL, plane.length, PROT_READ | PROT_WRITE, MAP_SHARED,
++                     s->vfd, plane.m.mem_offset);
++   if (s->out_map == MAP_FAILED) {
++      s->out_map = NULL;
++      *oom = true;
++      return false;
++   }
++
++   set_ctrl(s, V4L2_CID_STATELESS_HEVC_DECODE_MODE, NULL, 0,
++            V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED);
++   set_ctrl(s, V4L2_CID_STATELESS_HEVC_START_CODE, NULL, 0,
++            V4L2_STATELESS_HEVC_START_CODE_ANNEX_B);
++
++   if (buf_create(s) < 0) {
++      *oom = true;
++      return false;
++   }
++
++   int type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++   if (xioctl(s->vfd, VIDIOC_STREAMON, &type)) {
++      *oom = errno == ENOMEM;
++      video_warn(s, "STREAMON OUTPUT failed: %s\n", strerror(errno));
++      return false;
++   }
++   type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++   if (xioctl(s->vfd, VIDIOC_STREAMON, &type)) {
++      /* The decoder allocates its PU and coefficient buffers here. */
++      *oom = errno == ENOMEM;
++      video_warn(s, "STREAMON CAPTURE failed: %s\n", strerror(errno));
++      type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++      xioctl(s->vfd, VIDIOC_STREAMOFF, &type);
++      return false;
++   }
++
++   s->streaming = true;
++   s->width = w;
++   s->height = h;
++   s->bit_depth = depth;
++   return true;
++}
++
++static void
++slot_release(struct v3dv_video_session *s, unsigned slot)
++{
++   if (slot >= V3DV_VIDEO_MAX_DPB_SLOTS || s->slot_buf[slot] < 0)
++      return;
++   s->bufs[s->slot_buf[slot]].slot = -1;
++   s->slot_buf[slot] = -1;
++}
++
++/* ---------------------------------------------------------------------- */
++/* Decoder memory check at DPB image creation                             */
++/* ---------------------------------------------------------------------- */
++
++/* MaxDpbSize of HEVC level 5.1, the decoder's level, for a picture of
++ * pic_size luma samples (H.265 A.4.2).
++ */
++static unsigned
++level51_max_dpb_size(uint64_t pic_size)
++{
++   const uint64_t max_luma_ps = 8912896;
++   if (pic_size <= max_luma_ps >> 2)
++      return 16;
++   if (pic_size <= max_luma_ps >> 1)
++      return 12;
++   if (pic_size <= (3 * max_luma_ps) >> 2)
++      return 8;
++   return 6;
++}
++
++/* Sets up a throwaway decoder context for w x h pictures of the given depth
++ * with nbufs capture buffers, as a stream would, and frees it again.
++ * Returns false only when an allocation failed.
++ */
++static bool
++decoder_memory_fits(struct v3dv_device *device, uint32_t w, uint32_t h,
++                    uint32_t depth, unsigned nbufs)
++{
++   const struct v3dv_physical_device *pdevice = device->pdevice;
++   struct v3dv_video_session *s = (struct v3dv_video_session *)
++      vk_zalloc(&device->vk.alloc, sizeof(*s), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (!s)
++      return true;
++   s->device = device;
++   s->mfd = s->req_fd = -1;
++   memset(s->slot_buf, -1, sizeof(s->slot_buf));
++   for (unsigned i = 0; i < V3DV_VIDEO_MAX_BUFS; i++) {
++      s->bufs[i].dmabuf[0] = s->bufs[i].dmabuf[1] = -1;
++      s->bufs[i].slot = -1;
++   }
++   s->vfd = open(pdevice->video.video_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++   if (s->vfd < 0) {
++      vk_free(&device->vk.alloc, s);
++      return true;
++   }
++
++   /* Any valid SPS of this size: 8x8 minimum coding blocks, 64x64 CTBs,
++    * 4x4 to 32x32 transforms.
++    */
++   struct v4l2_ctrl_hevc_sps sps = {};
++   sps.pic_width_in_luma_samples = static_cast<uint16_t>(w);
++   sps.pic_height_in_luma_samples = static_cast<uint16_t>(h);
++   sps.bit_depth_luma_minus8 = static_cast<uint8_t>(depth - 8);
++   sps.bit_depth_chroma_minus8 = static_cast<uint8_t>(depth - 8);
++   sps.log2_max_pic_order_cnt_lsb_minus4 = 4;
++   sps.sps_max_dec_pic_buffering_minus1 = static_cast<uint8_t>(MIN2(nbufs - 1, 15u));
++   sps.log2_diff_max_min_luma_coding_block_size = 3;
++   sps.log2_diff_max_min_luma_transform_block_size = 3;
++   sps.chroma_format_idc = 1;
++
++   bool oom = false;
++   bool ok = stream_configure(s, &sps, &oom);
++   for (unsigned i = 1; ok && i < nbufs; i++)
++      ok = buf_create(s) >= 0;
++   if (!ok && s->streaming)
++      oom = true; /* only buffer creation can fail once streaming */
++
++   stream_stop(s);
++   close(s->vfd);
++   vk_free(&device->vk.alloc, s);
++   return ok || !oom;
++}
++
++static std::mutex check_mutex;
++
++VkResult
++v3dv_video_check_image(struct v3dv_device *device,
++                       const VkImageCreateInfo *info)
++{
++   const struct v3dv_physical_device *pdevice = device->pdevice;
++   if (!(info->usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR) ||
++       !pdevice->video.available || pdevice->video.fake)
++      return VK_SUCCESS;
++   static const bool enabled = debug_get_bool_option("V3DV_VIDEO_PRECHECK", true);
++   if (!enabled)
++      return VK_SUCCESS;
++
++   uint32_t depth;
++   if (info->format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM)
++      depth = 8;
++   else if (info->format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16)
++      depth = 10;
++   else
++      return VK_SUCCESS;
++   const uint32_t w = align(info->extent.width, 8);
++   const uint32_t h = align(info->extent.height, 8);
++   if (w < 16 || h < 16 || w > pdevice->video.max_width ||
++       h > pdevice->video.max_height)
++      return VK_SUCCESS;
++
++   /* A level 5.1 DPB of this picture size, plus the picture the TFU may
++    * still be reading.
++    */
++   const unsigned nbufs = MIN2(level51_max_dpb_size(uint64_t(w) * h) + 1,
++                               unsigned(V3DV_VIDEO_MAX_BUFS));
++
++   std::lock_guard<std::mutex> lock(check_mutex);
++   struct v3dv_video_caps *caps =
++      const_cast<struct v3dv_video_caps *>(&pdevice->video);
++   for (unsigned i = 0; i < caps->dpb_checked_count; i++) {
++      if (caps->dpb_checked[i].width == w && caps->dpb_checked[i].height == h &&
++          caps->dpb_checked[i].depth == depth)
++         return VK_SUCCESS;
++   }
++
++   const int64_t limit = video_buf_limit();
++   bool fits = !(limit > 0 && nbufs > limit);
++   /* A failure can be passing (CMA pages being migrated): try twice. */
++   for (unsigned attempt = 0; fits && attempt < 2; attempt++) {
++      fits = decoder_memory_fits(device, w, h, depth, nbufs);
++      if (fits || attempt)
++         break;
++      fits = true;
++      os_time_sleep(100000);
++   }
++   if (!fits) {
++      mesa_loge("v3dv video: the decoder cannot hold %u %ux%u %u-bit pictures%s; "
++                "failing DPB image creation so the application can decode "
++                "another way\n", nbufs, w, h, depth,
++                limit > 0 && nbufs > limit ? " (V3DV_VIDEO_BUF_LIMIT)" : "");
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   const unsigned n = caps->dpb_checked_count % ARRAY_SIZE(caps->dpb_checked);
++   caps->dpb_checked[n].width = w;
++   caps->dpb_checked[n].height = h;
++   caps->dpb_checked[n].depth = depth;
++   caps->dpb_checked_count = MIN2(caps->dpb_checked_count + 1,
++                                  unsigned(ARRAY_SIZE(caps->dpb_checked)));
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_CreateVideoSessionKHR(VkDevice _device,
++                           const VkVideoSessionCreateInfoKHR *pCreateInfo,
++                           const VkAllocationCallbacks *pAllocator,
++                           VkVideoSessionKHR *pVideoSession)
++{
++   V3DV_FROM_HANDLE(v3dv_device, device, _device);
++   const struct v3dv_physical_device *pdevice = device->pdevice;
++
++   VkResult result = check_profile(pdevice, pCreateInfo->pVideoProfile, NULL);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (pCreateInfo->maxCodedExtent.width > pdevice->video.max_width ||
++       pCreateInfo->maxCodedExtent.height > pdevice->video.max_height ||
++       pCreateInfo->maxDpbSlots > V3DV_VIDEO_MAX_DPB_SLOTS ||
++       pCreateInfo->maxActiveReferencePictures > V3DV_VIDEO_MAX_ACTIVE_REFS)
++      return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
++
++   struct v3dv_video_session *s = (struct v3dv_video_session *)
++      vk_zalloc2(&device->vk.alloc, pAllocator, sizeof(*s), 8,
++                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!s)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   result = vk_video_session_init(&device->vk, &s->vk, pCreateInfo);
++   if (result != VK_SUCCESS) {
++      vk_free2(&device->vk.alloc, pAllocator, s);
++      return result;
++   }
++
++   s->device = device;
++   s->vfd = s->mfd = s->req_fd = -1;
++   memset(s->slot_buf, -1, sizeof(s->slot_buf));
++   for (unsigned i = 0; i < V3DV_VIDEO_MAX_BUFS; i++) {
++      s->bufs[i].dmabuf[0] = s->bufs[i].dmabuf[1] = -1;
++      s->bufs[i].slot = -1;
++   }
++
++   if (!pdevice->video.fake) {
++      s->vfd = open(pdevice->video.video_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++      s->mfd = open(pdevice->video.media_path, O_RDWR | O_CLOEXEC);
++      if (s->vfd < 0 || s->mfd < 0 ||
++          xioctl(s->mfd, MEDIA_IOC_REQUEST_ALLOC, &s->req_fd) || s->req_fd < 0) {
++         if (s->vfd >= 0)
++            close(s->vfd);
++         if (s->mfd >= 0)
++            close(s->mfd);
++         vk_video_session_finish(&s->vk);
++         vk_free2(&device->vk.alloc, pAllocator, s);
++         return vk_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
++                          "cannot open the video decoder: %m");
++      }
++   }
++
++   *pVideoSession = v3dv_video_session_to_handle(s);
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_DestroyVideoSessionKHR(VkDevice _device, VkVideoSessionKHR videoSession,
++                            const VkAllocationCallbacks *pAllocator)
++{
++   V3DV_FROM_HANDLE(v3dv_device, device, _device);
++   V3DV_FROM_HANDLE(v3dv_video_session, s, videoSession);
++   if (!s)
++      return;
++
++   if (s->vfd >= 0) {
++      stream_stop(s);
++      close(s->vfd);
++   }
++   if (s->req_fd >= 0)
++      close(s->req_fd);
++   if (s->mfd >= 0)
++      close(s->mfd);
++   vk_video_session_finish(&s->vk);
++   vk_free2(&device->vk.alloc, pAllocator, s);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_GetVideoSessionMemoryRequirementsKHR(VkDevice _device,
++                                          VkVideoSessionKHR videoSession,
++                                          uint32_t *pMemoryRequirementsCount,
++                                          VkVideoSessionMemoryRequirementsKHR *pMemoryRequirements)
++{
++   /* The decoder's working memory is allocated by its kernel driver. */
++   *pMemoryRequirementsCount = 0;
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_BindVideoSessionMemoryKHR(VkDevice _device,
++                               VkVideoSessionKHR videoSession,
++                               uint32_t bindSessionMemoryInfoCount,
++                               const VkBindVideoSessionMemoryInfoKHR *pBindSessionMemoryInfos)
++{
++   return VK_SUCCESS;
++}
++
++/* ---------------------------------------------------------------------- */
++/* Recording                                                              */
++
++enum v3dv_video_op {
++   V3DV_VIDEO_OP_BEGIN,
++   V3DV_VIDEO_OP_RESET,
++   V3DV_VIDEO_OP_DECODE,
++};
++
++struct v3dv_video_out_plane {
++   uint32_t gem;
++   uint32_t addr;
++   enum v3d_tiling_mode tiling;
++   uint32_t padded_height;
++   uint32_t cpp;
++   uint32_t tex_type;
++   uint32_t width, height;
++};
++
++static bool video_trace(void);
++
++struct v3dv_video_job {
++   enum v3dv_video_op op;
++   struct v3dv_video_session *session;
++   uint32_t active_slots;
++
++   /* Result status query written by this decode, and its outcome. */
++   struct v3dv_query_pool *query_pool;
++   uint32_t query;
++   bool decoded_ok;
++   VkResult result; /* not VK_SUCCESS: the submission fails */
++
++   /* DECODE */
++   struct v4l2_ctrl_hevc_sps sps;
++   struct v4l2_ctrl_hevc_pps pps;
++   struct v4l2_ctrl_hevc_scaling_matrix scaling;
++   bool has_scaling;
++   struct v4l2_ctrl_hevc_decode_params dec;
++   struct v3dv_h265_pic pic;
++   int8_t dpb_slot[V4L2_HEVC_DPB_ENTRIES_NUM_MAX];
++   int8_t setup_slot;
++
++   uint32_t src_gem;
++   uint64_t src_bo_size;
++   const void *src_host; /* host-only memory: read it directly */
++   uint64_t src_offset;
++   uint64_t src_range;
++   uint32_t slice_count;
++   uint32_t *slice_offsets;
++
++   uint32_t out_planes;
++   struct v3dv_video_out_plane out[2];
++};
++
++void
++v3dv_video_job_free(struct v3dv_job *job)
++{
++   struct v3dv_video_job *vj = job->cpu.video;
++   if (!vj)
++      return;
++   vk_free(&job->device->vk.alloc, vj->slice_offsets);
++   vk_free(&job->device->vk.alloc, vj);
++   job->cpu.video = NULL;
++}
++
++static struct v3dv_video_job *
++video_job_create(struct v3dv_cmd_buffer *cmd_buffer, enum v3dv_video_op op)
++{
++   struct v3dv_device *device = cmd_buffer->device;
++
++   if (cmd_buffer->state.job)
++      v3dv_cmd_buffer_finish_job(cmd_buffer);
++
++   struct v3dv_job *job =
++      v3dv_cmd_buffer_create_cpu_job(device, V3DV_JOB_TYPE_CPU_VIDEO,
++                                     cmd_buffer, -1);
++   if (!job)
++      return NULL;
++
++   struct v3dv_video_job *vj = (struct v3dv_video_job *)
++      vk_zalloc(&device->vk.alloc, sizeof(*vj), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (!vj) {
++      vk_free(&device->vk.alloc, job);
++      v3dv_flag_oom(cmd_buffer, NULL);
++      return NULL;
++   }
++   vj->op = op;
++   vj->session = cmd_buffer->state.video.session;
++   job->cpu.video = vj;
++   list_addtail(&job->list_link, &cmd_buffer->jobs);
++   cmd_buffer->state.job = NULL;
++   return vj;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdBeginVideoCodingKHR(VkCommandBuffer commandBuffer,
++                            const VkVideoBeginCodingInfoKHR *pBeginInfo)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   V3DV_FROM_HANDLE(v3dv_video_session, s, pBeginInfo->videoSession);
++   VK_FROM_HANDLE(vk_video_session_parameters, params,
++                  pBeginInfo->videoSessionParameters);
++
++   cmd_buffer->state.video.session = s;
++   cmd_buffer->state.video.params = params;
++
++   uint32_t mask = 0;
++   for (uint32_t i = 0; i < pBeginInfo->referenceSlotCount; i++) {
++      int32_t slot = pBeginInfo->pReferenceSlots[i].slotIndex;
++      if (slot >= 0 && slot < V3DV_VIDEO_MAX_DPB_SLOTS)
++         mask |= 1u << slot;
++   }
++
++   struct v3dv_video_job *vj = video_job_create(cmd_buffer, V3DV_VIDEO_OP_BEGIN);
++   if (vj)
++      vj->active_slots = mask;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdControlVideoCodingKHR(VkCommandBuffer commandBuffer,
++                              const VkVideoCodingControlInfoKHR *pCodingControlInfo)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   if (pCodingControlInfo->flags & VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR)
++      video_job_create(cmd_buffer, V3DV_VIDEO_OP_RESET);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdEndVideoCodingKHR(VkCommandBuffer commandBuffer,
++                          const VkVideoEndCodingInfoKHR *pEndCodingInfo)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   cmd_buffer->state.video.session = NULL;
++   cmd_buffer->state.video.params = NULL;
++}
++
++static int
++dpb_index_of_slot(const struct v3dv_video_job *vj, unsigned n, uint8_t slot)
++{
++   for (unsigned i = 0; i < n; i++) {
++      if (vj->dpb_slot[i] == slot)
++         return i;
++   }
++   return -1;
++}
++
++static uint8_t
++fill_rps_list(const struct v3dv_video_job *vj, unsigned n_dpb,
++              const uint8_t *slots, uint8_t *out)
++{
++   uint8_t n = 0;
++   for (unsigned i = 0; i < STD_VIDEO_DECODE_H265_REF_PIC_SET_LIST_SIZE; i++) {
++      if (slots[i] == 0xff)
++         continue;
++      int idx = dpb_index_of_slot(vj, n_dpb, slots[i]);
++      if (idx < 0)
++         continue;
++      out[n++] = idx;
++   }
++   return n;
++}
++
++static bool
++fill_out_plane(const struct v3dv_image *image, uint32_t layer, unsigned plane,
++               uint32_t width, uint32_t height,
++               struct v3dv_video_out_plane *o)
++{
++   const struct v3d_resource_slice *slice = &image->planes[plane].slices[0];
++   if (!image->planes[plane].mem || slice->tiling == V3D_TILING_RASTER)
++      return false;
++   o->gem = image->planes[plane].mem->bo->handle;
++   o->addr = image->planes[plane].mem->bo->offset +
++             v3dv_layer_offset(image, 0, layer, plane);
++   o->tiling = slice->tiling;
++   o->padded_height = slice->padded_height;
++   o->cpp = image->planes[plane].cpp;
++   o->tex_type = v3dv_video_plane_tex_type(image->format, plane);
++   o->width = MIN2(width, image->planes[plane].width);
++   o->height = MIN2(height, image->planes[plane].height);
++   return true;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
++                       const VkVideoDecodeInfoKHR *pDecodeInfo)
++{
++   V3DV_FROM_HANDLE(v3dv_cmd_buffer, cmd_buffer, commandBuffer);
++   V3DV_FROM_HANDLE(v3dv_buffer, src, pDecodeInfo->srcBuffer);
++   struct vk_video_session_parameters *params = cmd_buffer->state.video.params;
++   struct v3dv_device *device = cmd_buffer->device;
++
++   const VkVideoDecodeH265PictureInfoKHR *h265 =
++      vk_find_struct_const(pDecodeInfo->pNext, VIDEO_DECODE_H265_PICTURE_INFO_KHR);
++   struct v3dv_video_session *session = cmd_buffer->state.video.session;
++   if (!h265 || !session)
++      return;
++
++   /* VK_KHR_video_maintenance2: inline parameter sets come first, then the
++    * bound session parameters (which may be absent).
++    */
++   const StdVideoDecodeH265PictureInfo *pi = h265->pStdPictureInfo;
++   const StdVideoH265SequenceParameterSet *sps = NULL;
++   const StdVideoH265PictureParameterSet *pps = NULL;
++   if (session->vk.flags & VK_VIDEO_SESSION_CREATE_INLINE_SESSION_PARAMETERS_BIT_KHR) {
++      const VkVideoDecodeH265InlineSessionParametersInfoKHR *inl =
++         vk_find_struct_const(pDecodeInfo->pNext,
++                              VIDEO_DECODE_H265_INLINE_SESSION_PARAMETERS_INFO_KHR);
++      if (inl) {
++         sps = inl->pStdSPS;
++         pps = inl->pStdPPS;
++      }
++   }
++   if (!pps && params)
++      pps = vk_video_find_h265_dec_std_pps(params, pi->pps_pic_parameter_set_id);
++   if (!sps && params)
++      sps = vk_video_find_h265_dec_std_sps(params, pi->pps_seq_parameter_set_id);
++   if (!sps || !pps)
++      return;
++
++   struct v3dv_video_job *vj = video_job_create(cmd_buffer, V3DV_VIDEO_OP_DECODE);
++   if (!vj)
++      return;
++
++   /* Result status: an inline query (VK_KHR_video_maintenance1) or the one
++    * begun in this video coding scope.
++    */
++   const VkVideoInlineQueryInfoKHR *inline_query =
++      vk_find_struct_const(pDecodeInfo->pNext, VIDEO_INLINE_QUERY_INFO_KHR);
++   if (inline_query && inline_query->queryPool != VK_NULL_HANDLE &&
++       inline_query->queryCount > 0) {
++      vj->query_pool = v3dv_query_pool_from_handle(inline_query->queryPool);
++      vj->query = inline_query->firstQuery;
++   } else if (cmd_buffer->state.video.query_pool) {
++      vj->query_pool = cmd_buffer->state.video.query_pool;
++      vj->query = cmd_buffer->state.video.query;
++   }
++
++   v3dv_h265_fill_sps(sps, &vj->sps);
++   v3dv_h265_fill_pps(pps, &vj->pps);
++   const StdVideoH265ScalingLists *sl = NULL;
++   vk_video_derive_h265_scaling_list(sps, pps, &sl);
++   if (sl && !v3dv_h265_scaling_valid(sl)) {
++      /* H.265 7.4.5: every coefficient of a coded list is > 0. A list with
++       * zeros was not taken from the stream (GStreamer 1.28 marks the SPS
++       * lists present and sends zeros when the stream uses the default
++       * lists). Fall back to the SPS lists, then to the default lists.
++       */
++      StdVideoH265SequenceParameterSet s2 = *sps;
++      StdVideoH265PictureParameterSet p2 = *pps;
++      p2.flags.pps_scaling_list_data_present_flag = 0;
++      vk_video_derive_h265_scaling_list(&s2, &p2, &sl);
++      if (sl && !v3dv_h265_scaling_valid(sl)) {
++         s2.flags.sps_scaling_list_data_present_flag = 0;
++         vk_video_derive_h265_scaling_list(&s2, &p2, &sl);
++      }
++   }
++   if (sl) {
++      v3dv_h265_fill_scaling(sl, &vj->scaling);
++      vj->has_scaling = true;
++      if (video_trace()) {
++         fprintf(stderr, "V3DV_VIDEO_TRACE scaling src=%s sps_en=%d sps_data=%d pps_data=%d "
++                 "8x8[0]=%u,%u,%u,%u,%u,%u,%u,%u..%u dc16=%u\n",
++                 sl == pps->pScalingLists ? "pps" : sl == sps->pScalingLists ? "sps" : "default",
++                 sps->flags.scaling_list_enabled_flag, sps->flags.sps_scaling_list_data_present_flag,
++                 pps->flags.pps_scaling_list_data_present_flag,
++                 sl->ScalingList8x8[0][0], sl->ScalingList8x8[0][1], sl->ScalingList8x8[0][2],
++                 sl->ScalingList8x8[0][3], sl->ScalingList8x8[0][4], sl->ScalingList8x8[0][5],
++                 sl->ScalingList8x8[0][6], sl->ScalingList8x8[0][7], sl->ScalingList8x8[0][63],
++                 sl->ScalingListDCCoef16x16[0]);
++      }
++   }
++   v3dv_h265_fill_pic(sps, pps, pi, &vj->pic);
++
++   /* DPB: one V4L2 entry per active reference slot. */
++   struct v4l2_ctrl_hevc_decode_params *dec = &vj->dec;
++   unsigned n_dpb = 0;
++   for (uint32_t i = 0; i < pDecodeInfo->referenceSlotCount &&
++                        n_dpb < V4L2_HEVC_DPB_ENTRIES_NUM_MAX; i++) {
++      const VkVideoReferenceSlotInfoKHR *ref = &pDecodeInfo->pReferenceSlots[i];
++      if (ref->slotIndex < 0 || ref->slotIndex >= V3DV_VIDEO_MAX_DPB_SLOTS)
++         continue;
++      const VkVideoDecodeH265DpbSlotInfoKHR *ds =
++         vk_find_struct_const(ref->pNext, VIDEO_DECODE_H265_DPB_SLOT_INFO_KHR);
++      if (!ds || !ds->pStdReferenceInfo)
++         continue;
++      vj->dpb_slot[n_dpb] = ref->slotIndex;
++      dec->dpb[n_dpb].pic_order_cnt_val = ds->pStdReferenceInfo->PicOrderCntVal;
++      dec->dpb[n_dpb].flags =
++         ds->pStdReferenceInfo->flags.used_for_long_term_reference ?
++         V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE : 0;
++      n_dpb++;
++   }
++   dec->num_active_dpb_entries = n_dpb;
++   dec->pic_order_cnt_val = pi->PicOrderCntVal;
++   dec->short_term_ref_pic_set_size = vj->pic.st_rps_bits;
++   dec->num_delta_pocs_of_ref_rps_idx = pi->NumDeltaPocsOfRefRpsIdx;
++   if (pi->flags.IrapPicFlag)
++      dec->flags |= V4L2_HEVC_DECODE_PARAM_FLAG_IRAP_PIC;
++   if (pi->flags.IdrPicFlag)
++      dec->flags |= V4L2_HEVC_DECODE_PARAM_FLAG_IDR_PIC;
++
++   vj->pic.n_before = fill_rps_list(vj, n_dpb, pi->RefPicSetStCurrBefore, vj->pic.before);
++   vj->pic.n_after = fill_rps_list(vj, n_dpb, pi->RefPicSetStCurrAfter, vj->pic.after);
++   vj->pic.n_lt = fill_rps_list(vj, n_dpb, pi->RefPicSetLtCurr, vj->pic.lt);
++   dec->num_poc_st_curr_before = vj->pic.n_before;
++   dec->num_poc_st_curr_after = vj->pic.n_after;
++   dec->num_poc_lt_curr = vj->pic.n_lt;
++   memcpy(dec->poc_st_curr_before, vj->pic.before, vj->pic.n_before);
++   memcpy(dec->poc_st_curr_after, vj->pic.after, vj->pic.n_after);
++   memcpy(dec->poc_lt_curr, vj->pic.lt, vj->pic.n_lt);
++
++   vj->setup_slot = pDecodeInfo->pSetupReferenceSlot ?
++                    pDecodeInfo->pSetupReferenceSlot->slotIndex : -1;
++
++   /* Bitstream: copied by the CPU into the V4L2 OUTPUT buffer at execution
++    * time, so later writes before submission are honoured.
++    */
++   vj->src_gem = src->mem->bo->handle;
++   vj->src_bo_size = src->mem->bo->size;
++   vj->src_host = src->mem->bo->host_only ? src->mem->bo->map : NULL;
++   vj->src_offset = src->mem_offset + pDecodeInfo->srcBufferOffset;
++   vj->src_range = pDecodeInfo->srcBufferRange;
++   vj->slice_count = h265->sliceSegmentCount;
++   vj->slice_offsets = (uint32_t *)vk_alloc(&device->vk.alloc,
++                                sizeof(uint32_t) * MAX2(1, h265->sliceSegmentCount),
++                                8, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (!vj->slice_offsets) {
++      v3dv_flag_oom(cmd_buffer, NULL);
++      vj->slice_count = 0;
++      return;
++   }
++   memcpy(vj->slice_offsets, h265->pSliceSegmentOffsets,
++          sizeof(uint32_t) * h265->sliceSegmentCount);
++
++   /* Output picture. */
++   V3DV_FROM_HANDLE(v3dv_image_view, iview,
++                    pDecodeInfo->dstPictureResource.imageViewBinding);
++   struct v3dv_image *image = container_of(iview->vk.image, struct v3dv_image, vk);
++   const uint32_t layer = iview->vk.base_array_layer +
++                          pDecodeInfo->dstPictureResource.baseArrayLayer;
++   const uint32_t w = MIN2(pDecodeInfo->dstPictureResource.codedExtent.width,
++                           sps->pic_width_in_luma_samples);
++   const uint32_t h = MIN2(pDecodeInfo->dstPictureResource.codedExtent.height,
++                           sps->pic_height_in_luma_samples);
++   if (image->plane_count == 2 &&
++       fill_out_plane(image, layer, 0, w, h, &vj->out[0]) &&
++       fill_out_plane(image, layer, 1, DIV_ROUND_UP(w, 2), DIV_ROUND_UP(h, 2),
++                      &vj->out[1]))
++      vj->out_planes = 2;
++}
++
++/* ---------------------------------------------------------------------- */
++/* Execution                                                              */
++
++static bool
++copy_bitstream(struct v3dv_device *device, const struct v3dv_video_job *vj,
++               void *dst)
++{
++   if (vj->src_host) {
++      if (vj->src_offset + vj->src_range > vj->src_bo_size)
++         return false;
++      memcpy(dst, (const uint8_t *)vj->src_host + vj->src_offset, vj->src_range);
++      return true;
++   }
++
++   struct drm_v3d_mmap_bo mb = { .handle = vj->src_gem };
++   if (drmIoctl(device->fd, DRM_IOCTL_V3D_MMAP_BO, &mb))
++      return false;
++
++   const uint64_t page = 4096;
++   const uint64_t start = vj->src_offset & ~(page - 1);
++   const uint64_t end = align64(vj->src_offset + vj->src_range, page);
++   if (end > align64(vj->src_bo_size, page))
++      return false;
++   void *map = mmap(NULL, end - start, PROT_READ, MAP_SHARED, device->fd,
++                    mb.offset + start);
++   if (map == MAP_FAILED)
++      return false;
++   memcpy(dst, (const uint8_t *)map + (vj->src_offset - start), vj->src_range);
++   munmap(map, end - start);
++   return true;
++}
++
++/* V3DV_VIDEO_TRACE=1: one stderr line per decode with the time spent in
++ * each step, in milliseconds.
++ */
++static int
++video_trace_level(void)
++{
++   static int level = -1;
++   if (level < 0)
++      level = MAX2(debug_get_num_option("V3DV_VIDEO_TRACE", 0), 0);
++   return level;
++}
++
++static bool
++video_trace(void)
++{
++   return video_trace_level() > 0;
++}
++
++static double
++ms_now(void)
++{
++   return os_time_get_nano() / 1e6;
++}
++
++int64_t
++v3dv_video_trace_now(void)
++{
++   return video_trace() ? os_time_get_nano() : 0;
++}
++
++void
++v3dv_video_trace_wait(int64_t t0, uint32_t in_syncs)
++{
++   if (video_trace())
++      fprintf(stderr, "V3DV_VIDEO_TRACE at=%.2f in_syncs=%u wait=%.2f\n",
++              t0 / 1e6, in_syncs, (os_time_get_nano() - t0) / 1e6);
++}
++
++/* V3DV_VIDEO_TRACE=2: also time the TFU copy (this serialises it). */
++void
++v3dv_video_trace_tfu(struct v3dv_device *device, uint32_t tfu_syncobj)
++{
++   if (video_trace_level() < 2 || device->pdevice->is_shim)
++      return;
++   const int64_t t1 = os_time_get_nano();
++   drmSyncobjWait(device->fd, &tfu_syncobj, 1, INT64_MAX, 0, NULL);
++   fprintf(stderr, "V3DV_VIDEO_TRACE at=%.2f tfu=%.2f\n", t1 / 1e6,
++           (os_time_get_nano() - t1) / 1e6);
++}
++
++static bool
++wait_dequeue(struct v3dv_video_session *s, uint32_t type, uint32_t *flags,
++             uint32_t *index)
++{
++   struct v4l2_plane planes[VIDEO_MAX_PLANES];
++   for (int tries = 0; tries < 200; tries++) {
++      memset(planes, 0, sizeof(planes));
++      struct v4l2_buffer b = {
++         .type = type,
++         .memory = V4L2_MEMORY_MMAP,
++         .m = { .planes = planes },
++         .length = VIDEO_MAX_PLANES,
++      };
++      if (xioctl(s->vfd, VIDIOC_DQBUF, &b) == 0) {
++         *flags = b.flags;
++         *index = b.index;
++         return true;
++      }
++      if (errno != EAGAIN)
++         return false;
++      struct pollfd pfd = {
++         .fd = s->vfd,
++         .events = static_cast<short>(type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE ? POLLIN : POLLOUT),
++      };
++      poll(&pfd, 1, 10);
++   }
++   errno = ETIMEDOUT;
++   return false;
++}
++
++/* Whether the TFU jobs reading buffer b may still run. Polls the queue's
++ * TFU sync once when they might.
++ */
++static bool
++buf_tfu_busy(struct v3dv_video_session *s, const struct v3dv_video_buf *b,
++             uint32_t tfu_syncobj)
++{
++   if (b->tfu_seq <= s->tfu_done_seq)
++      return false;
++   if (s->device->pdevice->is_shim ||
++       drmSyncobjWait(s->device->fd, &tfu_syncobj, 1, 0, 0, NULL) == 0) {
++      s->tfu_done_seq = s->tfu_seq;
++      return false;
++   }
++   return true;
++}
++
++/* When the decoder cannot allocate another capture buffer (CMA exhausted),
++ * take the buffer of the oldest DPB slot that this picture does not
++ * reference: in H.265 a picture outside the current reference set is no
++ * longer used once it has left the RPS, and its output copy was already
++ * made. Without this the picture would not be decoded at all. Returns -1 if
++ * every slot buffer is referenced.
++ */
++static int
++evict_unreferenced_slot(struct v3dv_video_session *s, const struct v3dv_video_job *vj)
++{
++   int best = -1;
++   for (unsigned i = 0; i < V3DV_VIDEO_MAX_BUFS; i++) {
++      const struct v3dv_video_buf *b = &s->bufs[i];
++      if (!b->valid || b->slot < 0 || b->slot == vj->setup_slot)
++         continue;
++      bool referenced = false;
++      for (unsigned r = 0; r < vj->dec.num_active_dpb_entries; r++)
++         referenced |= vj->dpb_slot[r] == b->slot;
++      if (!referenced && (best < 0 || b->ts_ns < s->bufs[best].ts_ns))
++         best = i;
++   }
++   if (best >= 0) {
++      if (!s->evict_warned) {
++         video_warn(s, "decoder memory exhausted; reusing the buffer of unreferenced DPB "
++                       "slot %d (warned once)\n", s->bufs[best].slot);
++         s->evict_warned = true;
++      }
++      slot_release(s, s->bufs[best].slot);
++   }
++   return best;
++}
++
++static int
++pick_capture_buffer(struct v3dv_video_session *s, const struct v3dv_video_job *vj,
++                    uint32_t tfu_syncobj)
++{
++   const int setup_slot = vj->setup_slot;
++   int bi = -1;
++   if (setup_slot >= 0 && setup_slot < V3DV_VIDEO_MAX_DPB_SLOTS &&
++       s->slot_buf[setup_slot] >= 0) {
++      bi = s->slot_buf[setup_slot];
++   } else {
++      /* A free buffer no TFU job reads, else any free one. */
++      for (unsigned i = 0; i < V3DV_VIDEO_MAX_BUFS && bi < 0; i++) {
++         if (s->bufs[i].valid && s->bufs[i].slot < 0 &&
++             !buf_tfu_busy(s, &s->bufs[i], tfu_syncobj))
++            bi = i;
++      }
++      for (unsigned i = 0; i < V3DV_VIDEO_MAX_BUFS && bi < 0; i++) {
++         if (s->bufs[i].valid && s->bufs[i].slot < 0)
++            bi = i;
++      }
++      if (bi < 0)
++         bi = buf_create(s);
++      if (bi < 0)
++         bi = evict_unreferenced_slot(s, vj);
++      if (bi < 0)
++         return -1;
++   }
++   /* The decoder must not overwrite a picture a TFU job still reads. */
++   if (buf_tfu_busy(s, &s->bufs[bi], tfu_syncobj)) {
++      if (drmSyncobjWait(s->device->fd, &tfu_syncobj, 1, INT64_MAX, 0, NULL))
++         return -2;
++      s->tfu_done_seq = s->tfu_seq;
++   }
++   return bi;
++}
++
++static uint32_t
++fill_tfu(const struct v3dv_video_session *s, const struct v3dv_video_buf *b,
++         const struct v3dv_video_job *vj, struct drm_v3d_submit_tfu *tfu)
++{
++   const uint32_t icfmt = s->bit_depth == 10 ? V3D71_TFU_ICFG_ICFMT_101010_2
++                                             : V3D71_TFU_ICFG_ICFMT_8BIT;
++   for (unsigned p = 0; p < vj->out_planes; p++) {
++      const struct v3dv_video_out_plane *o = &vj->out[p];
++      memset(&tfu[p], 0, sizeof(tfu[p]));
++      tfu[p].iia = b->addr[p];
++      tfu[p].iis = p == 0 ? s->col_height : s->col_height / 2;
++      tfu[p].ioa = o->addr;
++      tfu[p].ios = (o->height << 16) | o->width;
++      tfu[p].bo_handles[0] = o->gem;
++      tfu[p].bo_handles[1] = b->gem[p];
++      tfu[p].icfg = (V3D71_TFU_ICFG_SVSWIZ_NONE << V3D71_TFU_ICFG_SVSWIZ_SHIFT) |
++                    (V3D71_TFU_ICFG_SVTWID_128 << V3D71_TFU_ICFG_SVTWID_SHIFT) |
++                    (V3D71_TFU_ICFG_FORMAT_SAND << V3D71_TFU_ICFG_IFORMAT_SHIFT) |
++                    (o->tex_type << V3D71_TFU_ICFG_OTYPE_SHIFT) |
++                    (icfmt << V3D71_TFU_ICFG_ICFMT_SHIFT);
++      tfu[p].v71.ioc = (V3D71_TFU_IOC_FORMAT_LINEARTILE +
++                        (o->tiling - V3D_TILING_LINEARTILE)) <<
++                       V3D71_TFU_IOC_FORMAT_SHIFT;
++      if (o->tiling == V3D_TILING_UIF_NO_XOR || o->tiling == V3D_TILING_UIF_XOR) {
++         tfu[p].v71.ioc |= (o->padded_height / (2 * v3d_utile_height(o->cpp))) <<
++                           V3D71_TFU_IOC_STRIDE_SHIFT;
++      }
++   }
++   return vj->out_planes;
++}
++
++/* A picture that cannot be decoded for lack of decoder memory. Showing the
++ * old content of its output image, and decoding later pictures from a
++ * reference that was never written, would show wrong frames, so the
++ * submission fails instead: its result status query reads ERROR and the
++ * queue reports VK_ERROR_OUT_OF_DEVICE_MEMORY (the runtime then treats the
++ * device as lost, so the application stops rather than shows garbage).
++ * Players see allocation failures earlier and fall back to software
++ * decoding: v3dv_video_check_image() makes DPB image creation fail when
++ * the decoder cannot hold a level 5.1 DPB of that size.
++ */
++static uint32_t
++undecodable(struct v3dv_video_session *s, struct v3dv_video_job *vj,
++            const char *why)
++{
++   mesa_loge("v3dv video: picture POC %d cannot be decoded: %s (%u buffers, "
++             "%u references)\n", vj->pic.poc, why, s->nbufs,
++             (unsigned)vj->dec.num_active_dpb_entries);
++   vj->result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   return 0;
++}
++
++static uint32_t
++run_decode(struct v3dv_device *device, struct v3dv_video_job *vj,
++           struct drm_v3d_submit_tfu *tfu, uint32_t tfu_syncobj)
++{
++   struct v3dv_video_session *s = vj->session;
++
++   bool oom;
++   if (!stream_configure(s, &vj->sps, &oom)) {
++      if (oom)
++         return undecodable(s, vj, "the decoder could not allocate its buffers");
++      return 0;
++   }
++
++   if (vj->src_range == 0 || vj->src_range > s->out_length) {
++      video_warn(s, "bitstream of %" PRIu64 " bytes does not fit (%u)\n",
++                 vj->src_range, s->out_length);
++      return 0;
++   }
++   if (!copy_bitstream(device, vj, s->out_map)) {
++      video_warn(s, "cannot read the bitstream buffer: %s\n", strerror(errno));
++      return 0;
++   }
++
++   /* Slice headers. */
++   STACK_ARRAY(struct v4l2_ctrl_hevc_slice_params, slices, MAX2(1, vj->slice_count));
++   unsigned n = 0;
++   const struct v4l2_ctrl_hevc_slice_params *prev = NULL;
++   for (unsigned i = 0; i < vj->slice_count; i++) {
++      uint32_t start = vj->slice_offsets[i];
++      uint32_t end = i + 1 < vj->slice_count ? vj->slice_offsets[i + 1]
++                                             : vj->src_range;
++      if (start >= end || end > vj->src_range)
++         continue;
++      if (!v3dv_h265_parse_slice(&vj->pic, (const uint8_t *)s->out_map + start,
++                                 end - start, start, prev, &slices[n]))
++         continue;
++      if (!(slices[n].flags & V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT))
++         prev = &slices[n];
++      n++;
++   }
++   if (n == 0) {
++      video_warn(s, "no decodable slice in picture POC %d\n", vj->pic.poc);
++      STACK_ARRAY_FINISH(slices);
++      return 0;
++   }
++
++   /* References are found through the timestamp of the buffer holding them. */
++   struct v4l2_ctrl_hevc_decode_params dec = vj->dec;
++   for (unsigned i = 0; i < dec.num_active_dpb_entries; i++) {
++      int bi = s->slot_buf[vj->dpb_slot[i]];
++      dec.dpb[i].timestamp = bi >= 0 ? s->bufs[bi].ts_ns : 0;
++   }
++
++   double t0 = ms_now();
++   unsigned nbufs_before = s->nbufs;
++   int bi = pick_capture_buffer(s, vj, tfu_syncobj);
++   double t_pick = ms_now();
++   if (bi < 0) {
++      STACK_ARRAY_FINISH(slices);
++      if (bi == -2) {
++         vj->result = VK_ERROR_DEVICE_LOST;
++         return 0;
++      }
++      return undecodable(s, vj, "every decoder buffer holds a reference picture "
++                                "and no new one can be allocated");
++   }
++   struct v3dv_video_buf *b = &s->bufs[bi];
++
++   uint64_t ts_us = ++s->ts_counter;
++
++   struct v4l2_ctrl_hevc_sps sps = vj->sps;
++   struct v4l2_ctrl_hevc_pps pps = vj->pps;
++   struct v4l2_ctrl_hevc_scaling_matrix scaling = vj->scaling;
++   struct v4l2_ext_control ctrls[5] = {
++      { .id = V4L2_CID_STATELESS_HEVC_SPS, .size = sizeof(sps), .ptr = &sps },
++      { .id = V4L2_CID_STATELESS_HEVC_PPS, .size = sizeof(pps), .ptr = &pps },
++      { .id = V4L2_CID_STATELESS_HEVC_SLICE_PARAMS,
++        .size = static_cast<uint32_t>(sizeof(slices[0]) * n), .ptr = slices },
++      { .id = V4L2_CID_STATELESS_HEVC_DECODE_PARAMS, .size = sizeof(dec), .ptr = &dec },
++      { .id = V4L2_CID_STATELESS_HEVC_SCALING_MATRIX, .size = sizeof(scaling),
++        .ptr = &scaling },
++   };
++   struct v4l2_ext_controls cs = {
++      .which = V4L2_CTRL_WHICH_REQUEST_VAL,
++      .count = vj->has_scaling ? 5u : 4u,
++      .request_fd = s->req_fd,
++      .controls = ctrls,
++   };
++   bool ok = xioctl(s->vfd, VIDIOC_S_EXT_CTRLS, &cs) == 0;
++   STACK_ARRAY_FINISH(slices);
++   if (!ok) {
++      video_warn(s, "S_EXT_CTRLS failed: %s (control %u)\n", strerror(errno),
++                 cs.error_idx);
++      xioctl(s->req_fd, MEDIA_REQUEST_IOC_REINIT, NULL);
++      return 0;
++   }
++
++   struct v4l2_plane oplane = {
++      .bytesused = static_cast<uint32_t>(vj->src_range),
++      .length = s->out_length,
++   };
++   struct v4l2_buffer ob = {
++      .index = 0,
++      .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
++      .flags = V4L2_BUF_FLAG_REQUEST_FD,
++      .timestamp = {
++         .tv_sec = static_cast<time_t>(ts_us / 1000000),
++         .tv_usec = static_cast<suseconds_t>(ts_us % 1000000),
++      },
++      .memory = V4L2_MEMORY_MMAP,
++      .m = { .planes = &oplane },
++      .length = 1,
++      .request_fd = s->req_fd,
++   };
++   struct v4l2_plane cplanes[2] = {
++      { .length = b->length[0] },
++      { .length = b->length[1] },
++   };
++   struct v4l2_buffer cb = {
++      .index = b->index,
++      .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
++      .memory = V4L2_MEMORY_MMAP,
++      .m = { .planes = cplanes },
++      .length = 2,
++   };
++
++   if (xioctl(s->vfd, VIDIOC_QBUF, &ob)) {
++      video_warn(s, "QBUF OUTPUT failed: %s\n", strerror(errno));
++      xioctl(s->req_fd, MEDIA_REQUEST_IOC_REINIT, NULL);
++      return 0;
++   }
++   if (xioctl(s->vfd, VIDIOC_QBUF, &cb)) {
++      video_warn(s, "QBUF CAPTURE failed: %s\n", strerror(errno));
++      s->broken = true;
++   }
++   if (xioctl(s->req_fd, MEDIA_REQUEST_IOC_QUEUE, NULL)) {
++      video_warn(s, "request queue failed: %s\n", strerror(errno));
++      s->broken = true;
++   }
++
++   double t_queued = ms_now();
++   uint32_t flags = 0, index = 0;
++   if (!wait_dequeue(s, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, &flags, &index))
++      s->broken = true;
++   double t_out = ms_now();
++   bool cap_ok = !s->broken &&
++                 wait_dequeue(s, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, &flags, &index);
++   if (!cap_ok)
++      s->broken = true;
++   double t_cap = ms_now();
++
++   struct pollfd pfd = { .fd = s->req_fd, .events = POLLPRI };
++   poll(&pfd, 1, 1000);
++   xioctl(s->req_fd, MEDIA_REQUEST_IOC_REINIT, NULL);
++   if (video_trace()) {
++      fprintf(stderr, "V3DV_VIDEO_TRACE at=%.2f poc=%d bytes=%u pick=%.2f%s queue=%.2f "
++              "out=%.2f cap=%.2f req=%.2f\n", t0, vj->pic.poc, (unsigned)vj->src_range,
++              t_pick - t0, s->nbufs != nbufs_before ? "(new)" : "",
++              t_queued - t_pick, t_out - t_queued, t_cap - t_out,
++              ms_now() - t_cap);
++   }
++
++   if (s->broken) {
++      /* Start over with a fresh stream on the next decode. */
++      video_warn(s, "decode of POC %d timed out or failed: %s\n", vj->pic.poc,
++                 strerror(errno));
++      stream_stop(s);
++      s->broken = false;
++      return 0;
++   }
++   if (flags & V4L2_BUF_FLAG_ERROR)
++      video_warn(s, "decoder reported an error for POC %d\n", vj->pic.poc);
++   vj->decoded_ok = !(flags & V4L2_BUF_FLAG_ERROR);
++
++   b->ts_ns = ts_us * 1000;
++   if (vj->setup_slot >= 0 && vj->setup_slot < V3DV_VIDEO_MAX_DPB_SLOTS) {
++      slot_release(s, vj->setup_slot);
++      b->slot = vj->setup_slot;
++      s->slot_buf[vj->setup_slot] = bi;
++   }
++
++   const uint32_t n_tfu = fill_tfu(s, b, vj, tfu);
++   if (n_tfu)
++      b->tfu_seq = ++s->tfu_seq;
++   return n_tfu;
++}
++
++static uint32_t run_video_op(struct v3dv_device *device, struct v3dv_video_job *vj,
++                             struct drm_v3d_submit_tfu *tfu, uint32_t tfu_syncobj);
++
++/* ---------------------------------------------------------------------- */
++/* VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR                                   */
++/* ---------------------------------------------------------------------- */
++
++/* A result status query is written on the CPU by the decode job that ends
++ * it; its sync is signalled then.
++ */
++VkResult
++v3dv_video_query_init(struct v3dv_device *device, struct v3dv_query *q)
++{
++   q->video.status = 0;
++   return vk_sync_create(&device->vk, &device->pdevice->drm_syncobj_type,
++                         static_cast<enum vk_sync_flags>(0), 0, &q->video.sync);
++}
++
++void
++v3dv_video_query_finish(struct v3dv_device *device, struct v3dv_query *q)
++{
++   vk_sync_destroy(&device->vk, q->video.sync);
++}
++
++void
++v3dv_video_query_reset(struct v3dv_device *device, struct v3dv_query *q)
++{
++   q->video.status = 0;
++   if (vk_sync_reset(&device->vk, q->video.sync) != VK_SUCCESS)
++      mesa_loge("v3dv video: failed to reset a result status query\n");
++}
++
++VkResult
++v3dv_video_query_wait(struct v3dv_device *device, struct v3dv_query *q,
++                      bool block)
++{
++   if (vk_sync_wait(&device->vk, q->video.sync, 0, VK_SYNC_WAIT_COMPLETE,
++                    block ? UINT64_MAX : 0) != VK_SUCCESS) {
++      return block ? vk_device_set_lost(&device->vk, "Query job wait failed")
++                   : VK_NOT_READY;
++   }
++   return vk_device_check_status(&device->vk);
++}
++
++/* VkQueryResultStatusKHR: NOT_READY (0) while unavailable. */
++uint64_t
++v3dv_video_query_status(const struct v3dv_query_pool *pool, uint32_t query,
++                        bool available)
++{
++   if (!available || pool->query_type != VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR)
++      return 0;
++   return static_cast<uint64_t>(static_cast<int64_t>(pool->queries[query].video.status));
++}
++
++VkResult
++v3dv_queue_finish_lost_submit(struct v3dv_device *device,
++                              struct vk_queue_submit *submit, VkResult result)
++{
++   if (result == VK_SUCCESS || !vk_device_is_lost(&device->vk))
++      return result;
++   /* The runtime marks the device lost but never signals a failed
++    * submission: a vkWaitForFences/vkWaitSemaphores with an infinite timeout
++    * on it would never return (GStreamer's vulkanh265dec did, r22). Signal
++    * everything now; the wait then returns and reports the lost device.
++    */
++   for (uint32_t i = 0; i < submit->signal_count; i++) {
++      const struct vk_sync_signal *signal = &submit->signals[i];
++      if (vk_sync_signal(&device->vk, signal->sync, signal->signal_value) != VK_SUCCESS)
++         mesa_loge("v3dv: could not signal a semaphore of a lost submission");
++   }
++   return VK_SUCCESS;
++}
++
++uint32_t
++v3dv_video_run_decode_job(struct v3dv_device *device, struct v3dv_job *job,
++                          struct drm_v3d_submit_tfu *tfu, uint32_t tfu_syncobj,
++                          VkResult *result)
++{
++   struct v3dv_video_job *vj = job->cpu.video;
++   *result = VK_SUCCESS;
++   if (!vj)
++      return 0;
++   vj->result = VK_SUCCESS;
++   uint32_t tfu_count = 0;
++   if (vj->session && vj->session->vfd >= 0)
++      tfu_count = run_video_op(device, vj, tfu, tfu_syncobj);
++
++   /* VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR: the decode has finished on the
++    * hardware by now (the TFU copy only follows it).
++    */
++   if (vj->query_pool && vj->query < vj->query_pool->query_count) {
++      struct v3dv_query *q = &vj->query_pool->queries[vj->query];
++      q->video.status = vj->decoded_ok ? VK_QUERY_RESULT_STATUS_COMPLETE_KHR
++                                       : VK_QUERY_RESULT_STATUS_ERROR_KHR;
++      vk_sync_signal(&device->vk, q->video.sync, 0);
++   }
++   *result = vj->result;
++   return vj->result == VK_SUCCESS ? tfu_count : 0;
++}
++
++static uint32_t
++run_video_op(struct v3dv_device *device, struct v3dv_video_job *vj,
++             struct drm_v3d_submit_tfu *tfu, uint32_t tfu_syncobj)
++{
++   struct v3dv_video_session *s = vj->session;
++
++   switch (vj->op) {
++   case V3DV_VIDEO_OP_BEGIN:
++      for (unsigned i = 0; i < V3DV_VIDEO_MAX_DPB_SLOTS; i++) {
++         if (!(vj->active_slots & (1u << i)))
++            slot_release(s, i);
++      }
++      return 0;
++   case V3DV_VIDEO_OP_RESET:
++      for (unsigned i = 0; i < V3DV_VIDEO_MAX_DPB_SLOTS; i++)
++         slot_release(s, i);
++      return 0;
++   case V3DV_VIDEO_OP_DECODE:
++      return run_decode(device, vj, tfu, tfu_syncobj);
++   }
++   return 0;
++}
++
++/* ---------------------------------------------------------------------- */
++/* Exportable timeline semaphores without kernel timelines                */
++/* ---------------------------------------------------------------------- */
++
++/* Without DRIVER_SYNCOBJ_TIMELINE in the v3d kernel driver, timeline
++ * semaphores are emulated in userspace and cannot be exported. FFmpeg's
++ * Vulkan hwcontext asks whether *binary* semaphores can be exported as
++ * opaque fds, then creates every frame's *timeline* semaphore exportable,
++ * which the common code rejects, so FFmpeg falls back to software decoding.
++ * It only exports when frames are mapped to another API. Create such a
++ * timeline semaphore without the export capability instead (any later
++ * vkGetSemaphoreFdKHR on it fails cleanly). Exportable timelines that the
++ * driver can serve, and every binary semaphore, take the common path
++ * unchanged.
++ */
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_CreateSemaphore(VkDevice _device, const VkSemaphoreCreateInfo *pCreateInfo,
++                     const VkAllocationCallbacks *pAllocator,
++                     VkSemaphore *pSemaphore)
++{
++   V3DV_FROM_HANDLE(v3dv_device, device, _device);
++   const VkSemaphoreTypeCreateInfo *type =
++      vk_find_struct_const(pCreateInfo->pNext, SEMAPHORE_TYPE_CREATE_INFO);
++   const VkExportSemaphoreCreateInfo *exp =
++      vk_find_struct_const(pCreateInfo->pNext, EXPORT_SEMAPHORE_CREATE_INFO);
++
++   if (type && type->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE &&
++       exp && exp->handleTypes) {
++      VkSemaphoreTypeCreateInfo tinfo = *type;
++      tinfo.pNext = NULL;
++      VkPhysicalDeviceExternalSemaphoreInfo q = {
++         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
++         .pNext = &tinfo,
++      };
++      VkExternalSemaphoreProperties props = {
++         .sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
++      };
++      bool exportable = true;
++      u_foreach_bit(bit, exp->handleTypes) {
++         q.handleType = static_cast<VkExternalSemaphoreHandleTypeFlagBits>(1u << bit);
++         vk_common_GetPhysicalDeviceExternalSemaphoreProperties(
++            v3dv_physical_device_to_handle(device->pdevice), &q, &props);
++         if (!(props.externalSemaphoreFeatures &
++               VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT))
++            exportable = false;
++      }
++      if (!exportable) {
++         static bool warned;
++         if (!warned) {
++            mesa_logw("v3dv: timeline semaphores cannot be exported on this "
++                      "kernel; creating them unexportable");
++            warned = true;
++         }
++         VkSemaphoreCreateInfo info = *pCreateInfo;
++         info.pNext = &tinfo;
++         return vk_common_CreateSemaphore(_device, &info, pAllocator,
++                                          pSemaphore);
++      }
++   }
++   return vk_common_CreateSemaphore(_device, pCreateInfo, pAllocator,
++                                    pSemaphore);
++}
+diff --git a/src/broadcom/vulkan/v3dv_video.h b/src/broadcom/vulkan/v3dv_video.h
+new file mode 100644
+index 0000000..3da969c
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_video.h
+@@ -0,0 +1,167 @@
++/*
++ * Copyright © 2026 Command contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Vulkan Video decode for V3DV, backed by a V4L2 stateless decoder
++ * (the Raspberry Pi 5 HEVC block, rpi-hevc-dec). V3D itself has no video
++ * engine: the decoder is a separate device that writes Broadcom SAND128
++ * pictures into its own buffers, and the V3D TFU converts them into the
++ * application's output images.
++ */
++
++#ifndef V3DV_VIDEO_H
++#define V3DV_VIDEO_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "vulkan/vulkan_core.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct v3dv_physical_device;
++struct v3dv_device;
++struct v3dv_job;
++struct v3dv_cmd_buffer;
++struct vk_device_extension_table;
++struct drm_v3d_submit_tfu;
++
++/* Physical-device view of the decoder, filled by v3dv_video_probe(). */
++struct v3dv_video_caps {
++   bool available;     /* a usable decoder was found (or faked) */
++   bool fake;          /* V3DV_VIDEO_FAKE: advertise only, no device */
++   bool main10;        /* 10-bit capture format offered */
++   uint32_t max_width;
++   uint32_t max_height;
++   char video_path[64];
++   char media_path[64];
++   /* DPB sizes v3dv_video_check_image() found decoder memory for. */
++   struct {
++      uint32_t width, height, depth;
++   } dpb_checked[4];
++   uint32_t dpb_checked_count;
++};
++
++/* Recording state kept in the command buffer between Begin and End. */
++struct v3dv_video_cmd_state {
++   struct v3dv_video_session *session;
++   struct vk_video_session_parameters *params;
++   /* DPB slots named in vkCmdBeginVideoCodingKHR (slotIndex >= 0). */
++   uint32_t bound_slots;
++   bool reset_pending;
++   /* Active VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR query, if any. */
++   struct v3dv_query_pool *query_pool;
++   uint32_t query;
++};
++
++#define V3DV_VIDEO_MAX_DPB_SLOTS 17
++/* Layers a DPB-only image may have. Its pictures live in the decoder's
++ * buffers, so layers beyond the slots cost nothing; the layout of the
++ * placeholder still has to fit 4 GiB at the largest coded size.
++ */
++#define V3DV_VIDEO_MAX_DPB_LAYERS 64
++#define V3DV_VIDEO_MAX_ACTIVE_REFS 16
++
++void v3dv_video_probe(struct v3dv_physical_device *pdevice);
++void v3dv_video_get_device_extensions(const struct v3dv_physical_device *pdevice,
++                                      struct vk_device_extension_table *ext);
++struct vk_features;
++void v3dv_video_get_features(const struct v3dv_physical_device *pdevice,
++                             struct vk_features *f);
++VkFormatFeatureFlags2 v3dv_video_format_features(const struct v3dv_physical_device *pdevice,
++                                                 VkFormat format,
++                                                 VkImageTiling tiling);
++bool v3dv_video_image_is_dpb_only(VkImageUsageFlags usage);
++struct v3dv_format;
++/* The TFU output type of one plane of a format (v3dv_formats.c). */
++uint32_t v3dv_video_plane_tex_type(const struct v3dv_format *format, uint8_t plane);
++uint32_t v3dv_video_queue_family_count(const struct v3dv_physical_device *pdevice);
++void v3dv_video_fill_queue_family(const struct v3dv_physical_device *pdevice,
++                                  uint32_t family,
++                                  VkQueueFamilyProperties2 *props);
++
++/* V3DV_VIDEO_TRACE timing lines for the decode queue's CPU job. */
++int64_t v3dv_video_trace_now(void);
++void v3dv_video_trace_wait(int64_t t0, uint32_t in_syncs);
++void v3dv_video_trace_tfu(struct v3dv_device *device, uint32_t tfu_syncobj);
++
++/* Cached host memory types (v3dv_video_mem.cpp). */
++struct v3dv_device;
++struct v3dv_device_memory;
++struct v3dv_buffer;
++void v3dv_video_mem_add_types(const struct v3dv_physical_device *pdevice,
++                              VkPhysicalDeviceMemoryProperties *mem);
++bool v3dv_video_mem_is_cached_type(uint32_t type_index);
++VkResult v3dv_video_mem_alloc_host(struct v3dv_device *device,
++                                   struct v3dv_device_memory *mem,
++                                   VkDeviceSize size);
++struct v3dv_bo;
++typedef VkResult (*v3dv_video_import_bo_fn)(struct v3dv_device *device,
++                                            const VkAllocationCallbacks *alloc,
++                                            int fd, uint64_t size,
++                                            struct v3dv_bo **bo,
++                                            VkObjectType obj_type,
++                                            uint64_t obj_handle);
++VkResult v3dv_video_mem_alloc_cached(struct v3dv_device *device,
++                                     struct v3dv_device_memory *mem,
++                                     VkDeviceSize size,
++                                     v3dv_video_import_bo_fn import_bo);
++bool v3dv_video_mem_free(struct v3dv_device *device,
++                         struct v3dv_device_memory *mem);
++void v3dv_video_mem_close_cached(struct v3dv_device_memory *mem);
++bool v3dv_video_mem_keeps_map(const struct v3dv_device_memory *mem);
++void v3dv_video_mem_sync(const struct v3dv_device_memory *mem, bool flush);
++uint32_t v3dv_video_buffer_memory_types(const struct v3dv_device *device,
++                                        const struct v3dv_buffer *buffer);
++
++/* Execution of a recorded decode job on the queue thread. The job's waits
++ * have completed when this is called; earlier TFU jobs of the queue may
++ * still run (tfu_syncobj: the queue's last TFU sync), so a capture buffer
++ * one of them reads is only reused after it. Fills up to two TFU
++ * submissions (luma, chroma) that convert the decoded picture into the
++ * output image; returns how many were filled. *result is not VK_SUCCESS
++ * when the picture cannot be decoded for lack of decoder memory: the
++ * submission must fail then (no TFU job is filled).
++ */
++uint32_t v3dv_video_run_decode_job(struct v3dv_device *device,
++                                   struct v3dv_job *job,
++                                   struct drm_v3d_submit_tfu *tfu,
++                                   uint32_t tfu_syncobj,
++                                   VkResult *result);
++/* vkCreateImage: VK_ERROR_OUT_OF_DEVICE_MEMORY for a DPB image the decoder
++ * has no memory for, so players fall back before decoding.
++ */
++VkResult v3dv_video_check_image(struct v3dv_device *device,
++                                const VkImageCreateInfo *info);
++void v3dv_video_job_free(struct v3dv_job *job);
++
++/* VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR, for v3dv_query.c. */
++struct v3dv_query;
++struct v3dv_query_pool;
++VkResult v3dv_video_query_init(struct v3dv_device *device, struct v3dv_query *q);
++void v3dv_video_query_finish(struct v3dv_device *device, struct v3dv_query *q);
++void v3dv_video_query_reset(struct v3dv_device *device, struct v3dv_query *q);
++/* VK_SUCCESS once written, VK_NOT_READY (block false) or a lost device. */
++VkResult v3dv_video_query_wait(struct v3dv_device *device, struct v3dv_query *q,
++                               bool block);
++uint64_t v3dv_video_query_status(const struct v3dv_query_pool *pool,
++                                 uint32_t query, bool available);
++
++/* Called with driver_submit's result. If the submission failed because the
++ * device is lost (for example a picture the decoder cannot decode), signals
++ * every signal sync of the submission and returns VK_SUCCESS, so that the
++ * runtime installs emulated timeline points and no waiter blocks forever;
++ * waits then report VK_ERROR_DEVICE_LOST through vk_device_check_status().
++ * Any other result is returned unchanged.
++ */
++struct vk_queue_submit;
++VkResult v3dv_queue_finish_lost_submit(struct v3dv_device *device,
++                                       struct vk_queue_submit *submit,
++                                       VkResult result);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/broadcom/vulkan/v3dv_video_h265.cpp b/src/broadcom/vulkan/v3dv_video_h265.cpp
+new file mode 100644
+index 0000000..5d9e1c3
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_video_h265.cpp
+@@ -0,0 +1,686 @@
++/*
++ * Copyright © 2026 Command contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * H.265 slice segment header parsing and V4L2 stateless control filling for
++ * the V3DV video decode path.
++ *
++ * Vulkan Video gives drivers the parameter sets and picture-level state, but
++ * not the per-slice header. V4L2 stateless decoders need it, so the slice
++ * headers are parsed here from the bitstream. The parser follows H.265
++ * 7.3.6.1; Mesa's old vk_video_parse_h265_slice_header (removed in
++ * c7730535) was read as a reference. Differences that matter for hevc_d:
++ *
++ *  - data_byte_offset counts the emulation-prevention bytes and is absolute
++ *    from the start of the V4L2 OUTPUT buffer.
++ *  - bit_size is the size after data_byte_offset (the kernel's NV12MT
++ *    capture formats expect that, as rpi-ffmpeg sends it).
++ *  - The short-term RPS coded in the slice is skipped using Vulkan's
++ *    NumBitsForSTRefPicSetInSlice instead of being re-derived.
++ */
++
++#include "v3dv_video_priv.h"
++
++#include <string.h>
++
++#include "util/macros.h"
++#include "util/u_math.h"
++
++/* Bit reader over escaped (emulation-prevention) bytes. pos is the index of
++ * the current escaped byte, so the escaped position is always known.
++ */
++struct br {
++   const uint8_t *p;
++   uint32_t size;
++   uint32_t pos;
++   uint32_t bit;
++   uint32_t zeros;
++   uint32_t nbits; /* RBSP bits consumed */
++   bool overrun;
++};
++
++static void
++br_init(struct br *b, const uint8_t *p, uint32_t size)
++{
++   *b = (struct br) { .p = p, .size = size };
++}
++
++static void
++br_next_byte(struct br *b)
++{
++   b->zeros = b->p[b->pos] == 0 ? b->zeros + 1 : 0;
++   b->pos++;
++   if (b->zeros >= 2 && b->pos < b->size && b->p[b->pos] == 3) {
++      b->pos++;
++      b->zeros = 0;
++   }
++}
++
++static unsigned
++br_u1(struct br *b)
++{
++   if (b->pos >= b->size) {
++      b->overrun = true;
++      return 0;
++   }
++   unsigned v = (b->p[b->pos] >> (7 - b->bit)) & 1;
++   b->nbits++;
++   if (++b->bit == 8) {
++      b->bit = 0;
++      br_next_byte(b);
++   }
++   return v;
++}
++
++static uint32_t
++br_u(struct br *b, unsigned n)
++{
++   uint32_t v = 0;
++   for (unsigned i = 0; i < n; i++)
++      v = (v << 1) | br_u1(b);
++   return v;
++}
++
++static void
++br_skip(struct br *b, unsigned n)
++{
++   for (unsigned i = 0; i < n && !b->overrun; i++)
++      br_u1(b);
++}
++
++static uint32_t
++br_ue(struct br *b)
++{
++   unsigned lz = 0;
++   while (!br_u1(b)) {
++      if (b->overrun || ++lz > 31) {
++         b->overrun = true;
++         return 0;
++      }
++   }
++   if (!lz)
++      return 0;
++   return ((1u << lz) - 1) + br_u(b, lz);
++}
++
++static int32_t
++br_se(struct br *b)
++{
++   uint32_t v = br_ue(b);
++   return (v & 1) ? (int32_t)((v + 1) >> 1) : -(int32_t)(v >> 1);
++}
++
++static unsigned
++ceil_log2(uint32_t v)
++{
++   return v <= 1 ? 0 : util_logbase2_ceil(v);
++}
++
++static void
++build_ref_list(const struct v3dv_h265_pic *pic, unsigned list, unsigned count,
++               const uint32_t *entries, bool modified, uint8_t *out)
++{
++   uint8_t temp[V4L2_HEVC_DPB_ENTRIES_NUM_MAX * 2];
++   unsigned total = pic->n_before + pic->n_after + pic->n_lt;
++   unsigned n_temp = MAX2(count, total);
++   unsigned r = 0;
++
++   if (total == 0) {
++      memset(out, 0, count);
++      return;
++   }
++   n_temp = MIN2(n_temp, ARRAY_SIZE(temp));
++
++   const uint8_t *first = list == 0 ? pic->before : pic->after;
++   unsigned n_first = list == 0 ? pic->n_before : pic->n_after;
++   const uint8_t *second = list == 0 ? pic->after : pic->before;
++   unsigned n_second = list == 0 ? pic->n_after : pic->n_before;
++
++   while (r < n_temp) {
++      for (unsigned i = 0; i < n_first && r < n_temp; i++)
++         temp[r++] = first[i];
++      for (unsigned i = 0; i < n_second && r < n_temp; i++)
++         temp[r++] = second[i];
++      for (unsigned i = 0; i < pic->n_lt && r < n_temp; i++)
++         temp[r++] = pic->lt[i];
++   }
++
++   for (unsigned i = 0; i < count; i++) {
++      unsigned idx = modified ? entries[i] : i;
++      out[i] = temp[MIN2(idx, n_temp - 1)];
++   }
++}
++
++static void
++parse_pred_weight_table(struct br *b, const struct v3dv_h265_pic *pic,
++                        bool is_b, struct v4l2_ctrl_hevc_slice_params *sp)
++{
++   struct v4l2_hevc_pred_weight_table *pw = &sp->pred_weight_table;
++   const bool chroma = pic->chroma_array_type != 0;
++   const int half_c = pic->high_precision_offsets ?
++                      1 << (pic->bit_depth_chroma - 1) : 128;
++
++   pw->luma_log2_weight_denom = br_ue(b);
++   int chroma_denom = pw->luma_log2_weight_denom;
++   if (chroma) {
++      pw->delta_chroma_log2_weight_denom = br_se(b);
++      chroma_denom += pw->delta_chroma_log2_weight_denom;
++   }
++
++   for (unsigned l = 0; l < (is_b ? 2 : 1); l++) {
++      unsigned n = (l == 0 ? sp->num_ref_idx_l0_active_minus1 :
++                             sp->num_ref_idx_l1_active_minus1) + 1;
++      int8_t *dlw = l == 0 ? pw->delta_luma_weight_l0 : pw->delta_luma_weight_l1;
++      int8_t *lo = l == 0 ? pw->luma_offset_l0 : pw->luma_offset_l1;
++      int8_t (*dcw)[2] = l == 0 ? pw->delta_chroma_weight_l0 : pw->delta_chroma_weight_l1;
++      int8_t (*co)[2] = l == 0 ? pw->chroma_offset_l0 : pw->chroma_offset_l1;
++      uint32_t luma_flags = 0, chroma_flags = 0;
++
++      /* Without multi-layer or current-picture referencing, a reference
++       * picture never has the current picture's POC, so every flag is coded.
++       */
++      for (unsigned i = 0; i < n; i++)
++         luma_flags |= br_u1(b) << i;
++      if (chroma) {
++         for (unsigned i = 0; i < n; i++)
++            chroma_flags |= br_u1(b) << i;
++      }
++      for (unsigned i = 0; i < n; i++) {
++         if (luma_flags & (1u << i)) {
++            dlw[i] = br_se(b);
++            lo[i] = br_se(b);
++         }
++         if (chroma_flags & (1u << i)) {
++            for (unsigned j = 0; j < 2; j++) {
++               int dw = br_se(b);
++               int doff = br_se(b);
++               int w = (1 << chroma_denom) + dw;
++               int off = half_c - ((half_c * w) >> chroma_denom) + doff;
++               dcw[i][j] = dw;
++               co[i][j] = CLAMP(off, -half_c, half_c - 1);
++            }
++         }
++      }
++   }
++}
++
++bool
++v3dv_h265_parse_slice(const struct v3dv_h265_pic *pic,
++                      const uint8_t *data, uint32_t size,
++                      uint32_t buf_offset,
++                      const struct v4l2_ctrl_hevc_slice_params *prev,
++                      struct v4l2_ctrl_hevc_slice_params *sp)
++{
++   struct br b;
++   uint32_t start = 0;
++
++   /* Skip a leading start code (00 00 01 or 00 00 00 01). */
++   while (start + 2 < size && data[start] == 0 && data[start + 1] == 0) {
++      if (data[start + 2] == 1) {
++         start += 3;
++         break;
++      }
++      start++;
++   }
++   if (start >= size)
++      return false;
++
++   /* Trailing zero bytes belong to the next start code or to padding. */
++   while (size > start && data[size - 1] == 0)
++      size--;
++
++   br_init(&b, data + start, size - start);
++
++   /* nal_unit_header() */
++   br_u1(&b); /* forbidden_zero_bit */
++   unsigned nal_type = br_u(&b, 6);
++   br_u(&b, 6); /* nuh_layer_id */
++   unsigned tid_plus1 = br_u(&b, 3);
++
++   memset(sp, 0, sizeof(*sp));
++   sp->nal_unit_type = nal_type;
++   sp->nuh_temporal_id_plus1 = tid_plus1;
++   sp->slice_pic_order_cnt = pic->poc;
++
++   bool first = br_u1(&b);
++   if (nal_type >= 16 && nal_type <= 23)
++      br_u1(&b); /* no_output_of_prior_pics_flag */
++   br_ue(&b); /* slice_pic_parameter_set_id */
++
++   bool dependent = false;
++   if (!first) {
++      if (pic->dependent_slice_segments_enabled)
++         dependent = br_u1(&b);
++      sp->slice_segment_addr = br_u(&b, ceil_log2(pic->pic_size_in_ctbs));
++   }
++
++   if (dependent) {
++      if (!prev)
++         return false;
++      uint32_t addr = sp->slice_segment_addr;
++      *sp = *prev;
++      sp->slice_segment_addr = addr;
++      sp->nal_unit_type = nal_type;
++      sp->nuh_temporal_id_plus1 = tid_plus1;
++      sp->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT;
++      sp->num_entry_point_offsets = 0;
++   } else {
++      br_skip(&b, pic->num_extra_slice_header_bits);
++      sp->slice_type = br_ue(&b);
++      if (pic->output_flag_present)
++         br_u1(&b); /* pic_output_flag */
++      if (pic->separate_colour_plane)
++         sp->colour_plane_id = br_u(&b, 2);
++
++      bool temporal_mvp = false;
++      if (nal_type != 19 && nal_type != 20) {
++         br_u(&b, pic->log2_max_poc_lsb); /* slice_pic_order_cnt_lsb */
++         bool sps_rps = br_u1(&b);
++         if (!sps_rps) {
++            br_skip(&b, pic->st_rps_bits);
++            sp->short_term_ref_pic_set_size = pic->st_rps_bits;
++         } else if (pic->num_short_term_ref_pic_sets > 1) {
++            br_u(&b, ceil_log2(pic->num_short_term_ref_pic_sets));
++         }
++         if (pic->long_term_ref_pics_present) {
++            uint32_t lt_start = b.nbits;
++            unsigned num_lt_sps = 0;
++            if (pic->num_long_term_ref_pics_sps > 0)
++               num_lt_sps = br_ue(&b);
++            unsigned num_lt_pics = br_ue(&b);
++            if (num_lt_sps + num_lt_pics > 32)
++               return false;
++            for (unsigned i = 0; i < num_lt_sps + num_lt_pics; i++) {
++               if (i < num_lt_sps) {
++                  if (pic->num_long_term_ref_pics_sps > 1)
++                     br_u(&b, ceil_log2(pic->num_long_term_ref_pics_sps));
++               } else {
++                  br_u(&b, pic->log2_max_poc_lsb); /* poc_lsb_lt */
++                  br_u1(&b); /* used_by_curr_pic_lt_flag */
++               }
++               if (br_u1(&b)) /* delta_poc_msb_present_flag */
++                  br_ue(&b);
++            }
++            sp->long_term_ref_pic_set_size = b.nbits - lt_start;
++         }
++         if (pic->sps_temporal_mvp_enabled) {
++            temporal_mvp = br_u1(&b);
++            if (temporal_mvp)
++               sp->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_TEMPORAL_MVP_ENABLED;
++         }
++      }
++
++      bool sao_luma = false, sao_chroma = false;
++      if (pic->sample_adaptive_offset_enabled) {
++         sao_luma = br_u1(&b);
++         if (pic->chroma_array_type != 0)
++            sao_chroma = br_u1(&b);
++      }
++      if (sao_luma)
++         sp->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA;
++      if (sao_chroma)
++         sp->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_CHROMA;
++
++      const bool is_p = sp->slice_type == V4L2_HEVC_SLICE_TYPE_P;
++      const bool is_b = sp->slice_type == V4L2_HEVC_SLICE_TYPE_B;
++      if (is_p || is_b) {
++         unsigned l0 = pic->num_ref_idx_l0_default_active_minus1;
++         unsigned l1 = pic->num_ref_idx_l1_default_active_minus1;
++         if (br_u1(&b)) { /* num_ref_idx_active_override_flag */
++            l0 = br_ue(&b);
++            if (is_b)
++               l1 = br_ue(&b);
++         }
++         if (l0 > 14 || l1 > 14)
++            return false;
++         sp->num_ref_idx_l0_active_minus1 = l0;
++         sp->num_ref_idx_l1_active_minus1 = is_b ? l1 : 0;
++
++         uint32_t entries0[16] = {0}, entries1[16] = {0};
++         bool mod0 = false, mod1 = false;
++         const unsigned total = pic->n_before + pic->n_after + pic->n_lt +
++                                pic->pps_curr_pic_ref;
++         if (pic->lists_modification_present && total > 1) {
++            const unsigned bits = ceil_log2(total);
++            mod0 = br_u1(&b);
++            if (mod0) {
++               for (unsigned i = 0; i <= l0; i++)
++                  entries0[i] = br_u(&b, bits);
++            }
++            if (is_b) {
++               mod1 = br_u1(&b);
++               if (mod1) {
++                  for (unsigned i = 0; i <= l1; i++)
++                     entries1[i] = br_u(&b, bits);
++               }
++            }
++         }
++         build_ref_list(pic, 0, l0 + 1, entries0, mod0, sp->ref_idx_l0);
++         if (is_b)
++            build_ref_list(pic, 1, l1 + 1, entries1, mod1, sp->ref_idx_l1);
++
++         if (is_b && br_u1(&b))
++            sp->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_MVD_L1_ZERO;
++         if (pic->cabac_init_present && br_u1(&b))
++            sp->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_CABAC_INIT;
++         if (temporal_mvp) {
++            bool from_l0 = true;
++            if (is_b)
++               from_l0 = br_u1(&b);
++            if (from_l0)
++               sp->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_COLLOCATED_FROM_L0;
++            if ((from_l0 && l0 > 0) || (!from_l0 && l1 > 0))
++               sp->collocated_ref_idx = br_ue(&b);
++         }
++         if ((pic->weighted_pred && is_p) || (pic->weighted_bipred && is_b))
++            parse_pred_weight_table(&b, pic, is_b, sp);
++         sp->five_minus_max_num_merge_cand = br_ue(&b);
++         if (pic->motion_vector_resolution_control_idc == 2 && br_u1(&b))
++            sp->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_USE_INTEGER_MV;
++      }
++
++      sp->slice_qp_delta = br_se(&b);
++      if (pic->slice_chroma_qp_offsets_present) {
++         sp->slice_cb_qp_offset = br_se(&b);
++         sp->slice_cr_qp_offset = br_se(&b);
++      }
++      if (pic->slice_act_qp_offsets_present) {
++         sp->slice_act_y_qp_offset = br_se(&b);
++         sp->slice_act_cb_qp_offset = br_se(&b);
++         sp->slice_act_cr_qp_offset = br_se(&b);
++      }
++      if (pic->chroma_qp_offset_list_enabled)
++         br_u1(&b); /* cu_chroma_qp_offset_enabled_flag */
++
++      bool override = false;
++      if (pic->deblocking_filter_override_enabled)
++         override = br_u1(&b);
++      bool deblock_disabled = pic->pps_deblocking_filter_disabled;
++      sp->slice_beta_offset_div2 = pic->pps_beta_offset_div2;
++      sp->slice_tc_offset_div2 = pic->pps_tc_offset_div2;
++      if (override) {
++         deblock_disabled = br_u1(&b);
++         if (!deblock_disabled) {
++            sp->slice_beta_offset_div2 = br_se(&b);
++            sp->slice_tc_offset_div2 = br_se(&b);
++         }
++      }
++      if (deblock_disabled)
++         sp->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED;
++
++      bool lf_across = pic->pps_loop_filter_across_slices_enabled;
++      if (pic->pps_loop_filter_across_slices_enabled &&
++          (sao_luma || sao_chroma || !deblock_disabled))
++         lf_across = br_u1(&b);
++      if (lf_across)
++         sp->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED;
++   }
++
++   if (pic->tiles_enabled || pic->entropy_coding_sync_enabled) {
++      sp->num_entry_point_offsets = br_ue(&b);
++      if (sp->num_entry_point_offsets > 0) {
++         unsigned len = br_ue(&b) + 1;
++         if (len > 32)
++            return false;
++         for (unsigned i = 0; i < sp->num_entry_point_offsets && !b.overrun; i++)
++            br_skip(&b, len);
++      }
++   }
++
++   if (pic->slice_segment_header_extension_present) {
++      unsigned len = br_ue(&b);
++      br_skip(&b, len * 8);
++   }
++
++   /* byte_alignment(): alignment_bit_equal_to_one then zero bits */
++   br_u1(&b);
++   while (b.bit != 0 && !b.overrun)
++      br_u1(&b);
++
++   if (b.overrun || b.pos >= b.size)
++      return false;
++
++   sp->data_byte_offset = buf_offset + start + b.pos;
++   sp->bit_size = (b.size - b.pos) * 8;
++   return true;
++}
++
++static uint64_t
++sps_flags(const StdVideoH265SequenceParameterSet *s)
++{
++   uint64_t f = 0;
++   if (s->flags.separate_colour_plane_flag)
++      f |= V4L2_HEVC_SPS_FLAG_SEPARATE_COLOUR_PLANE;
++   if (s->flags.scaling_list_enabled_flag)
++      f |= V4L2_HEVC_SPS_FLAG_SCALING_LIST_ENABLED;
++   if (s->flags.amp_enabled_flag)
++      f |= V4L2_HEVC_SPS_FLAG_AMP_ENABLED;
++   if (s->flags.sample_adaptive_offset_enabled_flag)
++      f |= V4L2_HEVC_SPS_FLAG_SAMPLE_ADAPTIVE_OFFSET;
++   if (s->flags.pcm_enabled_flag)
++      f |= V4L2_HEVC_SPS_FLAG_PCM_ENABLED;
++   if (s->flags.pcm_loop_filter_disabled_flag)
++      f |= V4L2_HEVC_SPS_FLAG_PCM_LOOP_FILTER_DISABLED;
++   if (s->flags.long_term_ref_pics_present_flag)
++      f |= V4L2_HEVC_SPS_FLAG_LONG_TERM_REF_PICS_PRESENT;
++   if (s->flags.sps_temporal_mvp_enabled_flag)
++      f |= V4L2_HEVC_SPS_FLAG_SPS_TEMPORAL_MVP_ENABLED;
++   if (s->flags.strong_intra_smoothing_enabled_flag)
++      f |= V4L2_HEVC_SPS_FLAG_STRONG_INTRA_SMOOTHING_ENABLED;
++   return f;
++}
++
++static uint64_t
++pps_flags(const StdVideoH265PictureParameterSet *p)
++{
++   uint64_t f = 0;
++#define PF(vk, v4l2) if (p->flags.vk) f |= V4L2_HEVC_PPS_FLAG_##v4l2
++   PF(dependent_slice_segments_enabled_flag, DEPENDENT_SLICE_SEGMENT_ENABLED);
++   PF(output_flag_present_flag, OUTPUT_FLAG_PRESENT);
++   PF(sign_data_hiding_enabled_flag, SIGN_DATA_HIDING_ENABLED);
++   PF(cabac_init_present_flag, CABAC_INIT_PRESENT);
++   PF(constrained_intra_pred_flag, CONSTRAINED_INTRA_PRED);
++   PF(transform_skip_enabled_flag, TRANSFORM_SKIP_ENABLED);
++   PF(cu_qp_delta_enabled_flag, CU_QP_DELTA_ENABLED);
++   PF(pps_slice_chroma_qp_offsets_present_flag, PPS_SLICE_CHROMA_QP_OFFSETS_PRESENT);
++   PF(weighted_pred_flag, WEIGHTED_PRED);
++   PF(weighted_bipred_flag, WEIGHTED_BIPRED);
++   PF(transquant_bypass_enabled_flag, TRANSQUANT_BYPASS_ENABLED);
++   PF(tiles_enabled_flag, TILES_ENABLED);
++   PF(entropy_coding_sync_enabled_flag, ENTROPY_CODING_SYNC_ENABLED);
++   PF(loop_filter_across_tiles_enabled_flag, LOOP_FILTER_ACROSS_TILES_ENABLED);
++   PF(pps_loop_filter_across_slices_enabled_flag, PPS_LOOP_FILTER_ACROSS_SLICES_ENABLED);
++   PF(deblocking_filter_override_enabled_flag, DEBLOCKING_FILTER_OVERRIDE_ENABLED);
++   PF(pps_deblocking_filter_disabled_flag, PPS_DISABLE_DEBLOCKING_FILTER);
++   PF(lists_modification_present_flag, LISTS_MODIFICATION_PRESENT);
++   PF(slice_segment_header_extension_present_flag, SLICE_SEGMENT_HEADER_EXTENSION_PRESENT);
++   PF(deblocking_filter_control_present_flag, DEBLOCKING_FILTER_CONTROL_PRESENT);
++   PF(uniform_spacing_flag, UNIFORM_SPACING);
++#undef PF
++   return f;
++}
++
++void
++v3dv_h265_fill_sps(const StdVideoH265SequenceParameterSet *s,
++                   struct v4l2_ctrl_hevc_sps *o)
++{
++   memset(o, 0, sizeof(*o));
++   o->video_parameter_set_id = s->sps_video_parameter_set_id;
++   o->seq_parameter_set_id = s->sps_seq_parameter_set_id;
++   o->pic_width_in_luma_samples = s->pic_width_in_luma_samples;
++   o->pic_height_in_luma_samples = s->pic_height_in_luma_samples;
++   o->bit_depth_luma_minus8 = s->bit_depth_luma_minus8;
++   o->bit_depth_chroma_minus8 = s->bit_depth_chroma_minus8;
++   o->log2_max_pic_order_cnt_lsb_minus4 = s->log2_max_pic_order_cnt_lsb_minus4;
++   if (s->pDecPicBufMgr) {
++      unsigned t = MIN2(s->sps_max_sub_layers_minus1,
++                        STD_VIDEO_H265_SUBLAYERS_LIST_SIZE - 1);
++      o->sps_max_dec_pic_buffering_minus1 =
++         s->pDecPicBufMgr->max_dec_pic_buffering_minus1[t];
++      o->sps_max_num_reorder_pics = s->pDecPicBufMgr->max_num_reorder_pics[t];
++      o->sps_max_latency_increase_plus1 =
++         s->pDecPicBufMgr->max_latency_increase_plus1[t];
++   }
++   o->log2_min_luma_coding_block_size_minus3 = s->log2_min_luma_coding_block_size_minus3;
++   o->log2_diff_max_min_luma_coding_block_size = s->log2_diff_max_min_luma_coding_block_size;
++   o->log2_min_luma_transform_block_size_minus2 = s->log2_min_luma_transform_block_size_minus2;
++   o->log2_diff_max_min_luma_transform_block_size = s->log2_diff_max_min_luma_transform_block_size;
++   o->max_transform_hierarchy_depth_inter = s->max_transform_hierarchy_depth_inter;
++   o->max_transform_hierarchy_depth_intra = s->max_transform_hierarchy_depth_intra;
++   o->pcm_sample_bit_depth_luma_minus1 = s->pcm_sample_bit_depth_luma_minus1;
++   o->pcm_sample_bit_depth_chroma_minus1 = s->pcm_sample_bit_depth_chroma_minus1;
++   o->log2_min_pcm_luma_coding_block_size_minus3 = s->log2_min_pcm_luma_coding_block_size_minus3;
++   o->log2_diff_max_min_pcm_luma_coding_block_size = s->log2_diff_max_min_pcm_luma_coding_block_size;
++   o->num_short_term_ref_pic_sets = s->num_short_term_ref_pic_sets;
++   o->num_long_term_ref_pics_sps = s->num_long_term_ref_pics_sps;
++   o->chroma_format_idc = s->chroma_format_idc;
++   o->sps_max_sub_layers_minus1 = s->sps_max_sub_layers_minus1;
++   o->flags = sps_flags(s);
++}
++
++void
++v3dv_h265_fill_pps(const StdVideoH265PictureParameterSet *p,
++                   struct v4l2_ctrl_hevc_pps *o)
++{
++   memset(o, 0, sizeof(*o));
++   o->pic_parameter_set_id = p->pps_pic_parameter_set_id;
++   o->num_extra_slice_header_bits = p->num_extra_slice_header_bits;
++   o->num_ref_idx_l0_default_active_minus1 = p->num_ref_idx_l0_default_active_minus1;
++   o->num_ref_idx_l1_default_active_minus1 = p->num_ref_idx_l1_default_active_minus1;
++   o->init_qp_minus26 = p->init_qp_minus26;
++   o->diff_cu_qp_delta_depth = p->diff_cu_qp_delta_depth;
++   o->pps_cb_qp_offset = p->pps_cb_qp_offset;
++   o->pps_cr_qp_offset = p->pps_cr_qp_offset;
++   o->num_tile_columns_minus1 = p->num_tile_columns_minus1;
++   o->num_tile_rows_minus1 = p->num_tile_rows_minus1;
++   for (unsigned i = 0; i < ARRAY_SIZE(o->column_width_minus1) &&
++                        i < STD_VIDEO_H265_CHROMA_QP_OFFSET_TILE_COLS_LIST_SIZE; i++)
++      o->column_width_minus1[i] = p->column_width_minus1[i];
++   for (unsigned i = 0; i < ARRAY_SIZE(o->row_height_minus1) &&
++                        i < STD_VIDEO_H265_CHROMA_QP_OFFSET_TILE_ROWS_LIST_SIZE; i++)
++      o->row_height_minus1[i] = p->row_height_minus1[i];
++   o->pps_beta_offset_div2 = p->pps_beta_offset_div2;
++   o->pps_tc_offset_div2 = p->pps_tc_offset_div2;
++   o->log2_parallel_merge_level_minus2 = p->log2_parallel_merge_level_minus2;
++   o->flags = pps_flags(p);
++}
++
++/* H.265 6.5.3: raster position of each coefficient of an n x n block in
++ * up-right diagonal scan order.
++ */
++static void
++up_right_diagonal_scan(unsigned n, uint8_t *raster)
++{
++   unsigned i = 0;
++   for (unsigned d = 0; i < n * n; d++) {
++      /* each anti-diagonal runs from bottom-left to top-right */
++      for (int y = d, x = 0; y >= 0; y--, x++) {
++         if (x < (int)n && y < (int)n)
++            raster[i++] = y * n + x;
++      }
++   }
++}
++
++bool
++v3dv_h265_scaling_valid(const StdVideoH265ScalingLists *sl)
++{
++   for (unsigned m = 0; m < 6; m++) {
++      for (unsigned i = 0; i < 16; i++)
++         if (!sl->ScalingList4x4[m][i])
++            return false;
++      for (unsigned i = 0; i < 64; i++)
++         if (!sl->ScalingList8x8[m][i] || !sl->ScalingList16x16[m][i])
++            return false;
++      if (!sl->ScalingListDCCoef16x16[m])
++         return false;
++   }
++   for (unsigned m = 0; m < 2; m++) {
++      for (unsigned i = 0; i < 64; i++)
++         if (!sl->ScalingList32x32[m][i])
++            return false;
++      if (!sl->ScalingListDCCoef32x32[m])
++         return false;
++   }
++   return true;
++}
++
++void
++v3dv_h265_fill_scaling(const StdVideoH265ScalingLists *sl,
++                       struct v4l2_ctrl_hevc_scaling_matrix *o)
++{
++   /* Vulkan keeps the lists in coded order (the up-right diagonal scan of
++    * H.265 6.5.3, as scaling_list_data() sends them). hevc_d copies the 4x4
++    * and 8x8 lists to the hardware as they are and upsamples the 8x8 base of
++    * the 16x16 and 32x32 lists by raster rows, so it wants raster order.
++    */
++   uint8_t scan4[16], scan8[64];
++   up_right_diagonal_scan(4, scan4);
++   up_right_diagonal_scan(8, scan8);
++   for (unsigned m = 0; m < 6; m++) {
++      for (unsigned i = 0; i < 16; i++)
++         o->scaling_list_4x4[m][scan4[i]] = sl->ScalingList4x4[m][i];
++      for (unsigned i = 0; i < 64; i++) {
++         o->scaling_list_8x8[m][scan8[i]] = sl->ScalingList8x8[m][i];
++         o->scaling_list_16x16[m][scan8[i]] = sl->ScalingList16x16[m][i];
++      }
++   }
++   for (unsigned m = 0; m < 2; m++) {
++      for (unsigned i = 0; i < 64; i++)
++         o->scaling_list_32x32[m][scan8[i]] = sl->ScalingList32x32[m][i];
++   }
++   memcpy(o->scaling_list_dc_coef_16x16, sl->ScalingListDCCoef16x16,
++          sizeof(o->scaling_list_dc_coef_16x16));
++   memcpy(o->scaling_list_dc_coef_32x32, sl->ScalingListDCCoef32x32,
++          sizeof(o->scaling_list_dc_coef_32x32));
++}
++
++void
++v3dv_h265_fill_pic(const StdVideoH265SequenceParameterSet *s,
++                   const StdVideoH265PictureParameterSet *p,
++                   const StdVideoDecodeH265PictureInfo *pi,
++                   struct v3dv_h265_pic *o)
++{
++   memset(o, 0, sizeof(*o));
++   unsigned log2_ctb = s->log2_min_luma_coding_block_size_minus3 + 3 +
++                       s->log2_diff_max_min_luma_coding_block_size;
++   unsigned ctb = 1u << log2_ctb;
++   o->pic_size_in_ctbs = DIV_ROUND_UP(s->pic_width_in_luma_samples, ctb) *
++                         DIV_ROUND_UP(s->pic_height_in_luma_samples, ctb);
++   o->log2_max_poc_lsb = s->log2_max_pic_order_cnt_lsb_minus4 + 4;
++   o->num_short_term_ref_pic_sets = s->num_short_term_ref_pic_sets;
++   o->num_long_term_ref_pics_sps = s->num_long_term_ref_pics_sps;
++   o->long_term_ref_pics_present = s->flags.long_term_ref_pics_present_flag;
++   o->sps_temporal_mvp_enabled = s->flags.sps_temporal_mvp_enabled_flag;
++   o->sample_adaptive_offset_enabled = s->flags.sample_adaptive_offset_enabled_flag;
++   o->separate_colour_plane = s->flags.separate_colour_plane_flag;
++   o->chroma_array_type = s->flags.separate_colour_plane_flag ? 0 : s->chroma_format_idc;
++   o->bit_depth_chroma = s->bit_depth_chroma_minus8 + 8;
++   o->high_precision_offsets = s->flags.high_precision_offsets_enabled_flag;
++   o->motion_vector_resolution_control_idc = s->motion_vector_resolution_control_idc;
++
++   o->dependent_slice_segments_enabled = p->flags.dependent_slice_segments_enabled_flag;
++   o->num_extra_slice_header_bits = p->num_extra_slice_header_bits;
++   o->output_flag_present = p->flags.output_flag_present_flag;
++   o->lists_modification_present = p->flags.lists_modification_present_flag;
++   o->cabac_init_present = p->flags.cabac_init_present_flag;
++   o->weighted_pred = p->flags.weighted_pred_flag;
++   o->weighted_bipred = p->flags.weighted_bipred_flag;
++   o->num_ref_idx_l0_default_active_minus1 = p->num_ref_idx_l0_default_active_minus1;
++   o->num_ref_idx_l1_default_active_minus1 = p->num_ref_idx_l1_default_active_minus1;
++   o->slice_chroma_qp_offsets_present = p->flags.pps_slice_chroma_qp_offsets_present_flag;
++   o->slice_act_qp_offsets_present = p->flags.pps_slice_act_qp_offsets_present_flag;
++   o->chroma_qp_offset_list_enabled = p->flags.chroma_qp_offset_list_enabled_flag;
++   o->deblocking_filter_override_enabled = p->flags.deblocking_filter_override_enabled_flag;
++   o->pps_deblocking_filter_disabled = p->flags.pps_deblocking_filter_disabled_flag;
++   o->pps_beta_offset_div2 = p->pps_beta_offset_div2;
++   o->pps_tc_offset_div2 = p->pps_tc_offset_div2;
++   o->pps_loop_filter_across_slices_enabled = p->flags.pps_loop_filter_across_slices_enabled_flag;
++   o->tiles_enabled = p->flags.tiles_enabled_flag;
++   o->entropy_coding_sync_enabled = p->flags.entropy_coding_sync_enabled_flag;
++   o->slice_segment_header_extension_present = p->flags.slice_segment_header_extension_present_flag;
++   o->pps_curr_pic_ref = p->flags.pps_curr_pic_ref_enabled_flag;
++
++   o->poc = pi->PicOrderCntVal;
++   o->st_rps_bits = pi->flags.short_term_ref_pic_set_sps_flag ?
++                    0 : pi->NumBitsForSTRefPicSetInSlice;
++}
+diff --git a/src/broadcom/vulkan/v3dv_video_mem.cpp b/src/broadcom/vulkan/v3dv_video_mem.cpp
+new file mode 100644
+index 0000000..86e696a
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_video_mem.cpp
+@@ -0,0 +1,242 @@
++/*
++ * Copyright © 2026 Command contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Cached host memory types for V3DV video decode on the Raspberry Pi 5.
++ *
++ * V3D BOs are mapped write-combined, so CPU reads of them are slow: FFmpeg
++ * and GStreamer read every decoded frame back (hash checks, software
++ * outputs), and the decoder reads every bitstream buffer through the CPU.
++ * Two extra memory types serve those paths:
++ *
++ *  - V3DV_MEMORY_TYPE_HOST_CACHED: HOST_VISIBLE | COHERENT | CACHED,
++ *    anonymous memory the GPU never sees. Only buffers whose sole usage is
++ *    VIDEO_DECODE_SRC may use it (bitstreams are copied by the CPU into the
++ *    decoder's own buffers).
++ *  - V3DV_MEMORY_TYPE_GPU_CACHED: HOST_VISIBLE | CACHED (not coherent), a
++ *    memfd turned into a DMA-BUF by /dev/udmabuf and imported as a V3D BO.
++ *    The CPU uses a cached mapping of the memfd; vkFlush/Invalidate run
++ *    DMA_BUF_IOCTL_SYNC, which does the cache maintenance.
++ *
++ * v3dv_device.c keeps one-line hooks into these functions.
++ */
++
++#include "v3dv_video.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <linux/udmabuf.h>
++#include <xf86drm.h>
++
++#include "v3dv_device.h"
++#include "v3dv_image.h"
++#include "drm-uapi/dma-buf.h"
++#include "util/u_math.h"
++#include "vk_alloc.h"
++
++void
++v3dv_video_mem_add_types(const struct v3dv_physical_device *pdevice,
++                         VkPhysicalDeviceMemoryProperties *mem)
++{
++   if (!pdevice->video.available)
++      return;
++
++   mem->memoryTypes[V3DV_MEMORY_TYPE_HOST_CACHED] = VkMemoryType {
++      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
++      .heapIndex = 0,
++   };
++   mem->memoryTypeCount = V3DV_MEMORY_TYPE_HOST_CACHED + 1;
++
++   /* The shim has no real DMA-BUF import path. */
++   if (pdevice->is_shim)
++      return;
++   int ufd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
++   if (ufd < 0)
++      return;
++   close(ufd);
++   mem->memoryTypes[V3DV_MEMORY_TYPE_GPU_CACHED] = VkMemoryType {
++      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
++      .heapIndex = 0,
++   };
++   mem->memoryTypeCount = V3DV_MEMORY_TYPE_GPU_CACHED + 1;
++}
++
++bool
++v3dv_video_mem_is_cached_type(uint32_t type_index)
++{
++   return type_index == V3DV_MEMORY_TYPE_HOST_CACHED ||
++          type_index == V3DV_MEMORY_TYPE_GPU_CACHED;
++}
++
++VkResult
++v3dv_video_mem_alloc_host(struct v3dv_device *device,
++                          struct v3dv_device_memory *mem, VkDeviceSize size)
++{
++   struct v3dv_bo *bo = static_cast<struct v3dv_bo *>(
++      vk_zalloc(&device->vk.alloc, sizeof(*bo), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
++   if (!bo)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   void *map = mmap(NULL, size, PROT_READ | PROT_WRITE,
++                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++   if (map == MAP_FAILED) {
++      vk_free(&device->vk.alloc, bo);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   bo->size = size;
++   bo->map = map;
++   bo->map_size = size;
++   bo->name = "host_cached";
++   bo->dumb_handle = -1;
++   bo->host_only = true;
++   mem->bo = bo;
++   return VK_SUCCESS;
++}
++
++static VkResult
++create_cached(VkDeviceSize *size, int *dmabuf_out, int *memfd_out,
++              void **map_out)
++{
++   const VkDeviceSize sz = align64(*size, 4096);
++   int memfd = memfd_create("v3dv-cached", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++   if (memfd < 0)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   if (ftruncate(memfd, sz) || fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK)) {
++      close(memfd);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   int ufd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
++   struct udmabuf_create create = {
++      .memfd = static_cast<uint32_t>(memfd),
++      .flags = UDMABUF_FLAGS_CLOEXEC,
++      .offset = 0,
++      .size = sz,
++   };
++   int dmabuf = ufd >= 0 ? drmIoctl(ufd, UDMABUF_CREATE, &create) : -1;
++   if (ufd >= 0)
++      close(ufd);
++   if (dmabuf < 0) {
++      close(memfd);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   /* udmabuf pinned (and the kernel zeroed) the pages through the CPU
++    * cache: clean it now, or a dirty line written back later would
++    * overwrite what the GPU writes first (seen as a wrong first frame).
++    */
++   struct dma_buf_sync clean = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW };
++   drmIoctl(dmabuf, DMA_BUF_IOCTL_SYNC, &clean);
++   clean.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
++   drmIoctl(dmabuf, DMA_BUF_IOCTL_SYNC, &clean);
++
++   void *map = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
++   if (map == MAP_FAILED) {
++      close(dmabuf);
++      close(memfd);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   *size = sz;
++   *dmabuf_out = dmabuf;
++   *memfd_out = memfd;
++   *map_out = map;
++   return VK_SUCCESS;
++}
++
++static void
++destroy_cached(VkDeviceSize size, int dmabuf, int memfd, void *map)
++{
++   if (map)
++      munmap(map, size);
++   if (dmabuf >= 0)
++      close(dmabuf);
++   if (memfd >= 0)
++      close(memfd);
++}
++
++/* GPU-visible cached memory: udmabuf pages of a memfd, imported as a V3D
++ * BO (import_bo is v3dv_device.c's dma-buf import). The CPU uses the
++ * cached memfd mapping; FlushMappedMemoryRanges/Invalidate do the cache
++ * maintenance through DMA_BUF_IOCTL_SYNC.
++ */
++VkResult
++v3dv_video_mem_alloc_cached(struct v3dv_device *device,
++                            struct v3dv_device_memory *mem, VkDeviceSize size,
++                            v3dv_video_import_bo_fn import_bo)
++{
++   int dmabuf, memfd;
++   void *map;
++   VkResult result = create_cached(&size, &dmabuf, &memfd, &map);
++   if (result != VK_SUCCESS)
++      return result;
++   result = import_bo(device, NULL, dmabuf, size, &mem->bo,
++                      VK_OBJECT_TYPE_DEVICE_MEMORY,
++                      vk_object_to_u64_handle(&mem->vk.base));
++   if (result != VK_SUCCESS) {
++      destroy_cached(size, dmabuf, memfd, map);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   mem->bo->map = map;
++   mem->bo->map_size = size;
++   mem->cached_dmabuf_fd = dmabuf;
++   mem->cached_memfd = memfd;
++   return VK_SUCCESS;
++}
++
++bool
++v3dv_video_mem_free(struct v3dv_device *device, struct v3dv_device_memory *mem)
++{
++   if (mem->bo->host_only) {
++      munmap(mem->bo->map, mem->bo->size);
++      vk_free(&device->vk.alloc, mem->bo);
++      return true;
++   }
++   return false;
++}
++
++void
++v3dv_video_mem_close_cached(struct v3dv_device_memory *mem)
++{
++   /* The BO (and with it the cached mapping) is already gone. */
++   destroy_cached(0, mem->cached_dmabuf_fd, mem->cached_memfd, NULL);
++   mem->cached_dmabuf_fd = mem->cached_memfd = -1;
++}
++
++bool
++v3dv_video_mem_keeps_map(const struct v3dv_device_memory *mem)
++{
++   return mem->bo->host_only || mem->cached_memfd >= 0;
++}
++
++void
++v3dv_video_mem_sync(const struct v3dv_device_memory *mem, bool flush)
++{
++   if (mem->cached_dmabuf_fd < 0)
++      return;
++   const uint64_t dir = flush ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ;
++   struct dma_buf_sync s = { .flags = DMA_BUF_SYNC_START | dir };
++   drmIoctl(mem->cached_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &s);
++   s.flags = DMA_BUF_SYNC_END | dir;
++   drmIoctl(mem->cached_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &s);
++}
++
++uint32_t
++v3dv_video_buffer_memory_types(const struct v3dv_device *device,
++                               const struct v3dv_buffer *buffer)
++{
++   uint32_t bits = 0;
++   if (!buffer->not_external)
++      return 0;
++   if (device->pdevice->memory.memoryTypeCount > V3DV_MEMORY_TYPE_HOST_CACHED &&
++       buffer->usage &&
++       !(buffer->usage & ~VK_BUFFER_USAGE_2_VIDEO_DECODE_SRC_BIT_KHR))
++      bits |= BITFIELD_BIT(V3DV_MEMORY_TYPE_HOST_CACHED);
++   if (device->pdevice->memory.memoryTypeCount > V3DV_MEMORY_TYPE_GPU_CACHED)
++      bits |= BITFIELD_BIT(V3DV_MEMORY_TYPE_GPU_CACHED);
++   return bits;
++}
+diff --git a/src/broadcom/vulkan/v3dv_video_priv.h b/src/broadcom/vulkan/v3dv_video_priv.h
+new file mode 100644
+index 0000000..c46a66d
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_video_priv.h
+@@ -0,0 +1,93 @@
++/*
++ * Copyright © 2026 Command contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef V3DV_VIDEO_PRIV_H
++#define V3DV_VIDEO_PRIV_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <linux/videodev2.h>
++#include <linux/v4l2-controls.h>
++
++#include "vk_video/vulkan_video_codec_h265std.h"
++#include "vk_video/vulkan_video_codec_h265std_decode.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#ifndef V4L2_PIX_FMT_NV12MT_COL128
++#define V4L2_PIX_FMT_NV12MT_COL128 v4l2_fourcc('N', 'c', '1', '2')
++#endif
++#ifndef V4L2_PIX_FMT_NV12MT_10_COL128
++#define V4L2_PIX_FMT_NV12MT_10_COL128 v4l2_fourcc('N', 'c', '3', '0')
++#endif
++
++/* Everything the slice-header parser needs, captured at record time. */
++struct v3dv_h265_pic {
++   uint32_t pic_size_in_ctbs;
++   uint8_t log2_max_poc_lsb;
++   uint8_t num_short_term_ref_pic_sets;
++   uint8_t num_long_term_ref_pics_sps;
++   uint8_t chroma_array_type;
++   uint8_t bit_depth_chroma;
++   uint8_t motion_vector_resolution_control_idc;
++   uint8_t num_extra_slice_header_bits;
++   uint8_t num_ref_idx_l0_default_active_minus1;
++   uint8_t num_ref_idx_l1_default_active_minus1;
++   int8_t pps_beta_offset_div2;
++   int8_t pps_tc_offset_div2;
++   bool long_term_ref_pics_present;
++   bool sps_temporal_mvp_enabled;
++   bool sample_adaptive_offset_enabled;
++   bool separate_colour_plane;
++   bool high_precision_offsets;
++   bool dependent_slice_segments_enabled;
++   bool output_flag_present;
++   bool lists_modification_present;
++   bool cabac_init_present;
++   bool weighted_pred;
++   bool weighted_bipred;
++   bool slice_chroma_qp_offsets_present;
++   bool slice_act_qp_offsets_present;
++   bool chroma_qp_offset_list_enabled;
++   bool deblocking_filter_override_enabled;
++   bool pps_deblocking_filter_disabled;
++   bool pps_loop_filter_across_slices_enabled;
++   bool tiles_enabled;
++   bool entropy_coding_sync_enabled;
++   bool slice_segment_header_extension_present;
++   bool pps_curr_pic_ref;
++
++   int32_t poc;
++   uint16_t st_rps_bits;
++
++   /* RPS lists as V4L2 DPB indices. */
++   uint8_t n_before, n_after, n_lt;
++   uint8_t before[8], after[8], lt[8];
++};
++
++bool v3dv_h265_parse_slice(const struct v3dv_h265_pic *pic,
++                           const uint8_t *data, uint32_t size,
++                           uint32_t buf_offset,
++                           const struct v4l2_ctrl_hevc_slice_params *prev,
++                           struct v4l2_ctrl_hevc_slice_params *sp);
++void v3dv_h265_fill_sps(const StdVideoH265SequenceParameterSet *s,
++                        struct v4l2_ctrl_hevc_sps *o);
++void v3dv_h265_fill_pps(const StdVideoH265PictureParameterSet *p,
++                        struct v4l2_ctrl_hevc_pps *o);
++bool v3dv_h265_scaling_valid(const StdVideoH265ScalingLists *sl);
++void v3dv_h265_fill_scaling(const StdVideoH265ScalingLists *sl,
++                            struct v4l2_ctrl_hevc_scaling_matrix *o);
++void v3dv_h265_fill_pic(const StdVideoH265SequenceParameterSet *s,
++                        const StdVideoH265PictureParameterSet *p,
++                        const StdVideoDecodeH265PictureInfo *pi,
++                        struct v3dv_h265_pic *o);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/broadcom/vulkan/v3dvx_formats.c b/src/broadcom/vulkan/v3dvx_formats.c
+index 7559fd4..ca17085 100644
+--- a/src/broadcom/vulkan/v3dvx_formats.c
++++ b/src/broadcom/vulkan/v3dvx_formats.c
+@@ -301,6 +301,15 @@ static const struct v3dv_format format_table_ycbcr[] = {
+        PLANE(R8, R8, SWIZ(X, 0, 0, 1), 16),
+        PLANE(R8, R8, SWIZ(X, 0, 0, 1), 16)
+    ),
++#if V3D_VERSION >= 71
++   /* 10-bit video output (HEVC Main10). The TFU writes these planes from
++    * the decoder's 10-bit SAND128 buffers; there is no render target type.
++    */
++   YCBCR_FORMAT(G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, false, 2,
++       PLANE(NO, R10X6, SWIZ(X, 0, 0, 1), 16),
++       PLANE(NO, RG10X6, SWIZ(X, Y, 0, 1), 16)
++   ),
++#endif
+ };
+ 
+ const struct v3dv_format *
+diff --git a/src/vulkan/runtime/vk_video.h b/src/vulkan/runtime/vk_video.h
+index f9c58e8..80dac7e 100644
+--- a/src/vulkan/runtime/vk_video.h
++++ b/src/vulkan/runtime/vk_video.h
+@@ -403,10 +403,6 @@ vk_video_encode_av1_frame_hdr(const struct vk_video_session_parameters *params,
+ VkResult
+ vk_video_is_profile_supported(const VkVideoProfileInfoKHR *video_profile);
+ 
+-#ifdef __cplusplus
+-}
+-#endif
+-
+ void
+ vk_video_encode_h264_slice_header(const StdVideoEncodeH264PictureInfo *pic_info,
+                                   const StdVideoH264SequenceParameterSet *sps,
+@@ -447,4 +443,9 @@ vk_video_get_av1_parameters(const struct vk_video_session *session,
+                             const struct vk_video_session_parameters *params,
+                             const VkVideoDecodeInfoKHR *decode_info,
+                             const StdVideoAV1SequenceHeader **seq_hdr_p);
++
++#ifdef __cplusplus
++}
++#endif
++
+ #endif

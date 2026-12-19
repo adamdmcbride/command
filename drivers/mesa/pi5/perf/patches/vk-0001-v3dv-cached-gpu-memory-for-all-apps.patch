@@ -1,0 +1,93 @@
+diff --git a/src/broadcom/vulkan/v3dv_queue.c b/src/broadcom/vulkan/v3dv_queue.c
+index 3759f995370..77e386cf90d 100644
+--- a/src/broadcom/vulkan/v3dv_queue.c
++++ b/src/broadcom/vulkan/v3dv_queue.c
+@@ -451,7 +451,14 @@ handle_copy_query_results_cpu_job(struct v3dv_queue *queue,
+    struct v3dv_copy_query_results_cpu_job_info *info =
+       &job->cpu.query_copy_results;
+ 
+-   if (info->pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
++   /* The kernel writes timestamp and performance results through its own
++    * cached mapping and leaves the lines dirty: for a destination in cached
++    * GPU memory, write them here and clean the cache, so a later GPU read
++    * sees them.
++    */
++   const bool cached_dst = info->dst->mem->cached_dmabuf_fd >= 0;
++   if (info->pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR ||
++       cached_dst) {
+       job->serialize = V3DV_BARRIER_ALL;
+       VkResult result = cpu_wait_in_syncs(queue, job, sync_info, NULL);
+       if (result != VK_SUCCESS)
+@@ -464,6 +471,8 @@ handle_copy_query_results_cpu_job(struct v3dv_queue *queue,
+                                                (uint8_t *)dst->map +
+                                                info->dst->mem_offset + info->offset,
+                                                info->stride, info->flags);
++      if (cached_dst)
++         v3dv_video_mem_sync(info->dst->mem, true);
+       return result == VK_NOT_READY ? VK_SUCCESS : result;
+    }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_video_mem.cpp b/src/broadcom/vulkan/v3dv_video_mem.cpp
+index 8738a0facce..4a3244dd91e 100644
+--- a/src/broadcom/vulkan/v3dv_video_mem.cpp
++++ b/src/broadcom/vulkan/v3dv_video_mem.cpp
+@@ -40,9 +40,12 @@ void
+ v3dv_video_mem_add_types(const struct v3dv_physical_device *pdevice,
+                          VkPhysicalDeviceMemoryProperties *mem)
+ {
+-   if (!pdevice->video.available)
+-      return;
+-
++   /* Type 1 is only ever given to video bitstream buffers, but it stays in
++    * the list without video so that type 2 keeps its index. Type 2 (cached
++    * GPU memory) serves every app that reads GPU results back on the CPU:
++    * a cached mapping reads about 6x faster than the write-combined one
++    * (8.5-9.4 against 1.0-1.6 GB/s on the Pi 5, tests/hostmem.cpp).
++    */
+    mem->memoryTypes[V3DV_MEMORY_TYPE_HOST_CACHED] = VkMemoryType {
+       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+@@ -191,10 +194,26 @@ v3dv_video_mem_sync(const struct v3dv_device_memory *mem, bool flush)
+ {
+    if (mem->cached_dmabuf_fd < 0)
+       return;
+-   const uint64_t dir = flush ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ;
+-   struct dma_buf_sync s = { .flags = DMA_BUF_SYNC_START | dir };
++   /* Flush: clean the CPU's writes to memory (END runs the for-device sync,
++    * a clean on arm64). Invalidate: clean first, then invalidate. The kernel
++    * writes some results (copied query results, timestamps) through its own
++    * cached mapping of the pages; a plain invalidate (dc ivac) would drop
++    * those dirty lines. Cleaning first writes them out, and lines the GPU
++    * wrote behind a clean cache line are only invalidated.
++    */
++   struct dma_buf_sync s;
++   if (flush) {
++      s.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
++      drmIoctl(mem->cached_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &s);
++      s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
++      drmIoctl(mem->cached_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &s);
++      return;
++   }
++   s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
+    drmIoctl(mem->cached_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &s);
+-   s.flags = DMA_BUF_SYNC_END | dir;
++   s.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
++   drmIoctl(mem->cached_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &s);
++   s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    drmIoctl(mem->cached_dmabuf_fd, DMA_BUF_IOCTL_SYNC, &s);
+ }
+ 
+@@ -209,7 +228,12 @@ v3dv_video_buffer_memory_types(const struct v3dv_device *device,
+        buffer->usage &&
+        !(buffer->usage & ~VK_BUFFER_USAGE_2_VIDEO_DECODE_SRC_BIT_KHR))
+       bits |= BITFIELD_BIT(V3DV_MEMORY_TYPE_HOST_CACHED);
+-   if (device->pdevice->memory.memoryTypeCount > V3DV_MEMORY_TYPE_GPU_CACHED)
++   /* The kernel's indirect-dispatch CPU job reads the group counts through
++    * a cached kernel mapping, which could hold stale lines of cached memory:
++    * indirect buffers stay on the write-combined type.
++    */
++   if (device->pdevice->memory.memoryTypeCount > V3DV_MEMORY_TYPE_GPU_CACHED &&
++       !(buffer->usage & VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT_KHR))
+       bits |= BITFIELD_BIT(V3DV_MEMORY_TYPE_GPU_CACHED);
+    return bits;
+ }

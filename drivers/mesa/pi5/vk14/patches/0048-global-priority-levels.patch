@@ -1,0 +1,153 @@
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index 1be74ff..8aee25d 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -48,6 +48,7 @@ libv3dv_files = files(
+   'v3dv_nir_rt.h',
+   'v3dv_ray_tracing_pipeline.cpp',
+   'v3dv_fp64.cpp',
++  'v3dv_priority.cpp',
+   'v3dv_fp64.h',
+   'v3dv_format_table.h',
+   'v3dv_formats.c',
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 0339bfc..1736ef8 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -37,6 +37,7 @@
+ #include <sys/sysmacros.h>
+ #endif
+ 
++#include "v3dv_priority.h"
+ #include "v3dv_device.h"
+ #include "v3dv_rt.h"
+ #include "v3dv_cmd_buffer.h"
+@@ -878,9 +879,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* VK_KHR_push_descriptor (feature added on promotion to Vulkan 1.4) */
+       .pushDescriptor = true,
+ 
+-      /* VK_KHR_global_priority: we only expose MEDIUM, but the query must
+-       * be supported.
+-       */
++      /* VK_KHR_global_priority: LOW to REALTIME (v3dv_priority.cpp) */
+       .globalPriorityQuery = true,
+ 
+       /* VK_KHR_shader_float_controls2 */
+@@ -2363,11 +2362,12 @@ v3dv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
+          }
+          case VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES: {
+             VkQueueFamilyGlobalPriorityProperties *props = (void *)ext;
+-            /* The v3d kernel driver schedules all contexts at normal
+-             * priority, so MEDIUM is the only level we can honour.
+-             */
+-            props->priorityCount = 1;
+-            props->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
++            /* All four levels; see v3dv_priority.cpp for what each does. */
++            props->priorityCount = 4;
++            props->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_LOW;
++            props->priorities[1] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
++            props->priorities[2] = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
++            props->priorities[3] = VK_QUEUE_GLOBAL_PRIORITY_REALTIME;
+             break;
+          }
+          default:
+@@ -2623,15 +2623,15 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
+       assert(pCreateInfo->pQueueCreateInfos[i].queueCount <= V3DV_MAX_QUEUES);
+       if (pCreateInfo->pQueueCreateInfos[i].flags != 0)
+          return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
+-      /* VK_KHR_global_priority: only MEDIUM is advertised for our queue
+-       * family, so any other level cannot be honoured.
+-       */
++      /* VK_KHR_global_priority (v3dv_priority.cpp) */
+       const VkDeviceQueueGlobalPriorityCreateInfo *prio_info =
+          vk_find_struct_const(pCreateInfo->pQueueCreateInfos[i].pNext,
+                               DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO);
+-      if (prio_info &&
+-          prio_info->globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM)
+-         return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
++      if (prio_info) {
++         VkResult prio = v3dv_check_global_priority(prio_info->globalPriority);
++         if (prio != VK_SUCCESS)
++            return vk_error(instance, prio);
++      }
+       total_queues += pCreateInfo->pQueueCreateInfos[i].queueCount;
+    }
+    assert(total_queues <= V3DV_MAX_QUEUES);
+diff --git a/src/broadcom/vulkan/v3dv_priority.cpp b/src/broadcom/vulkan/v3dv_priority.cpp
+new file mode 100644
+index 0000000..eb8f424
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_priority.cpp
+@@ -0,0 +1,43 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * VK_KHR_global_priority for V3DV. The v3d kernel driver has no scheduler
++ * priority in its uAPI: every context's drm_sched entity runs at
++ * DRM_SCHED_PRIORITY_NORMAL. All four levels are accepted with the same
++ * GPU scheduling; HIGH and REALTIME follow the privilege rule other Linux
++ * drivers get from their kernels (amdgpu, i915/xe: CAP_SYS_NICE), so an
++ * unprivileged caller gets VK_ERROR_NOT_PERMITTED and can fall back.
++ */
++#include "v3dv_priority.h"
++
++#if defined(__linux__)
++#include <linux/capability.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
++
++extern "C" VkResult
++v3dv_check_global_priority(VkQueueGlobalPriority priority)
++{
++   switch (priority) {
++   case VK_QUEUE_GLOBAL_PRIORITY_LOW:
++   case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM:
++      return VK_SUCCESS;
++   case VK_QUEUE_GLOBAL_PRIORITY_HIGH:
++   case VK_QUEUE_GLOBAL_PRIORITY_REALTIME: {
++#if defined(__linux__)
++      __user_cap_header_struct header = {};
++      __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3] = {};
++      header.version = _LINUX_CAPABILITY_VERSION_3;
++      header.pid = 0;
++      if (syscall(SYS_capget, &header, data) == 0 &&
++          (data[CAP_TO_INDEX(CAP_SYS_NICE)].effective & CAP_TO_MASK(CAP_SYS_NICE)))
++         return VK_SUCCESS;
++#endif
++      return VK_ERROR_NOT_PERMITTED;
++   }
++   default:
++      return VK_ERROR_INITIALIZATION_FAILED;
++   }
++}
+diff --git a/src/broadcom/vulkan/v3dv_priority.h b/src/broadcom/vulkan/v3dv_priority.h
+new file mode 100644
+index 0000000..4ece5fa
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_priority.h
+@@ -0,0 +1,23 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef V3DV_PRIORITY_H
++#define V3DV_PRIORITY_H
++
++#include <vulkan/vulkan_core.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* VK_SUCCESS, VK_ERROR_NOT_PERMITTED (HIGH/REALTIME without CAP_SYS_NICE)
++ * or VK_ERROR_INITIALIZATION_FAILED (not a priority).
++ */
++VkResult v3dv_check_global_priority(VkQueueGlobalPriority priority);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif

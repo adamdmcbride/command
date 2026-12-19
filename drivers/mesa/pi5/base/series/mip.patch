@@ -1,0 +1,66 @@
+--- a/src/gallium/drivers/v3d/v3d_point.cpp
++++ b/src/gallium/drivers/v3d/v3d_point.cpp
+@@ -167,7 +167,7 @@
+             return POINT_DENY;
+         // A shader may inspect the logical image without sampling it.
+         // The uniform writer uses the view, not the split TMU descriptor.
+-        if ((cube || rect) && (t->op == nir_texop_txs || t->op == nir_texop_query_levels)) {
++        if (t->op == nir_texop_txs || t->op == nir_texop_query_levels) {
+             const bool size = t->op == nir_texop_txs;
+             if (t->sampler_index || t->def.bit_size != 32 ||
+                 t->def.num_components != (size ? 2 : 1) ||
+@@ -177,15 +177,22 @@
+             if (t->num_srcs) {
+                 const auto &lod = t->src[0];
+                 if (lod.src_type != nir_tex_src_lod || lod.src.ssa->bit_size != 32 ||
+-                    lod.src.ssa->num_components != 1 || !nir_src_is_const(lod.src) ||
+-                    nir_src_as_uint(lod.src) != 0)
++                    lod.src.ssa->num_components != 1)
++                    return POINT_DENY;
++                // The uniform writer already rebases at first_level. The full
++                // image exposes 0..14 and the tail exposes 0..13 relative to it.
++                const unsigned last = size && tail ? (chain ? 14 : 13) : 0;
++                if (nir_src_is_const(lod.src)) {
++                    if (nir_src_as_uint(lod.src) > last)
++                        return POINT_DENY;
++                } else if (!size || !chain || s->info.stage != MESA_SHADER_FRAGMENT) {
++                    // Keep the existing per-fragment variable LOD path.
+                     return POINT_DENY;
++                }
+             }
+             found = true;
+             continue;
+         }
+-        if (t->op == nir_texop_query_levels && !t->num_srcs)
+-            continue;
+         // A cube here has just level zero and identical min/mag filters.
+         // Gradients cannot affect the selection, even across a face edge.
+         const unsigned width = cube ? 3 : 2;
+@@ -228,7 +235,7 @@
+         }
+         int level = nir_tex_instr_src_index(t, nir_tex_src_lod);
+         const bool chain_index = chain && s->info.stage == MESA_SHADER_FRAGMENT &&
+-                                 (t->op == nir_texop_txf || t->op == nir_texop_txs);
++                                 t->op == nir_texop_txf;
+         // Mesa converts cube gradients to an explicit scalar LOD before
+         // variant selection. The validated view has only level zero, no
+         // mip filter and identical min/mag filters. Size queries still
+@@ -241,9 +248,6 @@
+         if (level < 0 || (!cube_lod && !chain_index && !(tail && t->op==nir_texop_txl) &&
+             (!nir_src_is_const(t->src[level].src) || nir_src_as_uint(t->src[level].src) != 0)))
+             return POINT_DENY;
+-        // Finalization may append an explicit zero LOD to query_levels.
+-        if ((t->op == nir_texop_txs || t->op == nir_texop_query_levels) && t->num_srcs == 1)
+-            continue;
+         if (chain && (t->src[level].src.ssa->bit_size != 32 ||
+                       t->src[level].src.ssa->num_components != 1))
+             return POINT_DENY;
+@@ -763,7 +767,7 @@
+ {
+     blake3_hasher h;
+     _mesa_blake3_init(&h);
+-    constexpr char version[] = "v3d-71-point-fragment-fetch-v16";
++    constexpr char version[] = "v3d-71-point-fragment-fetch-v17";
+     _mesa_blake3_update(&h,version,sizeof version);
+     _mesa_blake3_update(&h,key,BLAKE3_KEY_LEN);
+     _mesa_blake3_update(&h,&mode,sizeof mode);

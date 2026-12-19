@@ -1,0 +1,108 @@
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 795ee6fa286..3bfd1b567fb 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2411,6 +2411,7 @@ emit_frag_end(struct v3d_compile *c)
+          * since that would cause the shader to read its own writes.
+          */
+         if (c->output_position_index == -1 &&
++            c->output_stencil_index == -1 &&
+             (!c->s->info.writes_memory || c->fs_stats_only_writes) &&
+             !c->reads_tlb_zs &&
+             !c->fs_key->sample_alpha_to_coverage &&
+@@ -2465,11 +2466,20 @@ emit_frag_end(struct v3d_compile *c)
+                 }
+         }
+ 
+-        uint8_t specs[1 + V3D_MAX_DRAW_BUFFERS];
++        /* ARB_shader_stencil_export: the stencil reference goes to the TLB
++         * after Z. With early fragment tests the tests are done before the
++         * shader, so the value is not used.
++         */
++        const bool has_stencil_write = c->output_stencil_index != -1 &&
++                                       !c->s->info.fs.early_fragment_tests;
++        uint8_t specs[2 + V3D_MAX_DRAW_BUFFERS];
+         int num_specs = 0;
+ 
+         if (has_z_write)
+                 specs[num_specs++] = z_specifier;
++        if (has_stencil_write)
++                specs[num_specs++] = TLB_TYPE_STENCIL_ALPHA |
++                                     TLB_SAMPLE_MODE_PER_PIXEL;
+ 
+         for (int rt = 0; rt < V3D_MAX_DRAW_BUFFERS; rt++) {
+                 if ((c->fs_key->cbufs & (1 << rt)) && c->output_color_var[rt])
+@@ -2500,6 +2510,23 @@ emit_frag_end(struct v3d_compile *c)
+                 inst->is_tlb_z_write = true;
+         }
+ 
++        if (has_stencil_write) {
++                /* Clamped to [0, 255], as glStencilFunc's reference is. */
++                struct qreg ref =
++                        vir_UMIN(c, vir_MAX(c, c->outputs[c->output_stencil_index],
++                                            vir_uniform_ui(c, 0)),
++                                 vir_uniform_ui(c, 255));
++                uint32_t packed = 0;
++                bool use_tlbu = vir_tlb_next_uniform(specs, num_specs, &spec_idx,
++                                                     &tlb_reg_state, &packed);
++                struct qinst *inst = vir_MOV_dest(c, use_tlbu ? tlbu_reg : tlb_reg,
++                                                  ref);
++                if (use_tlbu) {
++                        inst->uniform = vir_get_uniform_index(c, QUNIFORM_CONSTANT,
++                                                              packed);
++                }
++        }
++
+         for (int rt = 0; rt < V3D_MAX_DRAW_BUFFERS; rt++) {
+                 if (!(c->fs_key->cbufs & (1 << rt)) || !c->output_color_var[rt])
+                         continue;
+@@ -3056,6 +3083,9 @@ ntq_setup_outputs(struct v3d_compile *c)
+                 case FRAG_RESULT_DEPTH:
+                         c->output_position_index = loc;
+                         break;
++                case FRAG_RESULT_STENCIL:
++                        c->output_stencil_index = loc;
++                        break;
+                 case FRAG_RESULT_SAMPLE_MASK:
+                         if (!c->fs_key->ignore_sample_mask) {
+                                 c->output_sample_mask_index = loc;
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 73851481cd9..35d9e13e7d5 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -1148,6 +1148,8 @@ struct v3d_compile {
+         uint32_t output_position_index;
+         nir_variable *output_color_var[V3D_MAX_DRAW_BUFFERS];
+         uint32_t output_sample_mask_index;
++        /* FRAG_RESULT_STENCIL output (ARB_shader_stencil_export), or -1 */
++        uint32_t output_stencil_index;
+ 
+         struct qreg undef;
+         uint32_t num_temps;
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 5bb3e285650..a0207b3d7d9 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -618,6 +618,7 @@ vir_compile_init(const struct v3d_compiler *compiler,
+ 
+         c->output_position_index = -1;
+         c->output_sample_mask_index = -1;
++        c->output_stencil_index = -1;
+ 
+         c->def_ht = _mesa_hash_table_create(c, _mesa_hash_pointer,
+                                             _mesa_key_pointer_equal);
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 2d022ade1ed..5276e8dd5ba 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -502,6 +502,10 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+          * depth/stencil input attachments).
+          */
+         caps->fbfetch_zs = true;
++        /* ARB_shader_stencil_export: the stencil reference is a TLB write
++         * (TLB_TYPE_STENCIL_ALPHA) after Z; see emit_frag_end.
++         */
++        caps->shader_stencil_export = true;
+         caps->max_dual_source_render_targets = 1;
+ 
+         caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;

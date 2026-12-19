@@ -1,0 +1,178 @@
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 3eba5df..552328b 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -1286,7 +1286,14 @@ init_uuids(struct v3dv_physical_device *device)
+     * share memory need to also check the device UUID (below) so all this
+     * needs to be is the build-id.
+     */
+-   memcpy(device->driver_uuid, build_id_data(note), VK_UUID_SIZE);
++   /* Shared with the v3d Gallium driver (v3d_screen_get_driver_uuid), so
++    * GL_EXT_memory_object and CL/Vulkan interop see one driver.
++    */
++   static const char driver_id[] = "V3D-MESA-DRV " PACKAGE_VERSION;
++   _mesa_blake3_init(&blake3_ctx);
++   _mesa_blake3_update(&blake3_ctx, driver_id, sizeof(driver_id) - 1);
++   _mesa_blake3_final(&blake3_ctx, blake3);
++   memcpy(device->driver_uuid, blake3, VK_UUID_SIZE);
+ 
+    /* The device UUID uniquely identifies the given device within the machine.
+     * Since we never have more than one device, this doesn't need to be a real
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index 0d26850..19700ba 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -1277,6 +1277,103 @@ v3d_resource_set_damage_region(struct pipe_screen *pscreen,
+         rsc->has_damage = true;
+ }
+ 
++/* GL_EXT_memory_object(_fd), after freedreno's fd_resource_from_memobj.
++ * The memory comes from v3dv (opaque fd = dma-buf). Images use the same
++ * slice rules as v3dv: tiled unless linear was asked for, UIF only for
++ * MSAA level 0.
++ */
++struct v3d_memory_object {
++        struct pipe_memory_object b;
++        struct v3d_bo *bo;
++};
++
++static struct pipe_memory_object *
++v3d_memobj_create_from_handle(struct pipe_screen *pscreen,
++                              struct winsys_handle *whandle, bool dedicated)
++{
++        struct v3d_screen *screen = v3d_screen(pscreen);
++        struct v3d_memory_object *memobj = CALLOC_STRUCT(v3d_memory_object);
++        if (!memobj)
++                return NULL;
++
++        switch (whandle->type) {
++        case WINSYS_HANDLE_TYPE_SHARED:
++                memobj->bo = v3d_bo_open_name(screen, whandle->handle);
++                break;
++        case WINSYS_HANDLE_TYPE_FD:
++                memobj->bo = v3d_bo_open_dmabuf(screen, whandle->handle);
++                break;
++        default:
++                break;
++        }
++        if (!memobj->bo) {
++                free(memobj);
++                return NULL;
++        }
++        memobj->b.dedicated = dedicated;
++        return &memobj->b;
++}
++
++static void
++v3d_memobj_destroy(struct pipe_screen *pscreen,
++                   struct pipe_memory_object *pmemobj)
++{
++        struct v3d_memory_object *memobj = (struct v3d_memory_object *)pmemobj;
++
++        v3d_bo_unreference(&memobj->bo);
++        free(memobj);
++}
++
++static struct pipe_resource *
++v3d_resource_from_memobj(struct pipe_screen *pscreen,
++                         const struct pipe_resource *tmpl,
++                         struct pipe_memory_object *pmemobj,
++                         uint64_t offset)
++{
++        struct v3d_screen *screen = v3d_screen(pscreen);
++        struct v3d_memory_object *memobj = (struct v3d_memory_object *)pmemobj;
++
++        if (tmpl->bind & PIPE_BIND_SCANOUT)
++                return NULL;
++
++        struct v3d_resource *rsc = v3d_resource_setup(pscreen, tmpl);
++        if (!rsc)
++                return NULL;
++        struct pipe_resource *prsc = &rsc->base;
++
++        rsc->tiled = tmpl->target != PIPE_BUFFER &&
++                     tmpl->target != PIPE_TEXTURE_1D &&
++                     tmpl->target != PIPE_TEXTURE_1D_ARRAY &&
++                     !(tmpl->bind & PIPE_BIND_LINEAR);
++        rsc->internal_format = prsc->format;
++
++        /* v3dv never forces a UIF top level outside MSAA. */
++        if (prsc->target != PIPE_BUFFER &&
++            v3d_point_rect(&screen->devinfo, rsc))
++                goto fail;
++        if (!v3d_setup_slices(screen, rsc, 0, false))
++                goto fail;
++        /* v3dv places level 0 at the start of the memory; the 4 KiB
++         * shift above is only applied after a smaller level, which has
++         * the same offset in both drivers.
++         */
++        if (offset > UINT32_MAX || (offset & 63) ||
++            offset + rsc->size > memobj->bo->size)
++                goto fail;
++        for (int i = 0; i <= prsc->last_level; i++)
++                rsc->slices[i].offset += offset;
++
++        rsc->bo = memobj->bo;
++        v3d_bo_reference(rsc->bo);
++        rsc->writes = 1;
++        v3d_debug_resource_layout(rsc, "memobj");
++        return prsc;
++
++fail:
++        v3d_resource_destroy(pscreen, prsc);
++        return NULL;
++}
++
+ void
+ v3d_resource_screen_init(struct pipe_screen *pscreen)
+ {
+@@ -1288,6 +1385,9 @@ v3d_resource_screen_init(struct pipe_screen *pscreen)
+         pscreen->resource_get_handle = v3d_resource_get_handle;
+         pscreen->resource_get_param = v3d_resource_get_param;
+         pscreen->resource_destroy = u_transfer_helper_resource_destroy;
++        pscreen->memobj_create_from_handle = v3d_memobj_create_from_handle;
++        pscreen->memobj_destroy = v3d_memobj_destroy;
++        pscreen->resource_from_memobj = v3d_resource_from_memobj;
+         pscreen->transfer_helper = u_transfer_helper_create(&transfer_vtbl,
+                                                             U_TRANSFER_HELPER_SEPARATE_Z32S8 |
+                                                             U_TRANSFER_HELPER_MSAA_MAP);
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index b90691c..4135c72 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -448,6 +448,7 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+ 
+         caps->native_fence_fd = true;
+         caps->fence_signal = true;
++        caps->memobj = true;
+         /* EXT_multisampled_render_to_texture: 4x tile buffer, resolved on
+          * store (v3d_job.c, v3dx_rcl.c). */
+         caps->surface_sample_count = true;
+@@ -851,15 +852,22 @@ v3d_screen_get_device_uuid(struct pipe_screen *pscreen, char *uuid)
+         memcpy(uuid, blake3, PIPE_UUID_SIZE);
+ }
+ 
++/* GL and Vulkan live in different libraries with different build-ids, so
++ * a build-id driver UUID never matched v3dv and EXT_external_objects users
++ * refused to share. Like radeonsi/radv (ac_compute_driver_uuid), both now
++ * hash the same fixed string; v3dv_device.c init_uuids does the same.
++ */
+ static void
+ v3d_screen_get_driver_uuid(struct pipe_screen *pscreen, char *uuid)
+ {
+-        const struct build_id_note *note =
+-                build_id_find_nhdr_for_addr(v3d_screen_get_driver_uuid);
++        static const char id[] = "V3D-MESA-DRV " PACKAGE_VERSION;
++        uint8_t blake3[BLAKE3_KEY_LEN];
++        blake3_hasher ctx;
+ 
+-        memset(uuid, 0, PIPE_UUID_SIZE);
+-        if (note && build_id_length(note) >= PIPE_UUID_SIZE)
+-                memcpy(uuid, build_id_data(note), PIPE_UUID_SIZE);
++        _mesa_blake3_init(&ctx);
++        _mesa_blake3_update(&ctx, id, sizeof(id) - 1);
++        _mesa_blake3_final(&ctx, blake3);
++        memcpy(uuid, blake3, PIPE_UUID_SIZE);
+ }
+ 
+ struct pipe_screen *

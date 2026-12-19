@@ -1,0 +1,341 @@
+diff --git a/src/gallium/drivers/v3d/patches/constants.hpp b/src/gallium/drivers/v3d/patches/constants.hpp
+new file mode 100644
+index 0000000..89bbfc0
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/constants.hpp
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "dispatch.h"
++#include "compiler/nir/nir_builder.h"
++#include "pipe/p_screen.h"
++
++namespace mesh {
++// Keep the original GL block number. Gallium constant slot 0 is reserved
++// for default uniforms, and V3D adds one to each explicit UBO index.
++struct Constants {
++    unsigned mask[MESA_SHADER_COMPUTE+1]{};
++
++    bool prepare(nir_shader *s,mesa_shader_stage from,const patch_bindings &saved,
++                 pipe_screen *screen) {
++        auto impl=nir_shader_get_entrypoint(s);
++        auto b=nir_builder_create(impl);
++        bool progress=false;
++        nir_foreach_block(block,impl) nir_foreach_instr_safe(ins,block) {
++            if(ins->type!=nir_instr_type_intrinsic)continue;
++            auto op=nir_instr_as_intrinsic(ins);
++            const bool ubo=op->intrinsic==nir_intrinsic_load_ubo;
++            if(!ubo&&op->intrinsic!=nir_intrinsic_load_uniform)continue;
++            if(op->def.bit_size!=32||op->def.num_components>4||!op->def.num_components)return false;
++            // Some frontends have already placed the default uniforms in
++            // block zero. In that representation explicit indices include it.
++            const unsigned shift=s->info.first_ubo_is_default_ubo?0u:1u;
++            if(ubo&&(!nir_src_is_const(op->src[0])||
++                     nir_src_as_uint(op->src[0])>=PATCH_CONSTANT_SLOTS-shift))return false;
++            unsigned slot=ubo?nir_src_as_uint(op->src[0])+shift:0;
++            if(slot>=screen->shader_caps[s->info.stage].max_const_buffers)return false;
++            const auto &cb=saved.cb[from][slot];
++            if(cb.buffer) {
++                if(cb.buffer->screen!=screen||cb.buffer->target!=PIPE_BUFFER||
++                   !(cb.buffer->bind&PIPE_BIND_CONSTANT_BUFFER)||
++                   uint64_t(cb.buffer_offset)+cb.buffer_size>cb.buffer->width0)return false;
++            } else if(!cb.user_buffer||slot||cb.buffer_offset)return false;
++
++            auto &addr=op->src[ubo?1:0];
++            if(addr.ssa->bit_size!=32||addr.ssa->num_components!=1)return false;
++            b.cursor=nir_before_instr(ins);
++            uint64_t base=ubo?0:nir_intrinsic_base(op);
++            // The bound V3D VS has already passed through
++            // v3d_nir_lower_uniform_offset_to_bytes. Undo just that conversion
++            // on this clone, or compute compilation scales the offset twice.
++            if(!ubo&&from==MESA_SHADER_VERTEX&&saved.vertex_uniform_bytes){
++                if(base%16)return false;
++                base/=16;
++                nir_intrinsic_set_base(op,base);
++                if(nir_src_is_const(addr)){
++                    auto n=nir_src_as_uint(addr);
++                    if(n%16)return false;
++                    nir_src_rewrite(&addr,nir_imm_int(&b,n/16));
++                }else nir_src_rewrite(&addr,nir_ushr_imm(&b,addr.ssa,4));
++                progress=true;
++            }
++            const unsigned bytes=4*op->def.num_components;
++            const unsigned stride=ubo?1:16;
++            if(base*stride+bytes>cb.buffer_size)return false;
++            const unsigned last=(cb.buffer_size-bytes)/stride-base;
++            if(nir_src_is_const(addr)){
++                unsigned offset=nir_src_as_uint(addr);
++                if(offset>last||(ubo&&((offset&3)||((offset&15)+bytes>16))))return false;
++            }else{
++                // Keep an indirect load in its own range. TMU transactions
++                // cannot straddle a 16-byte boundary.
++                if(ubo){
++                    auto align=nir_intrinsic_align_mul(op);
++                    if(align<4||nir_intrinsic_align_offset(op)%4||
++                       nir_intrinsic_align_offset(op)%MIN2(align,16u)+bytes>MIN2(align,16u))return false;
++                }
++                auto v=addr.ssa;
++                auto valid=nir_uge(&b,nir_imm_int(&b,last),v);
++                nir_src_rewrite(&addr,nir_bcsel(&b,valid,v,nir_imm_int(&b,0)));
++                progress=true;
++            }
++            mask[from]|=1u<<slot;
++        }
++        if(progress)nir_progress(true,impl,nir_metadata_control_flow);
++        return true;
++    }
++    static void bind(pipe_context *ctx,const patch_bindings &saved,
++                     mesa_shader_stage from,mesa_shader_stage to,unsigned bits) {
++        while(bits){
++            const auto i=u_bit_scan(&bits);
++            auto &cb=saved.cb[from][i];
++            ctx->set_constant_buffer(ctx,to,i,(cb.buffer||cb.user_buffer)?&cb:nullptr);
++        }
++    }
++};
++}
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index fcbf0f4..0a988d0 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "route.hpp"
+ #include "vertex.hpp"
++#include "constants.hpp"
+ #include "util/u_inlines.h"
+ #include "util/u_sampler.h"
+ #include <algorithm>
+@@ -11,10 +12,22 @@
+ extern "C" bool v3d_patch_install(pipe_context *c) {
+     return mesh::Route<v3d_patch_access>::install(c);
+ }
++extern "C" const nir_shader_compiler_options *
++v3d_patch_control_options(const nir_shader_compiler_options *base) {
++    // Keep indexing by gl_InvocationID. The control-to-compute pass
++    // bounds all per-vertex reads and only accepts writes by the owner.
++    static const auto control=[base]{
++        auto opts=*base;
++        opts.support_indirect_inputs|=BITFIELD_BIT(MESA_SHADER_TESS_CTRL);
++        opts.support_indirect_outputs|=BITFIELD_BIT(MESA_SHADER_TESS_CTRL);
++        return opts;
++    }();
++    return &control;
++}
+ namespace mesh {
+ bool ready(pipe_context *c) {
+     return c && c->draw_vbo && c->create_vs_state && c->create_compute_state &&
+-           c->launch_grid && (c->memory_barrier || c->flush) && c->set_shader_buffers &&
++           c->launch_grid && (c->memory_barrier || c->flush) && c->set_shader_buffers && c->set_constant_buffer &&
+            c->create_sampler_state && c->create_sampler_view && c->set_sampler_views &&
+            c->bind_sampler_states && c->set_vertex_buffers && c->create_vertex_elements_state;
+ }
+@@ -64,7 +77,10 @@ nir_shader *normalize(nir_shader *s) {
+ struct Restore {
+     pipe_context *ctx;
+     patch_bindings &b;
+-    Restore(pipe_context *c,patch_bindings &saved):ctx(c),b(saved) {
++    const Constants &used;
++    Restore(pipe_context *c,patch_bindings &saved,const Constants &constants):ctx(c),b(saved),used(constants) {
++        for(auto stage:{MESA_SHADER_VERTEX,MESA_SHADER_COMPUTE})
++            for(auto &cb:b.cb[stage])hold(cb.buffer);
+         for (unsigned i=0;i<b.vb_count;i++) {
+             auto &vb=b.vb[i];
+             if (!vb.is_user_buffer) hold(vb.buffer.resource);
+@@ -79,6 +95,11 @@ struct Restore {
+         pipe_resource *ref=nullptr;pipe_resource_reference(&ref,r);
+     }
+     ~Restore() {
++        Constants::bind(ctx,b,MESA_SHADER_VERTEX,MESA_SHADER_VERTEX,used.mask[MESA_SHADER_TESS_EVAL]);
++        Constants::bind(ctx,b,MESA_SHADER_COMPUTE,MESA_SHADER_COMPUTE,
++                        used.mask[MESA_SHADER_VERTEX]|used.mask[MESA_SHADER_TESS_CTRL]);
++        for(auto stage:{MESA_SHADER_VERTEX,MESA_SHADER_COMPUTE})
++            for(auto &cb:b.cb[stage])pipe_resource_reference(&cb.buffer,nullptr);
+         ctx->bind_vs_state(ctx,b.vs);
+         ctx->bind_vertex_elements_state(ctx,b.ve);
+         ctx->set_vertex_buffers(ctx,b.vb_count,b.vb);
+@@ -112,7 +133,7 @@ struct Batch {
+         for(auto &v:private_data)pipe_resource_reference(&v.buffer,nullptr);
+     }
+     patch_result setup(pipe_context *c,patch_state &st,control::Grid grid,
+-                       nir_shader *orig,const Fetch &fetch,pipe_resource *attr,pipe_resource *index) {
++                       const patch_bindings &saved,Constants &used,nir_shader *orig,const Fetch &fetch,pipe_resource *attr,pipe_resource *index) {
+         ctx=c;g=grid;indexed=bool(index);
+         auto dev=c->screen;
+         const uint32_t n=g.patches*g.instances;
+@@ -131,6 +152,9 @@ struct Batch {
+         if(index) input[2]={index,0,index->width0};
+         auto program=Stages::prepare(dev,g,private_data,st.control,st.evaluation);
+         if(!program) return PATCH_BAD_STAGE;
++        if(!used.prepare(pre.get(),MESA_SHADER_VERTEX,saved,dev)||
++           !used.prepare(program->controls.get(),MESA_SHADER_TESS_CTRL,saved,dev)||
++           !used.prepare(program->vertices.get(),MESA_SHADER_TESS_EVAL,saved,dev)) return PATCH_BAD_BINDING;
+         domain=program->domain;
+         points=st.evaluation->info.tess.point_mode;
+         pipe_sampler_state spec{};
+@@ -165,7 +189,7 @@ struct Batch {
+         if (!cs[0] || !cs[1] || !cs[2] || !vs || !ve) return PATCH_COMPILE;
+         return PATCH_OK;
+     }
+-    void launch(patch_state &st) {
++    void launch(patch_state &st,const patch_bindings &saved,const Constants &used) {
+         auto dispatch=[&](unsigned stage,unsigned lanes,pipe_shader_buffer *buffers,unsigned count,unsigned mask) {
+             pipe_grid_info info{};
+             info.block[0]=lanes;info.block[1]=info.block[2]=1;
+@@ -179,10 +203,13 @@ struct Batch {
+             st.dispatched++;
+         };
+         auto &v=private_data;
++        Constants::bind(ctx,saved,MESA_SHADER_VERTEX,MESA_SHADER_COMPUTE,used.mask[MESA_SHADER_VERTEX]);
+         dispatch(0,g.in,input,indexed?3:2,2);
++        Constants::bind(ctx,saved,MESA_SHADER_TESS_CTRL,MESA_SHADER_COMPUTE,used.mask[MESA_SHADER_TESS_CTRL]);
+         dispatch(1,g.out,v.data(),2,2);
+         pipe_shader_buffer mesh[]={v[2],v[1],v[3],v[4]};
+         dispatch(2,64,mesh,4,13);
++        Constants::bind(ctx,saved,MESA_SHADER_TESS_EVAL,MESA_SHADER_VERTEX,used.mask[MESA_SHADER_TESS_EVAL]);
+         ctx->bind_vs_state(ctx,vs);
+         ctx->bind_vertex_elements_state(ctx,ve);
+         ctx->set_vertex_buffers(ctx,0,nullptr);
+@@ -246,20 +273,21 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+     if (!batches) return PATCH_ALLOC;
+     Program source(normalize(nir_shader_clone(nullptr,b.source)));
+     if(!source) return PATCH_BAD_STAGE;
++    Constants used;
+     unsigned pos=0;
+     for(unsigned instance=0;instance<info.instance_count;) {
+         auto instances=std::min(info.instance_count-instance,std::max(1u,per_batch/patches));
+         for(unsigned patch=0;patch<patches;patch+=per_batch) {
+             control::Grid grid{state.width,unsigned(width),std::min(per_batch,patches-patch),instances,2,patch,instance};
+             if(pos>=count) return PATCH_CAPACITY;
+-            auto status=batches[pos++].setup(ctx,state,grid,source.get(),f,attr,idx);
++            auto status=batches[pos++].setup(ctx,state,grid,b,used,source.get(),f,attr,idx);
+             if(status!=PATCH_OK) return status;
+         }
+         instance+=instances;
+     }
+     if(pos!=count) return PATCH_CAPACITY;
+-    Restore restore(ctx,b);
+-    for(unsigned i=0;i<count;i++) batches[i].launch(state);
++    Restore restore(ctx,b,used);
++    for(unsigned i=0;i<count;i++) batches[i].launch(state,b,used);
+     return PATCH_OK;
+ }
+ }
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.h b/src/gallium/drivers/v3d/patches/dispatch.h
+index f38f155..b2fb122 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -5,12 +5,14 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
++enum { PATCH_CONSTANT_SLOTS = 16 };
+ struct patch_bindings {
+     void *vs, *cs, *ve;
+     struct nir_shader *source;
+     struct pipe_vertex_element input;
+     unsigned elements, vb_count, nviews, nsamplers;
+-    bool unsupported;
++    bool unsupported, vertex_uniform_bytes;
++    struct pipe_constant_buffer cb[MESA_SHADER_COMPUTE + 1][PATCH_CONSTANT_SLOTS];
+     struct pipe_vertex_buffer vb[PIPE_MAX_ATTRIBS];
+     struct pipe_shader_buffer ssbo[4];
+     struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+@@ -28,6 +30,7 @@ struct patch_state {
+     uint64_t calls, batches, patches, dispatched, indirect;
+ };
+ struct patch_state *v3d_patch_access(struct pipe_context *, struct patch_bindings *);
++const struct nir_shader_compiler_options *v3d_patch_control_options(const struct nir_shader_compiler_options *);
+ bool v3d_patch_install(struct pipe_context *);
+ #ifdef __cplusplus
+ }
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index 55fdc78..38e0543 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -10,6 +10,8 @@ static_assert(pitch==8192);
+ 
+ static bool supported(nir_intrinsic_instr *o,const Grid &g){
+     switch(o->intrinsic){
++    case nir_intrinsic_load_uniform:
++    case nir_intrinsic_load_ubo:
+     case nir_intrinsic_load_primitive_id:
+     case nir_intrinsic_load_patch_vertices_in:
+     case nir_intrinsic_load_tess_coord_xy:return o->def.bit_size==32;
+@@ -89,6 +91,8 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+         b.cursor=nir_before_instr(ins);
+         nir_def *v=nullptr;
+         switch(op->intrinsic){
++        case nir_intrinsic_load_uniform:
++        case nir_intrinsic_load_ubo:continue;
+         case nir_intrinsic_load_primitive_id:
+             v=nir_iadd_imm(&b,nir_umod(&b,patch,nir_imm_int(&b,g.patches)),g.first_patch);break;
+         case nir_intrinsic_load_patch_vertices_in:
+diff --git a/src/gallium/drivers/v3d/patches/tess/control.hpp b/src/gallium/drivers/v3d/patches/tess/control.hpp
+index ce76c53..33f312d 100644
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -24,6 +24,8 @@ struct Grid {
+ // buffers are private and disjoint. There are no user SSBOs in this subset.
+ static bool supported(nir_intrinsic_instr *op, const Grid &g){
+     switch(op->intrinsic){
++    case nir_intrinsic_load_uniform:
++    case nir_intrinsic_load_ubo:
+     case nir_intrinsic_load_invocation_id:
+     case nir_intrinsic_load_primitive_id:
+     case nir_intrinsic_load_instance_id:
+@@ -101,6 +103,8 @@ static inline nir_shader *lower(nir_shader *original,const Grid &g,uint64_t src,
+         b.cursor=nir_before_instr(ins);
+         nir_def *v=nullptr;
+         switch(op->intrinsic){
++        case nir_intrinsic_load_uniform:
++        case nir_intrinsic_load_ubo:continue;
+         case nir_intrinsic_load_invocation_id:v=nir_channel(&b,nir_load_local_invocation_id(&b),0);break;
+         case nir_intrinsic_load_primitive_id:v=nir_iadd_imm(&b,nir_channel(&b,nir_load_workgroup_id(&b),0),g.first_patch);break;
+         case nir_intrinsic_load_instance_id:v=nir_iadd_imm(&b,nir_channel(&b,nir_load_workgroup_id(&b),1),g.first_instance);break;
+diff --git a/src/gallium/drivers/v3d/patches/vertex.hpp b/src/gallium/drivers/v3d/patches/vertex.hpp
+index 1873844..26c5178 100644
+--- a/src/gallium/drivers/v3d/patches/vertex.hpp
++++ b/src/gallium/drivers/v3d/patches/vertex.hpp
+@@ -9,6 +9,8 @@ struct Fetch {
+     uint32_t offset, stride, last, divisor;
+     bool accepts(nir_intrinsic_instr *op) const {
+         switch(op->intrinsic) {
++        case nir_intrinsic_load_uniform:
++        case nir_intrinsic_load_ubo:
+         case nir_intrinsic_load_vertex_id:
+         case nir_intrinsic_load_instance_id:
+         case nir_intrinsic_load_base_instance:
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index 05cee1e..a2980d5 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -515,6 +515,13 @@ v3d_patch_access(struct pipe_context *ctx, struct patch_bindings *b)
+                 b->unsupported = v->prog.bind_gs || v->streamout.num_targets ||
+                                  v->cond_query || !v->prog.bind_fs ||
+                                  (v->prog.bind_vs && v->prog.bind_vs->num_tf_specs);
++                b->vertex_uniform_bytes = true;
++                for (unsigned i = 0; i < PATCH_CONSTANT_SLOTS; ++i) {
++                        b->cb[MESA_SHADER_VERTEX][i] = v->constbuf[MESA_SHADER_VERTEX].cb[i];
++                        b->cb[MESA_SHADER_TESS_CTRL][i] = v->constbuf[MESA_SHADER_TESS_CTRL].cb[i];
++                        b->cb[MESA_SHADER_TESS_EVAL][i] = v->constbuf[MESA_SHADER_TESS_EVAL].cb[i];
++                        b->cb[MESA_SHADER_COMPUTE][i] = v->constbuf[MESA_SHADER_COMPUTE].cb[i];
++                }
+                 b->elements = v->vtx ? v->vtx->num_elements : 0;
+                 if (b->elements == 1)
+                         b->input = v->vtx->pipe[0];
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index f3ea643..e6e1c51 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -658,6 +658,10 @@ v3d_screen_get_compiler_options(struct pipe_screen *pscreen,
+                 initialized = true;
+         }
+ 
++        if (shader == MESA_SHADER_TESS_CTRL && devinfo->ver == 71 &&
++            devinfo->rev == 10 && devinfo->compat_rev == 2 &&
++            screen->has_csd && screen->has_cache_flush)
++                return v3d_patch_control_options(&options);
+         return &options;
+ }
+ 

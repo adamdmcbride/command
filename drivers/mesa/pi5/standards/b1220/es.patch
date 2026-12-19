@@ -1,0 +1,156 @@
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index fa24ee6..19b6c25 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -350,7 +350,11 @@ v3d_get_job(struct v3d_context *v3d,
+                                                         false);
+                         v3d_job_attach_surface(&job->cbufs[i], &cbufs[i]);
+ 
+-                        if (cbufs[i].texture->nr_samples > 1)
++                        /* nr_samples > 1 on a single-sampled texture:
++                         * EXT_multisampled_render_to_texture. The tile
++                         * buffer is 4x and the store resolves. */
++                        if (cbufs[i].texture->nr_samples > 1 ||
++                            cbufs[i].nr_samples > 1)
+                                 job->msaa = true;
+                 }
+         }
+@@ -359,7 +363,7 @@ v3d_get_job(struct v3d_context *v3d,
+                                                 V3D_FLUSH_DEFAULT,
+                                                 false);
+                 v3d_job_attach_surface(&job->zsbuf, zsbuf);
+-                if (zsbuf->texture->nr_samples > 1)
++                if (zsbuf->texture->nr_samples > 1 || zsbuf->nr_samples > 1)
+                         job->msaa = true;
+         }
+         if (bbuf && bbuf->texture) {
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index adb1368..0d26850 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -28,6 +28,7 @@
+ #include "util/perf/cpu_trace.h"
+ #include "util/u_inlines.h"
+ #include "util/u_resource.h"
++#include "util/box.h"
+ #include "util/u_surface.h"
+ #include "util/u_transfer.h"
+ #include "util/u_transfer_helper.h"
+@@ -1247,9 +1248,39 @@ static const struct u_transfer_vtbl transfer_vtbl = {
+         .get_stencil              = v3d_resource_get_stencil,
+ };
+ 
++static void
++v3d_resource_set_damage_region(struct pipe_screen *pscreen,
++                               struct pipe_resource *prsc,
++                               unsigned int nrects,
++                               const struct pipe_box *rects)
++{
++        struct v3d_resource *rsc = v3d_resource(prsc);
++
++        rsc->has_damage = false;
++        if (!nrects || prsc->target != PIPE_TEXTURE_2D)
++                return;
++
++        struct pipe_box b = rects[0];
++        for (unsigned i = 1; i < nrects; i++)
++                u_box_union_2d(&b, &b, &rects[i]);
++        if (u_box_clip_2d(&b, &b, prsc->width0, prsc->height0) < 0)
++                return;
++        if (b.x <= 0 && b.y <= 0 && b.width >= (int)prsc->width0 &&
++            b.height >= (int)prsc->height0)
++                return;
++
++        /* EGL damage rectangles have a bottom-left origin. */
++        rsc->damage_min_x = b.x;
++        rsc->damage_max_x = b.x + b.width;
++        rsc->damage_min_y = prsc->height0 - (b.y + b.height);
++        rsc->damage_max_y = prsc->height0 - b.y;
++        rsc->has_damage = true;
++}
++
+ void
+ v3d_resource_screen_init(struct pipe_screen *pscreen)
+ {
++        pscreen->set_damage_region = v3d_resource_set_damage_region;
+         pscreen->resource_create_with_modifiers =
+                 v3d_resource_create_with_modifiers;
+         pscreen->resource_create = u_transfer_helper_resource_create;
+diff --git a/src/gallium/drivers/v3d/v3d_resource.h b/src/gallium/drivers/v3d/v3d_resource.h
+index 7967313..7d23aed 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.h
++++ b/src/gallium/drivers/v3d/v3d_resource.h
+@@ -69,6 +69,13 @@ struct v3d_resource {
+          */
+         bool graphics_written;
+ 
++        /* EGL_KHR_partial_update: bounding box of the damage region in
++         * memory rows (top-left origin), max exclusive. Tiles outside it are
++         * neither loaded nor stored, so they keep the buffer's old content.
++         */
++        bool has_damage;
++        uint16_t damage_min_x, damage_min_y, damage_max_x, damage_max_y;
++
+         /**
+          * Number of times the resource has been written to.
+          *
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 623b271..5b2d654 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -443,6 +443,9 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+                 screen->devinfo.compat_rev == 2 && screen->has_cache_flush && screen->has_csd;
+ 
+         caps->native_fence_fd = true;
++        /* EXT_multisampled_render_to_texture: 4x tile buffer, resolved on
++         * store (v3d_job.c, v3dx_rcl.c). */
++        caps->surface_sample_count = true;
+         caps->cl_gl_sharing = true;
+ 
+         caps->clip_planes = 0;
+diff --git a/src/gallium/drivers/v3d/v3dx_rcl.c b/src/gallium/drivers/v3d/v3dx_rcl.c
+index 64aeb45..858a451 100644
+--- a/src/gallium/drivers/v3d/v3dx_rcl.c
++++ b/src/gallium/drivers/v3d/v3dx_rcl.c
+@@ -166,6 +166,13 @@ store_general(struct v3d_job *job,
+ 
+                 if (psurf->texture->nr_samples > 1) {
+                         store.decimate_mode = V3D_DECIMATE_MODE_ALL_SAMPLES;
++                } else if (psurf->nr_samples > 1 && !resolve_4x) {
++                        /* EXT_multisampled_render_to_texture: resolve color
++                         * on store; depth/stencil keep sample 0 (their
++                         * multisampled contents are discarded). */
++                        store.decimate_mode =
++                                buffer < RENDER_TARGET_0 + V3D_MAX_DRAW_BUFFERS ?
++                                V3D_DECIMATE_MODE_4X : V3D_DECIMATE_MODE_SAMPLE_0;
+                 } else if (resolve_4x) {
+                         /* We are resolving from a MSAA blit buffer or we are
+                          * resolving directly from TLB to a resolve buffer
+@@ -693,6 +700,27 @@ emit_render_layer(struct v3d_job *job, uint32_t layer)
+                 max_y_supertile = (job->draw_max_y - 1) / supertile_h_in_pixels;
+         }
+ 
++        /* EGL_KHR_partial_update: the client renders only inside the
++         * damage region of the window's back buffer. */
++        struct pipe_resource *dprsc = job->cbufs[0].texture;
++        if (dprsc && v3d_resource(dprsc)->has_damage &&
++            job->num_layers <= 1 && dprsc->target == PIPE_TEXTURE_2D &&
++            job->draw_width == dprsc->width0 &&
++            job->draw_height == dprsc->height0) {
++                const struct v3d_resource *d = v3d_resource(dprsc);
++                uint32_t dmin_x = d->damage_min_x / supertile_w_in_pixels;
++                uint32_t dmin_y = d->damage_min_y / supertile_h_in_pixels;
++                uint32_t dmax_x = (d->damage_max_x - 1) / supertile_w_in_pixels;
++                uint32_t dmax_y = (d->damage_max_y - 1) / supertile_h_in_pixels;
++                if (dmin_x <= max_x_supertile && dmax_x >= min_x_supertile &&
++                    dmin_y <= max_y_supertile && dmax_y >= min_y_supertile) {
++                        min_x_supertile = MAX2(min_x_supertile, dmin_x);
++                        min_y_supertile = MAX2(min_y_supertile, dmin_y);
++                        max_x_supertile = MIN2(max_x_supertile, dmax_x);
++                        max_y_supertile = MIN2(max_y_supertile, dmax_y);
++                }
++        }
++
+         for (int y = min_y_supertile; y <= max_y_supertile; y++) {
+                 for (int x = min_x_supertile; x <= max_x_supertile; x++) {
+                         if (supertile_in_job_scissors(job, x, y,

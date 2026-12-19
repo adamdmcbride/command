@@ -1,0 +1,162 @@
+--- /dev/null
++++ b/src/gallium/drivers/v3d/fixed_compute.cpp
+@@ -0,0 +1,58 @@
++// SPDX-License-Identifier: MIT
++// Use Mesa's shared NIR pass, as in Broadcom's v3dv_pipeline.c.
++#include "fixed_compute.hpp"
++extern "C" {
++#include "common/v3d_device_info.h"
++#include "compiler/v3d_compiler.h"
++#include "common/v3d_limits.h"
++}
++
++namespace {
++constexpr unsigned capacity = V3D_MAX_CSD_WG_SIZE;
++constexpr unsigned max_fixed = 1024;
++static_assert(capacity > 0 && capacity <= V3D_MAX_CSD_WG_SIZE && capacity % 16 == 0);
++
++template<class T>
++unsigned volume(const T dims[3]) {
++    unsigned n = 1;
++    for (int axis = 0; axis < 3; ++axis) {
++        if (!dims[axis] || dims[axis] > max_fixed / n)
++            return 0;
++        n *= dims[axis];
++    }
++    return n;
++}
++}
++
++bool command_compute_supported(const v3d_device_info *device) {
++    return device->ver == 71 && device->rev == 10 && device->compat_rev == 2;
++}
++
++bool command_lower_fixed_compute(const v3d_device_info *device, nir_shader *s) {
++    if (!command_compute_supported(device) || s->info.stage != MESA_SHADER_COMPUTE ||
++        s->info.workgroup_size_variable || s->info.workgroup_size[2] > V3D_MAX_CSD_WG_SIZE ||
++        volume(s->info.workgroup_size) <= capacity)
++        return false;
++    if (!nir_lower_workgroup_size(s, capacity))
++        return false;
++    v3d_optimize_nir(nullptr, s);
++    nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
++    return true;
++}
++
++// Fixed NIR records its final dimensions in the cached compiled program.
++// Variable groups arrive with their dimensions supplied at dispatch.
++unsigned command_dispatch_width(const unsigned logical[3], const uint16_t physical[3]) {
++    const unsigned requested = volume(logical);
++    if (!requested || logical[2] > V3D_MAX_CSD_WG_SIZE)
++        return 0;
++    if (requested <= V3D_MAX_CSD_WG_SIZE &&
++        ((!physical[0] && !physical[1] && !physical[2]) ||
++         (logical[0] == physical[0] && logical[1] == physical[1] && logical[2] == physical[2])))
++        return requested;
++    if (requested <= capacity)
++        return 0;
++    if (physical[0] != capacity || physical[1] != 1 || physical[2] != 1)
++        return 0;
++    return volume(physical);
++}
+--- /dev/null
++++ b/src/gallium/drivers/v3d/fixed_compute.hpp
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "compiler/nir/nir.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct v3d_device_info;
++bool command_compute_supported(const struct v3d_device_info *device);
++bool command_lower_fixed_compute(const struct v3d_device_info *device, nir_shader *shader);
++unsigned command_dispatch_width(const unsigned logical[3], const uint16_t physical[3]);
++#ifdef __cplusplus
++}
++#endif
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -8,6 +8,7 @@
+   'patch_caps.cpp',
+   'view_array.cpp',
+   'cube_nir.cpp',
++  'fixed_compute.cpp',
+   'images.cpp',
+   'geometry.cpp',
+   'v3d_blit.c',
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -38,6 +38,7 @@
+ #include "v3d_context.h"
+ #include "cube_variant.hpp"
+ #include "v3d_point.h"
++#include "fixed_compute.hpp"
+ #include "images.h"
+ #include "geometry.h"
+ /* packets here are the same across V3D versions. */
+@@ -399,6 +400,7 @@
+ 
+         /* Get rid of base CS sys vals */
+         if (s->info.stage == MESA_SHADER_COMPUTE) {
++                command_lower_fixed_compute(&v3d->screen->devinfo, s);
+                 struct nir_lower_compute_system_values_options cs_options = {
+                         .has_base_global_invocation_id = false,
+                         .has_base_workgroup_id = false,
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -33,6 +33,7 @@
+ #include "util/u_upload_mgr.h"
+ 
+ #include "v3d_context.h"
++#include "fixed_compute.hpp"
+ #include "v3d_resource.h"
+ #include "v3d_clear_plan.h"
+ #include "v3d_point.h"
+@@ -1599,12 +1600,18 @@
+                 submit.cfg[i] |= (v3d->compute_num_workgroups[i] <<
+                                   V3D_CSD_CFG012_WG_COUNT_SHIFT);
+         }
+-
+-        memcpy(v3d->compute_workgroup_size, info->block, 3 * sizeof(uint32_t));
+-        uint32_t wg_size = info->block[0] * info->block[1] * info->block[2];
+ 
+         struct v3d_compute_prog_data *compute =
+                 v3d->prog.compute->prog_data.compute;
++        /* Keep the API-visible dimensions for uniforms. Size the CSD batches
++         * from the physical group produced by the compiler.
++         */
++        uint32_t wg_size = command_dispatch_width(info->block, compute->local_size);
++        if (!wg_size) {
++                mesa_loge_once("Invalid compute workgroup dimensions");
++                return;
++        }
++        memcpy(v3d->compute_workgroup_size, info->block, 3 * sizeof(uint32_t));
+         /* A discarded patch skips the control shader, including its
+          * barriers. TSY synchronizes a whole supergroup, so don't pack
+          * live and discarded workgroups into the same rendezvous.
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -24,6 +24,7 @@
+ 
+ #include "common/v3d_device_info.h"
+ #include "common/v3d_limits.h"
++#include "fixed_compute.hpp"
+ #include "util/os_misc.h"
+ #include "pipe/p_defines.h"
+ #include "pipe/p_screen.h"
+@@ -213,6 +214,14 @@
+         caps->max_threads_per_block =
+         caps->max_variable_threads_per_block = V3D_MAX_CSD_WG_SIZE;
+ 
++        /* Private 7.1.10.2 fixed-group experiment. The native limit still
++         * applies to Z and variable sizes. No API version or extension edits.
++         */
++        if (command_compute_supported(&screen->devinfo)) {
++                caps->max_threads_per_block = 1024;
++                caps->max_block_size[0] = caps->max_block_size[1] = 1024;
++        }
++
+         /* GL_MAX_COMPUTE_SHARED_MEMORY_SIZE */
+         caps->max_local_size = V3D_MAX_COMPUTE_SHARED_MEMORY_SIZE;
+ 

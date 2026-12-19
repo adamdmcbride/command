@@ -1,0 +1,257 @@
+From c18ed39b0d8427929d615814be5665aadc385c1c Mon Sep 17 00:00:00 2001
+From: claude <claude@local>
+Date: Sat, 19 Dec 2026 10:52:51 -0500
+Subject: [PATCH] ANGLE_framebuffer_blit, ANGLE_framebuffer_multisample,
+ ANGLE_instanced_arrays, ANGLE_texture_usage, APPLE_framebuffer_multisample
+
+---
+ src/mesa/glapi/glapi/gen/gl_API.xml     | 62 +++++++++++++++++++++++++
+ src/mesa/glapi/glapi/gen/static_data.py |  1 +
+ src/mesa/main/es_queries.cpp            | 26 +++++++++++
+ src/mesa/main/extensions_table.h        |  5 ++
+ src/mesa/main/mtypes.h                  |  3 +-
+ src/mesa/main/texparam.c                | 26 +++++++++++
+ 6 files changed, 122 insertions(+), 1 deletion(-)
+
+diff --git a/src/mesa/glapi/glapi/gen/gl_API.xml b/src/mesa/glapi/glapi/gen/gl_API.xml
+index 57f0d8e..296889e 100644
+--- a/src/mesa/glapi/glapi/gen/gl_API.xml
++++ b/src/mesa/glapi/glapi/gen/gl_API.xml
+@@ -10863,6 +10863,68 @@
+   </function>
+ </category>
+ 
++<category name="GL_ANGLE_framebuffer_blit">
++  <function name="BlitFramebufferANGLE" es2="2.0" alias="BlitFramebuffer">
++    <param name="srcX0" type="GLint"/>
++    <param name="srcY0" type="GLint"/>
++    <param name="srcX1" type="GLint"/>
++    <param name="srcY1" type="GLint"/>
++    <param name="dstX0" type="GLint"/>
++    <param name="dstY0" type="GLint"/>
++    <param name="dstX1" type="GLint"/>
++    <param name="dstY1" type="GLint"/>
++    <param name="mask" type="GLbitfield"/>
++    <param name="filter" type="GLenum"/>
++  </function>
++</category>
++
++<category name="GL_ANGLE_framebuffer_multisample">
++  <function name="RenderbufferStorageMultisampleANGLE" es2="2.0" alias="RenderbufferStorageMultisample">
++    <param name="target" type="GLenum"/>
++    <param name="samples" type="GLsizei"/>
++    <param name="internalformat" type="GLenum"/>
++    <param name="width" type="GLsizei"/>
++    <param name="height" type="GLsizei"/>
++  </function>
++</category>
++
++<category name="GL_ANGLE_instanced_arrays">
++  <enum name="VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE" value="0x88FE"/>
++  <function name="DrawArraysInstancedANGLE" alias="DrawArraysInstanced" es2="2.0">
++    <param name="mode" type="GLenum"/>
++    <param name="first" type="GLint"/>
++    <param name="count" type="GLsizei"/>
++    <param name="primcount" type="GLsizei"/>
++  </function>
++  <function name="DrawElementsInstancedANGLE" alias="DrawElementsInstanced" es2="2.0">
++    <param name="mode" type="GLenum"/>
++    <param name="count" type="GLsizei"/>
++    <param name="type" type="GLenum"/>
++    <param name="indices" type="const GLvoid *"/>
++    <param name="primcount" type="GLsizei"/>
++  </function>
++  <function name="VertexAttribDivisorANGLE" es2="2.0" alias="VertexAttribDivisor">
++    <param name="index" type="GLuint"/>
++    <param name="divisor" type="GLuint"/>
++  </function>
++</category>
++
++<category name="GL_ANGLE_texture_usage">
++  <enum name="TEXTURE_USAGE_ANGLE" value="0x93A2"/>
++  <enum name="FRAMEBUFFER_ATTACHMENT_ANGLE" value="0x93A3"/>
++</category>
++
++<category name="GL_APPLE_framebuffer_multisample">
++  <function name="RenderbufferStorageMultisampleAPPLE" es2="2.0" alias="RenderbufferStorageMultisample">
++    <param name="target" type="GLenum"/>
++    <param name="samples" type="GLsizei"/>
++    <param name="internalformat" type="GLenum"/>
++    <param name="width" type="GLsizei"/>
++    <param name="height" type="GLsizei"/>
++  </function>
++  <function name="ResolveMultisampleFramebufferAPPLE" es2="2.0"/>
++</category>
++
+ <category name="GL_NV_internalformat_sample_query">
+   <enum name="MULTISAMPLES_NV" value="0x9371"/>
+   <enum name="SUPERSAMPLE_SCALE_X_NV" value="0x9372"/>
+diff --git a/src/mesa/glapi/glapi/gen/static_data.py b/src/mesa/glapi/glapi/gen/static_data.py
+index 872dbb2..0d3580c 100644
+--- a/src/mesa/glapi/glapi/gen/static_data.py
++++ b/src/mesa/glapi/glapi/gen/static_data.py
+@@ -1678,6 +1678,7 @@ all_functions = [
+     "EndTilingQCOM",
+     "GetInternalformatSampleivNV",
+     "FramebufferFetchBarrierQCOM",
++    "ResolveMultisampleFramebufferAPPLE",
+ ]
+ 
+ offsets = {}
+diff --git a/src/mesa/main/es_queries.cpp b/src/mesa/main/es_queries.cpp
+index fe82125..877ab7e 100644
+--- a/src/mesa/main/es_queries.cpp
++++ b/src/mesa/main/es_queries.cpp
+@@ -13,6 +13,7 @@
+ #include "api_exec_decl.h"
+ extern "C" {
+ #include "fbobject.h"
++#include "framebuffer.h"
+ #include "state_tracker/st_format.h"
+ }
+ 
+@@ -91,3 +92,28 @@ _mesa_FramebufferFetchBarrierQCOM(void)
+ {
+    /* Coherent fetch: nothing to order. */
+ }
++
++/* APPLE_framebuffer_multisample: resolve READ_FRAMEBUFFER into DRAW_FRAMEBUFFER (colour), limited to the scissor box
++ * when the scissor test is on. Errors from the extension: the read buffer must be multisampled, the draw buffer
++ * single-sampled, and both the same size. The resolve itself is the ordinary blit path. */
++extern "C" void GLAPIENTRY
++_mesa_ResolveMultisampleFramebufferAPPLE(void)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   struct gl_framebuffer *rd = ctx->ReadBuffer, *dr = ctx->DrawBuffer;
++   _mesa_update_framebuffer(ctx, rd, dr);
++   if (rd->_Status != GL_FRAMEBUFFER_COMPLETE_EXT || dr->_Status != GL_FRAMEBUFFER_COMPLETE_EXT) {
++      _mesa_error(ctx, GL_INVALID_FRAMEBUFFER_OPERATION, "glResolveMultisampleFramebufferAPPLE(incomplete)");
++      return;
++   }
++   if (rd->Visual.samples == 0 || dr->Visual.samples > 0 || rd->Width != dr->Width || rd->Height != dr->Height) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "glResolveMultisampleFramebufferAPPLE");
++      return;
++   }
++   GLint x0 = 0, y0 = 0, x1 = (GLint)dr->Width, y1 = (GLint)dr->Height;
++   if (ctx->Scissor.EnableFlags & 1) {
++      const struct gl_scissor_rect &r = ctx->Scissor.ScissorArray[0];
++      x0 = r.X; y0 = r.Y; x1 = r.X + r.Width; y1 = r.Y + r.Height;
++   }
++   _mesa_BlitFramebuffer(x0, y0, x1, y1, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++}
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index 5a3cd31..765fd29 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -27,10 +27,15 @@ EXT(AMD_vertex_shader_layer                 , AMD_vertex_shader_layer
+ EXT(AMD_vertex_shader_viewport_index        , AMD_vertex_shader_viewport_index       , GLL, GLC,  x ,  x , 2012)
+ 
+ EXT(ANDROID_extension_pack_es31a            , ANDROID_extension_pack_es31a           ,  x ,  x ,  x ,  31, 2014)
++EXT(ANGLE_framebuffer_blit                  , dummy_true                             ,  x ,  x ,  x , ES2, 2011)
++EXT(ANGLE_framebuffer_multisample           , dummy_true                             ,  x ,  x ,  x , ES2, 2011)
++EXT(ANGLE_instanced_arrays                  , ARB_instanced_arrays                   ,  x ,  x ,  x , ES2, 2012)
+ 
+ EXT(ANGLE_pack_reverse_row_order            , dummy_true                             ,  x ,  x ,  x , ES2, 2011)
+ EXT(ANGLE_texture_compression_dxt3          , ANGLE_texture_compression_dxt          , GLL, GLC, ES1, ES2, 2011)
+ EXT(ANGLE_texture_compression_dxt5          , ANGLE_texture_compression_dxt          , GLL, GLC, ES1, ES2, 2011)
++EXT(ANGLE_texture_usage                     , dummy_true                             ,  x ,  x ,  x , ES2, 2011)
++EXT(APPLE_framebuffer_multisample           , dummy_true                             ,  x ,  x , ES1, ES2, 2009)
+ 
+ EXT(APPLE_packed_pixels                     , dummy_true                             , GLL,  x ,  x ,  x , 2002)
+ EXT(APPLE_sync                              , ARB_sync                               ,  x ,  x , ES1, ES2, 2012)
+diff --git a/src/mesa/main/mtypes.h b/src/mesa/main/mtypes.h
+index ff452fe..4ccffe2 100644
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -933,7 +933,8 @@ struct gl_texture_object
+    GLboolean _RenderToTexture; /**< Any rendering to this texture? */
+    GLboolean Immutable;        /**< GL_ARB_texture_storage */
+    GLboolean _IsFloat;         /**< GL_OES_float_texture */
+-   GLboolean _IsHalfFloat;     /**< GL_OES_half_float_texture */
++   GLboolean _IsHalfFloat;
++   GLenum16 UsageANGLE;        /**< ANGLE_texture_usage hint (NONE or FRAMEBUFFER_ATTACHMENT_ANGLE) */     /**< GL_OES_half_float_texture */
+    bool HandleAllocated;       /**< GL_ARB_bindless_texture */
+    bool DeletePending;         /**< true if texture object is removed from the hash */
+ 
+diff --git a/src/mesa/main/texparam.c b/src/mesa/main/texparam.c
+index 864ec5f..0b772f8 100644
+--- a/src/mesa/main/texparam.c
++++ b/src/mesa/main/texparam.c
+@@ -30,6 +30,8 @@
+  */
+ 
+ #define GL_TEXTURE_LOD_BIAS_QCOM 0x8C96 /* QCOM_texture_lod_bias */
++#define GL_TEXTURE_USAGE_ANGLE 0x93A2 /* ANGLE_texture_usage */
++#define GL_FRAMEBUFFER_ATTACHMENT_ANGLE 0x93A3
+ #include <stdbool.h>
+ #include "util/glheader.h"
+ 
+@@ -633,6 +635,15 @@ set_tex_parameteri(struct gl_context *ctx,
+       }
+       goto invalid_pname;
+ 
++   case GL_TEXTURE_USAGE_ANGLE:
++      /* ANGLE_texture_usage: a hint. Every V3D texture can already be a render target. */
++      if (!_mesa_has_ANGLE_texture_usage(ctx))
++         goto invalid_pname;
++      if (params[0] != GL_NONE && params[0] != GL_FRAMEBUFFER_ATTACHMENT_ANGLE)
++         goto invalid_param;
++      texObj->UsageANGLE = params[0];
++      return GL_FALSE;
++
+    case GL_TEXTURE_SRGB_DECODE_EXT:
+       if (_mesa_has_EXT_texture_sRGB_decode(ctx)) {
+          GLenum decode = params[0];
+@@ -983,6 +994,7 @@ texparam_invalidates_sampler_views(GLenum pname)
+    case GL_DEPTH_STENCIL_TEXTURE_MODE:
+    case GL_TEXTURE_SRGB_DECODE_EXT:
+    case GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT:
++   case GL_TEXTURE_USAGE_ANGLE:
+    case GL_TEXTURE_SWIZZLE_R:
+    case GL_TEXTURE_SWIZZLE_G:
+    case GL_TEXTURE_SWIZZLE_B:
+@@ -1028,6 +1040,7 @@ _mesa_texture_parameterf(struct gl_context *ctx,
+    case GL_DEPTH_STENCIL_TEXTURE_MODE:
+    case GL_TEXTURE_SRGB_DECODE_EXT:
+    case GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT:
++   case GL_TEXTURE_USAGE_ANGLE:
+    case GL_TEXTURE_REDUCTION_MODE_EXT:
+    case GL_TEXTURE_CUBE_MAP_SEAMLESS:
+    case GL_TEXTURE_SWIZZLE_R_EXT:
+@@ -1088,6 +1101,7 @@ _mesa_texture_parameterfv(struct gl_context *ctx,
+    case GL_DEPTH_STENCIL_TEXTURE_MODE:
+    case GL_TEXTURE_SRGB_DECODE_EXT:
+    case GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT:
++   case GL_TEXTURE_USAGE_ANGLE:
+    case GL_TEXTURE_REDUCTION_MODE_EXT:
+    case GL_TEXTURE_CUBE_MAP_SEAMLESS:
+    case GL_TEXTURE_SPARSE_ARB:
+@@ -2565,6 +2579,12 @@ get_tex_parameterfv(struct gl_context *ctx,
+          *params = (GLfloat) obj->RequiredTextureImageUnits;
+          break;
+ 
++      case GL_TEXTURE_USAGE_ANGLE:
++         if (!_mesa_has_ANGLE_texture_usage(ctx))
++            goto invalid_pname;
++         *params = obj->UsageANGLE;
++         break;
++
+       case GL_TEXTURE_SRGB_DECODE_EXT:
+          if (!_mesa_has_EXT_texture_sRGB_decode(ctx))
+             goto invalid_pname;
+@@ -2867,6 +2887,12 @@ get_tex_parameteriv(struct gl_context *ctx,
+          *params = obj->RequiredTextureImageUnits;
+          break;
+ 
++      case GL_TEXTURE_USAGE_ANGLE:
++         if (!_mesa_has_ANGLE_texture_usage(ctx))
++            goto invalid_pname;
++         *params = obj->UsageANGLE;
++         break;
++
+       case GL_TEXTURE_SRGB_DECODE_EXT:
+          if (!_mesa_has_EXT_texture_sRGB_decode(ctx))
+             goto invalid_pname;
+-- 
+2.54.0 (Apple Git-157)
+

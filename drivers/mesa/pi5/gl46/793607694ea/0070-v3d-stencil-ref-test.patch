@@ -1,0 +1,474 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index 6c4511cbc98..b86dbcc4610 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -28,6 +28,7 @@ libbroadcom_compiler_files = files(
+   'v3d_viewport.cpp',
+   'v3d_depth_clip.cpp',
+   'v3d_barrier_scan.cpp',
++  'v3d_stencil_ref_test.cpp',
+   'v3d_packed.cpp',
+   'v3d_half.cpp',
+   'v3d_tcs_pack.cpp',
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 3bfd1b567fb..200a47fbab1 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2479,7 +2479,9 @@ emit_frag_end(struct v3d_compile *c)
+                 specs[num_specs++] = z_specifier;
+         if (has_stencil_write)
+                 specs[num_specs++] = TLB_TYPE_STENCIL_ALPHA |
+-                                     TLB_SAMPLE_MODE_PER_PIXEL;
++                                     (c->stencil_per_sample ?
++                                      TLB_SAMPLE_MODE_PER_SAMPLE :
++                                      TLB_SAMPLE_MODE_PER_PIXEL);
+ 
+         for (int rt = 0; rt < V3D_MAX_DRAW_BUFFERS; rt++) {
+                 if ((c->fs_key->cbufs & (1 << rt)) && c->output_color_var[rt])
+@@ -2525,6 +2527,11 @@ emit_frag_end(struct v3d_compile *c)
+                         inst->uniform = vir_get_uniform_index(c, QUNIFORM_CONSTANT,
+                                                               packed);
+                 }
++                /* Per sample (v3d_stencil_ref_test.cpp): samples 1..3 follow; the
++                 * values are already in [0, 255].
++                 */
++                for (unsigned i = 1; c->stencil_per_sample && i < V3D_MAX_SAMPLES; i++)
++                        vir_MOV_dest(c, tlb_reg, c->outputs[c->output_stencil_index + i]);
+         }
+ 
+         for (int rt = 0; rt < V3D_MAX_DRAW_BUFFERS; rt++) {
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 0f9be733f45..d40315f618b 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -598,6 +598,15 @@ struct v3d_fs_key {
+         enum pipe_logicop logicop_func;
+         uint32_t point_sprite_mask;
+ 
++        /* ARB_shader_stencil_export: per face, 0 or the pipe compare function + 1 of a
++         * stencil test and zpass op the shader runs with its reference, and that face's
++         * value mask, write mask and zpass op (v3d_stencil_ref_test.cpp).
++         */
++        uint8_t stencil_ref_test[2];
++        uint8_t stencil_ref_mask[2];
++        uint8_t stencil_write_mask[2];
++        uint8_t stencil_zpass_op[2]; /* PIPE_STENCIL_OP_* */
++
+         /* If the fragment shader reads gl_PrimitiveID then we have 2 scenarios:
+          *
+          * - If there is a geometry shader, then gl_PrimitiveID must be written
+@@ -847,6 +856,10 @@ struct v3d_compile {
+         bool fs_stats_only_writes;
+ 
+         const struct v3d_device_info *devinfo;
++        /* The stencil output holds one value per sample, written per sample to the TLB
++         * (v3d_stencil_ref_test.cpp under MSAA).
++         */
++        bool stencil_per_sample;
+         nir_shader *s;
+         nir_function_impl *impl;
+         struct exec_list *cf_node_list;
+@@ -1412,6 +1425,11 @@ struct v3d_gs_prog_data {
+ struct v3d_fs_prog_data {
+         struct v3d_prog_data base;
+ 
++        /* Bit f: the shader runs face f's stencil test and zpass op; its hardware test is
++         * ALWAYS.
++         */
++        uint8_t stencil_ref_test_faces;
++
+         /* Whether the program reads gl_PrimitiveID */
+         bool uses_pid;
+ 
+diff --git a/src/broadcom/compiler/v3d_stencil_ref_test.cpp b/src/broadcom/compiler/v3d_stencil_ref_test.cpp
+new file mode 100644
+index 00000000000..4f47f4ea5b5
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_stencil_ref_test.cpp
+@@ -0,0 +1,231 @@
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * ARB_shader_stencil_export: the stencil test with the shader's reference, in the shader.
++ * See v3d_stencil_ref_test.h and 0070.
++ */
++#include "v3d_stencil_ref_test.h"
++
++#include "compiler/nir/nir_builder.h"
++#include "pipe/p_defines.h"
++#include "v3d_compiler.h"
++
++uint8_t
++v3d_stencil_ref_test_key(bool writes_stencil, bool early_tests, bool enabled,
++                         unsigned pipe_func)
++{
++        if (!writes_stencil || early_tests || !enabled ||
++            pipe_func == PIPE_FUNC_NEVER)
++                return 0;
++        return (uint8_t)(pipe_func + 1);
++}
++
++static bool
++writes_stencil(const nir_shader *s)
++{
++        return s->info.stage == MESA_SHADER_FRAGMENT &&
++               (s->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL)) &&
++               !s->info.fs.early_fragment_tests;
++}
++
++uint8_t
++v3d_stencil_ref_test_faces(const struct v3d_compile *c)
++{
++        if (!writes_stencil(c->s))
++                return 0;
++        return (c->fs_key->stencil_ref_test[0] ? 1 : 0) |
++               (c->fs_key->stencil_ref_test[1] ? 2 : 0);
++}
++
++/* The stored stencil of one sample (v3d_nir_get_tlb_depth_stencil, inline here: that
++ * declaration has C linkage only for C callers).
++ */
++static nir_def *
++tlb_stencil(nir_builder *b, nir_io_semantics sem, unsigned sample)
++{
++        return nir_load_tlb_depth_stencil_brcm(b, .base = (int)sample, .io_semantics = sem);
++}
++
++/* (ref & mask) FUNC (stored & mask), the GL stencil test. */
++static nir_def *
++compare(nir_builder *b, unsigned pipe_func, nir_def *ref, nir_def *stored)
++{
++        switch (pipe_func) {
++        case PIPE_FUNC_LESS:     return nir_ult(b, ref, stored);
++        case PIPE_FUNC_EQUAL:    return nir_ieq(b, ref, stored);
++        case PIPE_FUNC_LEQUAL:   return nir_uge(b, stored, ref);
++        case PIPE_FUNC_GREATER:  return nir_ult(b, stored, ref);
++        case PIPE_FUNC_NOTEQUAL: return nir_ine(b, ref, stored);
++        case PIPE_FUNC_GEQUAL:   return nir_uge(b, ref, stored);
++        case PIPE_FUNC_NEVER:    return nir_imm_false(b);
++        default:                 return nir_imm_true(b);
++        }
++}
++
++/* A GL stencil op on the stored value s (0..255) with reference r. */
++static nir_def *
++stencil_op(nir_builder *b, unsigned op, nir_def *s, nir_def *r)
++{
++        switch (op) {
++        case PIPE_STENCIL_OP_ZERO:      return nir_imm_int(b, 0);
++        case PIPE_STENCIL_OP_REPLACE:   return r;
++        case PIPE_STENCIL_OP_INCR:      return nir_umin(b, nir_iadd_imm(b, s, 1), nir_imm_int(b, 255));
++        case PIPE_STENCIL_OP_DECR:      return nir_bcsel(b, nir_ieq_imm(b, s, 0), s, nir_iadd_imm(b, s, -1));
++        case PIPE_STENCIL_OP_INCR_WRAP: return nir_iand_imm(b, nir_iadd_imm(b, s, 1), 0xff);
++        case PIPE_STENCIL_OP_DECR_WRAP: return nir_iand_imm(b, nir_iadd_imm(b, s, -1), 0xff);
++        case PIPE_STENCIL_OP_INVERT:    return nir_ixor(b, s, nir_imm_int(b, 0xff));
++        default:                        return s; /* KEEP */
++        }
++}
++
++/* One face against one sample's stored stencil: does the test pass, and the value to store.
++ * A face the hardware tests (NEVER) keeps the shader's reference: the TLB write never lands.
++ */
++static void
++face_eval(nir_builder *b, const struct v3d_fs_key *key, unsigned face, nir_def *ref,
++          nir_def *stored, nir_def **pass, nir_def **value)
++{
++        const uint8_t k = key->stencil_ref_test[face];
++        if (!k) {
++                *pass = nir_imm_true(b);
++                *value = ref;
++                return;
++        }
++        const uint32_t mask = key->stencil_ref_mask[face];
++        const uint32_t wm = key->stencil_write_mask[face];
++        *pass = compare(b, k - 1, nir_iand_imm(b, ref, mask), nir_iand_imm(b, stored, mask));
++        nir_def *op = stencil_op(b, key->stencil_zpass_op[face], stored, ref);
++        *value = nir_ior(b, nir_iand_imm(b, stored, ~wm & 0xff), nir_iand_imm(b, op, wm));
++}
++
++/* Both faces, selected by gl_FrontFacing. */
++static void
++eval(nir_builder *b, const struct v3d_fs_key *key, nir_def *front, nir_def *ref,
++     nir_def *stored, nir_def **pass, nir_def **value)
++{
++        nir_def *p[2], *v[2];
++        face_eval(b, key, 0, ref, stored, &p[0], &v[0]);
++        face_eval(b, key, 1, ref, stored, &p[1], &v[1]);
++        *pass = nir_bcsel(b, front, p[0], p[1]);
++        *value = nir_bcsel(b, front, v[0], v[1]);
++}
++
++/* ANDs the passing samples into the shader's sample mask output, or adds that output. */
++static void
++store_sample_mask(nir_builder *b, nir_shader *s, nir_function_impl *impl, nir_def *mask)
++{
++        nir_variable *var =
++                nir_find_variable_with_location(s, nir_var_shader_out, FRAG_RESULT_SAMPLE_MASK);
++        if (!var) {
++                var = nir_variable_create(s, nir_var_shader_out, glsl_uint_type(),
++                                          "stencil_ref_sample_mask");
++                var->data.location = FRAG_RESULT_SAMPLE_MASK;
++                var->data.driver_location = s->num_outputs++;
++                s->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
++        } else {
++                /* The shader's own mask: every store also goes to a local that starts
++                 * with all samples, and the last store below writes it ANDed.
++                 */
++                nir_variable *own =
++                        nir_local_variable_create(impl, glsl_uint_type(), "own_sample_mask");
++                nir_builder sb = nir_builder_at(nir_before_impl(impl));
++                nir_store_var(&sb, own, nir_imm_int(&sb, ~0), 1);
++                nir_foreach_block(block, impl) {
++                        nir_foreach_instr(instr, block) {
++                                if (instr->type != nir_instr_type_intrinsic)
++                                        continue;
++                                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                                if (intr->intrinsic != nir_intrinsic_store_output ||
++                                    nir_intrinsic_io_semantics(intr).location !=
++                                    FRAG_RESULT_SAMPLE_MASK)
++                                        continue;
++                                sb.cursor = nir_before_instr(instr);
++                                nir_store_var(&sb, own, nir_channel(&sb, intr->src[0].ssa, 0), 1);
++                        }
++                }
++                mask = nir_iand(b, mask, nir_load_var(b, own));
++        }
++        nir_io_semantics sem = {};
++        sem.location = FRAG_RESULT_SAMPLE_MASK;
++        sem.num_slots = 1;
++        nir_store_output(b, mask, nir_imm_int(b, 0), .base = (int)var->data.driver_location,
++                         .write_mask = 1, .component = 0, .src_type = nir_type_uint32,
++                         .io_semantics = sem);
++}
++
++bool
++v3d_nir_lower_stencil_ref_test(nir_shader *s, struct v3d_compile *c)
++{
++        if (!v3d_stencil_ref_test_faces(c))
++                return false;
++
++        nir_function_impl *impl = nir_shader_get_entrypoint(s);
++
++        /* Every store of the reference also goes to a local, read at the end. */
++        nir_variable *ref_var =
++                nir_local_variable_create(impl, glsl_uint_type(), "stencil_ref");
++        nir_builder b = nir_builder_create(impl);
++        bool stored = false;
++        unsigned base = 0;
++        nir_foreach_block(block, impl) {
++                nir_foreach_instr_safe(instr, block) {
++                        if (instr->type != nir_instr_type_intrinsic)
++                                continue;
++                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                        if (intr->intrinsic != nir_intrinsic_store_output ||
++                            nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_STENCIL)
++                                continue;
++                        b.cursor = nir_before_instr(instr);
++                        nir_def *v = nir_channel(&b, intr->src[0].ssa,
++                                                 nir_intrinsic_component(intr));
++                        nir_store_var(&b, ref_var, v, 1);
++                        base = nir_intrinsic_base(intr);
++                        stored = true;
++                        nir_instr_remove(instr); /* the final store below replaces it */
++                }
++        }
++        if (!stored)
++                return false;
++
++        b.cursor = nir_after_impl(impl);
++        /* Clamped to [0, 255] as the TLB write is (0068). */
++        nir_def *ref = nir_umin(&b, nir_imax(&b, nir_load_var(&b, ref_var), nir_imm_int(&b, 0)),
++                                nir_imm_int(&b, 255));
++        nir_def *front = nir_load_front_face(&b, 1);
++        nir_io_semantics sem = {};
++        sem.location = FRAG_RESULT_STENCIL;
++        sem.num_slots = 1;
++
++        nir_io_semantics out = sem;
++        if (!c->fs_key->msaa) {
++                nir_def *st = nir_iand_imm(&b, tlb_stencil(&b, sem, 0), 0xff);
++                nir_def *pass, *value;
++                eval(&b, c->fs_key, front, ref, st, &pass, &value);
++                nir_discard_if(&b, nir_inot(&b, pass));
++                nir_store_output(&b, value, nir_imm_int(&b, 0), .base = (int)base, .write_mask = 1,
++                                 .component = 0, .src_type = nir_type_int32,
++                                 .io_semantics = out);
++        } else {
++                /* Per sample: the passing samples stay in the sample mask; each sample's
++                 * value goes to its own TLB write (component i = sample i).
++                 */
++                nir_def *mask = nir_imm_int(&b, 0), *values[V3D_MAX_SAMPLES];
++                for (unsigned i = 0; i < V3D_MAX_SAMPLES; i++) {
++                        nir_def *st = nir_iand_imm(&b, tlb_stencil(&b, sem, i), 0xff);
++                        nir_def *pass;
++                        eval(&b, c->fs_key, front, ref, st, &pass, &values[i]);
++                        mask = nir_ior(&b, mask, nir_bcsel(&b, pass, nir_imm_int(&b, 1 << i),
++                                                           nir_imm_int(&b, 0)));
++                }
++                nir_discard_if(&b, nir_ieq_imm(&b, mask, 0));
++                store_sample_mask(&b, s, impl, mask);
++                nir_store_output(&b, nir_vec(&b, values, V3D_MAX_SAMPLES), nir_imm_int(&b, 0),
++                                 .base = (int)base, .write_mask = 0xf, .component = 0,
++                                 .src_type = nir_type_int32, .io_semantics = out);
++                c->stencil_per_sample = true;
++        }
++
++        nir_progress(true, impl, nir_metadata_none);
++        return true;
++}
+diff --git a/src/broadcom/compiler/v3d_stencil_ref_test.h b/src/broadcom/compiler/v3d_stencil_ref_test.h
+new file mode 100644
+index 00000000000..185a734a279
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_stencil_ref_test.h
+@@ -0,0 +1,37 @@
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef V3D_STENCIL_REF_TEST_H
++#define V3D_STENCIL_REF_TEST_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct nir_shader;
++struct v3d_compile;
++
++/* v3d_fs_key.stencil_ref_test[face]: 0, or the pipe compare function + 1 of a face whose
++ * stencil test and zpass op the fragment shader runs with its exported reference
++ * (ARB_shader_stencil_export). Set for every function but NEVER.
++ */
++uint8_t v3d_stencil_ref_test_key(bool writes_stencil, bool early_tests, bool enabled,
++                                 unsigned pipe_func);
++
++/* Bit f set: the stencil test and zpass op of face f (0 front, 1 back) run in the shader. */
++uint8_t v3d_stencil_ref_test_faces(const struct v3d_compile *c);
++
++/* At the end of the fragment shader: drops fragments (or samples) that fail the test and
++ * writes the stencil value the zpass op and write mask give.
++ */
++bool v3d_nir_lower_stencil_ref_test(struct nir_shader *s, struct v3d_compile *c);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index a0207b3d7d9..1cab05b73aa 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -27,6 +27,7 @@
+ #include "v3d_compiler.h"
+ #include "v3d_half.h"
+ #include "v3d_barrier_scan.h"
++#include "v3d_stencil_ref_test.h"
+ #include "compiler/nir/nir_schedule.h"
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/nir/nir_builtin_builder.h"
+@@ -1731,6 +1732,7 @@ v3d_fs_set_prog_data(struct v3d_compile *c,
+         v3d_set_fs_prog_data_inputs(c, prog_data);
+         prog_data->writes_z = c->writes_z;
+         prog_data->writes_z_from_fep = c->writes_z_from_fep;
++        prog_data->stencil_ref_test_faces = v3d_stencil_ref_test_faces(c);
+         prog_data->disable_ez = !c->s->info.fs.early_fragment_tests;
+         prog_data->uses_center_w = c->uses_center_w;
+         prog_data->uses_implicit_point_line_varyings =
+@@ -2145,6 +2147,10 @@ v3d_nir_lower_fs_early(struct v3d_compile *c)
+         }
+ 
+         NIR_PASS(_, c->s, v3d_nir_lower_logic_ops, c);
++        bool stencil_test = false;
++        NIR_PASS(stencil_test, c->s, v3d_nir_lower_stencil_ref_test, c);
++        if (stencil_test)
++                NIR_PASS(_, c->s, nir_lower_vars_to_ssa);
+         NIR_PASS(_, c->s, v3d_nir_lower_16bit_norm, c);
+         NIR_PASS(_, c->s, v3d_nir_lower_tlb_loads, c);
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 0c74f2a2ea9..a9006a112b8 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -39,6 +39,7 @@
+ #include "compiler/v3d_compiler.h"
+ #include "compiler/v3d_depth_clip.h"
+ #include "v3d_context.h"
++#include "broadcom/compiler/v3d_stencil_ref_test.h"
+ #include "cube_variant.hpp"
+ #include "v3d_point.h"
+ #include "fixed_compute.hpp"
+@@ -1095,6 +1096,29 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         memset(key, 0, sizeof(*key));
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_FRAGMENT]);
+         key->ucp_enables = v3d->rasterizer->base.clip_plane_enable;
++        {
++                /* ARB_shader_stencil_export: faces whose stencil test and zpass op run
++                 * in the shader (v3d_stencil_ref_test.cpp). Without back state the front
++                 * state is used for both faces.
++                 */
++                const bool writes = s->info.outputs_written &
++                                    BITFIELD64_BIT(FRAG_RESULT_STENCIL);
++                const struct pipe_stencil_state *st = v3d->zsa->base.stencil;
++                for (unsigned f = 0; f < 2; f++) {
++                        const struct pipe_stencil_state *face =
++                                f && st[1].enabled ? &st[1] : &st[0];
++                        key->stencil_ref_test[f] =
++                                v3d_stencil_ref_test_key(writes,
++                                                         s->info.fs.early_fragment_tests,
++                                                         st[0].enabled, face->func);
++                        key->stencil_ref_mask[f] =
++                                key->stencil_ref_test[f] ? face->valuemask : 0;
++                        key->stencil_write_mask[f] =
++                                key->stencil_ref_test[f] ? face->writemask : 0;
++                        key->stencil_zpass_op[f] =
++                                key->stencil_ref_test[f] ? face->zpass_op : 0;
++                }
++        }
+         const uint8_t depth_clip = v3d_depth_clip_key(v3d);
+         if (depth_clip)
+                 key->ucp_enables |= 1 << V3D_DEPTH_CLIP_INDEX(depth_clip);
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index 47695ea67af..18205e33fe0 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -645,15 +645,24 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                 }
+         }
+ 
+-        if (v3d->dirty & (V3D_DIRTY_ZSA | V3D_DIRTY_STENCIL_REF)) {
++        if (v3d->dirty & (V3D_DIRTY_ZSA | V3D_DIRTY_STENCIL_REF |
++                          V3D_DIRTY_COMPILED_FS)) {
+                 struct pipe_stencil_state *front = &v3d->zsa->base.stencil[0];
+                 struct pipe_stencil_state *back = &v3d->zsa->base.stencil[1];
++                /* ARB_shader_stencil_export: a face whose test the shader runs
++                 * (v3d_stencil_ref_test.cpp) passes the hardware test. ALWAYS has
++                 * every function bit set, so it ORs over the packed function.
++                 */
++                const uint8_t in_shader =
++                        v3d->prog.fs->prog_data.fs->stencil_ref_test_faces;
+ 
+                 if (front->enabled) {
+                         cl_emit_with_prepacked(&job->bcl, STENCIL_CFG,
+                                                v3d->zsa->stencil_front, config) {
+                                 config.stencil_ref_value =
+                                         v3d->stencil_ref.ref_value[0];
++                                if (in_shader & 1)
++                                        config.stencil_test_function = V3D_COMPARE_FUNC_ALWAYS;
+                         }
+                 }
+ 
+@@ -662,6 +671,8 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                                                v3d->zsa->stencil_back, config) {
+                                 config.stencil_ref_value =
+                                         v3d->stencil_ref.ref_value[1];
++                                if (in_shader & 2)
++                                        config.stencil_test_function = V3D_COMPARE_FUNC_ALWAYS;
+                         }
+                 }
+         }

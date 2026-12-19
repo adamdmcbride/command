@@ -1,0 +1,158 @@
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "route.hpp"
+ #include "scatter.hpp"
++#include "geometry_stage.hpp"
+ #include "vertex.hpp"
+ #include "forward.hpp"
+ #include "scratch.hpp"
+@@ -266,8 +267,10 @@
+         cs[2]=compile(program->generate);
+         pipe_shader_state desc{};
+         if(!feedback::describe(*program->vertices,desc.stream_output,true)||
+-           !feedback::targets(saved,desc.stream_output))return PATCH_BAD_BINDING;
+-        for(unsigned i=0;i<PIPE_MAX_SO_BUFFERS;i++)stride[i]=desc.stream_output.stride[i];
++           (!saved.geometry&&!feedback::targets(saved,desc.stream_output)))return PATCH_BAD_BINDING;
++        for(unsigned i=0;i<PIPE_MAX_SO_BUFFERS;i++)
++            stride[i]=saved.geometry&&saved.target_count?saved.geometry_output->stride[i]:
++                      desc.stream_output.stride[i];
+         auto layout=desc.stream_output;
+         if(feedback::compact(desc.stream_output)&&saved.target_count){
+             auto result=scatter.prepare(c,saved,layout,desc.stream_output,
+@@ -340,7 +343,7 @@
+             const unsigned initial=*saved.targets[0].offset;
+             if(!sparse->finish(saved,mode,before,vertices))return false;
+             if(initial!=*saved.targets[0].offset)st.dispatched+=saved.target_count;
+-        }else cursor.finish(ctx,saved,stride,vertices);
++        }else cursor.finish(ctx,saved,stride,saved.geometry?geometry::width(*saved.geometry):vertices);
+         st.batches++;st.indirect+=indirect.draw_count;st.patches+=indirect.draw_count;
+         return true;
+     }
+@@ -353,6 +356,13 @@
+     if (b.unsupported || !b.source || !b.vs || !b.ve ||
+         b.elements>PATCH_ATTRIBUTES || b.vb_count>PIPE_MAX_ATTRIBS)
+         return PATCH_BAD_BINDING;
++    if(b.geometry){
++        if(!state.evaluation||!geometry::compatible(*state.evaluation,*b.geometry))return PATCH_BAD_STAGE;
++        if(!geometry::capture(b))return PATCH_BAD_BINDING;
++        // GL_PRIMITIVES_GENERATED counts the last active stage. Gallium
++        // counts GS output, so do not add the tessellator's input there.
++        b.generated=nullptr;
++    }
+     for(const auto &t:b.tex)
+         if(t.nviews>PIPE_MAX_SHADER_SAMPLER_VIEWS||t.nsamplers>PIPE_MAX_SAMPLERS)
+             return PATCH_BAD_BINDING;
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -29,6 +29,8 @@
+     struct pipe_stream_output_target *stream[PIPE_MAX_SO_BUFFERS];
+     void *vs, *cs, *ve;
+     struct nir_shader *source;
++    const struct nir_shader *geometry;
++    const struct pipe_stream_output_info *geometry_output;
+     struct pipe_vertex_element input[PATCH_ATTRIBUTES];
+     unsigned elements, vb_count;
+     bool unsupported, vertex_uniform_bytes;
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/geometry_stage.hpp
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "feedback.hpp"
++
++namespace mesh::geometry {
++// The evaluation shader becomes a real VS. The linked GS remains bound
++// through all indirect draws. They split the application's primitive-ID
++// space, so reject consumers that need its unsplit numbering.
++inline bool compatible(const nir_shader &tes,const nir_shader &gs) {
++    const auto &s=gs.info;
++    const auto &t=tes.info;
++    if(t.stage!=MESA_SHADER_TESS_EVAL||s.stage!=MESA_SHADER_GEOMETRY||
++       tes.xfb_info||s.gs.active_stream_mask>1||
++       s.num_ssbos||s.num_images||s.num_abos||s.inputs_read&~t.outputs_written||
++       s.inputs_read&VARYING_BIT_PRIMITIVE_ID||
++       BITSET_TEST(s.system_values_read,SYSTEM_VALUE_PRIMITIVE_ID)||
++       !s.gs.invocations||s.gs.invocations>32||!s.gs.vertices_out)return false;
++    // Mesa includes transform feedback in writes_memory. Keep its
++    // validated output, but never accept unrelated writes or atomics.
++    if(s.writes_memory&&(!s.has_transform_feedback_varyings||!gs.xfb_info))return false;
++    nir_foreach_function_impl(fn,(&gs))nir_foreach_block(block,fn)
++        nir_foreach_instr(ins,block){
++            if(ins->type!=nir_instr_type_intrinsic)continue;
++            const auto *op=nir_instr_as_intrinsic(ins);
++            if(nir_intrinsic_writes_external_memory(op)||
++               op->intrinsic==nir_intrinsic_load_primitive_id)return false;
++        }
++    const auto kind=t.tess._primitive_mode;
++    if(kind!=TESS_PRIMITIVE_TRIANGLES&&kind!=TESS_PRIMITIVE_QUADS&&
++       kind!=TESS_PRIMITIVE_ISOLINES)return false;
++    const auto input=t.tess.point_mode?MESA_PRIM_POINTS:
++                     kind==TESS_PRIMITIVE_ISOLINES?MESA_PRIM_LINES:MESA_PRIM_TRIANGLES;
++    if(s.gs.input_primitive!=input||
++       s.gs.vertices_in!=(input==MESA_PRIM_POINTS?1:input==MESA_PRIM_LINES?2:3))return false;
++    const auto output=s.gs.output_primitive;
++    return output==MESA_PRIM_POINTS||output==MESA_PRIM_LINE_STRIP||
++           output==MESA_PRIM_TRIANGLE_STRIP;
++}
++inline unsigned width(const nir_shader &gs) {
++    auto mode=gs.info.gs.output_primitive;
++    return mode==MESA_PRIM_POINTS?1:mode==MESA_PRIM_LINE_STRIP?2:3;
++}
++inline bool capture(const patch_bindings &b) {
++    if(!b.target_count)return true;
++    if(!b.geometry||!b.geometry_output||!b.geometry_output->num_outputs||
++       !b.capture_count||!feedback::linked(*b.geometry,*b.geometry_output)||
++       !feedback::targets(b,*b.geometry_output))return false;
++    // Existing GS hardware capture is contiguous. Strided TES scratch
++    // is for the evaluation stage only.
++    for(unsigned i=0;i<PIPE_MAX_SO_BUFFERS;++i){
++        unsigned words=0;
++        for(unsigned k=0;k<b.geometry_output->num_outputs;++k){
++            const auto &field=b.geometry_output->output[k];
++            if(field.output_buffer==i){
++                if(field.dst_offset!=words)return false;
++                words+=field.num_components;
++            }
++        }
++        if(words!=b.geometry_output->stride[i])return false;
++    }
++    return true;
++}
++}
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -538,7 +538,17 @@
+                 b->ve = v->vtx;
+                 if (v->active_queries)
+                         b->generated = v->patches.generated;
+-                b->unsupported = v->in_fence_fd >= 0 || v->prog.bind_gs ||
++                const struct v3d_uncompiled_shader *gs = v->prog.bind_gs;
++                if (gs) {
++                        b->geometry = gs->base.ir.nir;
++                        b->geometry_output = &gs->base.stream_output;
++                        /* Retire the current GS job while its counter source
++                         * is still selected, before another program can bind. */
++                        if (b->generated)
++                                b->capture_count = v3d_patch_capture_count;
++                }
++                b->unsupported = v->in_fence_fd >= 0 ||
++                                 (gs && (!b->geometry || gs->command_geometry_stride)) ||
+                                  v->n_primitives_generated_queries_in_flight > 1 ||
+                                  (v->n_primitives_generated_queries_in_flight &&
+                                   !v->patches.generated) ||
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -462,6 +462,11 @@
+                                               (void *)cso->tokens :
+                                               cso->ir.nir));
+ 
++        if (!so)
++                return NULL;
++        if (cso->stream_output.num_outputs &&
++            so->base.ir.nir->info.stage == MESA_SHADER_GEOMETRY)
++                so->base.stream_output = cso->stream_output;
+         v3d_set_transform_feedback_outputs(so, &cso->stream_output);
+ 
+         return so;

@@ -1,0 +1,291 @@
+diff --git a/src/gallium/drivers/v3d/cube_nir.cpp b/src/gallium/drivers/v3d/cube_nir.cpp
+index dc85f0a..54402ee 100644
+--- a/src/gallium/drivers/v3d/cube_nir.cpp
++++ b/src/gallium/drivers/v3d/cube_nir.cpp
+@@ -1,90 +1,135 @@
+-// Private V3D experiment. Run on a shader clone only, with the mask taken
+-// from the variant key. A bit means the sampler wants legacy face-local
+-// filtering and its ordinary cube view exposes the six faces as layers.
++// SPDX-License-Identifier: MIT
++// Private V3D experiment. Preserve the source NIR and specialize on the
++// sampler's seamless bit. The seamless case always uses native cube lookup.
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/nir/nir_builtin_builder.h"
++#include "cube_variant.hpp"
+ 
+-static nir_def *project_cube(nir_builder *b, nir_def *direction) {
+-    auto x = nir_channel(b,direction,0);
+-    auto y = nir_channel(b,direction,1);
+-    auto z = nir_channel(b,direction,2);
+-    auto ax = nir_fabs(b,x);
+-    auto ay = nir_fabs(b,y);
+-    auto az = nir_fabs(b,z);
+-    // Stable ties Z, Y, X. Select the face before remapping to (s,t).
+-    auto useZ = nir_fge(b,az,nir_fmax(b,ax,ay));
+-    auto useY = nir_fge(b,ay,ax);
+-    auto pick = [&](nir_def *a,nir_def *c,nir_def *d) {
+-        return nir_bcsel(b,useZ,d,nir_bcsel(b,useY,c,a));
+-    };
+-    auto major = pick(x,y,z);
+-    auto negative = nir_flt_imm(b,major,0);
+-    auto signed_component = [&](nir_def *v) {
+-        return nir_bcsel(b,negative,nir_fneg(b,v),v);
+-    };
+-    auto s = pick(signed_component(nir_fneg(b,z)),x,signed_component(x));
+-    auto t = nir_bcsel(b,nir_iand(b,nir_inot(b,useZ),useY),
+-                       signed_component(z),nir_fneg(b,y));
+-    auto scale = nir_fmul_imm(b,nir_frcp(b,nir_fabs(b,major)),0.5f);
+-    auto half = nir_imm_float(b,0.5f);
+-    auto face = pick(nir_imm_float(b,0),nir_imm_float(b,2),nir_imm_float(b,4));
+-    return nir_vec3(b,nir_fadd(b,nir_fmul(b,s,scale),half),nir_fadd(b,nir_fmul(b,t,scale),half),
+-                    nir_fadd(b,face,nir_b2f32(b,negative)));
+-}
++namespace {
++struct projection {
++    nir_builder *b;
++    nir_def *x, *y, *z, *cube;
++    nir_def *use_z, *use_y;
+ 
+-static bool lower(nir_builder *b,nir_tex_instr *tex,void *data) {
+-    if(tex->sampler_dim!=GLSL_SAMPLER_DIM_CUBE || tex->is_array ||
+-       tex->is_sparse || tex->coord_components!=3 ||
+-       tex->texture_index>=32 || tex->texture_index!=tex->sampler_index ||
+-       !(*static_cast<const uint32_t*>(data)&(1u<<tex->texture_index)))return false;
+-    // Keep the hardware depth comparison and PCF. Only remap the position.
+-    auto comparison=nir_get_tex_src(tex,nir_tex_src_comparator);
+-    if(bool(comparison)!=tex->is_shadow)return false;
+-    unsigned sources=tex->num_srcs-unsigned(tex->is_shadow);
+-    auto coord=nir_get_tex_src(tex,nir_tex_src_coord);
+-    if(!coord || coord->bit_size!=32 || coord->num_components!=3)return false;
+-    b->cursor=nir_before_instr(&tex->instr);
+-    if(tex->op==nir_texop_tg4) {
+-        // Preserve component, comparison and Broadcom result swizzle.
+-        // Base-level gathers do not need a cube-space derivative query.
+-        if(sources!=1 || tex->is_gather_implicit_lod ||
+-           nir_tex_instr_has_explicit_tg4_offsets(tex))return false;
+-    } else if(tex->op==nir_texop_txl) {
+-        if(sources!=2 || !nir_get_tex_src(tex,nir_tex_src_lod))return false;
+-    } else {
+-        bool biased=tex->op==nir_texop_txb;
+-        if(b->shader->info.stage!=MESA_SHADER_FRAGMENT ||
+-           (biased ? sources!=2 || !nir_get_tex_src(tex,nir_tex_src_bias)
+-                   : tex->op!=nir_texop_tex || sources!=1))return false;
+-        // Keep the LOD query in cube space. Adjacent pixels can select
+-        // different faces, making derivatives of array UVs discontinuous.
+-        auto level=nir_get_texture_lod(b,tex);
+-        if(biased){
+-            auto bias=nir_steal_tex_src(tex,nir_tex_src_bias);
+-            level=nir_fadd(b,level,nir_f2f32(b,bias));
++    projection(nir_builder *builder, nir_tex_instr *tex, nir_def *coord) : b(builder) {
++        // Texture size uses the original cube-array view, in cubes. Round
++        // the index before multiplying by six and clamp to the view.
++        auto size = tex->is_array ? nir_get_texture_size(b, tex) : nullptr;
++        x = nir_channel(b, coord, 0);
++        y = nir_channel(b, coord, 1);
++        z = nir_channel(b, coord, 2);
++        cube = nir_imm_float(b, 0);
++        if (size) {
++            auto count = nir_i2f32(b, nir_channel(b, size, 2));
++            auto index = nir_ffloor(b, nir_fadd_imm(b, nir_channel(b, coord, 3), 0.5));
++            cube = nir_fmul_imm(b, nir_fmax(b, cube,
++                nir_fmin(b, index, nir_fadd_imm(b, count, -1.0))), 6.0);
+         }
+-        nir_tex_instr_add_src(tex,nir_tex_src_lod,level);
+-        tex->op=nir_texop_txl;
++        auto ax = nir_fabs(b, x), ay = nir_fabs(b, y), az = nir_fabs(b, z);
++        use_z = nir_fge(b, az, nir_fmax(b, ax, ay));
++        use_y = nir_fge(b, ay, ax);
++    }
++
++    nir_def *pick(nir_def *a, nir_def *c, nir_def *d) const {
++        return nir_bcsel(b, use_z, d, nir_bcsel(b, use_y, c, a));
++    }
++
++    nir_def *plane(unsigned axis) const {
++        auto major = axis == 0 ? x : axis == 1 ? y : z;
++        auto neg = nir_flt_imm(b, major, 0);
++        auto orient = [&](nir_def *v) {
++            return nir_bcsel(b, neg, nir_fneg(b, v), v);
++        };
++        auto sc = axis == 0 ? orient(nir_fneg(b, z)) : axis == 1 ? x : orient(x);
++        auto tc = axis == 1 ? orient(z) : nir_fneg(b, y);
++        auto denom = nir_fabs(b, major);
++        // The two unused projections can have a zero major component.
++        auto normal = nir_bcsel(b, nir_feq_imm(b, denom, 0), nir_imm_float(b, 1), denom);
++        auto scale = nir_fmul_imm(b, nir_frcp(b, normal), 0.5f);
++        auto face = nir_fadd(b, nir_fadd_imm(b, cube, 2.0f * axis), nir_b2f32(b, neg));
++        return nir_vec3(b, nir_fadd_imm(b, nir_fmul(b, sc, scale), 0.5f),
++                           nir_fadd_imm(b, nir_fmul(b, tc, scale), 0.5f), face);
++    }
++};
++
++bool lower(nir_builder *b, nir_tex_instr *tex, void *data) {
++    if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE || tex->is_sparse ||
++        tex->coord_components != (tex->is_array ? 4 : 3) ||
++        tex->texture_index >= 32 || tex->texture_index != tex->sampler_index ||
++        !(*static_cast<const uint32_t *>(data) & (1u << tex->texture_index)))
++        return false;
++    auto coord = nir_get_tex_src(tex, nir_tex_src_coord);
++    if (!coord || coord->bit_size != 32 || coord->num_components != tex->coord_components ||
++        bool(nir_get_tex_src(tex, nir_tex_src_comparator)) != tex->is_shadow)
++        return false;
++
++    unsigned sources = tex->num_srcs - unsigned(tex->is_shadow);
++    switch (tex->op) {
++    case nir_texop_txl:
++        if (sources != 2 || !nir_get_tex_src(tex, nir_tex_src_lod))
++            return false;
++        break;
++    case nir_texop_tg4:
++        if (sources != 1 || tex->is_gather_implicit_lod ||
++            nir_tex_instr_has_explicit_tg4_offsets(tex))
++            return false;
++        break;
++    case nir_texop_tex:
++        if (sources != 1)
++            return false;
++        break;
++    case nir_texop_txb:
++        if (sources != 2 || !nir_get_tex_src(tex, nir_tex_src_bias))
++            return false;
++        break;
++    default:
++        return false;
++    }
++    b->cursor = nir_before_instr(&tex->instr);
++    projection p(b, tex, coord);
++    const auto slot = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++    if (tex->op == nir_texop_tex || tex->op == nir_texop_txb) {
++        // Take the derivatives before selecting the axis. UVs on two
++        // different faces are discontinuous at the seam. The hardware
++        // handles implicit LOD, fixed and shader bias, comparison and
++        // anisotropy on each continuous projection. No divergent branches.
++        auto sample = [&](unsigned axis) {
++            auto copy = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++            copy->sampler_dim = GLSL_SAMPLER_DIM_2D;
++            copy->is_array = true;
++            copy->coord_components = 3;
++            copy->src[slot].src = nir_src_for_ssa(p.plane(axis));
++            nir_builder_instr_insert(b, &copy->instr);
++            return &copy->def;
++        };
++        auto sx = sample(0), sy = sample(1), sz = sample(2);
++        nir_def_replace(&tex->def, p.pick(sx, sy, sz));
++    } else {
++        // Explicit levels and base gathers need only one lookup.
++        auto sx = p.plane(0), sy = p.plane(1), sz = p.plane(2);
++        nir_src_rewrite(&tex->src[slot].src, p.pick(sx, sy, sz));
++        tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
++        tex->is_array = true;
++        tex->coord_components = 3;
+     }
+-    auto mapped=project_cube(b,coord);
+-    nir_src_rewrite(&tex->src[nir_tex_instr_src_index(tex,nir_tex_src_coord)].src,mapped);
+-    tex->sampler_dim=GLSL_SAMPLER_DIM_2D;
+-    tex->is_array=true;
+     return true;
+ }
++}
+ 
+ extern "C" bool command_v3d_lower_cube_lod(nir_shader *shader,uint32_t mask) {
+     return mask && nir_shader_tex_pass(shader,lower,nir_metadata_control_flow,&mask);
+ }
+ 
+-#include "cube_variant.hpp"
+ uint32_t command_cube_mask(const pipe_sampler_view *view,
+                            const pipe_sampler_state *state,unsigned unit) {
+-    if(!view || !state || unit>=32 || view->target!=PIPE_TEXTURE_CUBE ||
+-       view->u.tex.last_layer!=view->u.tex.first_layer+5 ||
+-       state->seamless_cube_map ||
+-       state->max_anisotropy>1 || state->lod_bias!=0)return 0;
+-    return 1u<<unit;
++    if (!view || !state || unit >= 32 || state->seamless_cube_map ||
++        (view->target != PIPE_TEXTURE_CUBE && view->target != PIPE_TEXTURE_CUBE_ARRAY) ||
++        view->u.tex.last_layer < view->u.tex.first_layer)
++        return 0;
++    unsigned layers = view->u.tex.last_layer - view->u.tex.first_layer + 1;
++    if (layers % 6 || (view->target == PIPE_TEXTURE_CUBE && layers != 6))
++        return 0;
++    return 1u << unit;
+ }
+ 
+ nir_shader *command_cube_variant(nir_shader *base,uint32_t mask) {
+diff --git a/src/gallium/drivers/v3d/v3d_uniforms.c b/src/gallium/drivers/v3d/v3d_uniforms.c
+index a6a1b1e..0ef6ce0 100644
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -25,6 +25,7 @@
+ #include "util/u_upload_mgr.h"
+ 
+ #include "v3d_context.h"
++#include "cube_variant.hpp"
+ #include "compiler/v3d_compiler.h"
+ 
+ /* We don't expect that the packets we use in this file change across across
+@@ -75,8 +76,10 @@ get_texture_size(struct v3d_texture_stateobj *texstate,
+                 if (texture->target != PIPE_TEXTURE_CUBE_ARRAY) {
+                         return texture->texture->array_size;
+                 } else {
+-                        assert(texture->texture->array_size % 6 == 0);
+-                        return texture->texture->array_size / 6;
++                        unsigned layers = texture->u.tex.last_layer -
++                                          texture->u.tex.first_layer + 1;
++                        assert(layers % 6 == 0);
++                        return layers / 6;
+                 }
+         case QUNIFORM_TEXTURE_LEVELS:
+                 assert(texture->target != PIPE_BUFFER);
+@@ -151,9 +154,16 @@ write_tmu_p0(struct v3d_job *job,
+ 
+         struct v3d_resource *rsc = v3d_resource(sview->texture);
+ 
++        uint32_t offset = sview->tex_state_offset;
++        if (job->v3d->screen->devinfo.ver == 71 &&
++            psview->target == PIPE_TEXTURE_CUBE_ARRAY &&
++            unit < texstate->num_samplers &&
++            command_cube_mask(psview, texstate->samplers[unit], unit))
++                offset += 32;
++
+         cl_aligned_reloc(&job->indirect, uniforms,
+                          v3d_resource(sview->tex_state)->bo,
+-                         sview->tex_state_offset |
++                         offset |
+                          v3d_unit_data_get_offset(data));
+         v3d_job_add_bo(job, rsc->bo);
+ }
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index 07698b8..727eb2d 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -1034,8 +1034,11 @@ v3dX(create_texture_shader_state_bo)(struct v3d_context *v3d,
+ 
+         assert(so->serial_id != rsc->serial_id);
+ 
++        const bool face_view = V3D_VERSION == 71 &&
++                               cso->target == PIPE_TEXTURE_CUBE_ARRAY;
+         u_upload_alloc_ref(v3d->state_uploader, 0,
+-                           cl_packet_length(TEXTURE_SHADER_STATE), 32,
++                           cl_packet_length(TEXTURE_SHADER_STATE) +
++                           (face_view ? 32 : 0), 32,
+                            &so->tex_state_offset, &so->tex_state, &map);
+ 
+         v3dx_pack(map, TEXTURE_SHADER_STATE, tex) {
+@@ -1069,6 +1072,18 @@ v3dX(create_texture_shader_state_bo)(struct v3d_context *v3d,
+ 
+                 tex.texture_type = v3d_get_tex_format(&screen->devinfo,
+                                                       cso->format);
++#if V3D_VERSION == 71
++                /* Keep both descriptors across sampler changes. Rebuild both
++                 * on BO replacement, preserving swizzle, LOD and address.
++                 */
++                if (face_view) {
++                        struct V3D71_TEXTURE_SHADER_STATE faces = tex;
++                        faces.image_depth = cso->u.tex.last_layer -
++                                            cso->u.tex.first_layer + 1;
++                        V3D71_TEXTURE_SHADER_STATE_pack(NULL,
++                                                       (uint8_t *)map + 32, &faces);
++                }
++#endif
+         };
+ 
+         so->serial_id = rsc->serial_id;

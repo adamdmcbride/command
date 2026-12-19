@@ -1,0 +1,13 @@
+# CMake toolchain: M5 guest (Debian 13 aarch64) -> x86_64 Command OS Intel (Haswell MacBook)
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR x86_64)
+set(CMAKE_C_COMPILER x86_64-linux-gnu-gcc)
+set(CMAKE_CXX_COMPILER x86_64-linux-gnu-g++)
+set(CMAKE_C_FLAGS_INIT "$ENV{KX_MARCH}")  # e.g. -march=haswell; abseil crc breaks with it
+set(CMAKE_CXX_FLAGS_INIT "$ENV{KX_MARCH}")
+set(CMAKE_FIND_ROOT_PATH /usr/x86_64-linux-gnu $ENV{KX_SYSROOT})
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+set(CMAKE_CROSSCOMPILING_EMULATOR qemu-x86_64;-L;/usr/x86_64-linux-gnu)

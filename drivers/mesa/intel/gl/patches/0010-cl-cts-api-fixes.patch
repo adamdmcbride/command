@@ -1,0 +1,53 @@
+From c98b2bf415e1f9c70aa3c5dfdd814a977cf9112d Mon Sep 17 00:00:00 2001
+From: intel-gl <lane@local>
+Date: Sat, 19 Dec 2026 03:09:41 -0500
+Subject: [PATCH] crocus, rusticl: OpenCL-CTS api fixes (no user-memory images
+ in crocus; reject CL_MEM_KERNEL_READ_AND_WRITE at creation)
+
+---
+ src/gallium/drivers/crocus/crocus_resource.c | 7 +++++--
+ src/gallium/frontends/rusticl/api/memory.rs  | 6 ++++++
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/gallium/drivers/crocus/crocus_resource.c b/src/gallium/drivers/crocus/crocus_resource.c
+index aac0d37..fb1e275 100644
+--- a/src/gallium/drivers/crocus/crocus_resource.c
++++ b/src/gallium/drivers/crocus/crocus_resource.c
+@@ -755,12 +755,15 @@ crocus_resource_from_user_memory(struct pipe_screen *pscreen,
+ {
+    struct crocus_screen *screen = (struct crocus_screen *)pscreen;
+    struct crocus_bufmgr *bufmgr = screen->bufmgr;
++
++   /* Buffers only; OpenCL (rusticl) falls back to a copy for images. */
++   if (templ->target != PIPE_BUFFER)
++      return NULL;
++
+    struct crocus_resource *res = crocus_alloc_resource(pscreen, templ);
+    if (!res)
+       return NULL;
+ 
+-   assert(templ->target == PIPE_BUFFER);
+-
+    res->internal_format = templ->format;
+    res->bo = crocus_bo_create_userptr(bufmgr, "user",
+                                       user_memory, templ->width0);
+diff --git a/src/gallium/frontends/rusticl/api/memory.rs b/src/gallium/frontends/rusticl/api/memory.rs
+index cd3ba9d..cf03a98 100644
+--- a/src/gallium/frontends/rusticl/api/memory.rs
++++ b/src/gallium/frontends/rusticl/api/memory.rs
+@@ -120,6 +120,12 @@ fn validate_mem_flags_create(
+     let write_flags_group =
+         cl_bitfield::from(CL_MEM_READ_WRITE | CL_MEM_WRITE_ONLY | CL_MEM_HOST_WRITE_ONLY);
+ 
++    // CL_MEM_KERNEL_READ_AND_WRITE only qualifies clGetSupportedImageFormats queries; creating a
++    // memory object with it is CL_INVALID_VALUE (OpenCL-CTS api/negative_create_*).
++    if flags & cl_mem_flags::from(CL_MEM_KERNEL_READ_AND_WRITE) != 0 {
++        return Err(CL_INVALID_VALUE);
++    }
++
+     if (flags & read_write_group).count_ones() > 1
+         || (flags & alloc_host_group).count_ones() > 1
+         || (flags & copy_host_group).count_ones() > 1
+-- 
+2.54.0 (Apple Git-157)
+

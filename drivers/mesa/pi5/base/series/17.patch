@@ -1,0 +1,175 @@
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index a080a89..d8d47c3 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -88,6 +88,44 @@ nir_shader *normalize(nir_shader *s) {
+     return s;
+ }
+ 
++// Desktop GL allows evaluation without user control. Mesa's passthrough
++// builder takes locations, since state tracking can already have lowered VS
++// outputs to intrinsics. The original NIR writes both levels on every lane.
++// Use one writer per patch before lowering shared outputs to SSBO stores.
++static Program passthrough(const patch_state &state,const nir_shader &source) {
++    auto mask=source.info.outputs_written;
++    if(!(mask&VARYING_BIT_POS)||(mask&~(VARYING_BIT_POS|control::Grid::generic)))
++        return {};
++    unsigned slots[MAX_VARYING+1],n=0;
++    while(mask)slots[n++]=u_bit_scan64(&mask);
++    Program s(nir_create_passthrough_tcs_impl(v3d_patch_control_options(source.options),
++                                               slots,n,state.width));
++    if(!s)return {};
++    auto impl=nir_shader_get_entrypoint(s.get());
++    nir_variable *outer=nullptr,*inner=nullptr;
++    nir_foreach_block(block,impl) nir_foreach_instr_safe(ins,block) {
++        if(ins->type!=nir_instr_type_intrinsic)continue;
++        auto op=nir_instr_as_intrinsic(ins);
++        if(op->intrinsic!=nir_intrinsic_store_deref)continue;
++        auto var=nir_intrinsic_get_var(op,0);
++        if(!var)return {};
++        if(var->data.location==VARYING_SLOT_TESS_LEVEL_OUTER)outer=var;
++        else if(var->data.location==VARYING_SLOT_TESS_LEVEL_INNER)inner=var;
++        else continue;
++        nir_instr_remove(ins);
++    }
++    if(!outer||!inner)return {};
++    auto b=nir_builder_at(nir_after_impl(impl));
++    auto first=nir_push_if(&b,nir_ieq_imm(&b,nir_load_invocation_id(&b),0));
++    const auto &v=state.outer;
++    nir_store_var(&b,outer,nir_imm_vec4(&b,v[0],v[1],v[2],v[3]),0xf);
++    nir_store_var(&b,inner,nir_imm_vec2(&b,state.inner[0],state.inner[1]),3);
++    nir_pop_if(&b,first);
++    nir_progress(true,impl,nir_metadata_none);
++    nir_opt_dce(s.get());
++    return Program(normalize(s.release()));
++}
++
+ // Draw state is borrowed. Hold references before replacing any bindings and
+ // restore them through the owning driver's callbacks, including empty slots.
+ struct Restore {
+@@ -156,7 +194,7 @@ struct Batch {
+         if(sampler) ctx->delete_sampler_state(ctx,sampler);
+         for(auto &v:private_data)pipe_resource_reference(&v.buffer,nullptr);
+     }
+-    patch_result setup(pipe_context *c,patch_state &st,control::Grid grid,
++    patch_result setup(pipe_context *c,const patch_state &st,control::Grid grid,
+                        const patch_bindings &saved,Constants &used,nir_shader *orig,const Fetch &fetch,pipe_resource *attr,pipe_resource *index) {
+         ctx=c;g=grid;indexed=bool(index);
+         auto dev=c->screen;
+@@ -297,17 +335,26 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+     // Bound scratch and allocate all batches before recording the first command.
+     constexpr uint32_t limit=256;
+     if (!per_batch || uint64_t(patches)*info.instance_count>limit) return PATCH_CAPACITY;
+-    auto width=state.control->info.tess.tcs_vertices_out;
++    Program source(normalize(nir_shader_clone(nullptr,b.source)));
++    if(!source) return PATCH_BAD_STAGE;
++    // Specialize the implicit stage once per draw. Never install it on the
++    // context, so a change to widths, levels or explicit stages takes effect.
++    patch_state draw=state;
++    Program implicit;
++    if(!draw.control) {
++        implicit=passthrough(state,*source);
++        if(!implicit)return PATCH_BAD_STAGE;
++        draw.control=implicit.get();
++    }
++    auto width=draw.control->info.tess.tcs_vertices_out;
+     if(!width||width>32) return PATCH_BAD_STAGE;
+     auto count=patches>per_batch ? ((patches+per_batch-1)/per_batch)*info.instance_count :
+                                  (info.instance_count+per_batch/patches-1)/(per_batch/patches);
+     std::unique_ptr<Batch[]> batches(new(std::nothrow) Batch[count]);
+     if (!batches) return PATCH_ALLOC;
+-    Program source(normalize(nir_shader_clone(nullptr,b.source)));
+-    if(!source) return PATCH_BAD_STAGE;
+     // Size through the last occupied location, including any explicit
+     // holes. The generator, control and evaluation stages share this grid.
+-    const unsigned slots=std::max(1u,unsigned(util_last_bit(state.control->info.patch_outputs_written)));
++    const unsigned slots=std::max(1u,unsigned(util_last_bit(draw.control->info.patch_outputs_written)));
+     if(slots>MAX_VARYING)return PATCH_BAD_STAGE;
+     Constants used;
+     unsigned pos=0;
+@@ -316,9 +363,9 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+         for(unsigned patch=0;patch<patches;patch+=per_batch) {
+             control::Grid grid{state.width,unsigned(width),std::min(per_batch,patches-patch),instances,slots,patch,instance};
+             grid.inputs=source->info.outputs_written;
+-            grid.mask=VARYING_BIT_POS|(state.control->info.outputs_written&control::Grid::generic);
++            grid.mask=VARYING_BIT_POS|(draw.control->info.outputs_written&control::Grid::generic);
+             if(pos>=count) return PATCH_CAPACITY;
+-            auto status=batches[pos++].setup(ctx,state,grid,b,used,source.get(),f,attr,idx);
++            auto status=batches[pos++].setup(ctx,draw,grid,b,used,source.get(),f,attr,idx);
+             if(status!=PATCH_OK) return status;
+         }
+         instance+=instances;
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.h b/src/gallium/drivers/v3d/patches/dispatch.h
+index ccdce2b..aaab017 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -29,6 +29,7 @@ enum patch_result {
+ struct patch_state {
+     pipe_draw_func forward;
+     struct nir_shader *control, *evaluation;
++    float outer[4], inner[2];
+     unsigned width;
+     enum patch_result last;
+     uint64_t calls, batches, patches, dispatched, indirect;
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index 5ae7440..cd9749c 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -85,6 +85,14 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+     if(mode!=TESS_PRIMITIVE_TRIANGLES&&mode!=TESS_PRIMITIVE_QUADS&&mode!=TESS_PRIMITIVE_ISOLINES)return nullptr;
+     auto s=nir_shader_clone(nullptr,tes);
+     auto reject=[&]()->nir_shader*{ralloc_free(s);return nullptr;};
++    // Without a linked control stage a loop over gl_PatchVerticesIn
++    // can be unrolled to the maximum width. Specialize the private clone
++    // and remove unreachable reads before checking every surviving index.
++    if(nir_lower_patch_vertices(s,g.out,nullptr)) {
++        nir_opt_constant_folding(s);
++        nir_opt_dead_cf(s);
++        nir_opt_dce(s);
++    }
+     // Fold repeated system values and patch inputs before converting them to texture reads.
+     nir_opt_cse(s);
+     nir_lower_tess_coord_z(s,mode==TESS_PRIMITIVE_TRIANGLES);
+diff --git a/src/gallium/drivers/v3d/patches/route.hpp b/src/gallium/drivers/v3d/patches/route.hpp
+index 52c085a..4468884 100644
+--- a/src/gallium/drivers/v3d/patches/route.hpp
++++ b/src/gallium/drivers/v3d/patches/route.hpp
+@@ -22,6 +22,11 @@ struct Route {
+     }
+     static void drop(pipe_context *,void *program) { if(program) ralloc_free(program); }
+     static void vertices(pipe_context *c,uint8_t n) {lookup(c,nullptr)->width=n;}
++    static void levels(pipe_context *c,const float outer[4],const float inner[2]) {
++        auto s=lookup(c,nullptr);
++        for(unsigned i=0;i<4;++i)s->outer[i]=outer[i];
++        for(unsigned i=0;i<2;++i)s->inner[i]=inner[i];
++    }
+     static void control(pipe_context *c,void *shader) {
+         lookup(c,nullptr)->control=static_cast<nir_shader *>(shader);
+     }
+@@ -41,7 +46,7 @@ struct Route {
+             (info->index_size && info->index_size!=1 && info->index_size!=2 && info->index_size!=4)) {
+             state.last=PATCH_BAD_DRAW; return;
+         }
+-        if (!state.control || !state.evaluation || !state.width || state.width>32) {
++        if (!state.evaluation || !state.width || state.width>32) {
+             state.last=PATCH_BAD_STAGE; return;
+         }
+         if (range->count<state.width) {state.last=PATCH_EMPTY;return;}
+@@ -51,12 +56,16 @@ struct Route {
+     }
+     static bool install(pipe_context *c) {
+         if (!ready(c) || c->create_tcs_state || c->create_tes_state || c->bind_tcs_state ||
+-            c->bind_tes_state || c->delete_tcs_state || c->delete_tes_state || c->set_patch_vertices)
++            c->bind_tes_state || c->delete_tcs_state || c->delete_tes_state || c->set_patch_vertices ||
++            c->set_tess_state)
+             return false;
+         auto state=lookup(c,nullptr);
+         if (!state || state->forward) return false;
+         state->forward=c->draw_vbo;
+         state->width=3;
++        for(float &x:state->outer)x=1.f;
++        for(float &x:state->inner)x=1.f;
++        c->set_tess_state=levels;
+         c->draw_vbo=draw;
+         c->create_tcs_state=create<MESA_SHADER_TESS_CTRL>;
+         c->create_tes_state=create<MESA_SHADER_TESS_EVAL>;

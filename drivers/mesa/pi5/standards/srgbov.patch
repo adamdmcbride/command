@@ -1,0 +1,128 @@
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index e6f4f9d..805339b 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -342,6 +342,7 @@ EXT(EXT_texture_env_combine                 , dummy_true
+ EXT(EXT_texture_env_dot3                    , EXT_texture_env_dot3                   , GLL,  x ,  x ,  x , 2000)
+ EXT(EXT_texture_filter_anisotropic          , EXT_texture_filter_anisotropic         , GLL, GLC, ES1, ES2, 1999)
+ EXT(EXT_texture_filter_minmax               , EXT_texture_filter_minmax              , GLL, GLC,  x ,  30, 2015)
++EXT(EXT_texture_format_sRGB_override        , EXT_texture_sRGB_decode                ,  x ,  x ,  x ,  30, 2017)
+ EXT(EXT_texture_format_BGRA8888             , dummy_true                             ,  x ,  x , ES1, ES2, 2005)
+ EXT(EXT_texture_integer                     , EXT_texture_integer                    , GLL, GLC,  x ,  x , 2006)
+ EXT(EXT_texture_lod_bias                    , dummy_true                             , GLL,  x , ES1,  x , 1999)
+diff --git a/src/mesa/main/mtypes.h b/src/mesa/main/mtypes.h
+index 11d0bcc..3e51f9a 100644
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -939,6 +939,7 @@ struct gl_texture_object
+ 
+    /* This should not be restored by glPopAttrib: */
+    bool StencilSampling;       /**< Should we sample stencil instead of depth? */
++   GLenum16 SRGBOverride;      /**< GL_SRGB or GL_NONE, EXT_texture_format_sRGB_override */
+ 
+    /** GL_OES_EGL_image_external */
+    GLboolean External;
+diff --git a/src/mesa/main/texparam.c b/src/mesa/main/texparam.c
+index f87fd5e..b41724b 100644
+--- a/src/mesa/main/texparam.c
++++ b/src/mesa/main/texparam.c
+@@ -31,6 +31,10 @@
+ 
+ #include <stdbool.h>
+ #include "util/glheader.h"
++
++#ifndef GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT
++#define GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT 0x8FBF
++#endif
+ #include "main/blend.h"
+ #include "main/context.h"
+ #include "main/enums.h"
+@@ -614,6 +618,20 @@ set_tex_parameteri(struct gl_context *ctx,
+       }
+       goto invalid_pname;
+ 
++   case GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT:
++      if (_mesa_has_EXT_texture_format_sRGB_override(ctx)) {
++         GLenum ov = params[0];
++
++         if (ov != GL_SRGB && ov != GL_NONE)
++            goto invalid_param;
++         if (texObj->SRGBOverride != ov) {
++            flush(ctx);
++            texObj->SRGBOverride = ov;
++         }
++         return GL_TRUE;
++      }
++      goto invalid_pname;
++
+    case GL_TEXTURE_SRGB_DECODE_EXT:
+       if (_mesa_has_EXT_texture_sRGB_decode(ctx)) {
+          GLenum decode = params[0];
+@@ -962,6 +980,7 @@ texparam_invalidates_sampler_views(GLenum pname)
+    case GL_DEPTH_TEXTURE_MODE:
+    case GL_DEPTH_STENCIL_TEXTURE_MODE:
+    case GL_TEXTURE_SRGB_DECODE_EXT:
++   case GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT:
+    case GL_TEXTURE_SWIZZLE_R:
+    case GL_TEXTURE_SWIZZLE_G:
+    case GL_TEXTURE_SWIZZLE_B:
+@@ -1006,6 +1025,7 @@ _mesa_texture_parameterf(struct gl_context *ctx,
+    case GL_DEPTH_TEXTURE_MODE_ARB:
+    case GL_DEPTH_STENCIL_TEXTURE_MODE:
+    case GL_TEXTURE_SRGB_DECODE_EXT:
++   case GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT:
+    case GL_TEXTURE_REDUCTION_MODE_EXT:
+    case GL_TEXTURE_CUBE_MAP_SEAMLESS:
+    case GL_TEXTURE_SWIZZLE_R_EXT:
+@@ -1065,6 +1085,7 @@ _mesa_texture_parameterfv(struct gl_context *ctx,
+    case GL_DEPTH_TEXTURE_MODE_ARB:
+    case GL_DEPTH_STENCIL_TEXTURE_MODE:
+    case GL_TEXTURE_SRGB_DECODE_EXT:
++   case GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT:
+    case GL_TEXTURE_REDUCTION_MODE_EXT:
+    case GL_TEXTURE_CUBE_MAP_SEAMLESS:
+    case GL_TEXTURE_SPARSE_ARB:
+@@ -2545,6 +2566,12 @@ get_tex_parameterfv(struct gl_context *ctx,
+          *params = (GLfloat) obj->Sampler.Attrib.sRGBDecode;
+          break;
+ 
++      case GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT:
++         if (!_mesa_has_EXT_texture_format_sRGB_override(ctx))
++            goto invalid_pname;
++         *params = (GLfloat) obj->SRGBOverride;
++         break;
++
+       case GL_TEXTURE_REDUCTION_MODE_EXT:
+          if (!_mesa_has_EXT_texture_filter_minmax(ctx) &&
+              !_mesa_has_ARB_texture_filter_minmax(ctx))
+@@ -2840,6 +2867,12 @@ get_tex_parameteriv(struct gl_context *ctx,
+          *params = obj->Sampler.Attrib.sRGBDecode;
+          break;
+ 
++      case GL_TEXTURE_FORMAT_SRGB_OVERRIDE_EXT:
++         if (!_mesa_has_EXT_texture_format_sRGB_override(ctx))
++            goto invalid_pname;
++         *params = obj->SRGBOverride;
++         break;
++
+       case GL_TEXTURE_REDUCTION_MODE_EXT:
+          if (!_mesa_has_EXT_texture_filter_minmax(ctx) &&
+              !_mesa_has_ARB_texture_filter_minmax(ctx))
+diff --git a/src/mesa/state_tracker/st_sampler_view.c b/src/mesa/state_tracker/st_sampler_view.c
+index bd92d9b..42e1738 100644
+--- a/src/mesa/state_tracker/st_sampler_view.c
++++ b/src/mesa/state_tracker/st_sampler_view.c
+@@ -360,6 +360,13 @@ st_get_sampler_view_format(const struct st_context *st,
+    /* If sRGB decoding is off, use the linear format */
+    if (srgb_skip_decode)
+       format = util_format_linear(format);
++   else if (texObj->SRGBOverride == GL_SRGB) {
++      /* EXT_texture_format_sRGB_override: sample a linear format as its sRGB
++       * twin (the TMU decodes); formats without one are left as they are. */
++      enum pipe_format srgb = util_format_srgb(format);
++      if (srgb != PIPE_FORMAT_NONE)
++         format = srgb;
++   }
+ 
+    /* if resource format matches then YUV wasn't lowered */
+    if (format == texObj->pt->format)

@@ -1,0 +1,336 @@
+diff --git a/src/mesa/main/copyimage.c b/src/mesa/main/copyimage.c
+index b564eda..ab52726 100644
+--- a/src/mesa/main/copyimage.c
++++ b/src/mesa/main/copyimage.c
+@@ -35,6 +35,7 @@
+ #include "pipe/p_screen.h"
+ 
+ #include "state_tracker/st_cb_copyimage.h"
++#include "state_tracker/st_command_bc.h"
+ 
+ enum mesa_block_class {
+    BLOCK_CLASS_128_BITS,
+@@ -556,6 +557,17 @@ copy_image_subdata(struct gl_context *ctx,
+    bool dst_is_cubemap = dstTexImage &&
+                          dstTexImage->TexObject->Target == GL_TEXTURE_CUBE_MAP;
+ 
++   if (command_bc_copy_target(ctx, dstTexImage)) {
++       /* prepare_target selects the first face. Keep the request intact
++        * so that all face resources can be prepared before submission. */
++       if (srcWidth && srcHeight && srcDepth)
++          st_CopyImageSubData(ctx, srcTexImage, srcRenderbuffer,
++                              srcX, srcY, src_is_cubemap ? 0 : srcZ,
++                              dstTexImage, dstRenderbuffer,
++                              dstX, dstY, dst_is_cubemap ? 0 : dstZ,
++                              srcWidth, srcHeight, srcDepth);
++       return;
++   }
+    if (src_is_cubemap || dst_is_cubemap || !ctx->screen->caps.blit_3d) {
+        /* loop over cubemap faces/layers */
+        for (int i = 0; i < srcDepth; ++i) {
+diff --git a/src/mesa/state_tracker/command_bc_batch.hpp b/src/mesa/state_tracker/command_bc_batch.hpp
+index 2502768..3af6fec 100644
+--- a/src/mesa/state_tracker/command_bc_batch.hpp
++++ b/src/mesa/state_tracker/command_bc_batch.hpp
+@@ -43,7 +43,13 @@ struct Upload {
+ // The backend owns one reference per prepared buffer. No dispatch and no
+ // update to the shadow until every strip of every slice has been staged.
+ // Gallium launch_grid is void. Its return is submission, not GPU completion.
+-template <class Backend> bool submit(Backend &backend, const Upload &u) {
++template <class Backend> struct Pending {
++  std::unique_ptr<typename Backend::Packet[]> packets;
++  size_t count = 0;
++  Upload upload{};
++};
++template <class Backend>
++bool prepare(Backend &backend, const Upload &u, Pending<Backend> &out) {
+   const Box r = u.region;
+   if (!u.src || !r.depth || r.depth > 65535 || r.layer > 65535 - r.depth ||
+       !r.width || r.width > 16384 || !r.height || r.height > 16384 ||
+@@ -77,15 +83,25 @@ template <class Backend> bool submit(Backend &backend, const Upload &u) {
+         return false;
+     }
+   }
+-  for (i = 0; i < count; i++)
+-    backend.dispatch(packets[i]);
+-  backend.finish();
++  out.packets = std::move(packets);
++  out.count = count;
++  out.upload = u;
++  return true;
++}
++template <class Backend>
++void dispatch(Backend &backend, const Pending<Backend> &p) {
++  for (size_t i = 0; i < p.count; ++i)
++    backend.dispatch(p.packets[i]);
++}
++inline void publish(const Upload &u) {
++  const auto &r = u.region;
++  const unsigned rows = (r.height + 3) / 4,
++                 row_bytes = 16 * ((r.width + 3) / 4);
+   if (u.shadow)
+     for (unsigned f = 0; f < r.depth; f++)
+       for (unsigned j = 0; j < rows; j++)
+         std::memcpy(u.shadow + f * u.output.layer_stride + j * u.output.stride,
+                     u.src + f * u.input.layer_stride + j * u.input.stride,
+                     row_bytes);
+-  return true;
+ }
+ } // namespace command_bc
+diff --git a/src/mesa/state_tracker/st_cb_copyimage.c b/src/mesa/state_tracker/st_cb_copyimage.c
+index 16bf0d1..782df23 100644
+--- a/src/mesa/state_tracker/st_cb_copyimage.c
++++ b/src/mesa/state_tracker/st_cb_copyimage.c
+@@ -27,6 +27,7 @@
+ #include "state_tracker/st_cb_bitmap.h"
+ #include "state_tracker/st_cb_copyimage.h"
+ #include "state_tracker/st_cb_texture.h"
++#include "st_command_bc.h"
+ #include "state_tracker/st_texture.h"
+ #include "state_tracker/st_util.h"
+ 
+@@ -735,6 +736,17 @@ st_CopyImageSubData(struct gl_context *ctx,
+ 
+    u_box_3d(src_x, src_y, src_z, src_width, src_height, src_depth, &box);
+ 
++   if (dst_image && _mesa_is_format_bptc(dst_image->TexFormat) &&
++       command_bc_active(st)) {
++      /* The source mapping takes a view-relative slice. The destination
++       * uses the resolved resource level and absolute layer. */
++      box.z = orig_src_z;
++      if (!command_bc_copy(st, src_image, src_res, &box, dst_image,
++                           dst_level, dst_x, dst_y, dst_z))
++         _mesa_error(ctx, GL_OUT_OF_MEMORY, "BPTC copy staging");
++      return;
++   }
++
+    if ((src_image && st_compressed_format_fallback(st, src_image->TexFormat)) ||
+        (dst_image && st_compressed_format_fallback(st, dst_image->TexFormat))) {
+       for (int i = 0; i < src_depth; i++) {
+diff --git a/src/mesa/state_tracker/st_command_bc.cpp b/src/mesa/state_tracker/st_command_bc.cpp
+index dc7f776..d5d209d 100644
+--- a/src/mesa/state_tracker/st_command_bc.cpp
++++ b/src/mesa/state_tracker/st_command_bc.cpp
+@@ -7,6 +7,11 @@
+ #include "main/mtypes.h"
+ #include "main/texstore.h"
+ #include "st_context.h"
++extern "C" {
++#include "st_cb_texture.h"
++#include "st_texture.h"
++}
++#include "util/box.h"
+ #include "util/u_inlines.h"
+ #include <algorithm>
+ #include <cstdlib>
+@@ -105,10 +110,16 @@ struct Transfer {
+ };
+ } // namespace
+ 
+-bool command_bc_batch(struct st_context *st, pipe_resource *dst, unsigned level,
+-                      const pipe_box *box, unsigned kind, const void *data,
+-                      size_t stride, size_t slice, size_t available,
+-                      void *shadow, size_t out_stride, size_t out_slice) {
++using Pending = command_bc::Pending<Transfer>;
++struct Staged {
++  Transfer tx{};
++  Pending pending;
++};
++static bool stage(Staged &out, struct st_context *st, pipe_resource *dst,
++                  unsigned level, const pipe_box *box, unsigned kind,
++                  const void *data, size_t stride, size_t slice,
++                  size_t available, void *shadow, size_t out_stride,
++                  size_t out_slice) {
+   if (!dst || !box || kind >= 3 || !data || level > dst->last_level ||
+       level >= 31 || box->x < 0 || box->y < 0 || box->z < 0 ||
+       box->depth <= 0 || box->z >= dst->array_size ||
+@@ -129,20 +140,41 @@ bool command_bc_batch(struct st_context *st, pipe_resource *dst, unsigned level,
+   auto *shader = command_bc_program(st, kind, command_bptc_src[kind]);
+   if (!shader)
+     return false;
+-  Transfer tx{st, shader, {}};
++  auto &tx = out.tx;
++  tx = Transfer{st, shader, {}};
+   tx.image.resource = dst;
+   tx.image.format =
+       kind ? PIPE_FORMAT_R16G16B16A16_UINT : PIPE_FORMAT_R8G8B8A8_UINT;
+   tx.image.access = tx.image.shader_access = PIPE_IMAGE_ACCESS_WRITE;
+   tx.image.u.tex.level = level;
+   tx.image.u.tex.single_layer_view = true;
+-  return command_bc::submit(
+-      tx, {{x, y, w, h, unsigned(box->z), unsigned(box->depth)},
+-           static_cast<const uint8_t *>(data),
+-           {stride, slice},
+-           available,
+-           static_cast<uint8_t *>(shadow),
+-           {out_stride, out_slice}});
++  return command_bc::prepare(
++      tx,
++      {{x, y, w, h, unsigned(box->z), unsigned(box->depth)},
++       static_cast<const uint8_t *>(data),
++       {stride, slice},
++       available,
++       static_cast<uint8_t *>(shadow),
++       {out_stride, out_slice}},
++      out.pending);
++}
++static void commit(Staged *s, unsigned n) {
++  for (unsigned i = 0; i < n; ++i)
++    command_bc::dispatch(s[i].tx, s[i].pending);
++  s->tx.finish();
++  for (unsigned i = 0; i < n; ++i)
++    command_bc::publish(s[i].pending.upload);
++}
++bool command_bc_batch(struct st_context *st, pipe_resource *dst, unsigned level,
++                      const pipe_box *box, unsigned kind, const void *data,
++                      size_t stride, size_t slice, size_t available,
++                      void *shadow, size_t out_stride, size_t out_slice) {
++  Staged update;
++  if (!stage(update, st, dst, level, box, kind, data, stride, slice, available,
++             shadow, out_stride, out_slice))
++    return false;
++  commit(&update, 1);
++  return true;
+ }
+ uint8_t *command_bc_stage(const uint8_t *source, unsigned stride,
+                           unsigned bytes, unsigned rows) {
+@@ -171,3 +203,122 @@ bool command_bc_input_fits(const pipe_box *b,
+       available - store->SkipBytes, {stride, stride * store->TotalRowsPerSlice},
+       store->CopyBytesPerRow, store->CopyRowsPerSlice, store->CopySlices);
+ }
++
++// Copy all source blocks before touching the destination. An image and
++// its views may name the same compressed backing, even across mip or
++// slice aliases. There is no destination write map to unwind on error.
++bool command_bc_copy_target(gl_context *ctx, const gl_texture_image *dst) {
++  return dst && _mesa_is_format_bptc(dst->TexFormat) &&
++         command_bc_active(st_context(ctx));
++}
++static gl_texture_image *face(gl_texture_image *img, unsigned i) {
++  return img->TexObject->Image[img->Face + i][img->Level];
++}
++bool command_bc_copy(struct st_context *st, gl_texture_image *src,
++                     pipe_resource *res, const pipe_box *b,
++                     gl_texture_image *dst, unsigned level, int x, int y,
++                     int layer) {
++  if (!st || !res || !b || !dst || !dst->pt || !dst->compressed_data ||
++      !dst->compressed_data->ptr || !_mesa_is_format_bptc(dst->TexFormat) ||
++      b->width < 0 || b->height < 0 || b->depth < 0 || b->x < 0 || b->y < 0 ||
++      b->z < 0 || b->depth > 65535 || b->z > 65535 - b->depth || x < 0 ||
++      y < 0 || (x & 3) || (y & 3) || layer < 0 ||
++      unsigned(layer) + unsigned(b->depth) > dst->pt->array_size ||
++      dst->Width2 <= unsigned(x) || dst->Height2 <= unsigned(y) ||
++      dst->Width2 > 16384 || dst->Height2 > 16384)
++    return false;
++  if (!b->width || !b->height || !b->depth)
++    return true;
++
++  // Each compatible uncompressed texel represents one 128-bit block.
++  const bool sourceCube = src && src->TexObject->Target == GL_TEXTURE_CUBE_MAP;
++  const bool targetCube = dst->TexObject->Target == GL_TEXTURE_CUBE_MAP;
++  if ((sourceCube && src->Face + b->depth > MAX_FACES) ||
++      (targetCube && dst->Face + b->depth > MAX_FACES))
++    return false;
++  const bool compressed = src && _mesa_is_format_compressed(src->TexFormat);
++  if (b->width > (compressed ? 16384 : 4096) ||
++      b->height > (compressed ? 16384 : 4096))
++    return false;
++  const unsigned width = compressed ? b->width : 4 * b->width;
++  const unsigned height = compressed ? b->height : 4 * b->height;
++  const size_t row = ((width + 3) / 4) * 16;
++  const size_t rows = (height + 3) / 4;
++  const size_t slice = rows * row;
++  if ((src && size_t(_mesa_format_row_stride(src->TexFormat, b->width)) != row) ||
++      (!src && util_format_get_blocksize(res->format) != 16) ||
++      (compressed && !src->compressed_data &&
++       _mesa_is_format_bptc(src->TexFormat)) ||
++      width > unsigned(dst->Width2 - x) ||
++      height > unsigned(dst->Height2 - y) ||
++      size_t(b->depth) > SIZE_MAX / slice)
++    return false;
++
++  const size_t bytes = slice * b->depth;
++  std::unique_ptr<uint8_t[]> blocks(new (std::nothrow) uint8_t[bytes]);
++  if (!blocks)
++    return false;
++  for (int i = 0; i < b->depth; ++i) {
++    uint8_t *data = nullptr;
++    int stride = 0;
++    pipe_transfer *transfer = nullptr;
++    auto *image = sourceCube ? face(src, i) : src;
++    if (src &&
++        (!image || !image->pt || image->TexFormat != src->TexFormat ||
++         image->Width2 != src->Width2 || image->Height2 != src->Height2 ||
++         (_mesa_is_format_bptc(image->TexFormat) &&
++          (!image->compressed_data || !image->compressed_data->ptr))))
++      return false;
++    const unsigned z = sourceCube ? 0 : b->z + i;
++    if (image) {
++      st_MapTextureImage(st->ctx, image, z, b->x, b->y, b->width, b->height,
++                         GL_MAP_READ_BIT, &data, &stride);
++    } else {
++      data = static_cast<uint8_t *>(
++          pipe_texture_map(st->pipe, res, 0, b->z + i, PIPE_MAP_READ, b->x,
++                           b->y, b->width, b->height, &transfer));
++      if (data)
++        stride = transfer->stride;
++    }
++    if (!data)
++      return false;
++    const bool valid = stride > 0 && size_t(stride) >= row;
++    if (valid)
++      for (size_t j = 0; j < rows; ++j)
++        std::memcpy(blocks.get() + i * slice + j * row, data + j * stride, row);
++    if (image)
++      st_UnmapTextureImage(st->ctx, image, z);
++    else
++      pipe_texture_unmap(st->pipe, transfer);
++    if (!valid)
++      return false;
++  }
++
++  const unsigned kind = dst->TexFormat == MESA_FORMAT_BPTC_RGB_SIGNED_FLOAT ? 2
++                        : dst->TexFormat == MESA_FORMAT_BPTC_RGB_UNSIGNED_FLOAT
++                            ? 1
++                            : 0;
++  const size_t pitch = _mesa_format_row_stride(dst->TexFormat, dst->Width2);
++  const size_t plane = ((dst->Height2 + 3) / 4) * pitch;
++  Staged work[MAX_FACES];
++  const unsigned count = targetCube ? b->depth : 1;
++  for (unsigned i = 0; i < count; ++i) {
++    auto *image = targetCube ? face(dst, i) : dst;
++    if (!image || !image->pt || !image->compressed_data ||
++        !image->compressed_data->ptr || image->TexFormat != dst->TexFormat ||
++        image->Width2 != dst->Width2 || image->Height2 != dst->Height2)
++      return false;
++    const size_t offset = (layer + i) * plane + (y / 4) * pitch + (x / 4) * 16;
++    pipe_box target;
++    u_box_3d(x, y, layer + i, width, height, targetCube ? 1 : b->depth,
++             &target);
++    const unsigned lod =
++        targetCube ? st_texture_image_resource_level(image) : level;
++    if (!stage(work[i], st, image->pt, lod, &target, kind,
++               blocks.get() + i * slice, row, slice, bytes - i * slice,
++               image->compressed_data->ptr + offset, pitch, plane))
++      return false;
++  }
++  commit(work, count);
++  return true;
++}
+diff --git a/src/mesa/state_tracker/st_command_bc.h b/src/mesa/state_tracker/st_command_bc.h
+index 5a8a1fa..a5df91a 100644
+--- a/src/mesa/state_tracker/st_command_bc.h
++++ b/src/mesa/state_tracker/st_command_bc.h
+@@ -6,6 +6,12 @@ extern "C" {
+ #endif
+ struct st_context;
+ struct gl_program;
++struct gl_texture_image;
++struct gl_context;
++bool command_bc_copy_target(struct gl_context *, const struct gl_texture_image *);
++bool command_bc_copy(struct st_context *, struct gl_texture_image *,
++                     struct pipe_resource *, const struct pipe_box *,
++                     struct gl_texture_image *, unsigned, int, int, int);
+ struct pipe_box;
+ struct pipe_image_view;
+ struct pipe_shader_buffer;

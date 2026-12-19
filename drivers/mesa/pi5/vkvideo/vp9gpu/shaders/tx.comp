@@ -1,0 +1,107 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Inverse transforms (libvpx vp9_idct.c / vpx_dsp/inv_txfm.c), one TXN x TXN
+// block per TXN threads: dequantised coefficients are scattered into shared
+// memory, each thread runs one row, then one column. Inter blocks add the
+// residual to the prediction already in the frame; intra blocks store it for
+// the intra pass. Build with -DTXN=4|8|16|32.
+// Record: x | y << 16, plane | type << 2 | lossless << 4 | intra << 5 |
+// ncoef << 8, coefficient offset, residual offset.
+// SPDX-License-Identifier: BSD-3-Clause
+#include "common.glsl"
+#include "txfm.glsl"
+#include "txfm_gen.glsl"
+layout(local_size_x = 64) in;
+
+#define NB (64 / TXN)
+shared int sh[64 * TXN];
+
+void tx1d(bool adst, inout int v[TXN]) {
+  int o[TXN];
+#if TXN == 4
+  if (adst) iadst4(v, o); else idct4(v, o);
+#elif TXN == 8
+  if (adst) iadst8(v, o); else idct8(v, o);
+#elif TXN == 16
+  if (adst) iadst16(v, o); else idct16(v, o);
+#else
+  idct32(v, o);
+#endif
+  v = o;
+}
+
+#if TXN == 4
+// vpx_iwht4x4_16_add_c (row pass shifts by UNIT_QUANT_SHIFT, column does not)
+void iwht(inout int v[4], int sh_in) {
+  int a1 = v[0] >> sh_in, c1 = v[1] >> sh_in, d1 = v[2] >> sh_in, b1 = v[3] >> sh_in;
+  a1 += c1;
+  d1 -= b1;
+  const int e1 = (a1 - d1) >> 1;
+  b1 = e1 - b1;
+  c1 = e1 - c1;
+  a1 -= b1;
+  d1 += c1;
+  v[0] = a1; v[1] = b1; v[2] = c1; v[3] = d1;
+}
+#endif
+
+void main() {
+  const int tid = int(gl_LocalInvocationID.x);
+  const int blk = tid / TXN, lane = tid % TXN;
+  const uint ri = gl_WorkGroupID.x * NB + uint(blk);
+  const bool valid = ri < pc.count;
+  const uvec4 rec = valid ? tx_rec[pc.base + ri] : uvec4(0);
+  const int sb = blk * TXN * TXN;
+  for (int i = lane; i < TXN * TXN; i += TXN) sh[sb + i] = 0;
+  barrier();
+  const int ncoef = int((rec.y >> 8) & 0x7ffu);
+  for (int k = lane; k < ncoef; k += TXN) {
+    const ivec2 c = coef[rec.z + uint(k)];
+    sh[sb + c.x] = c.y;
+  }
+  barrier();
+  const int type = int((rec.y >> 2) & 3u);
+  const bool lossless = ((rec.y >> 4) & 1u) != 0u;
+  int v[TXN];
+  for (int j = 0; j < TXN; ++j) v[j] = sh[sb + lane * TXN + j];
+#if TXN == 4
+  if (lossless) iwht(v, 2); else
+#endif
+  {
+#if TXN == 32
+    // vpx_idct32x32_1024_add_c skips all-zero rows (same result).
+    int any = 0;
+    for (int j = 0; j < TXN; ++j) any |= v[j];
+    if (any != 0) tx1d(false, v);
+#else
+    tx1d(type == 2 || type == 3, v);  // rows: DCT_ADST, ADST_ADST
+#endif
+  }
+  for (int j = 0; j < TXN; ++j) sh[sb + lane * TXN + j] = v[j];
+  barrier();
+  for (int j = 0; j < TXN; ++j) v[j] = sh[sb + j * TXN + lane];
+#if TXN == 4
+  const int shift = 4;
+  if (lossless) iwht(v, 0); else
+#elif TXN == 8
+  const int shift = 5;
+#else
+  const int shift = 6;
+#endif
+  tx1d(type == 1 || type == 3, v);  // columns: ADST_DCT, ADST_ADST
+  if (!valid) return;
+  const int plane = int(rec.y & 3u);
+  const int x = int(rec.x & 0xffffu) + lane, y0 = int(rec.x >> 16);
+  const bool intra = ((rec.y >> 5) & 1u) != 0u;
+  for (int j = 0; j < TXN; ++j) {
+    int r = v[j];
+#if TXN == 4
+    if (!lossless)
+#endif
+      r = (r + (1 << (shift - 1))) >> shift;
+    if (intra)
+      resid[rec.w + uint(j * TXN + lane)] = r;
+    else
+      cur_set(plane, x, y0 + j, clip_px(cur_get(plane, x, y0 + j) + r));
+  }
+}

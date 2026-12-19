@@ -1,0 +1,856 @@
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 3baa459..fe47199 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2295,6 +2295,11 @@ vir_emit_tlb_color_write(struct v3d_compile *c, unsigned rt,
+                         b = color[0];
+                 }
+ 
++                if (c->fs_key->command_yuv && rt == 1) {
++                        r = color[1];
++                        g = color[2];
++                }
++
+                 if (c->fs_key->sample_alpha_to_one)
+                         a = vir_uniform_f(c, 1.0);
+ 
+@@ -3021,6 +3026,9 @@ ntq_setup_outputs(struct v3d_compile *c)
+                         break;
+                 }
+         }
++
++        if (c->fs_key->command_yuv && c->output_color_var[0])
++                c->output_color_var[1] = c->output_color_var[0];
+ }
+ 
+ /**
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 5f84d9d..344cda7 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -479,6 +479,8 @@ struct v3d_key {
+ struct v3d_fs_key {
+         struct v3d_key base;
+         bool command_views;
++        /* GL_EXT_YUV_target: RT1 is the chroma shadow, written with RT0's .yz */
++        bool command_yuv;
+         bool is_points;
+         bool is_lines;
+         bool line_smoothing;
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index e9ce669..0dfabe0 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -12,6 +12,7 @@ files_libv3d = files(
+   'cube_nir.cpp',
+   'fixed_compute.cpp',
+   'shader_clock.cpp',
++  'yuv_target.cpp',
+   'images.cpp',
+   'cl_samplers.c',
+   'geometry.cpp',
+diff --git a/src/gallium/drivers/v3d/v3d_blit.c b/src/gallium/drivers/v3d/v3d_blit.c
+index 52afe8f..abfec9f 100644
+--- a/src/gallium/drivers/v3d/v3d_blit.c
++++ b/src/gallium/drivers/v3d/v3d_blit.c
+@@ -116,7 +116,7 @@ v3d_render_blit(struct pipe_context *ctx, struct pipe_blit_info *info)
+                 };
+                 struct pipe_resource tmpl = {
+                         .target = info->src.resource->target,
+-                        .format = info->src.resource->format,
++                        .format = v3d_yuv_plane_format(info->src.resource->format),
+                         .width0 = box.width,
+                         .height0 = box.height,
+                         .depth0 = 1,
+@@ -862,13 +862,14 @@ v3d_sand8_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
+                 return;
+         if (src->tiled)
+                 return;
+-        if (src->base.format != PIPE_FORMAT_R8_UNORM &&
+-            src->base.format != PIPE_FORMAT_R8G8_UNORM)
++        const enum pipe_format src_format = v3d_yuv_plane_format(src->base.format);
++        if (src_format != PIPE_FORMAT_R8_UNORM &&
++            src_format != PIPE_FORMAT_R8G8_UNORM)
+                 return;
+         if (!(info->mask & PIPE_MASK_RGBA))
+                 return;
+ 
+-        assert(dst->base.format == src->base.format);
++        assert(v3d_yuv_plane_format(dst->base.format) == src_format);
+         assert(dst->tiled);
+ 
+         assert(info->src.box.x == 0 && info->dst.box.x == 0);
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index d8564af..ad51e63 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -62,6 +62,7 @@ v3d_pipe_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
+ 
++        v3d_yuv_flush(pctx, &v3d->yuv);
+         v3d_flush(pctx);
+         v3d_external_epoch_bump(&v3d->screen->ext_epoch);
+ 
+@@ -130,6 +131,7 @@ v3d_invalidate_resource(struct pipe_context *pctx, struct pipe_resource *prsc)
+         struct v3d_context *v3d = v3d_context(pctx);
+         struct v3d_resource *rsc = v3d_resource(prsc);
+ 
++        v3d_yuv_invalidate(pctx, &v3d->yuv, prsc);
+         rsc->initialized_buffers = 0;
+         rsc->invalidated = true;
+ 
+@@ -327,6 +329,7 @@ v3d_context_destroy(struct pipe_context *pctx)
+         struct v3d_context *v3d = v3d_context(pctx);
+ 
+         v3d_flush(pctx);
++        v3d_yuv_context_destroy(&v3d->yuv);
+ 
+         if (v3d->cl_default_sampler)
+                 pctx->delete_sampler_state(pctx, v3d->cl_default_sampler);
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 6444477..3dcd7d5 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -44,6 +44,7 @@
+ #include "xf86drm.h"
+ #include "drm-uapi/v3d_drm.h"
+ #include "v3d_screen.h"
++#include "yuv_target.h"
+ #include "broadcom/common/v3d_limits.h"
+ #include "broadcom/common/v3d_util.h"
+ 
+@@ -675,6 +676,7 @@ struct v3d_context {
+ 
+         struct slab_child_pool transfer_pool;
+         struct blitter_context *blitter;
++        struct v3d_yuv_context yuv;
+ 
+         /** bitfield of V3D_DIRTY_* */
+         uint64_t dirty;
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index e2d72fb..256c2b0 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -971,6 +971,8 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+                 v3d->blend->base.rt[0].blend_enable &&
+                 util_blend_state_is_dual(&v3d->blend->base, 0);
+ 
++        key->command_yuv = v3d->yuv.luma != NULL;
++
+         for (int i = 0; i < v3d->framebuffer.nr_cbufs; i++) {
+                 const struct pipe_surface *cbuf = &v3d->framebuffer.cbufs[i];
+                 if (!cbuf->texture)
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index 19700ba..4411807 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -442,10 +442,30 @@ v3d_resource_destroy(struct pipe_screen *pscreen,
+         if (rsc->scanout)
+                 renderonly_scanout_destroy(rsc->scanout, screen->ro);
+ 
++        v3d_yuv_chroma_free(&rsc->yuv_chroma);
+         v3d_bo_unreference(&rsc->bo);
+         free(rsc);
+ }
+ 
++bool
++v3d_yuv_plane(struct pipe_resource *prsc, struct v3d_yuv_plane_info *out)
++{
++        struct v3d_resource *rsc = v3d_resource(prsc);
++        if (!rsc->bo)
++                return false;
++        out->writes = &rsc->writes;
++        out->private_bo = rsc->bo->private;
++        out->sand = rsc->sand_col128_stride != 0;
++        out->chroma = &rsc->yuv_chroma;
++        return true;
++}
++
++uint64_t *
++v3d_yuv_screen_epoch(struct pipe_context *pctx)
++{
++        return &v3d_context(pctx)->screen->ext_epoch;
++}
++
+ static uint64_t
+ v3d_resource_modifier(struct v3d_resource *rsc)
+ {
+@@ -852,7 +872,7 @@ v3d_resource_setup(struct pipe_screen *pscreen,
+         pipe_reference_init(&prsc->reference, 1);
+         prsc->screen = pscreen;
+ 
+-        rsc->cpp = util_format_get_blocksize(prsc->format);
++        rsc->cpp = util_format_get_blocksize(v3d_yuv_plane_format(prsc->format));
+         rsc->serial_id++;
+ 
+         assert(rsc->cpp);
+@@ -986,7 +1006,9 @@ v3d_resource_from_handle(struct pipe_screen *pscreen,
+                          unsigned usage)
+ {
+         struct v3d_screen *screen = v3d_screen(pscreen);
+-        struct v3d_resource *rsc = v3d_resource_setup(pscreen, tmpl);
++        struct pipe_resource plane_tmpl = *tmpl;
++        plane_tmpl.format = v3d_yuv_import_format(tmpl->format, whandle->plane);
++        struct v3d_resource *rsc = v3d_resource_setup(pscreen, &plane_tmpl);
+         if (!rsc)
+                 return NULL;
+ 
+@@ -1148,9 +1170,9 @@ v3d_update_shadow_texture(struct pipe_context *pctx,
+                                         .height = height,
+                                         .depth = 1,
+                                 },
+-                                .format = orig->base.format,
++                                .format = v3d_yuv_plane_format(orig->base.format),
+                         },
+-                        .mask = util_format_get_mask(orig->base.format),
++                        .mask = util_format_get_mask(v3d_yuv_plane_format(orig->base.format)),
+                 };
+                 pctx->blit(pctx, &info);
+         }
+diff --git a/src/gallium/drivers/v3d/v3d_resource.h b/src/gallium/drivers/v3d/v3d_resource.h
+index 7d23aed..565e279 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.h
++++ b/src/gallium/drivers/v3d/v3d_resource.h
+@@ -89,6 +89,9 @@ struct v3d_resource {
+          */
+         uint64_t ext_epoch;
+ 
++        /** GL_EXT_YUV_target chroma shadow (yuv_target.cpp). */
++        void *yuv_chroma;
++
+         /**
+          * Bitmask of PIPE_CLEAR_COLOR0, PIPE_CLEAR_DEPTH, PIPE_CLEAR_STENCIL
+          * for which parts of the resource are defined.
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 817229d..93dd0f8 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -508,6 +508,10 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+            caps->shader_subgroup_quad_all_stages = false;
+            /* No QPU time source: shader_clock.cpp counts reads. */
+            caps->shader_clock = true;
++           /* GL_EXT_YUV_target renders NV12 natively but samples it by
++            * planes (yuv_target.cpp).
++            */
++           caps->needs_split_planar_samplers = true;
+    }
+ }
+ 
+@@ -526,6 +530,10 @@ v3d_screen_is_format_supported(struct pipe_screen *pscreen,
+         if (MAX2(1, sample_count) != MAX2(1, storage_sample_count))
+                 return false;
+ 
++        int yuv = v3d_yuv_format_supported(format, target, sample_count, usage);
++        if (yuv >= 0)
++                return yuv;
++
+         if (sample_count > 1 && sample_count != V3D_MAX_SAMPLES)
+                 return false;
+ 
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 2320d33..3606d86 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1584,6 +1584,9 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         if (!indirect && (!draws[0].count || !info->instance_count))
+            return;
+ 
++        struct v3d_context *yuv_v3d = v3d_context(pctx);
++        v3d_yuv_before_draw(pctx, &yuv_v3d->yuv, yuv_v3d->blitter->running);
++
+         /* Transform feedback supplies the vertex count only. The CPU
+          * instance count remains authoritative, unlike a command buffer. */
+         if (indirect && !indirect->buffer &&
+@@ -2233,6 +2236,10 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+ 
+         MESA_TRACE_FUNC();
+ 
++        /* A dispatch may sample a rendered NV12 image. */
++        if (v3d->yuv.pending && !v3d->blitter->running)
++                v3d_yuv_flush(pctx, &v3d->yuv);
++
+         struct v3d_texture_stateobj *bindings = &v3d->tex[MESA_SHADER_COMPUTE];
+         unsigned point = POINT_NORMAL;
+         uint32_t point_extent = 0;
+@@ -2598,8 +2605,11 @@ v3d_tlb_clear(struct v3d_job *job, unsigned buffers,
+                  *   enter the TLB and after blending. Clamping is not
+                  *   performed on the clear color."
+                  */
++                union pipe_color_union yuv_color;
+                 union pipe_color_union clamped_color =
+-                        util_clamp_color(psurf->format, color);
++                        util_clamp_color(psurf->format,
++                                         v3d_yuv_clear_color(&v3d->yuv, i, color,
++                                                             &yuv_color));
+ 
+                 if (v3d->swap_color_rb & (1 << i)) {
+                         union pipe_color_union orig_color = clamped_color;
+@@ -2914,6 +2924,9 @@ v3d_clear(struct pipe_context *pctx, unsigned buffers,
+                 return;
+         }
+ #endif
++        buffers = v3d_yuv_before_clear(pctx, &v3d->yuv, v3d->blitter->running,
++                                       buffers, color_clear_mask,
++                                       scissor_state != NULL);
+         struct v3d_job *job = v3d_get_job_for_fbo(v3d);
+ 
+         /* If the clear call reaches the drives implies that rasterizer
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index d3e6e3d..a532093 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -592,7 +592,9 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                 cl_emit(&job->bcl, COLOR_WRITE_MASKS, mask) {
+                         for (int i = 0; i < max_rts; i++) {
+                                 int rt = blend->independent_blend_enable ? i : 0;
+-                                int rt_mask = blend->rt[rt].colormask;
++                                int rt_mask = v3d_yuv_rt_colormask(&v3d->yuv, i,
++                                                                   blend->rt[0].colormask,
++                                                                   blend->rt[rt].colormask);
+ 
+                                 mask.mask |= translate_colormask(v3d, rt_mask,
+                                                                  i) << (4 * i);
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index 15374ff..e01915a 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -546,7 +546,11 @@ v3d_set_framebuffer_state(struct pipe_context *pctx,
+ 
+         util_copy_framebuffer_state(cso, framebuffer);
+ 
+-        bool needs_soft_blend = v3d_fb_needs_soft_blend(v3d, framebuffer);
++        const bool was_yuv = v3d->yuv.luma != NULL;
++        if (v3d_yuv_set_framebuffer(pctx, &v3d->yuv, cso) != was_yuv)
++                v3d->dirty |= V3D_DIRTY_BLEND;
++
++        bool needs_soft_blend = v3d_fb_needs_soft_blend(v3d, cso);
+ 
+         if (!(v3d->blend && v3d->blend->use_software) &&
+             (v3d->framebuffer_soft_blend != needs_soft_blend)) {
+@@ -1297,7 +1301,7 @@ v3d_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *prsc,
+                 struct v3d_resource *shadow_parent = rsc;
+                 struct pipe_resource tmpl = {
+                         .target = prsc->target,
+-                        .format = prsc->format,
++                        .format = v3d_yuv_plane_format(prsc->format),
+                         .width0 = u_minify(prsc->width0,
+                                            cso->u.tex.first_level),
+                         .height0 = u_minify(prsc->height0,
+diff --git a/src/gallium/drivers/v3d/v3dx_tfu.c b/src/gallium/drivers/v3d/v3dx_tfu.c
+index 4666c00..eccc462 100644
+--- a/src/gallium/drivers/v3d/v3dx_tfu.c
++++ b/src/gallium/drivers/v3d/v3dx_tfu.c
+@@ -49,7 +49,7 @@ v3dX(tfu)(struct pipe_context *pctx,
+         int height = u_minify(pdst->height0, base_level) * msaa_scale;
+         enum pipe_format pformat;
+ 
+-        if (psrc->format != pdst->format)
++        if (v3d_yuv_plane_format(psrc->format) != v3d_yuv_plane_format(pdst->format))
+                 return false;
+         if (psrc->nr_samples != pdst->nr_samples)
+                 return false;
+@@ -237,12 +237,13 @@ v3dX(tfu_sand)(struct pipe_context *pctx,
+         enum V3DX(Texture_Data_Formats) tex_format;
+         uint32_t icfmt;
+ 
+-        assert(psrc->format == pdst->format);
++        const enum pipe_format src_format = v3d_yuv_plane_format(psrc->format);
++        assert(src_format == v3d_yuv_plane_format(pdst->format));
+ 
+-        switch (psrc->format) {
++        switch (src_format) {
+         case PIPE_FORMAT_R8_UNORM:
+         case PIPE_FORMAT_R8G8_UNORM:
+-                tex_format = v3d_get_tex_format(&screen->devinfo, psrc->format);
++                tex_format = v3d_get_tex_format(&screen->devinfo, src_format);
+                 icfmt = V3D71_TFU_ICFG_ICFMT_8BIT;
+                 break;
+         /* P030 SAND planes arrive as R16/R16G16 here as V3D doesn't support
+diff --git a/src/gallium/drivers/v3d/yuv_target.cpp b/src/gallium/drivers/v3d/yuv_target.cpp
+new file mode 100644
+index 0000000..35a34b5
+--- /dev/null
++++ b/src/gallium/drivers/v3d/yuv_target.cpp
+@@ -0,0 +1,364 @@
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * GL_EXT_YUV_target on V3D: rendering into an imported NV12 image.
++ *
++ * The TMU can't sample a YCbCr format natively (the hw lane's probe: type 39
++ * returns zeros, type 40 reads only the base pointer), so the image is
++ * sampled as two planes (an R8 view of the luma plane and an RG8 view of the
++ * chroma plane, built by the state tracker). For rendering, the TLB writes
++ * every render target at the same resolution, so:
++ *
++ *  - Render target 0 is the luma plane itself, rendered as R8.
++ *  - Render target 1 is a full-resolution RG8 shadow of the chroma plane,
++ *    written with the shader's (U, V) (the compiler maps the YUV output's
++ *    .yz to it, see command_yuv in nir_to_vir.c).
++ *  - Before the first draw of a binding, the shadow is loaded from the
++ *    chroma plane (nearest upsample) unless a full clear makes that moot.
++ *  - The shadow is resolved into the half-resolution chroma plane with one
++ *    linear-filtered blit: each destination texel samples the centre of its
++ *    2x2 source block, so it is the exact average of the four. The resolve
++ *    runs at the next pipe flush, or before the next draw that doesn't
++ *    render to this target (which might sample it).
++ *
++ * All of it runs on the GPU. Only LINEAR and UIF imports are rendered to;
++ * SAND128 can't be written by the TLB, so a SAND target drops its color
++ * buffer (sampling SAND images is unchanged).
++ */
++#include "yuv_target.h"
++
++#include <algorithm>
++#include <new>
++
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "util/format/u_format.h"
++#include "util/log.h"
++#include "util/u_inlines.h"
++
++extern "C" uint64_t v3d_external_epoch_read(uint64_t *epoch);
++extern "C" bool v3d_shadow_is_current(bool orig_private, uint64_t shadow_writes,
++                                      uint64_t orig_writes, uint64_t shadow_epoch,
++                                      uint64_t *screen_epoch);
++
++namespace {
++
++/* The full-resolution chroma shadow of one chroma plane. */
++struct Chroma {
++        pipe_resource *full = nullptr;
++        uint64_t src_writes = ~0ull;   /* plane writes it was loaded from */
++        uint64_t epoch = ~0ull;        /* screen epoch then */
++        bool dirty = false;            /* newer than the plane */
++        bool resolved = false;         /* the plane holds our resolve */
++        bool discarded = false;        /* invalidated: no load needed */
++};
++
++Chroma *
++chroma_of(pipe_resource *plane, v3d_yuv_plane_info *info)
++{
++        if (!plane || !v3d_yuv_plane(plane, info))
++                return nullptr;
++        if (!*info->chroma)
++                *info->chroma = new (std::nothrow) Chroma;
++        return static_cast<Chroma *>(*info->chroma);
++}
++
++void
++blit_rg(pipe_context *pctx, pipe_resource *dst, unsigned dw, unsigned dh,
++        pipe_resource *src, unsigned sw, unsigned sh, pipe_tex_filter filter)
++{
++        pipe_blit_info info = {};
++        info.dst.resource = dst;
++        info.dst.format = PIPE_FORMAT_R8G8_UNORM;
++        info.dst.box.width = dw;
++        info.dst.box.height = dh;
++        info.dst.box.depth = 1;
++        info.src.resource = src;
++        info.src.format = PIPE_FORMAT_R8G8_UNORM;
++        info.src.box.width = sw;
++        info.src.box.height = sh;
++        info.src.box.depth = 1;
++        info.mask = PIPE_MASK_RGBA;
++        info.filter = filter;
++        pctx->blit(pctx, &info);
++}
++
++/* Shadow -> chroma plane. */
++void
++resolve(pipe_context *pctx, v3d_yuv_context *y)
++{
++        pipe_resource *plane = y->pending;
++        y->pending = nullptr;   /* before blitting: the blit may draw */
++        v3d_yuv_plane_info info;
++        Chroma *c = chroma_of(plane, &info);
++        if (c && c->full && c->dirty) {
++                unsigned sw = std::min(c->full->width0, 2 * plane->width0);
++                unsigned sh = std::min<unsigned>(c->full->height0,
++                                                 2 * plane->height0);
++                blit_rg(pctx, plane, plane->width0, plane->height0,
++                        c->full, sw, sh, PIPE_TEX_FILTER_LINEAR);
++                c->dirty = false;
++                c->resolved = true;
++                c->epoch = v3d_external_epoch_read(v3d_yuv_screen_epoch(pctx));
++        }
++        pipe_resource_reference(&plane, nullptr);
++}
++
++/* Whether the shadow already holds the plane's content. */
++bool
++shadow_current(pipe_context *pctx, Chroma *c, const v3d_yuv_plane_info &info)
++{
++        if (c->dirty)
++                return true;
++        uint64_t *epoch = v3d_yuv_screen_epoch(pctx);
++        if (c->resolved && c->epoch == v3d_external_epoch_read(epoch))
++                return true;
++        return v3d_shadow_is_current(info.private_bo, c->src_writes,
++                                     *info.writes, c->epoch, epoch);
++}
++
++/* Chroma plane -> shadow, once per binding, outside the blitter. */
++void
++prepare(pipe_context *pctx, v3d_yuv_context *y)
++{
++        y->prepared = true;
++        pipe_resource *plane = y->luma->next;
++        v3d_yuv_plane_info info;
++        Chroma *c = chroma_of(plane, &info);
++        if (!c || !c->full)
++                return;
++        if (c->discarded) {
++                c->discarded = false;
++                return;
++        }
++        if (shadow_current(pctx, c, info))
++                return;
++        blit_rg(pctx, c->full, c->full->width0, c->full->height0,
++                plane, plane->width0, plane->height0, PIPE_TEX_FILTER_NEAREST);
++        c->src_writes = *info.writes;
++        c->epoch = v3d_external_epoch_read(v3d_yuv_screen_epoch(pctx));
++        c->resolved = false;
++}
++
++void
++mark_written(v3d_yuv_context *y)
++{
++        pipe_resource *plane = y->luma->next;
++        v3d_yuv_plane_info info;
++        Chroma *c = chroma_of(plane, &info);
++        if (!c)
++                return;
++        c->dirty = true;
++        c->resolved = false;
++        c->discarded = false;
++        if (y->pending != plane)
++                pipe_resource_reference(&y->pending, plane);
++}
++
++} /* namespace */
++
++extern "C" enum pipe_format
++v3d_yuv_plane_format(enum pipe_format format)
++{
++        return format == PIPE_FORMAT_NV12 ? PIPE_FORMAT_R8_UNORM : format;
++}
++
++extern "C" enum pipe_format
++v3d_yuv_import_format(enum pipe_format format, unsigned plane)
++{
++        /* The luma plane keeps NV12, which is what makes the state tracker
++         * treat the image as a YUV render target; the chroma plane is a
++         * plain RG8 resource, as on the lowered path.
++         */
++        if (format == PIPE_FORMAT_NV12 && plane == 1)
++                return PIPE_FORMAT_R8G8_UNORM;
++        return format;
++}
++
++extern "C" int
++v3d_yuv_format_supported(enum pipe_format format,
++                         enum pipe_texture_target target,
++                         unsigned sample_count, unsigned usage)
++{
++        if (format != PIPE_FORMAT_NV12)
++                return -1;
++        /* Rendering is native; sampling is through per-plane views, which
++         * the state tracker builds when NV12 alone isn't sampleable. So NV12
++         * is supported exactly when rendering is asked for: the DRI frontend
++         * then imports it natively, the EGLImage path samples it by planes,
++         * and the RENDER_TARGET | SAMPLER_VIEW query for GL_EXT_YUV_target
++         * succeeds.
++         */
++        const unsigned ok = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW |
++                            PIPE_BIND_SAMPLER_VIEW_SUBOPTIMAL |
++                            PIPE_BIND_SHARED;
++        return (target == PIPE_TEXTURE_2D || target == PIPE_TEXTURE_RECT) &&
++               sample_count <= 1 && (usage & PIPE_BIND_RENDER_TARGET) &&
++               !(usage & ~ok);
++}
++
++extern "C" bool
++v3d_yuv_set_framebuffer(pipe_context *pctx, v3d_yuv_context *y,
++                        pipe_framebuffer_state *fb)
++{
++        pipe_resource *luma = fb->nr_cbufs >= 1 ? fb->cbufs[0].texture : nullptr;
++        if (luma && (luma->format != PIPE_FORMAT_NV12 || !luma->next))
++                luma = nullptr;
++
++        if (luma != y->luma)
++                y->prepared = false;
++        y->luma = nullptr;
++        if (!luma)
++                return false;
++
++        v3d_yuv_plane_info linfo;
++        if (!v3d_yuv_plane(luma, &linfo) || linfo.sand) {
++                static bool warned;
++                if (!warned) {
++                        warned = true;
++                        mesa_logw("v3d: GL_EXT_YUV_target can't render to a "
++                                  "SAND128 image; dropping its color buffer");
++                }
++                pipe_resource_reference(&fb->cbufs[0].texture, nullptr);
++                return false;
++        }
++
++        pipe_resource *plane = luma->next;
++        v3d_yuv_plane_info info;
++        Chroma *c = chroma_of(plane, &info);
++        if (!c)
++                return false;
++        if (!c->full) {
++                pipe_resource tmpl = {};
++                tmpl.target = PIPE_TEXTURE_2D;
++                tmpl.format = PIPE_FORMAT_R8G8_UNORM;
++                tmpl.width0 = luma->width0;
++                tmpl.height0 = luma->height0;
++                tmpl.depth0 = 1;
++                tmpl.array_size = 1;
++                tmpl.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
++                c->full = pctx->screen->resource_create(pctx->screen, &tmpl);
++                if (!c->full)
++                        return false;
++        }
++
++        /* Idempotent: the blitter restores the rewritten state. */
++        fb->cbufs[0].format = PIPE_FORMAT_R8_UNORM;
++        pipe_surface *rt1 = &fb->cbufs[1];
++        if (rt1->texture != c->full) {
++                pipe_resource_reference(&rt1->texture, c->full);
++                rt1->format = PIPE_FORMAT_R8G8_UNORM;
++                rt1->nr_samples = 0;
++                rt1->first_layer = 0;
++                rt1->last_layer = 0;
++                rt1->level = 0;
++        }
++        fb->nr_cbufs = std::max<unsigned>(fb->nr_cbufs, 2);
++        y->luma = luma;
++        return true;
++}
++
++extern "C" void
++v3d_yuv_before_draw(pipe_context *pctx, v3d_yuv_context *y,
++                    bool blitter_running)
++{
++        if (!blitter_running) {
++                if (y->pending && (!y->luma || y->pending != y->luma->next))
++                        resolve(pctx, y);
++                if (y->luma && !y->prepared)
++                        prepare(pctx, y);
++        }
++        if (y->luma)
++                mark_written(y);
++}
++
++extern "C" unsigned
++v3d_yuv_before_clear(pipe_context *pctx, v3d_yuv_context *y,
++                     bool blitter_running, unsigned buffers,
++                     uint32_t color_clear_mask, bool scissored)
++{
++        if (y->luma && (buffers & PIPE_CLEAR_COLOR0)) {
++                /* A full clear overwrites the whole shadow: no load. */
++                if (!scissored && (color_clear_mask & 0xf) == 0xf)
++                        y->prepared = true;
++                buffers |= PIPE_CLEAR_COLOR1;
++        }
++        if (y->luma || y->pending)
++                v3d_yuv_before_draw(pctx, y, blitter_running);
++        return buffers;
++}
++
++extern "C" const union pipe_color_union *
++v3d_yuv_clear_color(const v3d_yuv_context *y, unsigned rt,
++                    const union pipe_color_union *color,
++                    union pipe_color_union *tmp)
++{
++        if (!y->luma || rt != 1)
++                return color;
++        tmp->f[0] = color->f[1];
++        tmp->f[1] = color->f[2];
++        tmp->f[2] = 0.0f;
++        tmp->f[3] = 1.0f;
++        return tmp;
++}
++
++extern "C" unsigned
++v3d_yuv_rt_colormask(const v3d_yuv_context *y, unsigned rt, unsigned mask0,
++                     unsigned mask)
++{
++        if (!y->luma || rt != 1)
++                return mask;
++        /* U and V are the shader's G and B. */
++        return ((mask0 >> 1) & (PIPE_MASK_R | PIPE_MASK_G)) |
++               PIPE_MASK_B | PIPE_MASK_A;
++}
++
++extern "C" void
++v3d_yuv_flush(pipe_context *pctx, v3d_yuv_context *y)
++{
++        if (y->pending)
++                resolve(pctx, y);
++        y->prepared = false;   /* the next draw re-checks the plane */
++}
++
++extern "C" void
++v3d_yuv_invalidate(pipe_context *pctx, v3d_yuv_context *y, pipe_resource *prsc)
++{
++        if (prsc->format != PIPE_FORMAT_NV12 || !prsc->next)
++                return;
++        pipe_resource *plane = prsc->next;
++        v3d_yuv_plane_info info;
++        Chroma *c = chroma_of(plane, &info);
++        if (!c)
++                return;
++        /* The contents are undefined now: no resolve of earlier draws, and no
++         * load of the chroma for the next ones.
++         */
++        if (y->pending == plane)
++                pipe_resource_reference(&y->pending, nullptr);
++        c->dirty = false;
++        c->resolved = false;
++        c->discarded = true;
++        if (c->full)
++                pctx->invalidate_resource(pctx, c->full);
++}
++
++extern "C" void
++v3d_yuv_context_destroy(v3d_yuv_context *y)
++{
++        pipe_resource_reference(&y->pending, nullptr);
++        y->luma = nullptr;
++}
++
++extern "C" void
++v3d_yuv_chroma_free(void **chroma)
++{
++        Chroma *c = static_cast<Chroma *>(*chroma);
++        if (!c)
++                return;
++        pipe_resource_reference(&c->full, nullptr);
++        delete c;
++        *chroma = nullptr;
++}
+diff --git a/src/gallium/drivers/v3d/yuv_target.h b/src/gallium/drivers/v3d/yuv_target.h
+new file mode 100644
+index 0000000..904af06
+--- /dev/null
++++ b/src/gallium/drivers/v3d/yuv_target.h
+@@ -0,0 +1,86 @@
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * GL_EXT_YUV_target on V3D: rendering into an imported NV12 image
++ * (yuv_target.cpp). The C side of the driver calls these small hooks.
++ */
++#ifndef V3D_YUV_TARGET_H
++#define V3D_YUV_TARGET_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "pipe/p_defines.h"
++#include "util/format/u_formats.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct pipe_context;
++struct pipe_resource;
++struct pipe_framebuffer_state;
++union pipe_color_union;
++
++/* Per-context state. */
++struct v3d_yuv_context {
++        /* Bound NV12 luma plane (cbufs[0] of the framebuffer), or NULL. */
++        struct pipe_resource *luma;
++        /* Chroma plane whose full-resolution shadow is newer than it
++         * (holds a reference), or NULL.
++         */
++        struct pipe_resource *pending;
++        /* The shadow of the bound target holds its chroma plane's content. */
++        bool prepared;
++};
++
++/* What yuv_target.cpp needs from a v3d_resource (v3d_resource.c). */
++struct v3d_yuv_plane_info {
++        uint64_t *writes;
++        bool private_bo;
++        bool sand;
++        void **chroma;
++};
++bool v3d_yuv_plane(struct pipe_resource *prsc, struct v3d_yuv_plane_info *out);
++uint64_t *v3d_yuv_screen_epoch(struct pipe_context *pctx);
++
++/* The layout format of a plane resource: R8 for an NV12 luma plane. */
++enum pipe_format v3d_yuv_plane_format(enum pipe_format format);
++/* The resource format to import plane `plane` of a `format` image as. */
++enum pipe_format v3d_yuv_import_format(enum pipe_format format,
++                                       unsigned plane);
++/* -1 if format isn't handled here, else the is_format_supported answer. */
++int v3d_yuv_format_supported(enum pipe_format format,
++                             enum pipe_texture_target target,
++                             unsigned sample_count, unsigned usage);
++
++/* Rewrites a just-copied framebuffer state; returns whether an NV12 target
++ * is bound.
++ */
++bool v3d_yuv_set_framebuffer(struct pipe_context *pctx,
++                             struct v3d_yuv_context *y,
++                             struct pipe_framebuffer_state *fb);
++void v3d_yuv_before_draw(struct pipe_context *pctx, struct v3d_yuv_context *y,
++                         bool blitter_running);
++unsigned v3d_yuv_before_clear(struct pipe_context *pctx,
++                              struct v3d_yuv_context *y, bool blitter_running,
++                              unsigned buffers, uint32_t color_clear_mask,
++                              bool scissored);
++const union pipe_color_union *
++v3d_yuv_clear_color(const struct v3d_yuv_context *y, unsigned rt,
++                    const union pipe_color_union *color,
++                    union pipe_color_union *tmp);
++unsigned v3d_yuv_rt_colormask(const struct v3d_yuv_context *y, unsigned rt,
++                              unsigned mask0, unsigned mask);
++void v3d_yuv_flush(struct pipe_context *pctx, struct v3d_yuv_context *y);
++/* glInvalidateFramebuffer on an NV12 target: its chroma need not be loaded. */
++void v3d_yuv_invalidate(struct pipe_context *pctx, struct v3d_yuv_context *y,
++                        struct pipe_resource *prsc);
++void v3d_yuv_context_destroy(struct v3d_yuv_context *y);
++void v3d_yuv_chroma_free(void **chroma);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/mesa/main/clear.c b/src/mesa/main/clear.c
+index 0edb902..1d916a9 100644
+--- a/src/mesa/main/clear.c
++++ b/src/mesa/main/clear.c
+@@ -42,6 +42,7 @@
+ #include "api_exec_decl.h"
+ 
+ #include "state_tracker/st_cb_clear.h"
++#include "util/format/u_format.h"
+ 
+ void GLAPIENTRY
+ _mesa_ClearIndex( GLfloat c )
+@@ -121,6 +122,12 @@ color_buffer_writes_enabled(const struct gl_context *ctx, unsigned idx)
+    struct gl_renderbuffer *rb = ctx->DrawBuffer->_ColorDrawBuffers[idx];
+    GLuint c;
+ 
++   /* GL_EXT_YUV_target: a YUV format has no RGBA channels; the clear colour
++    * is its (Y, U, V, A).
++    */
++   if (rb && util_format_is_yuv((enum pipe_format)rb->Format))
++      return GET_COLORMASK(ctx->Color.ColorMask, idx) != 0;
++
+    if (rb) {
+       for (c = 0; c < 4; c++) {
+          if (GET_COLORMASK_BIT(ctx->Color.ColorMask, idx, c) &&

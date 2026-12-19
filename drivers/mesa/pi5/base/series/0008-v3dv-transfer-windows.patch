@@ -1,0 +1,444 @@
+--- a/src/broadcom/vulkan/v3dv_meta_copy.c
++++ b/src/broadcom/vulkan/v3dv_meta_copy.c
+@@ -1902,8 +1902,7 @@
+       .sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO,
+       .buffer = v3dv_buffer_to_handle(&src_buffer),
+       .memory = v3dv_device_memory_to_handle(src->planes[src_plane].mem),
+-      .memoryOffset = src->planes[src_plane].mem_offset +
+-         v3dv_layer_offset(src, 0, 0, src_plane),
++      .memoryOffset = v3dv_layer_offset(src, 0, 0, src_plane),
+    };
+    v3dv_buffer_bind_memory(&buf_bind_info);
+ 
+@@ -1927,6 +1926,166 @@
+                                    src->planes[src_plane].cpp,
+                                    0 /* color mask: full */, &ident_swizzle,
+                                    1, &copy_region);
++}
++
++/* The command buffer error flag is sticky. Never register an object when
++ * it was already set, or a later successful registration followed by
++ * immediate destruction would leave a second owner on the private list.
++ */
++static bool
++track_copy_object(struct v3dv_cmd_buffer *cmd_buffer, uint64_t obj,
++                  v3dv_cmd_buffer_private_obj_destroy_cb destroy)
++{
++   if (!cmd_buffer->state.oom) {
++      v3dv_cmd_buffer_add_private_obj(cmd_buffer, obj, destroy);
++      if (!cmd_buffer->state.oom)
++         return true;
++   }
++
++   destroy(v3dv_device_to_handle(cmd_buffer->device), obj,
++           &cmd_buffer->device->vk.alloc);
++   return false;
++}
++
++/* A shader copy renders up to dstOffset + extent. On V3D 7.1 an
++ * otherwise legal 8192-texel image can exceed the framebuffer limit,
++ * even for a one-texel write. Rebase only narrow R8 planes whose byte
++ * layout is invariant under a 4096-texel translation. The split falls
++ * on both an 8x8 utile boundary and a complete render tile.
++ */
++static bool
++copy_image_r8_windows(struct v3dv_cmd_buffer *cmd_buffer,
++                      struct v3dv_image *dst, struct v3dv_image *src,
++                      const VkImageCopy2 *region)
++{
++   const uint32_t limit = cmd_buffer->device->devinfo.max_framebuffer_size;
++   const uint64_t end_x = (uint64_t)region->dstOffset.x + region->extent.width;
++   const uint64_t end_y = (uint64_t)region->dstOffset.y + region->extent.height;
++   if (end_x <= limit && end_y <= limit)
++      return false;
++
++   const uint32_t cut = 4096;
++   if (limit < cut || cmd_buffer->device->devinfo.ver != 71 ||
++       dst->vk.image_type != VK_IMAGE_TYPE_2D ||
++       src->vk.image_type != VK_IMAGE_TYPE_2D ||
++       dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
++       src->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
++       dst->vk.mip_levels != 1 || src->vk.mip_levels != 1 ||
++       dst->vk.array_layers != 1 || src->vk.array_layers != 1 ||
++       region->dstSubresource.layerCount != 1 ||
++       region->srcSubresource.layerCount != 1 ||
++       region->dstOffset.x < 0 || region->dstOffset.y < 0)
++      return false;
++
++   const uint8_t dp = v3dv_plane_from_aspect(region->dstSubresource.aspectMask);
++   const uint8_t sp = v3dv_plane_from_aspect(region->srcSubresource.aspectMask);
++   const uint32_t w = dst->planes[dp].width;
++   const uint32_t h = dst->planes[dp].height;
++   const struct v3d_resource_slice *slice = &dst->planes[dp].slices[0];
++   if (dst->planes[dp].vk_format != VK_FORMAT_R8_UNORM ||
++       src->planes[sp].vk_format != VK_FORMAT_R8_UNORM ||
++       MIN2(w, h) > 8 || MAX2(w, h) > 2 * cut ||
++       end_x > w || end_y > h ||
++       (slice->tiling != V3D_TILING_LINEARTILE &&
++        slice->tiling != V3D_TILING_RASTER))
++      return false;
++
++   const bool vertical = h > w;
++   const uint32_t length = vertical ? h : w;
++   const uint32_t start = vertical ? region->dstOffset.y : region->dstOffset.x;
++   const uint32_t end = vertical ? end_y : end_x;
++   const bool raster = slice->tiling == V3D_TILING_RASTER;
++
++   /* Raster images use the original row pitch even in the right window.
++    * A narrow LT image is one row or column of consecutive 64-byte utiles.
++    */
++   if ((raster && (slice->stride < w || slice->stride >= (1u << 20))) ||
++       (!raster && slice->stride != align(w, 8)))
++      return false;
++
++   struct v3dv_device_memory *mem = dst->planes[dp].mem;
++   if (dst->planes[dp].mem_offset > mem->bo->size)
++      return false;
++   const uint64_t base = dst->planes[dp].mem_offset + slice->offset;
++   const uint64_t span = raster ? (uint64_t)(h - 1) * slice->stride + w :
++                                  (uint64_t)DIV_ROUND_UP(length, 8) * 64;
++   if (base > UINT32_MAX || span > slice->size ||
++       base + span > mem->bo->size ||
++       base + span + mem->bo->offset > (1ull << 32))
++      return false;
++
++   struct v3dv_device *device = cmd_buffer->device;
++   VkDevice vk_device = v3dv_device_to_handle(device);
++   for (uint32_t origin = start / cut * cut; origin < end; origin += cut) {
++      const uint32_t size = MIN2(cut, length - origin);
++      const uint32_t first = MAX2(origin, start);
++      const uint32_t count = MIN2(origin + size, end) - first;
++      const uint64_t delta = raster ?
++         (uint64_t)origin * (vertical ? slice->stride : 1) :
++         (uint64_t)(origin / 8) * 64;
++
++      const VkImageCreateInfo info = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
++         .imageType = VK_IMAGE_TYPE_2D,
++         .format = VK_FORMAT_R8_UNORM,
++         .extent = { vertical ? w : size, vertical ? size : h, 1 },
++         .mipLevels = 1,
++         .arrayLayers = 1,
++         .samples = VK_SAMPLE_COUNT_1_BIT,
++         .tiling = raster ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
++         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++      };
++      VkImage handle;
++      if (v3dv_CreateImage(vk_device, &info, &device->vk.alloc, &handle) !=
++          VK_SUCCESS) {
++         v3dv_flag_oom(cmd_buffer, NULL);
++         return true;
++      }
++      struct v3dv_image *alias = v3dv_image_from_handle(handle);
++      struct v3d_resource_slice *local = &alias->planes[0].slices[0];
++      if (local->tiling != slice->tiling || local->offset) {
++         mesa_loge("V3DV: incompatible transfer window layout");
++         v3dv_DestroyImage(vk_device, handle, &device->vk.alloc);
++         v3dv_flag_oom(cmd_buffer, NULL);
++         return true;
++      }
++      if (!track_copy_object(
++             cmd_buffer, (uintptr_t)handle,
++             (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyImage))
++         return true;
++      alias->planes[0].mem = mem;
++      alias->planes[0].mem_offset = base + delta;
++      if (raster) {
++         local->stride = slice->stride;
++         local->size = (info.extent.height - 1) * local->stride +
++                       info.extent.width;
++         alias->planes[0].size = local->size;
++      }
++
++      VkImageCopy2 part = *region;
++      part.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++      if (vertical) {
++         part.dstOffset.y = first - origin;
++         part.srcOffset.y += first - start;
++         part.extent.height = count;
++      } else {
++         part.dstOffset.x = first - origin;
++         part.srcOffset.x += first - start;
++         part.extent.width = count;
++      }
++      const bool recorded = src->tiled ?
++         copy_image_blit(cmd_buffer, alias, src, &part) :
++         copy_image_linear_texel_buffer(cmd_buffer, alias, src, &part);
++      if (!recorded) {
++         mesa_loge("V3DV: failed to record transfer window");
++         v3dv_flag_oom(cmd_buffer, NULL);
++      }
++      if (cmd_buffer->state.oom)
++         return true;
++   }
++   return true;
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+@@ -1943,8 +2102,12 @@
+    cmd_buffer->state.is_transfer = true;
+ 
+    for (uint32_t i = 0; i < info->regionCount; i++) {
++      if (cmd_buffer->state.oom)
++         break;
+       const VkImageCopy2 *region = &info->pRegions[i];
+       if (copy_image_tfu(cmd_buffer, dst, src, region))
++         continue;
++      if (copy_image_r8_windows(cmd_buffer, dst, src, region))
+          continue;
+       if (copy_image_tlb(cmd_buffer, dst, src, region))
+          continue;
+@@ -2361,9 +2524,12 @@
+       assert(cmd_buffer->meta.texel_buffer_copy.dspool != VK_NULL_HANDLE);
+       const VkDescriptorPool _pool = cmd_buffer->meta.texel_buffer_copy.dspool;
+ 
+-      v3dv_cmd_buffer_add_private_obj(
+-         cmd_buffer, (uintptr_t) _pool,
+-         (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyDescriptorPool);
++      if (!track_copy_object(
++             cmd_buffer, (uintptr_t) _pool,
++             (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyDescriptorPool)) {
++         cmd_buffer->meta.texel_buffer_copy.dspool = VK_NULL_HANDLE;
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
+ 
+       struct v3dv_descriptor_pool *pool =
+          v3dv_descriptor_pool_from_handle(_pool);
+@@ -2785,9 +2951,12 @@
+                               &(*pipeline)->key, *pipeline);
+       mtx_unlock(&device->meta.mtx);
+    } else {
+-      v3dv_cmd_buffer_add_private_obj(
+-         cmd_buffer, (uintptr_t)*pipeline,
+-         (v3dv_cmd_buffer_private_obj_destroy_cb)destroy_meta_texel_buffer_copy_pipeline);
++      if (!track_copy_object(
++             cmd_buffer, (uintptr_t)*pipeline,
++             (v3dv_cmd_buffer_private_obj_destroy_cb)destroy_meta_texel_buffer_copy_pipeline)) {
++         *pipeline = NULL;
++         return false;
++      }
+    }
+ 
+    return true;
+@@ -2800,6 +2969,8 @@
+    if (*pipeline) {
+       if ((*pipeline)->pass)
+          v3dv_DestroyRenderPass(_device, (*pipeline)->pass, &device->vk.alloc);
++      if ((*pipeline)->pass_no_load)
++         v3dv_DestroyRenderPass(_device, (*pipeline)->pass_no_load, &device->vk.alloc);
+       if ((*pipeline)->pipeline)
+          v3dv_DestroyPipeline(_device, (*pipeline)->pipeline, &device->vk.alloc);
+       vk_free(&device->vk.alloc, *pipeline);
+@@ -2895,7 +3066,7 @@
+                                             image->vk.image_type, num_layers > 1,
+                                             &pipeline);
+    if (!ok)
+-      return handled;
++      goto fail_before_push;
+    assert(pipeline && pipeline->pipeline && pipeline->pass);
+ 
+    /* Setup descriptor set for the source texel buffer. We don't have to
+@@ -2906,7 +3077,7 @@
+    VkDescriptorSet set;
+    result = allocate_texel_buffer_copy_descriptor_set(cmd_buffer, &set);
+    if (result != VK_SUCCESS)
+-      return handled;
++      goto fail_before_push;
+ 
+    /* We can't pass region->bufferOffset here for the offset field because
+     * the texture base pointer in the texture shader state must be a 64-byte
+@@ -2927,11 +3098,12 @@
+                                   &cmd_buffer->device->vk.alloc,
+                                   &texel_buffer_view);
+    if (result != VK_SUCCESS)
+-      return handled;
++      goto fail_before_push;
+ 
+-   v3dv_cmd_buffer_add_private_obj(
+-      cmd_buffer, (uintptr_t)texel_buffer_view,
+-      (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyBufferView);
++   if (!track_copy_object(
++          cmd_buffer, (uintptr_t)texel_buffer_view,
++          (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyBufferView))
++      goto fail_before_push;
+ 
+    VkWriteDescriptorSet write = {
+       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+@@ -2946,6 +3118,8 @@
+ 
+    /* Push command buffer state before starting meta operation */
+    v3dv_cmd_buffer_meta_state_push(cmd_buffer, true);
++   if (cmd_buffer->state.oom)
++      return handled;
+ 
+    /* Bind common state for all layers and regions  */
+    VkCommandBuffer _cmd_buffer = v3dv_cmd_buffer_to_handle(cmd_buffer);
+@@ -2988,9 +3162,10 @@
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
+-   v3dv_cmd_buffer_add_private_obj(
+-      cmd_buffer, (uintptr_t)image_view,
+-      (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyImageView);
++   if (!track_copy_object(
++          cmd_buffer, (uintptr_t)image_view,
++          (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyImageView))
++      goto fail;
+ 
+    VkFramebufferCreateInfo fb_info = {
+       .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+@@ -3008,9 +3183,10 @@
+    if (result != VK_SUCCESS)
+       goto fail;
+ 
+-    v3dv_cmd_buffer_add_private_obj(
+-       cmd_buffer, (uintptr_t)fb,
+-       (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyFramebuffer);
++   if (!track_copy_object(
++          cmd_buffer, (uintptr_t)fb,
++          (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyFramebuffer))
++      goto fail;
+ 
+    /* For each layer */
+    for (uint32_t l = 0; l < num_layers; l++) {
+@@ -3131,8 +3307,16 @@
+       v3dv_CmdEndRenderPass2(_cmd_buffer, &sp_end_info);
+    } /* For each layer */
+ 
++   v3dv_cmd_buffer_meta_state_pop(cmd_buffer, true);
++   return handled;
++
+ fail:
+    v3dv_cmd_buffer_meta_state_pop(cmd_buffer, true);
++fail_before_push:
++   /* The path was selected. A failed recording must invalidate the
++    * whole command buffer, even when earlier windows succeeded.
++    */
++   v3dv_flag_oom(cmd_buffer, NULL);
+    return handled;
+ }
+ 
+@@ -4459,9 +4643,12 @@
+                               &(*pipeline)->key, *pipeline);
+       mtx_unlock(&device->meta.mtx);
+    } else {
+-      v3dv_cmd_buffer_add_private_obj(
+-         cmd_buffer, (uintptr_t)*pipeline,
+-         (v3dv_cmd_buffer_private_obj_destroy_cb)destroy_meta_blit_pipeline);
++      if (!track_copy_object(
++             cmd_buffer, (uintptr_t)*pipeline,
++             (v3dv_cmd_buffer_private_obj_destroy_cb)destroy_meta_blit_pipeline)) {
++         *pipeline = NULL;
++         return false;
++      }
+    }
+ 
+    return true;
+@@ -4563,9 +4750,12 @@
+       assert(cmd_buffer->meta.blit.dspool != VK_NULL_HANDLE);
+       const VkDescriptorPool _pool = cmd_buffer->meta.blit.dspool;
+ 
+-      v3dv_cmd_buffer_add_private_obj(
+-         cmd_buffer, (uintptr_t) _pool,
+-         (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyDescriptorPool);
++      if (!track_copy_object(
++             cmd_buffer, (uintptr_t) _pool,
++             (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyDescriptorPool)) {
++         cmd_buffer->meta.blit.dspool = VK_NULL_HANDLE;
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
+ 
+       struct v3dv_descriptor_pool *pool =
+          v3dv_descriptor_pool_from_handle(_pool);
+@@ -4816,7 +5006,7 @@
+                                dst->vk.samples, src->vk.samples,
+                                &pipeline);
+    if (!ok)
+-      return handled;
++      goto fail_before_push;
+    assert(pipeline && pipeline->pipeline &&
+           pipeline->pass && pipeline->pass_no_load);
+ 
+@@ -4840,14 +5030,17 @@
+    result = v3dv_CreateSampler(_device, &sampler_info, &device->vk.alloc,
+                                &sampler);
+    if (result != VK_SUCCESS)
+-      goto fail;
++      goto fail_before_push;
+ 
+-   v3dv_cmd_buffer_add_private_obj(
+-      cmd_buffer, (uintptr_t)sampler,
+-      (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroySampler);
++   if (!track_copy_object(
++          cmd_buffer, (uintptr_t)sampler,
++          (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroySampler))
++      goto fail_before_push;
+ 
+    /* Push command buffer state before starting meta operation */
+    v3dv_cmd_buffer_meta_state_push(cmd_buffer, true);
++   if (cmd_buffer->state.oom)
++      return handled;
+ 
+    /* Push state that is common for all layers */
+    v3dv_CmdBindPipeline(_cmd_buffer,
+@@ -4899,9 +5092,10 @@
+       if (result != VK_SUCCESS)
+          goto fail;
+ 
+-      v3dv_cmd_buffer_add_private_obj(
+-         cmd_buffer, (uintptr_t)dst_image_view,
+-         (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyImageView);
++      if (!track_copy_object(
++             cmd_buffer, (uintptr_t)dst_image_view,
++             (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyImageView))
++         goto fail;
+ 
+       VkFramebufferCreateInfo fb_info = {
+          .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+@@ -4924,9 +5118,10 @@
+                                       fb_info.height == dst_level_h &&
+                                       dst_is_padded_image;
+ 
+-      v3dv_cmd_buffer_add_private_obj(
+-         cmd_buffer, (uintptr_t)fb,
+-         (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyFramebuffer);
++      if (!track_copy_object(
++             cmd_buffer, (uintptr_t)fb,
++             (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyFramebuffer))
++         goto fail;
+ 
+       /* Setup descriptor set for blit source texture. We don't have to
+        * register the descriptor as a private command buffer object since
+@@ -4960,9 +5155,10 @@
+       if (result != VK_SUCCESS)
+          goto fail;
+ 
+-      v3dv_cmd_buffer_add_private_obj(
+-         cmd_buffer, (uintptr_t)src_image_view,
+-         (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyImageView);
++      if (!track_copy_object(
++             cmd_buffer, (uintptr_t)src_image_view,
++             (v3dv_cmd_buffer_private_obj_destroy_cb)v3dv_DestroyImageView))
++         goto fail;
+ 
+       VkDescriptorImageInfo image_info = {
+          .sampler = sampler,
+@@ -5050,8 +5246,16 @@
+       v3dv_CmdEndRenderPass2(_cmd_buffer, &sp_end_info);
+    }
+ 
++   v3dv_cmd_buffer_meta_state_pop(cmd_buffer, true);
++   return handled;
++
+ fail:
+    v3dv_cmd_buffer_meta_state_pop(cmd_buffer, true);
++fail_before_push:
++   /* The path was selected. A failed recording must invalidate the
++    * whole command buffer, even when earlier windows succeeded.
++    */
++   v3dv_flag_oom(cmd_buffer, NULL);
+ 
+    return handled;
+ }

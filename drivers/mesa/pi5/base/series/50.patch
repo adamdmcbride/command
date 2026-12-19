@@ -1,0 +1,23 @@
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -129,6 +129,20 @@
+         p|=nir_remove_dead_variables(s,nir_var_all,nullptr);
+         if (!p) break;
+     }
++    if ((tcs || s->info.stage == MESA_SHADER_TESS_EVAL) &&
++        (s->options->lower_doubles_options & nir_lower_fp64_full_software)) {
++        // The inlined FP64 helpers can leave an undefined scalar on
++        // an unused incoming phi edge. Materialize a legal value before
++        // stage conversion. Keep direct uses and all other types subject
++        // to the existing stage validators.
++        nir_lower_undef_to_zero(s, [](nir_undef_instr *u) {
++            if (u->def.bit_size != 64 || u->def.num_components != 1) return false;
++            nir_foreach_use_including_if(src, &u->def)
++                if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_phi)
++                    return false;
++            return true;
++        });
++    }
+     if(s->info.stage==MESA_SHADER_VERTEX){
+         // Indirect VS outputs lowered to conditional assignments can leave
+         // undefined inputs to phi nodes. Resolve these before SSBO stores.

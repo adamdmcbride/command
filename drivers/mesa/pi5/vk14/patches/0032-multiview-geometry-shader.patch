@@ -1,0 +1,82 @@
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 88559fe..b89eef5 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -468,7 +468,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+       .storagePushConstant16 = true,
+       .storageInputOutput16 = false,
+       .multiview = true,
+-      .multiviewGeometryShader = false,
++      .multiviewGeometryShader = true,
+       .multiviewTessellationShader = false,
+       .variablePointersStorageBuffer = true,
+       /* FIXME: this needs support for non-constant index on UBO/SSBO */
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 0f4958f..0991b83 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -466,6 +466,40 @@ lower_float_atomics(nir_shader *nir)
+    return progress;
+ }
+ 
++static bool
++gs_write_view_index_layer(nir_shader *nir)
++{
++   nir_variable *layer =
++      nir_find_variable_with_location(nir, nir_var_shader_out, VARYING_SLOT_LAYER);
++   if (!layer) {
++      layer = nir_variable_create(nir, nir_var_shader_out, glsl_int_type(),
++                                  "multiview_layer");
++      layer->data.location = VARYING_SLOT_LAYER;
++   }
++   nir->info.outputs_written |= VARYING_BIT_LAYER;
++
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_builder b = nir_builder_create(impl);
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr_safe(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_emit_vertex)
++               continue;
++            b.cursor = nir_before_instr(instr);
++            nir_def *v = nir_load_system_value(&b, nir_intrinsic_load_view_index,
++                                               0, 1, 32);
++            nir_store_var(&b, layer, v, 0x1);
++            progress = true;
++         }
++      }
++      nir_progress(progress, impl, nir_metadata_control_flow);
++   }
++   return progress;
++}
++
+ static void
+ preprocess_nir(nir_shader *nir)
+ {
+@@ -4074,9 +4108,7 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+    VkResult vk_result;
+ 
+    const uint32_t view_mask = pipeline->multiview_info.view_mask;
+-   assert(!view_mask ||
+-          (!pipeline->has_gs && !pipeline->stages[BROADCOM_SHADER_GEOMETRY]));
+-   if (view_mask) {
++   if (view_mask && !pipeline->stages[BROADCOM_SHADER_GEOMETRY]) {
+       vk_result = pipeline_add_passthrough_gs(pipeline, cache, pAllocator, true);
+       if (vk_result != VK_SUCCESS)
+          return vk_result;
+@@ -4167,6 +4199,12 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+       if (vk_result != VK_SUCCESS)
+          return vk_result;
+    }
++   /* multiviewGeometryShader: the draw is replayed per view (as with the
++    * passthrough GS), and the application's GS writes the view index to
++    * gl_Layer with every vertex.
++    */
++   if (p_stage_gs && pipeline->multiview_info.view_mask)
++      NIR_PASS(_, p_stage_gs->nir, gs_write_view_index_layer);
+    if (!p_stage_fs->nir) {
+       vk_result = pipeline_stage_init_nir(p_stage_fs, pipeline, cache);
+       if (vk_result != VK_SUCCESS)

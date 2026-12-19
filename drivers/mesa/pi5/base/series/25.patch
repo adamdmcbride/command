@@ -1,0 +1,285 @@
+diff --git a/src/gallium/drivers/v3d/patches/commands.hpp b/src/gallium/drivers/v3d/patches/commands.hpp
+index f933077..7cde515 100644
+--- a/src/gallium/drivers/v3d/patches/commands.hpp
++++ b/src/gallium/drivers/v3d/patches/commands.hpp
+@@ -8,12 +8,15 @@
+ namespace mesh {
+ struct Commands {
+     static constexpr unsigned capacity=256;
+-    static constexpr unsigned bytes=(capacity+1)*16;
+-    static_assert(capacity<=256); // Eight bits for each local ordinal.
++    // Two vec4s for the cursor, followed by two per patch. The only
++    // host-visible result is the four-byte continuation at offset 4.
++    static constexpr unsigned header=32, bytes=header+capacity*32;
++    enum Reply:unsigned { Pending, Done, MoreA, MoreB, Invalid };
++    static unsigned next(unsigned prior){return prior==MoreA?MoreB:MoreA;}
+ 
+     static bool fits(uint32_t size,uint32_t offset,uint32_t stride,uint32_t draws,
+                      bool indexed,uint32_t first_id){
+-        if(!draws||draws>capacity||((size|offset|stride)&3)||
++        if(!draws||((size|offset|stride)&3)||
+            first_id>UINT32_MAX-(draws-1))return false;
+         return uint64_t(offset)+uint64_t(draws-1)*stride+(indexed?20:16)<=size;
+     }
+@@ -46,12 +49,27 @@ struct Commands {
+         if(cmd.indirect_draw_count)
+             limit=nir_umin(&b,limit,load(3,c(cmd.indirect_draw_count_offset)));
+ 
+-        auto di=reg("draw"),total=reg("complete"),budget=reg("budget");
+-        auto element=reg("element"),instance=reg("instance"),primitive=reg("primitive");
+-        auto partial=reg("partial"),fault=reg("invalid");
++        // Bound both zero-length command runs and raw element scans. A
++        // partial run holds fewer than width entries so at most capacity
++        // patches can complete even across a window boundary.
++        const unsigned batch=capacity*(split?width:1);
++        auto read=[&](unsigned off){
++            return nir_load_ssbo(&b,1,32,c(1),c(off),.align_mul=4);
++        };
++        auto resume=[&](const char *name,unsigned off){
++            auto v=reg(name);put(v,read(off));return v;
++        };
++        auto previous=read(4);
++        auto di=resume("draw",8),element=resume("element",12);
++        auto instance=resume("instance",16),primitive=resume("primitive",20);
++        auto partial=resume("partial",24);
++        auto total=reg("complete"),steps=reg("steps"),seen=reg("seen"),fault=reg("invalid");
+         auto outer=nir_push_loop(&b);
+         auto draw=get(di);
+         nir_break_if(&b,nir_uge(&b,draw,limit));
++        nir_break_if(&b,nir_uge(&b,get(seen),c(capacity)));
++        nir_break_if(&b,nir_uge(&b,get(steps),c(batch)));
++        inc(seen);
+         auto address=plus(mul(draw,cmd.stride),cmd.offset);
+         auto count=load(0,address);
+         auto instances=load(0,plus(address,4));
+@@ -59,14 +77,8 @@ struct Commands {
+         auto bias=index_bytes?load(0,plus(address,12)):c(0);
+         auto base=load(0,plus(address,index_bytes?16:12));
+         auto active=nir_push_if(&b,nir_iand(&b,nir_uge(&b,count,c(width)),nir_ine_imm(&b,instances,0)));
+-        // Bound the multiplication operands before their product can be used.
+-        // Reject the entire submission on overflow, including its earlier draws.
+         auto patches=nir_udiv_imm(&b,count,width);
+-        auto invalid=nir_ior(&b,nir_ult(&b,c(capacity),patches),nir_ult(&b,c(capacity),instances));
+-        auto required=nir_imul(&b,patches,instances);
+-        auto remain=nir_isub(&b,c(capacity),get(budget));
+-        invalid=nir_ior(&b,invalid,nir_ult(&b,remain,required));
+-        invalid=nir_ior(&b,invalid,nir_ult(&b,nir_inot(&b,base),nir_isub(&b,instances,c(1))));
++        auto invalid=nir_ult(&b,nir_inot(&b,base),nir_isub(&b,instances,c(1)));
+         if(index_bytes){
+             invalid=nir_ior(&b,invalid,nir_ult(&b,c(elements),first));
+             invalid=nir_ior(&b,invalid,nir_ult(&b,nir_isub(&b,c(elements),first),count));
+@@ -75,12 +87,11 @@ struct Commands {
+         }
+         put(fault,nir_b2i32(&b,invalid));
+         nir_break_if(&b,invalid);
+-        put(budget,nir_iadd(&b,get(budget),required));
+-        put(instance,c(0));
+         auto repeat=nir_push_loop(&b);
+         nir_break_if(&b,nir_uge(&b,get(instance),instances));
+-        put(element,c(0));put(primitive,c(0));put(partial,c(0));
++        nir_break_if(&b,nir_uge(&b,get(steps),c(batch)));
+         auto run=nir_push_loop(&b);
++        nir_break_if(&b,nir_uge(&b,get(steps),c(batch)));
+         auto n=get(element);
+         nir_break_if(&b,nir_uge(&b,n,split?count:patches));
+         auto origin=nir_iadd(&b,first,split?n:mul(n,width));
+@@ -98,20 +109,30 @@ struct Commands {
+             put(partial,c(0));
+             origin=nir_isub(&b,origin,c(width-1));
+         }
+-        auto packed=nir_ior(&b,get(primitive),nir_ior(&b,mul(get(instance),256),mul(draw,65536)));
+-        auto record=nir_vec4(&b,origin,bias,base,packed);
+-        nir_store_ssbo(&b,record,c(1),mul(plus(get(total),1),16),
+-                       .write_mask=15,.access=ACCESS_NON_READABLE,.align_mul=4);
++        auto at=mul(plus(get(total),1),32);
++        nir_store_ssbo(&b,nir_vec4(&b,origin,bias,base,get(primitive)),c(1),at,
++                       .write_mask=15,.align_mul=4);
++        nir_store_ssbo(&b,nir_vec2(&b,get(instance),draw),c(1),plus(at,16),
++                       .write_mask=3,.align_mul=4);
+         inc(total);inc(primitive);
+         if(split)nir_pop_if(&b,complete);
+-        inc(element);nir_pop_loop(&b,run);
++        inc(element);inc(steps);nir_pop_loop(&b,run);
++        nir_break_if(&b,nir_ult(&b,get(element),split?count:patches));
++        put(element,c(0));put(primitive,c(0));put(partial,c(0));
+         inc(instance);nir_pop_loop(&b,repeat);
++        nir_break_if(&b,nir_ult(&b,get(instance),instances));
++        put(instance,c(0));
+         nir_pop_if(&b,active);
+         inc(di);nir_pop_loop(&b,outer);
+-        auto bad=get(fault);
+-        auto length=nir_bcsel(&b,nir_ieq_imm(&b,bad,0),get(total),c(0));
+-        nir_store_ssbo(&b,nir_vec4(&b,length,bad,get(budget),limit),c(1),c(0),
+-                       .write_mask=15,.access=ACCESS_NON_READABLE,.align_mul=4);
++        auto invalid_page=nir_ine_imm(&b,get(fault),0);
++        auto length=nir_bcsel(&b,invalid_page,c(0),get(total));
++        auto more=nir_bcsel(&b,nir_ieq_imm(&b,previous,MoreA),c(MoreB),c(MoreA));
++        auto progress=nir_bcsel(&b,nir_ult(&b,get(di),limit),more,c(Done));
++        auto result=nir_bcsel(&b,invalid_page,c(Invalid),progress);
++        nir_store_ssbo(&b,nir_vec4(&b,get(instance),get(primitive),get(partial),c(0)),
++                       c(1),c(16),.write_mask=15,.align_mul=4);
++        nir_store_ssbo(&b,nir_vec4(&b,length,result,get(di),get(element)),
++                       c(1),c(0),.write_mask=15,.align_mul=4);
+         nir_lower_vars_to_ssa(b.shader);
+         nir_opt_dce(b.shader);
+         nir_shader_gather_info(b.shader,b.impl);
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 4ff2d16..46000a1 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -420,14 +420,19 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+         }
+         return PATCH_OK;
+     }
+-    if(cmd||split){
+-        restore.compute.bind(MESA_SHADER_COMPUTE,{});
+-        restart.launch(idx,state,cmd,split);
+-    }
+-    for(unsigned i=0;i<count;++i){
+-        if(i)scratch.before_reuse(ctx,b);
+-        batches[i].launch(state,b,used,restore);
++    for(;;){
++        if(cmd||split){
++            restore.compute.bind(MESA_SHADER_COMPUTE,{});
++            restart.launch(idx,state,cmd,split);
++        }
++        for(unsigned i=0;i<count;++i){
++            if(i)scratch.before_reuse(ctx,b);
++            batches[i].launch(state,b,used,restore);
++        }
++        if(!cmd)return PATCH_OK;
++        const auto result=restart.reply();
++        if(result!=PATCH_IDLE)return result;
++        scratch.before_reuse(ctx,b);
+     }
+-    return PATCH_OK;
+ }
+ }
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.h b/src/gallium/drivers/v3d/patches/dispatch.h
+index 6c39633..1affbaa 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -26,7 +26,7 @@ struct patch_bindings {
+ };
+ enum patch_result {
+     PATCH_IDLE, PATCH_OK, PATCH_EMPTY, PATCH_BAD_DRAW, PATCH_BAD_STAGE,
+-    PATCH_BAD_BINDING, PATCH_CAPACITY, PATCH_ALLOC, PATCH_COMPILE
++    PATCH_BAD_BINDING, PATCH_CAPACITY, PATCH_ALLOC, PATCH_COMPILE, PATCH_NO_REPLY
+ };
+ struct patch_state {
+     pipe_draw_func forward;
+diff --git a/src/gallium/drivers/v3d/patches/restart.hpp b/src/gallium/drivers/v3d/patches/restart.hpp
+index 9ae08ea..e0f2826 100644
+--- a/src/gallium/drivers/v3d/patches/restart.hpp
++++ b/src/gallium/drivers/v3d/patches/restart.hpp
+@@ -12,6 +12,7 @@ struct Restart {
+     pipe_context *ctx;
+     pipe_shader_buffer table{};
+     void *cs{};
++    unsigned previous=Commands::Pending;
+     explicit Restart(pipe_context *c):ctx(c){}
+     Restart(const Restart&)=delete;
+     Restart &operator=(const Restart&)=delete;
+@@ -86,6 +87,16 @@ struct Restart {
+         if(bytes>dev->caps.max_shader_buffer_size)return PATCH_CAPACITY;
+         table={pipe_buffer_create(dev,PIPE_BIND_SHADER_BUFFER,PIPE_USAGE_DEFAULT,bytes),0,bytes};
+         if(!table.buffer)return PATCH_ALLOC;
++        if(cmd){
++            // A cleared private header is also the first input cursor.
++            // Do not depend on contents of a recycled buffer.
++            if(!ctx->buffer_map||!ctx->buffer_unmap)return PATCH_BAD_BINDING;
++            pipe_transfer *transfer=nullptr;
++            auto mapped=pipe_buffer_map_range(ctx,table.buffer,0,Commands::header,PIPE_MAP_WRITE,&transfer);
++            if(!mapped)return PATCH_ALLOC;
++            memset(mapped,0,Commands::header);
++            pipe_buffer_unmap(ctx,transfer);
++        }
+         auto opts=dev->nir_options[MESA_SHADER_COMPUTE];
+         unsigned elements=info.index_size?info.index.resource->width0/info.index_size:0;
+         auto s=cmd?Commands::decode(opts,*cmd,width,info.index_size,elements,split,info.restart_index):
+@@ -98,6 +109,23 @@ struct Restart {
+         fetch.buffers[fetch.slots++]=table.buffer;
+         return PATCH_OK;
+     }
++    // Read only the private control word. The command data, restart
++    // carry and all ordinals stay in GPU buffers. Mapping can block.
++    patch_result reply(){
++        if(ctx->memory_barrier)ctx->memory_barrier(ctx,PIPE_BARRIER_UPDATE_BUFFER);
++        else ctx->flush(ctx,nullptr,0);
++        pipe_transfer *transfer=nullptr;
++        auto mapped=pipe_buffer_map_range(ctx,table.buffer,4,4,PIPE_MAP_READ,&transfer);
++        if(!mapped)return PATCH_ALLOC;
++        uint32_t ack;
++        memcpy(&ack,mapped,sizeof(ack));
++        pipe_buffer_unmap(ctx,transfer);
++        if(ack==Commands::Done)return PATCH_OK;
++        if(ack==Commands::Invalid)return PATCH_BAD_DRAW;
++        if(ack!=Commands::next(previous))return PATCH_NO_REPLY;
++        previous=ack;
++        return PATCH_IDLE;
++    }
+     void launch(pipe_resource *idx,patch_state &state,const pipe_draw_indirect_info *cmd,bool split)const{
+         auto read=[](pipe_resource *p){return pipe_shader_buffer{p,0,p->width0};};
+         pipe_shader_buffer io[4]={read(cmd?cmd->buffer:idx),table};
+diff --git a/src/gallium/drivers/v3d/patches/tess/control.hpp b/src/gallium/drivers/v3d/patches/tess/control.hpp
+index 3fc4781..1ebe0c7 100644
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -39,24 +39,16 @@ struct Grid {
+     }
+ };
+ 
+-// The table header is followed by records of four words. The last word
+-// packs the primitive and instance ordinals and the originating draw.
+-static inline nir_def *ordinals(nir_builder *b,const Grid &g){
++// Direct windows store a single vec4 per row. Indirect windows retain
++// the full primitive and instance numbers across draws and restarts.
++static inline nir_def *stream_id(nir_builder *b,const Grid &g,bool instance){
+     auto id=nir_channel(b,nir_load_workgroup_id(b),0);
+-    auto addr=nir_iadd_imm(b,nir_imul_imm(b,id,16),16*(g.first_patch+1)+12);
++    unsigned stride=g.window?16:32;
++    unsigned offset=g.window?(instance?8:4):(instance?16:12);
++    auto addr=nir_iadd_imm(b,nir_imul_imm(b,id,stride),stride*(g.first_patch+1)+offset);
+     return nir_load_ssbo(b,1,32,nir_imm_int(b,2),addr,.access=ACCESS_NON_WRITEABLE,.align_mul=4);
+ }
+ 
+-static inline nir_def *stream_id(nir_builder *b,const Grid &g,bool instance){
+-    if(g.window){
+-        auto id=nir_channel(b,nir_load_workgroup_id(b),0);
+-        auto addr=nir_iadd_imm(b,nir_imul_imm(b,id,16),instance?24:20);
+-        return nir_load_ssbo(b,1,32,nir_imm_int(b,2),addr,.access=ACCESS_NON_WRITEABLE,.align_mul=4);
+-    }
+-    auto ids=ordinals(b,g);
+-    return nir_iand_imm(b,instance?nir_ushr_imm(b,ids,8):ids,255);
+-}
+-
+ // The draw is allocated at the no-restart upper bound. Suppress the
+ // entire workgroup for a discarded patch, including all user barriers.
+ // Zero factors make the existing generator emit a zero-count command.
+diff --git a/src/gallium/drivers/v3d/patches/vertex.hpp b/src/gallium/drivers/v3d/patches/vertex.hpp
+index 9ca6065..da7c114 100644
+--- a/src/gallium/drivers/v3d/patches/vertex.hpp
++++ b/src/gallium/drivers/v3d/patches/vertex.hpp
+@@ -210,16 +210,17 @@ struct Fetch {
+             id=nir_iadd(b,nir_channel(b,rec,0),lane);
+             instance=nir_channel(b,rec,2);
+         }else if(grid.commands){
+-            auto addr=nir_imul_imm(b,nir_iadd_imm(b,patch,grid.first_patch+1),16);
++            auto addr=nir_imul_imm(b,nir_iadd_imm(b,patch,grid.first_patch+1),32);
+             auto rec=nir_load_ssbo(b,4,32,c(slots-1),addr,.access=ACCESS_NON_WRITEABLE,.align_mul=4);
+             id=nir_iadd(b,nir_channel(b,rec,0),lane);
+             signed_bias=nir_channel(b,rec,1);
+             base_instance=nir_channel(b,rec,2);
+-            auto ordinals=nir_channel(b,rec,3);
+-            auto local=nir_iand_imm(b,ordinals,255);
++            auto extra=nir_load_ssbo(b,2,32,c(slots-1),nir_iadd_imm(b,addr,16),
++                                     .access=ACCESS_NON_WRITEABLE,.align_mul=4);
++            auto local=nir_channel(b,rec,3);
+             first_vertex=index_size?signed_bias:nir_isub(b,nir_channel(b,rec,0),nir_imul_imm(b,local,grid.in));
+-            instance=nir_iand_imm(b,nir_ushr_imm(b,ordinals,8),255);
+-            draw_id=nir_iadd_imm(b,nir_ushr_imm(b,ordinals,16),grid.draw_base);
++            instance=nir_channel(b,extra,0);
++            draw_id=nir_iadd_imm(b,nir_channel(b,extra,1),grid.draw_base);
+         }else if(grid.restart){
+             auto ordinal=nir_iadd_imm(b,patch,grid.first_patch+1);
+             auto base=nir_load_ssbo(b,1,32,c(slots-1),nir_ishl_imm(b,ordinal,2),

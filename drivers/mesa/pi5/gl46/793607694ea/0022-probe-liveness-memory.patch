@@ -1,0 +1,103 @@
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index b6b3663588e..92a9eb0402b 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -6230,6 +6230,12 @@ v3d_nir_to_vir(struct v3d_compile *c)
+         if (c->probe_only) {
+                 vir_calculate_live_intervals(c);
+                 c->max_pressure = vir_get_max_temps(c);
++                /* Probed compiles wait while the other strategies are
++                 * probed; their liveness data (blocks x temps bits) would
++                 * stay allocated for each of them. Register allocation
++                 * rebuilds it when a probe is finished.
++                 */
++                vir_free_live_intervals(c);
+                 return;
+         }
+ 
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 0f4e528ed4e..45aa450e5ca 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -1498,6 +1498,7 @@ enum v3d_qpu_output_pack vir_get_pack(struct qinst *inst);
+ 
+ struct qreg vir_get_temp(struct v3d_compile *c);
+ void vir_calculate_live_intervals(struct v3d_compile *c);
++void vir_free_live_intervals(struct v3d_compile *c);
+ void vir_update_live_intervals_after_spill(struct v3d_compile *c,
+                                            uint32_t num_temps_before_spills);
+ int vir_get_nsrc(struct qinst *inst);
+diff --git a/src/broadcom/compiler/vir_live_variables.c b/src/broadcom/compiler/vir_live_variables.c
+index 517a0e9bab6..ce0c6c9309c 100644
+--- a/src/broadcom/compiler/vir_live_variables.c
++++ b/src/broadcom/compiler/vir_live_variables.c
+@@ -546,6 +546,28 @@ vir_update_live_intervals_after_spill(struct v3d_compile *c,
+         c->live_intervals_valid = true;
+ }
+ 
++/* Drops the liveness data; vir_calculate_live_intervals() rebuilds it. */
++void
++vir_free_live_intervals(struct v3d_compile *c)
++{
++        ralloc_free(c->temp_start);
++        ralloc_free(c->temp_end);
++        c->temp_start = NULL;
++        c->temp_end = NULL;
++
++        vir_for_each_block(block, c) {
++                ralloc_free(block->def);
++                ralloc_free(block->defin);
++                ralloc_free(block->defout);
++                ralloc_free(block->use);
++                ralloc_free(block->live_in);
++                ralloc_free(block->live_out);
++                block->def = block->defin = block->defout = NULL;
++                block->use = block->live_in = block->live_out = NULL;
++        }
++        c->live_intervals_valid = false;
++}
++
+ void
+ vir_calculate_live_intervals(struct v3d_compile *c)
+ {
+@@ -554,19 +576,8 @@ vir_calculate_live_intervals(struct v3d_compile *c)
+         /* We may be called more than once if we've rearranged the program to
+          * try to get register allocation to succeed.
+          */
+-        if (c->temp_start) {
+-                ralloc_free(c->temp_start);
+-                ralloc_free(c->temp_end);
+-
+-                vir_for_each_block(block, c) {
+-                        ralloc_free(block->def);
+-                        ralloc_free(block->defin);
+-                        ralloc_free(block->defout);
+-                        ralloc_free(block->use);
+-                        ralloc_free(block->live_in);
+-                        ralloc_free(block->live_out);
+-                }
+-        }
++        if (c->temp_start)
++                vir_free_live_intervals(c);
+ 
+         c->temp_start = rzalloc_array(c, int, c->num_temps);
+         c->temp_end = rzalloc_array(c, int, c->num_temps);
+@@ -593,6 +604,18 @@ vir_calculate_live_intervals(struct v3d_compile *c)
+         while (vir_live_variables_defin_defout_dataflow(c, bitset_words))
+                 ;
+ 
++        /* def and use are only inputs of the dataflow; the spill update
++         * reuses live_in/out and defin/out. Freeing them now keeps a third
++         * less memory per compile (several compiles of one program can be
++         * alive at once while strategies are compared).
++         */
++        vir_for_each_block(block, c) {
++                ralloc_free(block->def);
++                ralloc_free(block->use);
++                block->def = NULL;
++                block->use = NULL;
++        }
++
+         vir_compute_start_end(c, c->num_temps);
+ 
+         c->live_intervals_valid = true;

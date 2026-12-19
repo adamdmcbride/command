@@ -1,0 +1,76 @@
+v3d: keep a failed compile out of the disk cache and skip its draws
+
+When every strategy fails register allocation, v3d_compile() returns NULL
+and leaves prog_data unset; v3d_get_compiled_shader() then passed the NULL
+prog_data to v3d_disk_cache_store() and crashed (memcpy in blob_write_bytes),
+and the FS/GS update paths read it too. A failed variant now gets zeroed
+prog_data for its stage, no code and no disk-cache entry; with no code
+resource, v3d_check_compiled_shaders() and the compute path skip the draw
+or dispatch and log the failure once. The variant stays in the in-memory
+cache, so the failed compile is not retried every draw. Upstream Mesa has
+the same crash (held for sending upstream, not sent).
+
+diff --git a/src/gallium/drivers/v3d/v3d_disk_cache.c b/src/gallium/drivers/v3d/v3d_disk_cache.c
+index c66c51a..39784b4 100644
+--- a/src/gallium/drivers/v3d/v3d_disk_cache.c
++++ b/src/gallium/drivers/v3d/v3d_disk_cache.c
+@@ -199,6 +199,10 @@ v3d_disk_cache_store(struct v3d_context *v3d,
+         if (!cache)
+                 return;
+ 
++        /* A failed compile has no code and no prog_data to store. */
++        if (!qpu_insts || !qpu_size || !shader->prog_data.base)
++                return;
++
+         assert(uncompiled->base.type == PIPE_SHADER_IR_NIR);
+         nir_shader *nir = uncompiled->base.ir.nir;
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 3f28ffc..f349136 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -750,13 +750,24 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                 if (variant)
+                         ralloc_free(variant);
+ 
+-                /* qpu_insts being NULL can happen if the register allocation
+-                 * failed. At this point we can't really trigger an OpenGL API
+-                 * error, as the final compilation could happen on the draw
+-                 * call. So let's at least assert, so debug builds finish at
+-                 * this point.
++                /* qpu_insts is NULL when every strategy failed register
++                 * allocation. This can happen at draw time, where no GL error
++                 * can be raised. Keep a code-less variant: v3d_compile() left
++                 * prog_data unset, so give it zeroed prog_data for its stage
++                 * (the FS/GS update paths read the inputs from it), upload
++                 * nothing and keep it out of the disk cache. With no code
++                 * resource, v3d_check_compiled_shaders() and the compute path
++                 * skip the draw or dispatch and log the failure once. The
++                 * variant stays in the in-memory cache, so the failed compile
++                 * is not retried on every draw.
+                  */
+-                assert(qpu_insts);
++                if (!qpu_insts) {
++                        assert(!shader->prog_data.base);
++                        shader->prog_data.base =
++                                rzalloc_size(shader,
++                                             v3d_prog_data_size(s->info.stage));
++                        shader->qpu_size = 0;
++                }
+                 ralloc_steal(shader, shader->prog_data.base);
+ 
+                 if (shader->qpu_size) {
+@@ -765,8 +776,11 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                 }
+ 
+ #ifdef ENABLE_SHADER_CACHE
+-                v3d_disk_cache_store(v3d, key, cache_key.blake3, uncompiled,
+-                                     shader, qpu_insts, shader->qpu_size);
++                if (qpu_insts) {
++                        v3d_disk_cache_store(v3d, key, cache_key.blake3,
++                                             uncompiled, shader, qpu_insts,
++                                             shader->qpu_size);
++                }
+ #endif
+ 
+                 free(qpu_insts);

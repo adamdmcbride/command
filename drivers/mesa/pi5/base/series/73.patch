@@ -1,0 +1,356 @@
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 36c9f85..d9b9367 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -31,7 +31,9 @@ files_libv3d = files(
+   'v3d_fence.c',
+   'v3d_formats.c',
+   'v3d_job.c',
++  'v3d_pending.cpp',
++  'v3d_pending.h',
+   'v3d_program.c',
+   'v3d_query.c',
+   'v3d_query_buffer.cpp',
+   'v3d_query.h',
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 8f83357..30a70a1 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -34,6 +34,7 @@
+ #include "pipe/p_context.h"
+ #include "patches/dispatch.h"
+ #include "v3d_feedback_query.h"
++#include "v3d_pending.h"
+ #include "pipe/p_state.h"
+ #include "view_array.h"
+ #include "util/bitset.h"
+@@ -726,11 +727,7 @@ struct v3d_context {
+         uint32_t global_reset_count;
+         uint32_t context_reset_count;
+ 
+-        /**
+-         * If a compute job writes a resource read by a non-compute stage we
+-         * should sync on the last compute job.
+-         */
+-        bool sync_on_last_compute_job;
++        struct v3d_pending compute_writes;
+ 
+         struct v3d_feedback_totals feedback_totals;
+         uint32_t tf_prims_generated;
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index 37bdbfa..4c16259 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -205,14 +205,7 @@ v3d_flush_jobs_writing_resource(struct v3d_context *v3d,
+ 
+         struct v3d_resource *rsc = v3d_resource(prsc);
+ 
+-        /* We need to sync if graphics pipeline reads a resource written
+-         * by the compute pipeline. The same is needed for the case of
+-         * graphics-compute dependency but flushing the job.
+-         */
+-        if (!is_compute_pipeline && rsc->bo != NULL && rsc->compute_written) {
+-                v3d->sync_on_last_compute_job = true;
+-                rsc->compute_written = false;
+-        }
++        /* CSD writes are tracked by BO at actual CL submission. */
+         if (is_compute_pipeline && rsc->bo != NULL && rsc->graphics_written) {
+                 flush_cond = V3D_FLUSH_ALWAYS;
+                 rsc->graphics_written = false;
+@@ -646,23 +639,13 @@ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+         if (cl_offset(&job->bcl) > 0)
+                 v3d_X(devinfo, bcl_epilogue)(v3d, job);
+ 
+-        if (v3d->in_fence_fd >= 0) {
+-                /* pipe_caps.native_fence */
+-                if (drmSyncobjImportSyncFile(v3d->fd, v3d->in_syncobj,
+-                                             v3d->in_fence_fd)) {
+-                   mesa_loge("Failed to import native fence.");
+-                } else {
+-                   job->submit.in_sync_bcl = v3d->in_syncobj;
+-                }
+-                close(v3d->in_fence_fd);
+-                v3d->in_fence_fd = -1;
+-        } else {
+-                /* While the RCL will implicitly depend on the last RCL to have
+-                 * finished, we also need to block on any previous TFU job we
+-                 * may have dispatched.
+-                 */
+-                job->submit.in_sync_rcl = v3d->out_sync;
+-        }
++        /* Binning can run ahead of rendering. Check the final BO list
++         * at submit, regardless of FBO recording order or resource aliases. */
++        job->submit.in_sync_rcl = v3d->out_sync;
++        if (v3d_pending_reads(&v3d->compute_writes,
++                              (const uint32_t *)(uintptr_t)job->submit.bo_handles,
++                              job->submit.bo_handle_count))
++                job->submit.in_sync_bcl = v3d->out_sync;
+ 
+         /* Update the sync object for the last rendering by our context. */
+         job->submit.out_sync = v3d->out_sync;
+@@ -703,12 +686,19 @@ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+         v3d_clif_dump(v3d, job);
+ 
+         if (!V3D_DBG(NORAST)) {
+-                int ret;
+-                ret = v3d_ioctl(v3d->fd, DRM_IOCTL_V3D_SUBMIT_CL, &job->submit);
++                const bool ordered = job->submit.in_sync_bcl != 0;
++                if (!v3d_input_sync(v3d->fd, v3d->in_fence_fd, v3d->in_syncobj,
++                                    &job->submit.in_sync_bcl)) {
++                        mesa_loge("Could not prepare V3D binning dependencies");
++                        goto done;
++                }
++                int ret = v3d_ioctl(v3d->fd, DRM_IOCTL_V3D_SUBMIT_CL, &job->submit);
+                 if (ret) {
+                         mesa_loge_once("Draw call returned %s.  Expect corruption.",
+                                        strerror(errno));
+                 } else {
++                        v3d_sync_submitted(&v3d->compute_writes, &v3d->in_fence_fd,
++                                           ordered);
+                         if (v3d->active_perfmon)
+                                 v3d->active_perfmon->job_submitted = true;
+                         if (V3D_DBG(SYNC)) {
+diff --git a/src/gallium/drivers/v3d/v3d_pending.cpp b/src/gallium/drivers/v3d/v3d_pending.cpp
+new file mode 100644
+index 0000000..1c07a4a
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_pending.cpp
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: MIT
++#include "v3d_pending.h"
++#include <unistd.h>
++#include <fcntl.h>
++#include <xf86drm.h>
++#include <libsync.h>
++
++static constexpr unsigned capacity = sizeof(v3d_pending::handles) / sizeof(uint32_t);
++
++void
++v3d_pending_write(v3d_pending *pending, uint32_t handle)
++{
++        if (pending->count > capacity)
++                return;
++        for (unsigned i = 0; i < pending->count; ++i)
++                if (pending->handles[i] == handle)
++                        return;
++        if (pending->count < capacity)
++                pending->handles[pending->count] = handle;
++        ++pending->count;
++}
++
++bool
++v3d_pending_reads(const v3d_pending *pending, const uint32_t *handles, unsigned count)
++{
++        if (pending->count > capacity)
++                return true;
++        for (unsigned i = 0; i < pending->count; ++i)
++                for (unsigned j = 0; j < count; ++j)
++                        if (pending->handles[i] == handles[j])
++                                return true;
++        return false;
++}
++
++/* An incoming fence must not replace the local dependency. Keep the
++ * incoming fd owned by the context until the ioctl succeeds. */
++bool
++v3d_input_sync(int fd, int external, uint32_t imported, uint32_t *wait)
++{
++        if (external < 0)
++                return true;
++
++        int merged = -1;
++        if (*wait) {
++                int local = -1;
++                if (drmSyncobjExportSyncFile(fd, *wait, &local))
++                        return false;
++                merged = sync_merge("v3d", local, external);
++                close(local);
++                if (merged < 0)
++                        return false;
++        }
++        const int rc = drmSyncobjImportSyncFile(fd, imported,
++                                                 merged < 0 ? external : merged);
++        if (merged >= 0)
++                close(merged);
++        if (rc)
++                return false;
++        *wait = imported;
++        return true;
++}
++
++void
++v3d_sync_submitted(v3d_pending *pending, int *external, bool ordered)
++{
++        if (*external >= 0) {
++                close(*external);
++                *external = -1;
++        }
++        /* Subsequent binning submissions on this context follow this wait.
++         * CSD and unrelated RCL dependencies alone do not order binning. */
++        if (ordered)
++                pending->count = 0;
++}
+diff --git a/src/gallium/drivers/v3d/v3d_pending.h b/src/gallium/drivers/v3d/v3d_pending.h
+new file mode 100644
+index 0000000..7aa354c
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_pending.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdint.h>
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Context-local GEM names. No resource references or dangling pointers.
++ * Overflow makes the next bin job wait unconditionally. */
++struct v3d_pending {
++        uint32_t handles[32];
++        unsigned count;
++};
++
++void v3d_pending_write(struct v3d_pending *pending, uint32_t handle);
++bool v3d_pending_reads(const struct v3d_pending *pending,
++                       const uint32_t *handles, unsigned count);
++bool v3d_input_sync(int fd, int external, uint32_t imported, uint32_t *wait);
++void v3d_sync_submitted(struct v3d_pending *pending, int *external, bool ordered);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gallium/drivers/v3d/v3d_resource.h b/src/gallium/drivers/v3d/v3d_resource.h
+index d3b3125..f04fb40 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.h
++++ b/src/gallium/drivers/v3d/v3d_resource.h
+@@ -64,11 +64,6 @@ struct v3d_resource {
+         /* Only layer zero is addressable. Keep the full byte pitch above. */
+         bool tmu_layer_zero_only;
+ 
+-        /**
+-         * Indicates if the CS has written the resource
+-         */
+-        bool compute_written;
+-
+         /**
+          * Indicates if the Graphics pipeline has written the resource
+          */
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 93dbc61..4b7d73b 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -182,7 +182,8 @@ v3d_predraw_check_stage_inputs(struct pipe_context *pctx,
+                 struct pipe_shader_buffer *sb = &v3d->ssbo[s].sb[i];
+                 if (sb->buffer) {
+                         v3d_flush_jobs_reading_resource(v3d, sb->buffer,
+-                                                        V3D_FLUSH_NOT_CURRENT_JOB,
++                                                        s == MESA_SHADER_COMPUTE ?
++                                                        V3D_FLUSH_ALWAYS : V3D_FLUSH_NOT_CURRENT_JOB,
+                                                         s == MESA_SHADER_COMPUTE);
+                 }
+         }
+@@ -193,7 +194,8 @@ v3d_predraw_check_stage_inputs(struct pipe_context *pctx,
+                 struct v3d_image_view *view = &v3d->shaderimg[s].si[i];
+ 
+                 v3d_flush_jobs_reading_resource(v3d, view->base.resource,
+-                                                V3D_FLUSH_NOT_CURRENT_JOB,
++                                                s == MESA_SHADER_COMPUTE ?
++                                                V3D_FLUSH_ALWAYS : V3D_FLUSH_NOT_CURRENT_JOB,
+                                                 s == MESA_SHADER_COMPUTE);
+         }
+ 
+@@ -1311,14 +1313,6 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                 job->submit.in_sync_bcl = v3d->out_sync;
+         }
+ 
+-        /* We also need to ensure that compute is complete when render depends
+-         * on resources written by it.
+-         */
+-        if (v3d->sync_on_last_compute_job) {
+-                job->submit.in_sync_bcl = v3d->out_sync;
+-                v3d->sync_on_last_compute_job = false;
+-        }
+-
+         /* Mark SSBOs and images as being written.  We don't actually know
+          * which ones are read vs written, so just assume the worst.
+          */
+@@ -1653,6 +1647,11 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+                 }
+         }
+         v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_compute);
++        util_dynarray_foreach(&v3d->global_buffers, struct pipe_resource *, res) {
++                if (*res)
++                        v3d_flush_jobs_reading_resource(v3d, *res,
++                                                        V3D_FLUSH_ALWAYS, true);
++        }
+ 
+         v3d_update_compiled_compute(v3d);
+         if (!v3d->prog.compute || v3d->prog.compute->point_mode != point ||
+@@ -1812,12 +1811,22 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+         v3d->last_perfmon = v3d->active_perfmon;
+ 
+         if (!V3D_DBG(NORAST)) {
++                if (!v3d_input_sync(v3d->fd, v3d->in_fence_fd, v3d->in_syncobj,
++                                    &submit.in_sync)) {
++                        mesa_loge("Could not prepare V3D compute dependencies");
++                        v3d_job_free(v3d, job);
++                        goto release_uniforms;
++                }
+                 int ret = v3d_ioctl(screen->fd, DRM_IOCTL_V3D_SUBMIT_CSD,
+                                     &submit);
+                 if (ret) {
+                         mesa_loge_once("CSD submit call returned %s. Expect corruption.",
+                                        strerror(errno));
++                        v3d_job_free(v3d, job);
++                        goto release_uniforms;
+                 } else {
++                        v3d_sync_submitted(&v3d->compute_writes, &v3d->in_fence_fd,
++                                           false);
+                         if (v3d->active_perfmon)
+                                 v3d->active_perfmon->job_submitted = true;
+                         if (V3D_DBG(SYNC)) {
+@@ -1829,6 +1838,9 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+ 
+         v3d_job_free(v3d, job);
+ 
++        if (V3D_DBG(NORAST))
++                goto release_uniforms;
++
+         /* Mark SSBOs as being written.. we don't actually know which ones are
+          * read vs written, so just assume the worst
+          */
+@@ -1837,7 +1849,8 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+                 struct v3d_resource *rsc = v3d_resource(
+                         v3d->ssbo[MESA_SHADER_COMPUTE].sb[i].buffer);
+                 rsc->writes++;
+-                rsc->compute_written = true;
++                if (rsc->bo)
++                        v3d_pending_write(&v3d->compute_writes, rsc->bo->handle);
+         }
+ 
+         BITSET_FOREACH_SET(i,
+@@ -1846,7 +1859,8 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+                 struct v3d_resource *rsc = v3d_resource(
+                         v3d->shaderimg[MESA_SHADER_COMPUTE].si[i].base.resource);
+                 rsc->writes++;
+-                rsc->compute_written = true;
++                if (rsc->bo)
++                        v3d_pending_write(&v3d->compute_writes, rsc->bo->handle);
+         }
+ 
+         util_dynarray_foreach(&v3d->global_buffers, struct pipe_resource *, res) {
+@@ -1854,9 +1868,11 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+                 if (!rsc)
+                         continue;
+                 rsc->writes++;
+-                rsc->compute_written = true;
++                if (rsc->bo)
++                        v3d_pending_write(&v3d->compute_writes, rsc->bo->handle);
+         }
+ 
++release_uniforms:
+         v3d_bo_unreference(&uniforms.bo);
+         v3d_bo_unreference(&v3d->compute_shared_memory);
+ }

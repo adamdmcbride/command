@@ -1,0 +1,41 @@
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index c19a319..4f6a0e0 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -198,10 +198,13 @@ v3d_init_shader_caps(struct v3d_screen *screen)
+                 caps->max_texture_samplers =
+                 caps->max_sampler_views = V3D_MAX_TEXTURE_SAMPLERS;
+ 
++                /* Vertex and geometry stages may use SSBOs too, as in v3dv
++                 * (vertexPipelineStoresAndAtomics): the TMU serves every
++                 * stage. Their binning (coordinate) variants run the same
++                 * accesses again, which GL allows: a vertex shader may run
++                 * more than once per vertex. */
+                 caps->max_shader_buffers =
+-                        screen->has_cache_flush &&
+-                        (i != MESA_SHADER_VERTEX && i != MESA_SHADER_GEOMETRY) ?
+-                        PIPE_MAX_SHADER_BUFFERS : 0;
++                        screen->has_cache_flush ? PIPE_MAX_SHADER_BUFFERS : 0;
+ 
+                 caps->max_shader_images =
+                         screen->has_cache_flush ? PIPE_MAX_SHADER_IMAGES : 0;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 62bb23a..be23dcb 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1526,7 +1526,14 @@ v3d_draw_prepared(struct pipe_context *pctx, const struct pipe_draw_info *info,
+          * on the last submitted render, rather than tracking the last
+          * rendering to each texture's BO.
+          */
+-        if (v3d->tex[MESA_SHADER_VERTEX].num_textures || (indirect && indirect->buffer)) {
++        /* The same holds for storage buffers and images that the binning
++         * variants of the vertex and geometry shaders read. */
++        if (v3d->tex[MESA_SHADER_VERTEX].num_textures || (indirect && indirect->buffer) ||
++            !BITSET_IS_EMPTY(v3d->ssbo[MESA_SHADER_VERTEX].enabled_mask) ||
++            !BITSET_IS_EMPTY(v3d->ssbo[MESA_SHADER_GEOMETRY].enabled_mask) ||
++            !BITSET_IS_EMPTY(v3d->shaderimg[MESA_SHADER_VERTEX].enabled_mask) ||
++            !BITSET_IS_EMPTY(v3d->shaderimg[MESA_SHADER_GEOMETRY].enabled_mask) ||
++            v3d->tex[MESA_SHADER_GEOMETRY].num_textures) {
+                 static bool warned = false;
+                 if (!warned) {
+                         perf_debug("Blocking binner on last render due to "

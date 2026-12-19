@@ -1,0 +1,32 @@
+diff --git a/src/broadcom/compiler/vir_register_allocate.c b/src/broadcom/compiler/vir_register_allocate.c
+index 0cc66a44515..175d9a0b1d2 100644
+--- a/src/broadcom/compiler/vir_register_allocate.c
++++ b/src/broadcom/compiler/vir_register_allocate.c
+@@ -1765,16 +1765,26 @@ v3d_register_allocate(struct v3d_compile *c)
+                  * to: PHYS_COUNT >> thread_index physical registers, plus the
+                  * accumulators where they exist (pre-v71).
+                  */
+-                const uint32_t BULK_SPILL_CAP = 16;
++                /* Shaders that need thousands of spills (software fp64: an
++                 * inverse dmat4) took hundreds of 16-victim rounds, each a
++                 * full re-colouring of a graph of 10^5 nodes. Once a shader
++                 * has spilled 128 temps, the batch grows with the spills so
++                 * far (1/8 of them), so the rounds grow geometrically and the
++                 * overshoot stays under 1/8 of the spills. Ordinary shaders
++                 * never reach 128 spills and keep the batches above.
++                 */
+                 uint32_t budget = (PHYS_COUNT >> c->thread_index) +
+                                   (c->devinfo->has_accumulators ? ACC_COUNT : 0);
+                 uint32_t pressure = vir_get_max_temps(c);
+                 uint32_t excess = pressure > budget ? pressure - budget : 0;
++                const uint32_t BULK_SPILL_CAP = 16;
+                 uint32_t batch;
+                 if (excess > 2 * BULK_SPILL_CAP)        /* far over budget: full bulk */
+                         batch = BULK_SPILL_CAP;
+                 else
+                         batch = excess / 4 + 1;
++                if (c->spills >= 128)
++                        batch = MAX2(batch, c->spills / 8);
+                 assert(batch > 0);
+ 
+                 /* V3D 7.x has no accumulator restrictions to update between

@@ -1,0 +1,149 @@
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index af868bf5781..d0bc6f24e50 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -1052,10 +1052,107 @@ lower_wrap_emulation(nir_builder *b, nir_tex_instr *tex, void *data)
+  * LOD is <= 0, otherwise the minification filter on the nearest level or on
+  * the two nearest levels. Texel offsets are folded into the coordinate.
+  */
++/* Cube maps: the face and its (s, t) in [0, 1] (GL's table of major axes),
++ * and back from a face position to a direction. A corner texel outside the
++ * face maps to a direction that selects the neighbouring face, which gives
++ * the seamless filter's texel there (three faces meet at a corner; one of
++ * them is read).
++ */
++struct ff_cube {
++        nir_def *x, *y, *pos;   /* major axis is x, y, else z; its sign */
++        nir_def *s, *t;
++};
++
++static struct ff_cube
++ff_cube_face(nir_builder *b, nir_def *coord)
++{
++        nir_def *rx = nir_channel(b, coord, 0), *ry = nir_channel(b, coord, 1),
++                *rz = nir_channel(b, coord, 2);
++        nir_def *ax = nir_fabs(b, rx), *ay = nir_fabs(b, ry), *az = nir_fabs(b, rz);
++        struct ff_cube f;
++        f.x = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
++        f.y = nir_iand(b, nir_inot(b, f.x), nir_fge(b, ay, az));
++        nir_def *ma = nir_bcsel(b, f.x, rx, nir_bcsel(b, f.y, ry, rz));
++        f.pos = nir_fge_imm(b, ma, 0.0);
++        /* +X: (-z, -y)  -X: (z, -y)  +Y: (x, z)  -Y: (x, -z)  +Z: (x, -y)  -Z: (-x, -y) */
++        nir_def *sc = nir_bcsel(b, f.x, nir_bcsel(b, f.pos, nir_fneg(b, rz), rz),
++                                nir_bcsel(b, f.y, rx,
++                                          nir_bcsel(b, f.pos, rx, nir_fneg(b, rx))));
++        nir_def *tc = nir_bcsel(b, f.y, nir_bcsel(b, f.pos, rz, nir_fneg(b, rz)),
++                                nir_fneg(b, ry));
++        nir_def *inv = nir_frcp(b, nir_fabs(b, ma));
++        f.s = nir_fmul_imm(b, nir_fadd_imm(b, nir_fmul(b, sc, inv), 1.0), 0.5);
++        f.t = nir_fmul_imm(b, nir_fadd_imm(b, nir_fmul(b, tc, inv), 1.0), 0.5);
++        return f;
++}
++
++static nir_def *
++ff_cube_dir(nir_builder *b, const struct ff_cube *f, nir_def *s, nir_def *t)
++{
++        nir_def *sc = nir_fadd_imm(b, nir_fmul_imm(b, s, 2.0), -1.0);
++        nir_def *tc = nir_fadd_imm(b, nir_fmul_imm(b, t, 2.0), -1.0);
++        nir_def *one = nir_bcsel(b, f->pos, nir_imm_float(b, 1.0), nir_imm_float(b, -1.0));
++        /* inverse of the table above */
++        nir_def *x = nir_bcsel(b, f->x, one,
++                               nir_bcsel(b, f->y, sc, nir_bcsel(b, f->pos, sc, nir_fneg(b, sc))));
++        nir_def *y = nir_bcsel(b, f->y, one, nir_fneg(b, tc));
++        nir_def *z = nir_bcsel(b, f->x, nir_bcsel(b, f->pos, nir_fneg(b, sc), sc),
++                               nir_bcsel(b, f->y, nir_bcsel(b, f->pos, tc, nir_fneg(b, tc)), one));
++        return nir_vec3(b, x, y, z);
++}
++
++static nir_def *
++ff_level(nir_builder *b, nir_tex_instr *tex, nir_def *coord, nir_def *offset,
++         nir_def *level, nir_def *lod, bool linear, unsigned reduce);
++
++static nir_def *
++ff_level_cube(nir_builder *b, nir_tex_instr *tex, nir_def *coord,
++              nir_def *level, nir_def *lod, bool linear, unsigned reduce)
++{
++        if (!linear)
++                return wrap_lookup_lod(b, tex, coord, lod);
++        struct ff_cube face = ff_cube_face(b, coord);
++        nir_def *size = nir_channel(b, wrap_level_size(b, tex, level), 0);
++        nir_def *inv = nir_frcp(b, size);
++        nir_def *u = nir_fadd_imm(b, nir_fmul(b, face.s, size), -0.5);
++        nir_def *v = nir_fadd_imm(b, nir_fmul(b, face.t, size), -0.5);
++        nir_def *i0 = nir_ffloor(b, u), *j0 = nir_ffloor(b, v);
++        nir_def *f[2] = { nir_fsub(b, u, i0), nir_fsub(b, v, j0) };
++        nir_def *r[4];
++        for (unsigned k = 0; k < 4; k++) {
++                nir_def *s = nir_fmul(b, nir_fadd_imm(b, i0, (k & 1) ? 1.5 : 0.5), inv);
++                nir_def *t = nir_fmul(b, nir_fadd_imm(b, j0, (k & 2) ? 1.5 : 0.5), inv);
++                nir_def *d = ff_cube_dir(b, &face, s, t);
++                nir_def *c = tex->is_array ?
++                        nir_vec4(b, nir_channel(b, d, 0), nir_channel(b, d, 1),
++                                 nir_channel(b, d, 2), nir_channel(b, coord, 3)) : d;
++                r[k] = wrap_lookup_lod(b, tex, c, lod);
++        }
++        if (reduce) {
++                nir_def *acc = r[0];
++                for (unsigned k = 1; k < 4; k++) {
++                        nir_def *used = nir_imm_true(b);
++                        for (unsigned j = 0; j < 2; j++) {
++                                if ((k >> j) & 1)
++                                        used = nir_iand(b, used, nir_fgt_imm(b, f[j], 0.0));
++                        }
++                        nir_def *m = reduce == V3D_FF_REDUCE_MIN ? nir_fmin(b, acc, r[k]) :
++                                                                   nir_fmax(b, acc, r[k]);
++                        acc = nir_bcsel(b, used, m, acc);
++                }
++                return acc;
++        }
++        nir_def *a = v3d_lerp(b, r[0], r[1], nir_f2fN(b, f[0], r[0]->bit_size));
++        nir_def *c = v3d_lerp(b, r[2], r[3], nir_f2fN(b, f[0], r[0]->bit_size));
++        return v3d_lerp(b, a, c, nir_f2fN(b, f[1], r[0]->bit_size));
++}
++
+ static nir_def *
+ ff_level(nir_builder *b, nir_tex_instr *tex, nir_def *coord, nir_def *offset,
+          nir_def *level, nir_def *lod, bool linear, unsigned reduce)
+ {
++        if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
++                return ff_level_cube(b, tex, coord, level, lod, linear, reduce);
+         const bool rect = tex->sampler_dim == GLSL_SAMPLER_DIM_RECT;
+         const unsigned n = tex->coord_components - (tex->is_array ? 1 : 0);
+         nir_def *size = rect ? NULL : wrap_level_size(b, tex, level);
+@@ -1131,8 +1228,13 @@ lower_float_filter(nir_builder *b, nir_tex_instr *tex, void *data)
+         if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
+             tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+             tex->sampler_dim != GLSL_SAMPLER_DIM_3D &&
++            tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE &&
+             tex->sampler_dim != GLSL_SAMPLER_DIM_RECT)
+                 return false;
++        /* Cube lookups take no offsets. */
++        if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE &&
++            nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0)
++                return false;
+         if (tex->is_sparse || tex->is_shadow ||
+             nir_alu_type_get_base_type(tex->dest_type) != nir_type_float ||
+             nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index fccf3196caf..256eeb1f304 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -939,16 +939,14 @@ v3d_wrap_emulation(const struct pipe_sampler_state *ss, enum pipe_texture_target
+ 
+ /* OES_texture_float_linear and desktop GL: the TMU returns 32-bit float
+  * texels unfiltered, so a linear filter on one is done in the shader
+- * (V3D_FF_*). Cube maps keep the hardware result (their seams would need
+- * the face selection in the shader too).
++ * (V3D_FF_*), cube maps included (the shader selects the face).
+  */
+ uint16_t
+ v3d_float_filter_emulation(const struct pipe_sampler_state *ss,
+                            const struct pipe_sampler_view *view)
+ {
+         enum pipe_format f = view->format;
+-        if (view->target == PIPE_TEXTURE_CUBE || view->target == PIPE_TEXTURE_CUBE_ARRAY ||
+-            view->target == PIPE_BUFFER || util_format_is_pure_integer(f))
++        if (view->target == PIPE_BUFFER || util_format_is_pure_integer(f))
+                 return 0;
+         const bool f32 = util_format_is_float(f) && !util_format_is_depth_or_stencil(f) &&
+                          util_format_get_component_bits(f, UTIL_FORMAT_COLORSPACE_RGB,

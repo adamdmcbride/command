@@ -1,0 +1,312 @@
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 0a988d0..e12ff76 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -18,7 +18,7 @@ v3d_patch_control_options(const nir_shader_compiler_options *base) {
+     // bounds all per-vertex reads and only accepts writes by the owner.
+     static const auto control=[base]{
+         auto opts=*base;
+-        opts.support_indirect_inputs|=BITFIELD_BIT(MESA_SHADER_TESS_CTRL);
++        opts.support_indirect_inputs|=BITFIELD_BIT(MESA_SHADER_TESS_CTRL)|BITFIELD_BIT(MESA_SHADER_TESS_EVAL);
+         opts.support_indirect_outputs|=BITFIELD_BIT(MESA_SHADER_TESS_CTRL);
+         return opts;
+     }();
+@@ -38,11 +38,12 @@ nir_shader *normalize(nir_shader *s) {
+     nir_lower_vars_to_ssa(s);
+     nir_opt_deref(s);
+     nir_lower_system_values(s);
+-    if(!s->info.io_lowered&&s->info.stage==MESA_SHADER_TESS_CTRL) {
++    const bool tcs=s->info.stage==MESA_SHADER_TESS_CTRL;
++    if(!s->info.io_lowered&&(tcs||s->info.stage==MESA_SHADER_TESS_EVAL)) {
+         // In non-compact mode generic array lowering advances the semantic
+         // location for each factor. Outer and inner each occupy ONE slot.
+         bool arrays=false,vectors=false;
+-        nir_foreach_variable_with_modes(var,s,nir_var_shader_out) {
++        nir_foreach_variable_with_modes(var,s,(tcs?nir_var_shader_out:nir_var_shader_in)) {
+             const int slot=var->data.location;
+             if(slot!=VARYING_SLOT_TESS_LEVEL_OUTER&&slot!=VARYING_SLOT_TESS_LEVEL_INNER)continue;
+             const auto length=slot==VARYING_SLOT_TESS_LEVEL_OUTER?4u:2u;
+@@ -273,12 +274,17 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+     if (!batches) return PATCH_ALLOC;
+     Program source(normalize(nir_shader_clone(nullptr,b.source)));
+     if(!source) return PATCH_BAD_STAGE;
++    // Size through the last occupied location, including any explicit
++    // holes. The generator, control and evaluation stages share this grid.
++    const unsigned slots=std::max(1u,unsigned(util_last_bit(state.control->info.patch_outputs_written)));
++    if(slots>MAX_VARYING)return PATCH_BAD_STAGE;
+     Constants used;
+     unsigned pos=0;
+     for(unsigned instance=0;instance<info.instance_count;) {
+         auto instances=std::min(info.instance_count-instance,std::max(1u,per_batch/patches));
+         for(unsigned patch=0;patch<patches;patch+=per_batch) {
+-            control::Grid grid{state.width,unsigned(width),std::min(per_batch,patches-patch),instances,2,patch,instance};
++            control::Grid grid{state.width,unsigned(width),std::min(per_batch,patches-patch),instances,slots,patch,instance};
++            grid.mask=VARYING_BIT_POS|(state.control->info.outputs_written&control::Grid::generic);
+             if(pos>=count) return PATCH_CAPACITY;
+             auto status=batches[pos++].setup(ctx,state,grid,b,used,source.get(),f,attr,idx);
+             if(status!=PATCH_OK) return status;
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index 38e0543..78910bc 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -15,6 +15,10 @@ static bool supported(nir_intrinsic_instr *o,const Grid &g){
+     case nir_intrinsic_load_primitive_id:
+     case nir_intrinsic_load_patch_vertices_in:
+     case nir_intrinsic_load_tess_coord_xy:return o->def.bit_size==32;
++    case nir_intrinsic_load_tess_level_outer:
++    case nir_intrinsic_load_tess_level_inner:
++        return o->def.bit_size==32 &&
++               o->def.num_components==(o->intrinsic==nir_intrinsic_load_tess_level_outer?4:2);
+     case nir_intrinsic_load_input:
+     case nir_intrinsic_load_per_vertex_input:
+     case nir_intrinsic_store_output:break;
+@@ -23,7 +27,10 @@ static bool supported(nir_intrinsic_instr *o,const Grid &g){
+     const auto sem=nir_intrinsic_io_semantics(o);
+     auto slot=sem.location;
+     auto &offset=o->src[o->intrinsic==nir_intrinsic_load_input?0:1];
+-    if(!nir_src_is_const(offset)||nir_src_as_uint(offset)||sem.num_slots!=1)
++    if(slot>=VARYING_SLOT_VAR0){
++        if(!control::slot_range(sem,offset,g,o->intrinsic==nir_intrinsic_load_per_vertex_input))
++            return false;
++    }else if(!nir_src_is_const(offset)||nir_src_as_uint(offset)||sem.num_slots!=1)
+         return false;
+     if(o->intrinsic==nir_intrinsic_store_output)
+         return !nir_intrinsic_component(o)&&slot==VARYING_SLOT_POS&&o->src[0].ssa->num_components==4&&o->src[0].ssa->bit_size==32&&
+@@ -31,9 +38,12 @@ static bool supported(nir_intrinsic_instr *o,const Grid &g){
+     if(o->def.bit_size!=32||!o->def.num_components||
+        nir_intrinsic_component(o)+o->def.num_components>4)return false;
+     if(o->intrinsic==nir_intrinsic_load_input)
+-        return slot>=VARYING_SLOT_PATCH0&&slot<VARYING_SLOT_PATCH0+g.patch_slots;
+-    return (slot==VARYING_SLOT_POS||slot==VARYING_SLOT_VAR0)&&
+-           nir_src_is_const(o->src[0])&&nir_src_as_uint(o->src[0])<g.out;
++        return slot>=VARYING_SLOT_PATCH0||slot==VARYING_SLOT_TESS_LEVEL_OUTER||
++               (slot==VARYING_SLOT_TESS_LEVEL_INNER&&nir_intrinsic_component(o)+o->def.num_components<=2);
++    const auto idx=o->src[0];
++    return (slot==VARYING_SLOT_POS||slot>=VARYING_SLOT_VAR0)&&
++           idx.ssa->bit_size==32&&idx.ssa->num_components==1&&
++           (!nir_src_is_const(idx)||nir_src_as_uint(idx)<g.out);
+ }
+ 
+ // V3D exposes zero vertex SSBOs and RGBA-only texture buffer views.
+@@ -62,7 +72,7 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+     auto reject=[&]()->nir_shader*{ralloc_free(s);return nullptr;};
+     // Fold repeated system values and patch inputs before converting them to texture reads.
+     nir_opt_cse(s);
+-    if(!nir_lower_tess_coord_z(s,mode==TESS_PRIMITIVE_TRIANGLES))return reject();
++    nir_lower_tess_coord_z(s,mode==TESS_PRIMITIVE_TRIANGLES);
+     auto impl=nir_shader_get_entrypoint(s);
+     nir_foreach_function_impl(fn,s){
+         if(fn!=impl)return reject();
+@@ -70,7 +80,7 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+             if(ins->type==nir_instr_type_intrinsic){
+                 if(!evaluation::supported(nir_instr_as_intrinsic(ins),g))return reject();
+             }else if(ins->type!=nir_instr_type_load_const&&ins->type!=nir_instr_type_alu&&
+-                      ins->type!=nir_instr_type_phi)return reject();
++                      ins->type!=nir_instr_type_phi&&ins->type!=nir_instr_type_jump)return reject();
+         }
+     }
+     s->info.tess={};s->info.vs={};
+@@ -102,12 +112,27 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+             auto pair=nir_bcsel(&b,nir_test_mask(&b,index,1),nir_channels(&b,texel,12),nir_channels(&b,texel,3));
+             v=nir_fmul_imm(&b,nir_u2f32(&b,pair),1.f/65536);break;
+         }
++        case nir_intrinsic_load_tess_level_outer:
++        case nir_intrinsic_load_tess_level_inner:
+         case nir_intrinsic_load_input:
+         case nir_intrinsic_load_per_vertex_input:{
+-            auto location=gl_varying_slot(nir_intrinsic_io_semantics(op).location);
+-            auto vertex=op->intrinsic==nir_intrinsic_load_input?0:nir_src_as_uint(op->src[0]);
+-            auto off=4*poly_tcs_out_offs_el(vertex,location,g.patch_slots,Grid::mask);
++            const bool outer=op->intrinsic==nir_intrinsic_load_tess_level_outer;
++            const bool inner=op->intrinsic==nir_intrinsic_load_tess_level_inner;
++            auto location=outer?VARYING_SLOT_TESS_LEVEL_OUTER:inner?VARYING_SLOT_TESS_LEVEL_INNER:
++                          gl_varying_slot(nir_intrinsic_io_semantics(op).location);
++            auto off=4*poly_tcs_out_offs_el(0,location,g.patch_slots,g.mask);
+             auto address=nir_iadd_imm(&b,nir_imul_imm(&b,patch,g.stride()),off);
++            nir_def *inside=nullptr;
++            if(op->intrinsic==nir_intrinsic_load_per_vertex_input){
++                auto idx=op->src[0].ssa;
++                inside=nir_ult(&b,idx,nir_imm_int(&b,g.out));
++                auto i=nir_bcsel(&b,inside,idx,nir_imm_int(&b,0));
++                address=nir_iadd(&b,address,nir_imul_imm(&b,i,g.vertex_stride()));
++            }
++            if(location>=VARYING_SLOT_VAR0){
++                auto offset=op->src[op->intrinsic==nir_intrinsic_load_input?0:1];
++                address=control::slot_address(&b,address,nir_intrinsic_io_semantics(op),offset,inside);
++            }
+             // Components may straddle two texels. Do not read the following
+             // texel for aligned values at the end of the buffer.
+             auto q=nir_ushr_imm(&b,address,4);
+@@ -119,8 +144,10 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+             // The GL linker may pack scalars and subvectors within a slot.
+             // Swizzle only after recovering the full, possibly split, slot.
+             auto slot=nir_bcsel(&b,shifted,joined,lo);
+-            const unsigned mask=((1u<<op->def.num_components)-1u)<<nir_intrinsic_component(op);
++            const unsigned component=outer||inner?0:nir_intrinsic_component(op);
++            const unsigned mask=((1u<<op->def.num_components)-1u)<<component;
+             v=nir_channels(&b,slot,mask);
++            if(inside)v=nir_bcsel(&b,inside,v,nir_imm_zero(&b,v->num_components,32));
+             break;
+         }
+         case nir_intrinsic_store_output:{
+diff --git a/src/gallium/drivers/v3d/patches/tess/control.hpp b/src/gallium/drivers/v3d/patches/tess/control.hpp
+index 33f312d..03c6b2f 100644
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -5,21 +5,50 @@
+ #include "compiler/nir/nir_builder.h"
+ #include "poly_layout.hpp"
+ #include <cstdint>
++#include <vector>
+ 
+ namespace control {
+ struct Grid {
+     uint32_t in, out, patches, instances;
+     uint32_t patch_slots=1, first_patch=0, first_instance=0;
+-    static constexpr uint64_t mask = VARYING_BIT_POS | VARYING_BIT_VAR(0);
++    static constexpr uint64_t generic = BITFIELD64_RANGE(VARYING_SLOT_VAR0,MAX_VARYING);
++    uint64_t mask = VARYING_BIT_POS | VARYING_BIT_VAR(0);
++    uint32_t vertex_stride() const { return 16*util_bitcount64(mask); }
+     uint32_t stride() const { return poly_tcs_out_stride(patch_slots,out,mask); }
+     bool fits(uint64_t src, uint64_t dst) const {
+-        if (patch_slots<1 || patch_slots>2 || !in || in>32 || !out || out>32 || !patches || patches>65535 ||
++        if (!(mask&VARYING_BIT_POS) || (mask&~(VARYING_BIT_POS|generic)))return false;
++        if (patch_slots<1 || patch_slots>MAX_VARYING || !in || in>32 || !out || out>32 || !patches || patches>65535 ||
+             !instances || instances>65535) return false;
+         uint64_t count = uint64_t(patches)*instances;
+         return src<=UINT32_MAX && dst<=UINT32_MAX && count*in*16<=src && count*stride()<=dst;
+     }
+ };
+ 
++// User patch variables occupy a separate namespace from per-vertex
++// outputs. Mesa offsets are in vec4 slots even for a scalar access.
++static bool slot_range(nir_io_semantics sem,nir_src offset,const Grid &g,bool vertex) {
++    const unsigned start=sem.location, n=sem.num_slots;
++    if(!n || offset.ssa->bit_size!=32 || offset.ssa->num_components!=1)return false;
++    if(vertex){
++        if(start<VARYING_SLOT_VAR0 || start+n>VARYING_SLOT_MAX)return false;
++        // Dynamic array elements must be contiguous in the packed stream.
++        auto span=BITFIELD64_RANGE(start,n);
++        if((span&g.mask)!=span)return false;
++    }else if(start<VARYING_SLOT_PATCH0 || start+n>VARYING_SLOT_PATCH0+g.patch_slots)
++        return false;
++    return !nir_src_is_const(offset) || nir_src_as_uint(offset)<sem.num_slots;
++}
++
++static nir_def *slot_address(nir_builder *b,nir_def *base,nir_io_semantics sem,
++                              nir_src index,nir_def *&valid) {
++    if(nir_src_is_const(index))
++        return nir_iadd_imm(b,base,16*nir_src_as_uint(index));
++    auto inside=nir_ult(b,index.ssa,nir_imm_int(b,sem.num_slots));
++    valid=valid?nir_iand(b,valid,inside):inside;
++    auto safe=nir_bcsel(b,valid,index.ssa,nir_imm_int(b,0));
++    return nir_iadd(b,base,nir_ishl_imm(b,safe,4));
++}
++
+ // Only accept the explicit I/O subset consumed in this study. The two
+ // buffers are private and disjoint. There are no user SSBOs in this subset.
+ static bool supported(nir_intrinsic_instr *op, const Grid &g){
+@@ -53,13 +82,17 @@ static bool supported(nir_intrinsic_instr *op, const Grid &g){
+                       op->intrinsic==nir_intrinsic_load_per_vertex_input;
+     auto &offset=op->src[unsigned(write)+unsigned(vertex)];
+     auto value=write?op->src[0].ssa:&op->def;
+-    if(!nir_src_is_const(offset)||nir_src_as_uint(offset)!=0||
+-       sem.num_slots!=1||value->bit_size!=32||nir_intrinsic_component(op)+value->num_components>4)
++    if(value->bit_size!=32||nir_intrinsic_component(op)+value->num_components>4)
+         return false;
+-    if(vertex){
+-        if(slot!=VARYING_SLOT_POS &&
+-           (slot!=VARYING_SLOT_VAR0||op->intrinsic==nir_intrinsic_load_per_vertex_input))
++    if(slot>=VARYING_SLOT_VAR0) {
++        if(!slot_range(sem,offset,g,vertex)||op->intrinsic==nir_intrinsic_load_per_vertex_input)
+             return false;
++    }else if(!nir_src_is_const(offset)||nir_src_as_uint(offset)!=0||sem.num_slots!=1)
++        return false;
++    if(vertex){
++        if(slot!=VARYING_SLOT_POS&&slot<VARYING_SLOT_VAR0)return false;
++        auto id=op->src[write?1:0].ssa;
++        if(id->bit_size!=32||id->num_components!=1)return false;
+         if(write){
+             auto d=op->src[1].ssa;
+             if(nir_def_instr(d)->type!=nir_instr_type_intrinsic ||
+@@ -68,7 +101,7 @@ static bool supported(nir_intrinsic_instr *op, const Grid &g){
+         }
+         return true;
+     }
+-    return (slot>=VARYING_SLOT_PATCH0 && slot<VARYING_SLOT_PATCH0+g.patch_slots) || slot==VARYING_SLOT_TESS_LEVEL_OUTER ||
++    return slot>=VARYING_SLOT_PATCH0 || slot==VARYING_SLOT_TESS_LEVEL_OUTER ||
+         (slot==VARYING_SLOT_TESS_LEVEL_INNER && nir_intrinsic_component(op)+value->num_components<=2);
+ }
+ 
+@@ -97,9 +130,13 @@ static inline nir_shader *lower(nir_shader *original,const Grid &g,uint64_t src,
+     s->info.workgroup_size[0]=g.out;
+     s->info.workgroup_size[1]=s->info.workgroup_size[2]=1;
+     s->info.num_ssbos=2;
+-    nir_foreach_block(block,impl) nir_foreach_instr_safe(ins,block) {
+-        if(ins->type!=nir_instr_type_intrinsic) continue;
+-        auto op=nir_instr_as_intrinsic(ins);
++    // Guarding indirect stores can split blocks. Visit each original
++    // intrinsic exactly once, leaving newly generated SSBOs alone.
++    std::vector<nir_intrinsic_instr *> work;
++    nir_foreach_block(block,impl) nir_foreach_instr(ins,block)
++        if(ins->type==nir_instr_type_intrinsic)work.push_back(nir_instr_as_intrinsic(ins));
++    for(auto op:work) {
++        auto ins=&op->instr;
+         b.cursor=nir_before_instr(ins);
+         nir_def *v=nullptr;
+         switch(op->intrinsic){
+@@ -125,7 +162,7 @@ static inline nir_shader *lower(nir_shader *original,const Grid &g,uint64_t src,
+             unsigned constant=4*nir_intrinsic_component(op);
+             if(!input){
+                 auto slot=gl_varying_slot(nir_intrinsic_io_semantics(op).location);
+-                constant+=4*poly_tcs_out_offs_el(0,slot,g.patch_slots,Grid::mask);
++                constant+=4*poly_tcs_out_offs_el(0,slot,g.patch_slots,g.mask);
+             }
+             offset=nir_iadd_imm(&b,offset,constant);
+             nir_def *valid=nullptr;
+@@ -135,13 +172,19 @@ static inline nir_shader *lower(nir_shader *original,const Grid &g,uint64_t src,
+                     valid=nir_ult(&b,i,nir_imm_int(&b,input?g.in:g.out));
+                     i=nir_bcsel(&b,valid,i,nir_imm_int(&b,0));
+                 }
+-                offset=nir_iadd(&b,offset,nir_imul_imm(&b,i,input?16:32));
++                offset=nir_iadd(&b,offset,nir_imul_imm(&b,i,input?16:g.vertex_stride()));
++            }
++            if(nir_intrinsic_io_semantics(op).location>=VARYING_SLOT_VAR0) {
++                offset=slot_address(&b,offset,nir_intrinsic_io_semantics(op),
++                                    op->src[unsigned(write)+unsigned(vertex)],valid);
+             }
+             auto buf=nir_imm_int(&b,input?0:1);
+-            if(write)
++            if(write){
++                if(valid)nir_push_if(&b,valid);
+                 nir_store_ssbo(&b,op->src[0].ssa,buf,offset,.write_mask=nir_intrinsic_write_mask(op),
+                     .access=ACCESS_COHERENT,.align_mul=4);
+-            else {
++                if(valid)nir_pop_if(&b,nullptr);
++            }else {
+                 v=nir_load_ssbo(&b,op->def.num_components,32,buf,offset,.access=ACCESS_COHERENT,.align_mul=4);
+                 if(valid)v=nir_bcsel(&b,valid,v,nir_imm_zero(&b,v->num_components,32));
+             }
+@@ -149,7 +192,7 @@ static inline nir_shader *lower(nir_shader *original,const Grid &g,uint64_t src,
+         if(v)nir_def_rewrite_uses(&op->def,v);
+         nir_instr_remove(ins);
+     }
+-    nir_progress(true,impl,nir_metadata_control_flow);
++    nir_progress(true,impl,nir_metadata_none);
+     nir_shader_gather_info(s,impl);
+     return s;
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 29f5702..7bac1fb 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -660,7 +660,8 @@ v3d_screen_get_compiler_options(struct pipe_screen *pscreen,
+                 initialized = true;
+         }
+ 
+-        if (shader == MESA_SHADER_TESS_CTRL && devinfo->ver == 71 &&
++        if ((shader == MESA_SHADER_TESS_CTRL || shader == MESA_SHADER_TESS_EVAL) &&
++            devinfo->ver == 71 &&
+             devinfo->rev == 10 && devinfo->compat_rev == 2 &&
+             screen->has_csd && screen->has_cache_flush)
+                 return v3d_patch_control_options(&options);

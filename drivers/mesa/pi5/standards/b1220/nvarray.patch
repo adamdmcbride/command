@@ -1,0 +1,390 @@
+From 28d75cd58e1e454ae3731cf062e1d01e450a1536 Mon Sep 17 00:00:00 2001
+From: claude <claude@local>
+Date: Sat, 19 Dec 2026 10:09:27 -0500
+Subject: [PATCH] NV_texture_array, NV_shadow_samplers_array
+
+---
+ src/compiler/glsl/builtin_functions.cpp  | 29 +++++++++
+ src/compiler/glsl/glsl_lexer.ll          | 16 +++++
+ src/compiler/glsl/glsl_parser.yy         |  5 ++
+ src/compiler/glsl/glsl_parser_extras.cpp |  2 +
+ src/compiler/glsl/glsl_parser_extras.h   |  4 ++
+ src/mesa/glapi/glapi/gen/gl_API.xml      | 82 ++++++++++++++++++++++++
+ src/mesa/main/extensions_table.h         |  2 +
+ src/mesa/main/fbobject.c                 |  2 +-
+ src/mesa/main/genmipmap.c                |  2 +-
+ src/mesa/main/get.c                      |  6 ++
+ src/mesa/main/get_hash_params.py         |  8 ++-
+ src/mesa/main/pixelstore.c               |  6 +-
+ src/mesa/main/teximage.c                 |  6 +-
+ src/mesa/main/texobj.c                   |  2 +-
+ 14 files changed, 162 insertions(+), 10 deletions(-)
+
+diff --git a/src/compiler/glsl/builtin_functions.cpp b/src/compiler/glsl/builtin_functions.cpp
+index b2c40f6..057643f 100644
+--- a/src/compiler/glsl/builtin_functions.cpp
++++ b/src/compiler/glsl/builtin_functions.cpp
+@@ -239,6 +239,24 @@ texture_external_2d_y2y(const _mesa_glsl_parse_state *state)
+       state->is_version(0, 300);
+ }
+ 
++static bool
++texture_array_nv(const _mesa_glsl_parse_state *state)
++{
++   return state->es_shader && state->NV_texture_array_enable;
++}
++
++static bool
++texture_array_nv_derivs_only(const _mesa_glsl_parse_state *state)
++{
++   return derivatives_only(state) && texture_array_nv(state);
++}
++
++static bool
++texture_shadow_array_nv(const _mesa_glsl_parse_state *state)
++{
++   return state->es_shader && state->NV_shadow_samplers_array_enable;
++}
++
+ static bool
+ texture_shadow_cube_nv(const _mesa_glsl_parse_state *state)
+ {
+@@ -4242,6 +4260,17 @@ builtin_builder::create_builtins()
+                 _texture(ir_txb, v110_derivatives_only_deprecated_texture, &glsl_type_builtin_vec4,  &glsl_type_builtin_sampler2DShadow, &glsl_type_builtin_vec3),
+                 NULL);
+ 
++   add_function("texture2DArrayNV",
++                _texture(ir_tex, texture_array_nv, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2DArray, &glsl_type_builtin_vec3),
++                _texture(ir_txb, texture_array_nv_derivs_only, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2DArray, &glsl_type_builtin_vec3),
++                NULL);
++   add_function("texture2DArrayLodNV",
++                _texture(ir_txl, texture_array_nv, &glsl_type_builtin_vec4, &glsl_type_builtin_sampler2DArray, &glsl_type_builtin_vec3),
++                NULL);
++   add_function("shadow2DArrayNV",
++                _texture(ir_tex, texture_shadow_array_nv, &glsl_type_builtin_float, &glsl_type_builtin_sampler2DArrayShadow, &glsl_type_builtin_vec4),
++                NULL);
++
+    add_function("shadowCubeNV",
+                 _texture(ir_tex, texture_shadow_cube_nv, &glsl_type_builtin_float, &glsl_type_builtin_samplerCubeShadow, &glsl_type_builtin_vec4),
+                 _texture(ir_txb, texture_shadow_cube_nv, &glsl_type_builtin_float, &glsl_type_builtin_samplerCubeShadow, &glsl_type_builtin_vec4),
+diff --git a/src/compiler/glsl/glsl_lexer.ll b/src/compiler/glsl/glsl_lexer.ll
+index 9e0d366..e2675fe 100644
+--- a/src/compiler/glsl/glsl_lexer.ll
++++ b/src/compiler/glsl/glsl_lexer.ll
+@@ -520,6 +520,22 @@ isamplerCubeArray TYPE_WITH_ALT(400, 310, 400, 320, yyextra->ARB_texture_cube_ma
+ usamplerCubeArray TYPE_WITH_ALT(400, 310, 400, 320, yyextra->ARB_texture_cube_map_array_enable || yyextra->OES_texture_cube_map_array_enable || yyextra->EXT_texture_cube_map_array_enable, &glsl_type_builtin_usamplerCubeArray);
+ samplerCubeArrayShadow   TYPE_WITH_ALT(400, 310, 400, 320, yyextra->ARB_texture_cube_map_array_enable || yyextra->OES_texture_cube_map_array_enable || yyextra->EXT_texture_cube_map_array_enable, &glsl_type_builtin_samplerCubeArrayShadow);
+ 
++sampler2DArrayNV	{
++			  if (yyextra->NV_texture_array_enable) {
++			     yylval->type = &glsl_type_builtin_sampler2DArray;
++			     return BASIC_TYPE_TOK;
++			  } else
++			     return classify_identifier(yyextra, yytext, yyleng, yylval);
++		}
++
++sampler2DArrayShadowNV	{
++			  if (yyextra->NV_shadow_samplers_array_enable) {
++			     yylval->type = &glsl_type_builtin_sampler2DArrayShadow;
++			     return BASIC_TYPE_TOK;
++			  } else
++			     return classify_identifier(yyextra, yytext, yyleng, yylval);
++		}
++
+ samplerExternalOES		{
+ 			  if (yyextra->OES_EGL_image_external_enable || yyextra->OES_EGL_image_external_essl3_enable) {
+ 			     yylval->type = &glsl_type_builtin_samplerExternalOES;
+diff --git a/src/compiler/glsl/glsl_parser.yy b/src/compiler/glsl/glsl_parser.yy
+index 6051376..fdd948f 100644
+--- a/src/compiler/glsl/glsl_parser.yy
++++ b/src/compiler/glsl/glsl_parser.yy
+@@ -315,6 +315,11 @@ translation_unit:
+          state->symbols->add_default_precision_qualifier("samplerExternalOES", ast_precision_low);
+          state->symbols->add_default_precision_qualifier("__samplerExternal2DY2YEXT", ast_precision_low);
+          state->symbols->add_default_precision_qualifier("samplerCube", ast_precision_low);
++         /* GLSL ES 1.00 only: NV_texture_array / NV_shadow_samplers_array give their samplers lowp by default. */
++         if (state->language_version == 100) {
++            state->symbols->add_default_precision_qualifier("sampler2DArray", ast_precision_low);
++            state->symbols->add_default_precision_qualifier("sampler2DArrayShadow", ast_precision_low);
++         }
+          state->symbols->add_default_precision_qualifier("atomic_uint", ast_precision_high);
+       }
+       _mesa_glsl_initialize_types(state);
+diff --git a/src/compiler/glsl/glsl_parser_extras.cpp b/src/compiler/glsl/glsl_parser_extras.cpp
+index b2185a9..f70c045 100644
+--- a/src/compiler/glsl/glsl_parser_extras.cpp
++++ b/src/compiler/glsl/glsl_parser_extras.cpp
+@@ -865,7 +865,9 @@ static const _mesa_glsl_extension _mesa_glsl_supported_extensions[] = {
+    EXT(NV_shader_atomic_float),
+    EXT(NV_shader_atomic_int64),
+    EXT(NV_shader_noperspective_interpolation),
++   EXT(NV_shadow_samplers_array),
+    EXT(NV_shadow_samplers_cube),
++   EXT(NV_texture_array),
+    EXT(NV_viewport_array2),
+    EXT(OVR_multiview),
+    EXT(OVR_multiview2),
+diff --git a/src/compiler/glsl/glsl_parser_extras.h b/src/compiler/glsl/glsl_parser_extras.h
+index ef176cd..0fc49b6 100644
+--- a/src/compiler/glsl/glsl_parser_extras.h
++++ b/src/compiler/glsl/glsl_parser_extras.h
+@@ -966,8 +966,12 @@ struct _mesa_glsl_parse_state {
+    bool NV_shader_atomic_int64_warn;
+    bool NV_shader_noperspective_interpolation_enable;
+    bool NV_shader_noperspective_interpolation_warn;
++   bool NV_shadow_samplers_array_enable;
++   bool NV_shadow_samplers_array_warn;
+    bool NV_shadow_samplers_cube_enable;
+    bool NV_shadow_samplers_cube_warn;
++   bool NV_texture_array_enable;
++   bool NV_texture_array_warn;
+    bool NV_viewport_array2_enable;
+    bool NV_viewport_array2_warn;
+    bool OVR_multiview_enable;
+diff --git a/src/mesa/glapi/glapi/gen/gl_API.xml b/src/mesa/glapi/glapi/gen/gl_API.xml
+index ed4ff34..0b415ca 100644
+--- a/src/mesa/glapi/glapi/gen/gl_API.xml
++++ b/src/mesa/glapi/glapi/gen/gl_API.xml
+@@ -10863,6 +10863,88 @@
+   </function>
+ </category>
+ 
++<category name="GL_NV_texture_array">
++  <enum name="TEXTURE_2D_ARRAY_NV" value="0x8C1A"/>
++  <enum name="TEXTURE_BINDING_2D_ARRAY_NV" value="0x8C1D"/>
++  <enum name="MAX_ARRAY_TEXTURE_LAYERS_NV" value="0x88FF"/>
++  <enum name="FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER_NV" value="0x8CD4"/>
++  <enum name="SAMPLER_2D_ARRAY_NV" value="0x8DC1"/>
++  <enum name="UNPACK_SKIP_IMAGES_NV" value="0x806D"/>
++  <enum name="UNPACK_IMAGE_HEIGHT_NV" value="0x806E"/>
++  <function name="TexImage3DNV" es2="2.0" alias="TexImage3D">
++    <param name="target" type="GLenum"/>
++    <param name="level" type="GLint"/>
++    <param name="internalformat" type="GLenum"/>
++    <param name="width" type="GLsizei"/>
++    <param name="height" type="GLsizei"/>
++    <param name="depth" type="GLsizei"/>
++    <param name="border" type="GLint"/>
++    <param name="format" type="GLenum"/>
++    <param name="type" type="GLenum"/>
++    <param name="pixels" type="const GLvoid *" img_width="width" img_height="height" img_depth="depth" img_format="format" img_type="type" img_target="target" img_null_flag="true" img_pad_dimensions="true"/>
++  </function>
++  <function name="TexSubImage3DNV" es2="2.0" alias="TexSubImage3D">
++    <param name="target" type="GLenum"/>
++    <param name="level" type="GLint"/>
++    <param name="xoffset" type="GLint"/>
++    <param name="yoffset" type="GLint"/>
++    <param name="zoffset" type="GLint"/>
++    <param name="width" type="GLsizei"/>
++    <param name="height" type="GLsizei"/>
++    <param name="depth" type="GLsizei"/>
++    <param name="format" type="GLenum"/>
++    <param name="type" type="GLenum"/>
++    <param name="UNUSED" type="GLuint" padding="true"/>
++    <param name="pixels" type="const GLvoid *" img_width="width" img_height="height" img_depth="depth" img_xoff="xoffset" img_yoff="yoffset" img_zoff="zoffset" img_format="format" img_type="type" img_target="target" img_pad_dimensions="true"/>
++  </function>
++  <function name="CopyTexSubImage3DNV" es2="2.0" alias="CopyTexSubImage3D">
++    <param name="target" type="GLenum"/>
++    <param name="level" type="GLint"/>
++    <param name="xoffset" type="GLint"/>
++    <param name="yoffset" type="GLint"/>
++    <param name="zoffset" type="GLint"/>
++    <param name="x" type="GLint"/>
++    <param name="y" type="GLint"/>
++    <param name="width" type="GLsizei"/>
++    <param name="height" type="GLsizei"/>
++  </function>
++  <function name="CompressedTexImage3DNV" es2="2.0" alias="CompressedTexImage3D">
++    <param name="target" type="GLenum"/>
++    <param name="level" type="GLint"/>
++    <param name="internalformat" type="GLenum"/>
++    <param name="width" type="GLsizei"/>
++    <param name="height" type="GLsizei"/>
++    <param name="depth" type="GLsizei"/>
++    <param name="border" type="GLint"/>
++    <param name="imageSize" type="GLsizei" counter="true"/>
++    <param name="data" type="const GLvoid *" count="imageSize"/>
++  </function>
++  <function name="CompressedTexSubImage3DNV" es2="2.0" alias="CompressedTexSubImage3D">
++    <param name="target" type="GLenum"/>
++    <param name="level" type="GLint"/>
++    <param name="xoffset" type="GLint"/>
++    <param name="yoffset" type="GLint"/>
++    <param name="zoffset" type="GLint"/>
++    <param name="width" type="GLsizei"/>
++    <param name="height" type="GLsizei"/>
++    <param name="depth" type="GLsizei"/>
++    <param name="format" type="GLenum"/>
++    <param name="imageSize" type="GLsizei" counter="true"/>
++    <param name="data" type="const GLvoid *" count="imageSize"/>
++  </function>
++  <function name="FramebufferTextureLayerNV" es2="2.0" alias="FramebufferTextureLayer">
++    <param name="target" type="GLenum"/>
++    <param name="attachment" type="GLenum"/>
++    <param name="texture" type="GLuint"/>
++    <param name="level" type="GLint"/>
++    <param name="layer" type="GLint"/>
++  </function>
++</category>
++
++<category name="GL_NV_shadow_samplers_array">
++  <enum name="SAMPLER_2D_ARRAY_SHADOW_NV" value="0x8DC4"/>
++</category>
++
+ <category name="GL_EXT_framebuffer_blit_layers">
+   <function name="BlitFramebufferLayersEXT" es2="3.0">
+     <param name="srcX0" type="GLint"/>
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index ae7ae9b..9a915ad 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -457,7 +457,9 @@ EXT(NV_shadow_samplers_cube                 , dummy_true
+ EXT(NV_shader_atomic_float                  , NV_shader_atomic_float                 , GLL, GLC,  x ,  x , 2012)
+ EXT(NV_shader_atomic_int64                  , NV_shader_atomic_int64                 , GLL, GLC,  x ,  x , 2014)
+ EXT(NV_shader_noperspective_interpolation   , EXT_gpu_shader4                        ,  x ,  x ,  x ,  30, 2014)
++EXT(NV_shadow_samplers_array                , EXT_texture_array                      ,  x ,  x ,  x , ES2, 2012)
+ EXT(NV_texgen_reflection                    , dummy_true                             , GLL,  x ,  x ,  x , 1999)
++EXT(NV_texture_array                        , EXT_texture_array                      ,  x ,  x ,  x , ES2, 2012)
+ EXT(NV_texture_barrier                      , NV_texture_barrier                     , GLL, GLC,  x , ES2, 2009)
+ EXT(NV_texture_env_combine4                 , NV_texture_env_combine4                , GLL,  x ,  x ,  x , 1999)
+ EXT(NV_texture_npot_2D_mipmap               , ARB_texture_non_power_of_two           ,  x ,  x ,  x , ES2, 2011)
+diff --git a/src/mesa/main/fbobject.c b/src/mesa/main/fbobject.c
+index 7ecdcad..7d6f74f 100644
+--- a/src/mesa/main/fbobject.c
++++ b/src/mesa/main/fbobject.c
+@@ -3967,7 +3967,7 @@ check_textarget(struct gl_context *ctx, int dims, GLenum target,
+       break;
+    case GL_TEXTURE_2D_ARRAY:
+       err = dims != 2 || !ctx->Extensions.EXT_texture_array ||
+-            (_mesa_is_gles(ctx) && ctx->Version < 30);
++            (_mesa_is_gles(ctx) && ctx->Version < 30 && !_mesa_has_NV_texture_array(ctx));
+       break;
+    case GL_TEXTURE_2D_MULTISAMPLE:
+       err = dims != 2 ||
+diff --git a/src/mesa/main/genmipmap.c b/src/mesa/main/genmipmap.c
+index a268802..d59fc42 100644
+--- a/src/mesa/main/genmipmap.c
++++ b/src/mesa/main/genmipmap.c
+@@ -64,7 +64,7 @@ _mesa_is_valid_generate_texture_mipmap_target(struct gl_context *ctx,
+       error = _mesa_is_gles(ctx) || !ctx->Extensions.EXT_texture_array;
+       break;
+    case GL_TEXTURE_2D_ARRAY:
+-      error = (_mesa_is_gles(ctx) && ctx->Version < 30)
++      error = (_mesa_is_gles(ctx) && ctx->Version < 30 && !_mesa_has_NV_texture_array(ctx))
+          || !ctx->Extensions.EXT_texture_array;
+       break;
+    case GL_TEXTURE_CUBE_MAP_ARRAY:
+diff --git a/src/mesa/main/get.c b/src/mesa/main/get.c
+index 04e54f6..522aa2b 100644
+--- a/src/mesa/main/get.c
++++ b/src/mesa/main/get.c
+@@ -419,6 +419,12 @@ static const int extra_EXT_packed_float[] = {
+    EXTRA_END
+ };
+ 
++/* Desktop GL with EXT_texture_array, ES 3.0, or ES 2.0 with NV_texture_array (which needs EXT_texture_array). */
++static const int extra_EXT_texture_array_es2_nv[] = {
++   EXT(EXT_texture_array),
++   EXTRA_END
++};
++
+ static const int extra_EXT_texture_array_es3[] = {
+    EXT(EXT_texture_array),
+    EXTRA_API_ES3,
+diff --git a/src/mesa/main/get_hash_params.py b/src/mesa/main/get_hash_params.py
+index 661bf40..db12d77 100644
+--- a/src/mesa/main/get_hash_params.py
++++ b/src/mesa/main/get_hash_params.py
+@@ -268,6 +268,12 @@ descriptor=[
+ ]},
+ 
+ # Enums in GLES2, GLES3
++{ "apis": ["GL", "GL_CORE", "GLES2"], "params": [
++# EXT_texture_array / ES 3.0 / NV_texture_array (ES2 exposes it only with EXT_texture_array support)
++  [ "TEXTURE_BINDING_2D_ARRAY", "LOC_CUSTOM, TYPE_INT, TEXTURE_2D_ARRAY_INDEX, extra_EXT_texture_array_es2_nv" ],
++  [ "MAX_ARRAY_TEXTURE_LAYERS_EXT", "CONTEXT_INT(Const.MaxArrayTextureLayers), extra_EXT_texture_array_es2_nv" ],
++]},
++
+ { "apis": ["GLES2"], "params": [
+ # QCOM_alpha_test
+   [ "ALPHA_TEST", "CONTEXT_BOOL(Color.AlphaEnabled), extra_QCOM_alpha_test" ],
+@@ -485,8 +491,6 @@ descriptor=[
+   [ "MAX_PROGRAM_TEXEL_OFFSET", "CONTEXT_INT(Const.MaxProgramTexelOffset), extra_GLSL_130_es3_gpushader4" ],
+ 
+   # GL_EXT_texture_array
+-  [ "TEXTURE_BINDING_2D_ARRAY", "LOC_CUSTOM, TYPE_INT, TEXTURE_2D_ARRAY_INDEX, extra_EXT_texture_array_es3" ],
+-  [ "MAX_ARRAY_TEXTURE_LAYERS_EXT", "CONTEXT_INT(Const.MaxArrayTextureLayers), extra_EXT_texture_array_es3" ],
+ 
+ # GL_EXT_transform_feedback
+   [ "TRANSFORM_FEEDBACK_BUFFER_BINDING", "LOC_CUSTOM, TYPE_INT, 0, extra_EXT_transform_feedback" ],
+diff --git a/src/mesa/main/pixelstore.c b/src/mesa/main/pixelstore.c
+index f46f924..158f578 100644
+--- a/src/mesa/main/pixelstore.c
++++ b/src/mesa/main/pixelstore.c
+@@ -151,7 +151,8 @@ pixel_storei(GLenum pname, GLint param, bool no_error)
+          ctx->Unpack.RowLength = param;
+          break;
+       case GL_UNPACK_IMAGE_HEIGHT:
+-         if (!no_error && !_mesa_is_desktop_gl(ctx) && !_mesa_is_gles3(ctx))
++         if (!no_error && !_mesa_is_desktop_gl(ctx) && !_mesa_is_gles3(ctx) &&
++             !_mesa_has_NV_texture_array(ctx))
+             goto invalid_enum_error;
+          if (!no_error && param<0)
+             goto invalid_value_error;
+@@ -172,7 +173,8 @@ pixel_storei(GLenum pname, GLint param, bool no_error)
+          ctx->Unpack.SkipRows = param;
+          break;
+       case GL_UNPACK_SKIP_IMAGES:
+-         if (!no_error && !_mesa_is_desktop_gl(ctx) && !_mesa_is_gles3(ctx))
++         if (!no_error && !_mesa_is_desktop_gl(ctx) && !_mesa_is_gles3(ctx) &&
++             !_mesa_has_NV_texture_array(ctx))
+             goto invalid_enum_error;
+          if (!no_error && param < 0)
+             goto invalid_value_error;
+diff --git a/src/mesa/main/teximage.c b/src/mesa/main/teximage.c
+index ed9961f..6fa5fe3 100644
+--- a/src/mesa/main/teximage.c
++++ b/src/mesa/main/teximage.c
+@@ -1625,7 +1625,7 @@ legal_teximage_target(struct gl_context *ctx, GLuint dims, GLenum target)
+          return _mesa_is_desktop_gl(ctx);
+       case GL_TEXTURE_2D_ARRAY_EXT:
+          return (_mesa_is_desktop_gl(ctx) && ctx->Extensions.EXT_texture_array)
+-            || _mesa_is_gles3(ctx);
++            || _mesa_is_gles3(ctx) || _mesa_has_NV_texture_array(ctx);
+       case GL_PROXY_TEXTURE_2D_ARRAY_EXT:
+          return _mesa_is_desktop_gl(ctx) && ctx->Extensions.EXT_texture_array;
+       case GL_TEXTURE_CUBE_MAP_ARRAY:
+@@ -1679,7 +1679,7 @@ legal_texsubimage_target(struct gl_context *ctx, GLuint dims, GLenum target,
+          return GL_TRUE;
+       case GL_TEXTURE_2D_ARRAY_EXT:
+          return (_mesa_is_desktop_gl(ctx) && ctx->Extensions.EXT_texture_array)
+-            || _mesa_is_gles3(ctx);
++            || _mesa_is_gles3(ctx) || _mesa_has_NV_texture_array(ctx);
+       case GL_TEXTURE_CUBE_MAP_ARRAY:
+       case GL_PROXY_TEXTURE_CUBE_MAP_ARRAY:
+          return _mesa_has_texture_cube_map_array(ctx);
+@@ -5498,7 +5498,7 @@ compressed_subtexture_target_check(struct gl_context *ctx, GLenum target,
+          targetOK = dsa;
+          break;
+       case GL_TEXTURE_2D_ARRAY:
+-         targetOK = _mesa_is_gles3(ctx) ||
++         targetOK = _mesa_is_gles3(ctx) || _mesa_has_NV_texture_array(ctx) ||
+             (_mesa_is_desktop_gl(ctx) && ctx->Extensions.EXT_texture_array);
+          break;
+       case GL_TEXTURE_CUBE_MAP_ARRAY:
+diff --git a/src/mesa/main/texobj.c b/src/mesa/main/texobj.c
+index 97b29ec..c738b6f 100644
+--- a/src/mesa/main/texobj.c
++++ b/src/mesa/main/texobj.c
+@@ -1582,7 +1582,7 @@ _mesa_tex_target_to_index(const struct gl_context *ctx, GLenum target)
+          ? TEXTURE_1D_ARRAY_INDEX : -1;
+    case GL_TEXTURE_2D_ARRAY:
+       return (_mesa_is_desktop_gl(ctx) && ctx->Extensions.EXT_texture_array)
+-         || _mesa_is_gles3(ctx)
++         || _mesa_is_gles3(ctx) || _mesa_has_NV_texture_array(ctx)
+          ? TEXTURE_2D_ARRAY_INDEX : -1;
+    case GL_TEXTURE_BUFFER:
+       return _mesa_has_texture_buffer_object(ctx)
+-- 
+2.54.0 (Apple Git-157)
+

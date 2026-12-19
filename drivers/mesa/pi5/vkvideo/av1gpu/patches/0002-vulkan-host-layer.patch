@@ -1,0 +1,1840 @@
+diff --git a/aom/aom_decoder.h b/aom/aom_decoder.h
+index bc6b94d..1f69714 100644
+--- a/aom/aom_decoder.h
++++ b/aom/aom_decoder.h
+@@ -111,9 +111,9 @@ typedef struct aom_codec_dec_cfg {
+   void * host_memory;
+   size_t host_size;
+   av1_out_buffers_cb_t out_buffers_cb; /**< External output buffers functions*/
+-  void* dx12device;
+-  void* dx12command_queue;
+-  void* dxPsos;
++  void* gpu_device;  /**< av1vk::Device (Vulkan port; was the D3D12 device) */
++  void* gpu_stats;   /**< optional av1gpu_stats (Vulkan port; was the D3D12 queue) */
++  void* dxPsos;      /**< from av1_create_pipeline_cache_handle() */
+   int tryHDR10x3;
+ } aom_codec_dec_cfg_t;            /**< alias for struct aom_codec_dec_cfg */
+ 
+@@ -363,7 +363,7 @@ aom_codec_err_t av1_codec_query_memory_requirements(aom_codec_dec_cfg_t *cfg);
+ /*!\brief Precreate compute shaders.
+  *
+  */
+-void* av1_create_pipeline_cache_handle(void* d3d12device, int threads);
++void* av1_create_pipeline_cache_handle(void* gpu_device, int threads);
+ void av1_destroy_pipeline_cache_handle(void* handle);
+ #ifdef __cplusplus
+ }
+diff --git a/aom/aom_frame_buffer.h b/aom/aom_frame_buffer.h
+index 95af47f..2d67b33 100644
+--- a/aom/aom_frame_buffer.h
++++ b/aom/aom_frame_buffer.h
+@@ -44,10 +44,10 @@ typedef struct aom_codec_frame_buffer {
+ } aom_codec_frame_buffer_t;
+ 
+ typedef struct av1_decoded_frame_buffer {
+-    void *dx12_buffer; /**< Pointer to the data buffer */
++    void *gpu_buffer; /**< av1vk::Buffer the frame is copied into (Vulkan port) */
+     void *buffer_host_ptr;
+     size_t buffer_size;
+-    void *dx12_texture[3];   /**< Size of data in bytes */
++    void *gpu_texture[3];   /**< unused in the Vulkan port */
+     void *priv;    /**< Frame's private data */
+ } av1_decoded_frame_buffer_t;
+ 
+diff --git a/dx/av1_compute.cpp b/dx/av1_compute.cpp
+index 03fccbc..eb97cc3 100644
+--- a/dx/av1_compute.cpp
++++ b/dx/av1_compute.cpp
+@@ -20,142 +20,27 @@ extern "C" {
+ #include "av1/common/reconinter.h"
+ };
+ #include "dx/types.h"
+-#include <wrl.h>
+-#include <dxgi1_4.h>
+-#include <d3dx12.h>
+-
+-#include "dx/shaders/h/idct4x4.h"
+-#include "dx/shaders/h/idct4x8.h"
+-#include "dx/shaders/h/idct4x16.h"
+-#include "dx/shaders/h/idct8x4.h"
+-#include "dx/shaders/h/idct8x8.h"
+-#include "dx/shaders/h/idct8x16.h"
+-#include "dx/shaders/h/idct8x32.h"
+-#include "dx/shaders/h/idct16x4.h"
+-#include "dx/shaders/h/idct16x8.h"
+-#include "dx/shaders/h/idct16x16.h"
+-#include "dx/shaders/h/idct16x32.h"
+-#include "dx/shaders/h/idct16x64.h"
+-#include "dx/shaders/h/idct32x8.h"
+-#include "dx/shaders/h/idct32x16.h"
+-#include "dx/shaders/h/idct32x32.h"
+-#include "dx/shaders/h/idct32x64.h"
+-#include "dx/shaders/h/idct64x16.h"
+-#include "dx/shaders/h/idct64x32.h"
+-#include "dx/shaders/h/idct64x64.h"
+-#include "dx/shaders/h/idct_lossless.h"
+-#include "dx/shaders/h/idct_sort_blocks.h"
+-#include "dx/shaders/h/fill_buffer.h"
+-#include "dx/shaders/h/gen_pred_blocks.h"
+-#include "dx/shaders/h/loop_restoration.h"
+-#include "dx/shaders/h/cdef_filter.h"
+-#include "dx/shaders/h/film_grain_filter.h"
+-#include "dx/shaders/h/film_grain_gen_luma.h"
+-#include "dx/shaders/h/film_grain_gen_chroma.h"
+-
+-#include "dx/shaders/h/copy_plane.h"
+-#include "dx/shaders/h/copy_plane_10bit10x3.h"
+-
+-#include "dx/shaders/h/inter_2x2chroma.h"
+-#include "dx/shaders/h/inter_2x2chroma_hbd.h"
+-#include "dx/shaders/h/inter_compound.h"
+-#include "dx/shaders/h/inter_compound_2x2.h"
+-#include "dx/shaders/h/inter_compound_2x2_hbd.h"
+-#include "dx/shaders/h/inter_compound_diff_chroma.h"
+-#include "dx/shaders/h/inter_compound_diff_chroma_hbd.h"
+-#include "dx/shaders/h/inter_compound_diff_luma.h"
+-#include "dx/shaders/h/inter_compound_diff_luma_hbd.h"
+-#include "dx/shaders/h/inter_compound_hbd.h"
+-#include "dx/shaders/h/inter_compound_masked.h"
+-#include "dx/shaders/h/inter_compound_masked_hbd.h"
+-#include "dx/shaders/h/inter_ext_borders.h"
+-#include "dx/shaders/h/inter_ext_borders_hbd.h"
+-#include "dx/shaders/h/inter_main.h"
+-#include "dx/shaders/h/inter_main_hbd.h"
+-#include "dx/shaders/h/inter_obmc_above.h"
+-#include "dx/shaders/h/inter_obmc_above_hbd.h"
+-#include "dx/shaders/h/inter_obmc_left.h"
+-#include "dx/shaders/h/inter_obmc_left_hbd.h"
+-#include "dx/shaders/h/inter_warp.h"
+-#include "dx/shaders/h/inter_warp_compound.h"
+-#include "dx/shaders/h/inter_warp_compound_hbd.h"
+-#include "dx/shaders/h/inter_warp_hbd.h"
+-#include "dx/shaders/h/intra_filter.h"
+-#include "dx/shaders/h/intra_filter_hbd.h"
+-#include "dx/shaders/h/intra_main.h"
+-#include "dx/shaders/h/intra_main_hbd.h"
+-
+-#include "dx/shaders/h/inter_scale.h"
+-#include "dx/shaders/h/inter_scale_compound.h"
+-#include "dx/shaders/h/inter_scale_compound_2x2.h"
+-#include "dx/shaders/h/inter_scale_compound_2x2_hbd.h"
+-#include "dx/shaders/h/inter_scale_compound_diff_chroma.h"
+-#include "dx/shaders/h/inter_scale_compound_diff_chroma_hbd.h"
+-#include "dx/shaders/h/inter_scale_compound_diff_luma.h"
+-#include "dx/shaders/h/inter_scale_compound_diff_luma_hbd.h"
+-#include "dx/shaders/h/inter_scale_compound_hbd.h"
+-#include "dx/shaders/h/inter_scale_compound_masked.h"
+-#include "dx/shaders/h/inter_scale_compound_masked_hbd.h"
+-#include "dx/shaders/h/inter_scale_hbd.h"
+-#include "dx/shaders/h/inter_scale_obmc_above.h"
+-#include "dx/shaders/h/inter_scale_obmc_above_hbd.h"
+-#include "dx/shaders/h/inter_scale_obmc_left.h"
+-#include "dx/shaders/h/inter_scale_obmc_left_hbd.h"
+-#include "dx/shaders/h/inter_scale_warp_compound.h"
+-#include "dx/shaders/h/inter_scale_warp_compound_hbd.h"
+-#include "dx/shaders/h/inter_scale_2x2chroma.h"
+-#include "dx/shaders/h/inter_scale_2x2chroma_hbd.h"
+-
+-#include "dx/shaders/h/reconstruct_block.h"
+-#include "dx/shaders/h/reconstruct_block_hbd.h"
+-
+-#include "dx/shaders/h/loopfilter_vert.h"
+-#include "dx/shaders/h/loopfilter_hor.h"
+-#include "dx/shaders/h/loopfilter_vert_hbd.h"
+-#include "dx/shaders/h/loopfilter_hor_hbd.h"
+-#include "dx/shaders/h/gen_lf_blocks_hor.h"
+-#include "dx/shaders/h/gen_lf_blocks_vert.h"
+-#include "dx/shaders/h/upscaling.h"
+-
+-ID3D12RootSignature* create_root_sig(ID3D12Device* device, int Srvs, int Uavs, int Cbs, int InlineSize) {
+-  CD3DX12_ROOT_SIGNATURE_DESC computeSignatureDesc;
+-  CD3DX12_ROOT_PARAMETER params[16];
+-  int count = 0;
+-  for (int i = 0; i < Srvs; ++i) params[count++].InitAsShaderResourceView(i);
+-  for (int i = 0; i < Uavs; ++i) params[count++].InitAsUnorderedAccessView(i);
+-  int cb;
+-  for (cb = 0; cb < Cbs; ++cb) params[count++].InitAsConstantBufferView(cb);
+-  if (InlineSize) {
+-    params[count++].InitAsConstants(InlineSize, cb);
+-  }
+-  computeSignatureDesc.Init(count, params);
+-
+-  ComPtr<ID3DBlob> computeSignatureData;
+-  ComPtr<ID3DBlob> compilerLog;
+-  HRESULT hr = D3D12SerializeRootSignature(&computeSignatureDesc, D3D_ROOT_SIGNATURE_VERSION_1, &computeSignatureData,
+-                                           &compilerLog);
+-  if (FAILED(hr)) {
+-    printf((const char*)compilerLog->GetBufferPointer());
+-    return NULL;
+-  }
++#include <algorithm>
++#include <new>
++#include <vector>
++
++
++
++
+ 
+-  ID3D12RootSignature* sig = NULL;
+-  hr = device->CreateRootSignature(0, computeSignatureData->GetBufferPointer(), computeSignatureData->GetBufferSize(),
+-                                   IID_PPV_ARGS(&sig));
+-  return SUCCEEDED(hr) ? sig : NULL;
++
++
++// Vulkan port: a root signature becomes a descriptor set layout + pipeline
++// layout (see av1vk.h); a pipeline state becomes a compute pipeline built from
++// the SPIR-V of the same HLSL source.
++static av1vk::RootSignature* create_root_sig(av1vk::Device* device, int Srvs, int Uavs, int Cbs, int InlineSize) {
++  return device->CreateRootSignature(Srvs, Uavs, Cbs, InlineSize);
+ }
+ 
+-HRESULT create_shader(ID3D12Device* device, const BYTE* src, int size, ID3D12RootSignature* sig, ComputeShader* dst) {
+-  dst->bytecode = src;
+-  dst->size = size;
++static int create_shader(av1vk::Device* device, const char* name, av1vk::RootSignature* sig, ComputeShader* dst) {
+   dst->signaturePtr = sig;
+-  // dst->pso =
+-  D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc = {};
+-  pipelineDesc.pRootSignature = sig;
+-  pipelineDesc.CS.pShaderBytecode = src;
+-  pipelineDesc.CS.BytecodeLength = size;
+-  HRESULT hr = device->CreateComputePipelineState(&pipelineDesc, IID_PPV_ARGS(&dst->pso));
+-  return hr;
++  dst->pso = device->CreatePipeline(name, sig);
++  return dst->pso ? 0 : 1;
+ }
+ 
+ THREADFN create_shader_thread_hook(void* data) {
+@@ -165,8 +50,8 @@ THREADFN create_shader_thread_hook(void* data) {
+     if (!task)
+       break;
+     else {
+-      shader_lib->create_shader_errors |= create_shader(task->device, task->src, task->size, task->sig, task->dst);
+-      if (shader_lib->create_shader_errors) return THREAD_RETURN(1);
++      shader_lib->create_shader_errors |= create_shader(task->device, task->name, task->sig, task->dst);
++      if (shader_lib->create_shader_errors) return THREAD_RETURN((THREADFN)(intptr_t)1);
+     }
+   }
+   return THREAD_RETURN(0);
+@@ -187,12 +72,12 @@ int wait_shader_create_complete(compute_shader_lib* lib) {
+   }
+ }
+ 
+-void* av1_create_pipeline_cache_handle(void* d3d12device, int threads) {
++void* av1_create_pipeline_cache_handle(void* gpu_device, int threads) {
+   bool err = 0;
+-  if (!d3d12device) return 0;
++  if (!gpu_device) return 0;
+   compute_shader_lib* shader_lib = new (std::nothrow) compute_shader_lib();
+   if (!shader_lib) return 0;
+-  ID3D12Device* _device = static_cast<ID3D12Device*>(d3d12device);
++  av1vk::Device* _device = static_cast<av1vk::Device*>(gpu_device);
+ 
+   err |= (shader_lib->sig_idct = create_root_sig(_device, 1, 2, 2, 2)) == NULL;
+   err |= (shader_lib->sig_common111 = create_root_sig(_device, 1, 1, 1, 0)) == NULL;
+@@ -214,140 +99,103 @@ void* av1_create_pipeline_cache_handle(void* d3d12device, int threads) {
+   bitdepth_dependent_shaders* hbd = &shader_lib->shaders_hbd;
+ 
+   CreateShaderTask create_tasks[] = {
+-      {_device, idct4x4, sizeof(idct4x4), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_4X4]},
+-      {_device, idct4x8, sizeof(idct4x8), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_4X8]},
+-      {_device, idct4x16, sizeof(idct4x16), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_4X16]},
+-      {_device, idct8x4, sizeof(idct8x4), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_8X4]},
+-      {_device, idct8x8, sizeof(idct8x8), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_8X8]},
+-      {_device, idct8x16, sizeof(idct8x16), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_8X16]},
+-      {_device, idct8x32, sizeof(idct8x32), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_8X32]},
+-      {_device, idct16x4, sizeof(idct16x4), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_16X4]},
+-      {_device, idct16x8, sizeof(idct16x8), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_16X8]},
+-      {_device, idct16x16, sizeof(idct16x16), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_16X16]},
+-      {_device, idct16x32, sizeof(idct16x32), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_16X32]},
+-      {_device, idct16x64, sizeof(idct16x64), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_16X64]},
+-      {_device, idct32x8, sizeof(idct32x8), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_32X8]},
+-      {_device, idct32x16, sizeof(idct32x16), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_32X16]},
+-      {_device, idct32x32, sizeof(idct32x32), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_32X32]},
+-      {_device, idct32x64, sizeof(idct32x64), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_32X64]},
+-      {_device, idct64x16, sizeof(idct64x16), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_64X16]},
+-      {_device, idct64x32, sizeof(idct64x32), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_64X32]},
+-      {_device, idct64x64, sizeof(idct64x64), shader_lib->sig_idct.Get(), &shader_lib->shader_idct[TX_64X64]},
+-      {_device, idct_lossless, sizeof(idct_lossless), shader_lib->sig_idct.Get(),
+-       &shader_lib->shader_idct[TX_SIZES_ALL]},
+-      {_device, idct_sort_blocks, sizeof(idct_sort_blocks), shader_lib->sig_common111.Get(),
+-       &shader_lib->shader_idct_sort},
+-      {_device, fill_buffer, sizeof(fill_buffer), shader_lib->sig_common0102.Get(), &shader_lib->shader_fill_buffer},
+-      {_device, loop_restoration, sizeof(loop_restoration), shader_lib->sig_loop_rest.Get(),
+-       &shader_lib->shader_loop_rest},
+-      {_device, film_grain_filter, sizeof(film_grain_filter), shader_lib->sig_film_grain.Get(),
+-       &shader_lib->shader_filmgrain_filter},
+-      {_device, film_grain_gen_luma, sizeof(film_grain_gen_luma), shader_lib->sig_film_grain.Get(),
+-       &shader_lib->shader_filmgrain_luma_gen},
+-      {_device, film_grain_gen_chroma, sizeof(film_grain_gen_chroma), shader_lib->sig_film_grain.Get(),
+-       &shader_lib->shader_filmgrain_chroma_gen},
+-      {_device, cdef_filter, sizeof(cdef_filter), shader_lib->sig_cdef_filter.Get(), &shader_lib->shader_cdef_filter},
+-
+-      {_device, gen_pred_blocks, sizeof(gen_pred_blocks), shader_lib->sig_pred_blocks.Get(),
+-       &shader_lib->shader_gen_pred_blocks},
+-      {_device, gen_lf_blocks_vert, sizeof(gen_lf_blocks_vert), shader_lib->sig_lf_gen.Get(),
+-       &shader_lib->shader_gen_lf_vert},
+-      {_device, gen_lf_blocks_hor, sizeof(gen_lf_blocks_hor), shader_lib->sig_lf_gen.Get(),
+-       &shader_lib->shader_gen_lf_hor},
+-      {_device, copy_plane, sizeof(copy_plane), shader_lib->sig_copy_plane.Get(), &shader_lib->shader_copy_plane},
+-      {_device, copy_plane_10bit10x3, sizeof(copy_plane_10bit10x3), shader_lib->sig_copy_plane.Get(),
+-       &shader_lib->shader_copy_plane_10bit10x3},
+-      {_device, upscaling, sizeof(upscaling), shader_lib->sig_upscale.Get(), &shader_lib->shader_upscale},
+-
+-      {_device, inter_2x2chroma, sizeof(inter_2x2chroma), shader_lib->sig_inter_pred.Get(), &s8->inter_2x2},
+-      {_device, inter_compound, sizeof(inter_compound), shader_lib->sig_inter_pred.Get(), &s8->inter_comp},
+-      {_device, inter_compound_2x2, sizeof(inter_compound_2x2), shader_lib->sig_inter_pred.Get(), &s8->inter_comp_2x2},
+-      {_device, inter_compound_diff_chroma, sizeof(inter_compound_diff_chroma), shader_lib->sig_inter_pred.Get(),
+-       &s8->inter_comp_diff_uv},
+-      {_device, inter_compound_diff_luma, sizeof(inter_compound_diff_luma), shader_lib->sig_inter_pred.Get(),
+-       &s8->inter_comp_diff_y},
+-      {_device, inter_compound_masked, sizeof(inter_compound_masked), shader_lib->sig_inter_pred.Get(),
+-       &s8->inter_comp_masked},
+-      {_device, inter_main, sizeof(inter_main), shader_lib->sig_inter_pred.Get(), &s8->inter_base},
+-      {_device, inter_obmc_above, sizeof(inter_obmc_above), shader_lib->sig_inter_pred.Get(), &s8->inter_obmc_above},
+-      {_device, inter_obmc_left, sizeof(inter_obmc_left), shader_lib->sig_inter_pred.Get(), &s8->inter_obmc_left},
+-      {_device, inter_warp, sizeof(inter_warp), shader_lib->sig_inter_pred.Get(), &s8->inter_warp},
+-      {_device, inter_scale_warp_compound, sizeof(inter_scale_warp_compound), shader_lib->sig_inter_pred.Get(),
+-       &s8->inter_warp_comp},
+-      {_device, intra_filter, sizeof(intra_filter), shader_lib->sig_intra_pred.Get(), &s8->intra_filter},
+-      {_device, intra_main, sizeof(intra_main), shader_lib->sig_intra_pred.Get(), &s8->intra_main},
+-      {_device, inter_ext_borders, sizeof(inter_ext_borders), shader_lib->sig_common0110.Get(), &s8->inter_ext_borders},
+-      {_device, reconstruct_block, sizeof(reconstruct_block), shader_lib->sig_intra_pred.Get(), &s8->reconstruct_block},
+-      {_device, loopfilter_vert, sizeof(loopfilter_vert), shader_lib->sig_lf.Get(), &s8->loopfilter_v},
+-      {_device, loopfilter_hor, sizeof(loopfilter_hor), shader_lib->sig_lf.Get(), &s8->loopfilter_h},
+-
+-      {_device, inter_compound_2x2_hbd, sizeof(inter_compound_2x2_hbd), shader_lib->sig_inter_pred.Get(),
+-       &hbd->inter_comp_2x2},
+-      {_device, inter_2x2chroma_hbd, sizeof(inter_2x2chroma_hbd), shader_lib->sig_inter_pred.Get(), &hbd->inter_2x2},
+-      {_device, inter_compound_diff_chroma_hbd, sizeof(inter_compound_diff_chroma_hbd),
+-       shader_lib->sig_inter_pred.Get(), &hbd->inter_comp_diff_uv},
+-      {_device, inter_compound_diff_luma_hbd, sizeof(inter_compound_diff_luma_hbd), shader_lib->sig_inter_pred.Get(),
+-       &hbd->inter_comp_diff_y},
+-      {_device, inter_compound_hbd, sizeof(inter_compound_hbd), shader_lib->sig_inter_pred.Get(), &hbd->inter_comp},
+-      {_device, inter_compound_masked_hbd, sizeof(inter_compound_masked_hbd), shader_lib->sig_inter_pred.Get(),
+-       &hbd->inter_comp_masked},
+-      {_device, inter_main_hbd, sizeof(inter_main_hbd), shader_lib->sig_inter_pred.Get(), &hbd->inter_base},
+-      {_device, inter_obmc_above_hbd, sizeof(inter_obmc_above_hbd), shader_lib->sig_inter_pred.Get(),
+-       &hbd->inter_obmc_above},
+-      {_device, inter_obmc_left_hbd, sizeof(inter_obmc_left_hbd), shader_lib->sig_inter_pred.Get(),
+-       &hbd->inter_obmc_left},
+-      {_device, inter_scale_warp_compound_hbd, sizeof(inter_scale_warp_compound_hbd), shader_lib->sig_inter_pred.Get(),
+-       &hbd->inter_warp_comp},
+-      {_device, inter_warp_hbd, sizeof(inter_warp_hbd), shader_lib->sig_inter_pred.Get(), &hbd->inter_warp},
+-      {_device, intra_filter_hbd, sizeof(intra_filter_hbd), shader_lib->sig_intra_pred.Get(), &hbd->intra_filter},
+-      {_device, intra_main_hbd, sizeof(intra_main_hbd), shader_lib->sig_intra_pred.Get(), &hbd->intra_main},
+-      {_device, inter_ext_borders_hbd, sizeof(inter_ext_borders_hbd), shader_lib->sig_common0110.Get(),
+-       &hbd->inter_ext_borders},
+-      {_device, reconstruct_block_hbd, sizeof(reconstruct_block_hbd), shader_lib->sig_intra_pred.Get(),
+-       &hbd->reconstruct_block},
+-      {_device, loopfilter_vert_hbd, sizeof(loopfilter_vert_hbd), shader_lib->sig_lf.Get(), &hbd->loopfilter_v},
+-      {_device, loopfilter_hor_hbd, sizeof(loopfilter_hor_hbd), shader_lib->sig_lf.Get(), &hbd->loopfilter_h},
+-
+-      {_device, inter_scale, sizeof(inter_scale), shader_lib->sig_inter_pred.Get(), &s8->inter_scale},
+-      {_device, inter_scale_2x2chroma, sizeof(inter_scale_2x2chroma), shader_lib->sig_inter_pred.Get(),
+-       &s8->inter_scale_2x2},
+-      {_device, inter_scale_compound, sizeof(inter_scale_compound), shader_lib->sig_inter_pred.Get(),
+-       &s8->inter_scale_comp},
+-      {_device, inter_scale_compound_diff_chroma, sizeof(inter_scale_compound_diff_chroma),
+-       shader_lib->sig_inter_pred.Get(), &s8->inter_scale_comp_diff_uv},
+-      {_device, inter_scale_compound_diff_luma, sizeof(inter_scale_compound_diff_luma),
+-       shader_lib->sig_inter_pred.Get(), &s8->inter_scale_comp_diff_y},
+-      {_device, inter_scale_compound_masked, sizeof(inter_scale_compound_masked), shader_lib->sig_inter_pred.Get(),
+-       &s8->inter_scale_comp_masked},
+-      {_device, inter_scale_obmc_above, sizeof(inter_scale_obmc_above), shader_lib->sig_inter_pred.Get(),
+-       &s8->inter_scale_obmc_above},
+-      {_device, inter_scale_obmc_left, sizeof(inter_scale_obmc_left), shader_lib->sig_inter_pred.Get(),
+-       &s8->inter_scale_obmc_left},
+-      {_device, inter_scale_hbd, sizeof(inter_scale_hbd), shader_lib->sig_inter_pred.Get(), &hbd->inter_scale},
+-      {_device, inter_scale_2x2chroma_hbd, sizeof(inter_scale_2x2chroma_hbd), shader_lib->sig_inter_pred.Get(),
+-       &hbd->inter_scale_2x2},
+-      {_device, inter_scale_compound_hbd, sizeof(inter_scale_compound_hbd), shader_lib->sig_inter_pred.Get(),
+-       &hbd->inter_scale_comp},
+-      {_device, inter_scale_compound_diff_chroma_hbd, sizeof(inter_scale_compound_diff_chroma_hbd),
+-       shader_lib->sig_inter_pred.Get(), &hbd->inter_scale_comp_diff_uv},
+-      {_device, inter_scale_compound_diff_luma_hbd, sizeof(inter_scale_compound_diff_luma_hbd),
+-       shader_lib->sig_inter_pred.Get(), &hbd->inter_scale_comp_diff_y},
+-      {_device, inter_scale_compound_masked_hbd, sizeof(inter_scale_compound_masked_hbd),
+-       shader_lib->sig_inter_pred.Get(), &hbd->inter_scale_comp_masked},
+-      {_device, inter_scale_obmc_above_hbd, sizeof(inter_scale_obmc_above_hbd), shader_lib->sig_inter_pred.Get(),
+-       &hbd->inter_scale_obmc_above},
+-      {_device, inter_scale_obmc_left_hbd, sizeof(inter_scale_obmc_left_hbd), shader_lib->sig_inter_pred.Get(),
+-       &hbd->inter_scale_obmc_left}};
++      {_device, "idct4x4", shader_lib->sig_idct, &shader_lib->shader_idct[TX_4X4]},
++      {_device, "idct4x8", shader_lib->sig_idct, &shader_lib->shader_idct[TX_4X8]},
++      {_device, "idct4x16", shader_lib->sig_idct, &shader_lib->shader_idct[TX_4X16]},
++      {_device, "idct8x4", shader_lib->sig_idct, &shader_lib->shader_idct[TX_8X4]},
++      {_device, "idct8x8", shader_lib->sig_idct, &shader_lib->shader_idct[TX_8X8]},
++      {_device, "idct8x16", shader_lib->sig_idct, &shader_lib->shader_idct[TX_8X16]},
++      {_device, "idct8x32", shader_lib->sig_idct, &shader_lib->shader_idct[TX_8X32]},
++      {_device, "idct16x4", shader_lib->sig_idct, &shader_lib->shader_idct[TX_16X4]},
++      {_device, "idct16x8", shader_lib->sig_idct, &shader_lib->shader_idct[TX_16X8]},
++      {_device, "idct16x16", shader_lib->sig_idct, &shader_lib->shader_idct[TX_16X16]},
++      {_device, "idct16x32", shader_lib->sig_idct, &shader_lib->shader_idct[TX_16X32]},
++      {_device, "idct16x64", shader_lib->sig_idct, &shader_lib->shader_idct[TX_16X64]},
++      {_device, "idct32x8", shader_lib->sig_idct, &shader_lib->shader_idct[TX_32X8]},
++      {_device, "idct32x16", shader_lib->sig_idct, &shader_lib->shader_idct[TX_32X16]},
++      {_device, "idct32x32", shader_lib->sig_idct, &shader_lib->shader_idct[TX_32X32]},
++      {_device, "idct32x64", shader_lib->sig_idct, &shader_lib->shader_idct[TX_32X64]},
++      {_device, "idct64x16", shader_lib->sig_idct, &shader_lib->shader_idct[TX_64X16]},
++      {_device, "idct64x32", shader_lib->sig_idct, &shader_lib->shader_idct[TX_64X32]},
++      {_device, "idct64x64", shader_lib->sig_idct, &shader_lib->shader_idct[TX_64X64]},
++      {_device, "idct_lossless", shader_lib->sig_idct, &shader_lib->shader_idct[TX_SIZES_ALL]},
++      {_device, "idct_sort_blocks", shader_lib->sig_common111, &shader_lib->shader_idct_sort},
++      {_device, "fill_buffer", shader_lib->sig_common0102, &shader_lib->shader_fill_buffer},
++      {_device, "loop_restoration", shader_lib->sig_loop_rest, &shader_lib->shader_loop_rest},
++      {_device, "film_grain_filter", shader_lib->sig_film_grain, &shader_lib->shader_filmgrain_filter},
++      {_device, "film_grain_gen_luma", shader_lib->sig_film_grain, &shader_lib->shader_filmgrain_luma_gen},
++      {_device, "film_grain_gen_chroma", shader_lib->sig_film_grain, &shader_lib->shader_filmgrain_chroma_gen},
++      {_device, "cdef_filter", shader_lib->sig_cdef_filter, &shader_lib->shader_cdef_filter},
++
++      {_device, "gen_pred_blocks", shader_lib->sig_pred_blocks, &shader_lib->shader_gen_pred_blocks},
++      {_device, "gen_lf_blocks_vert", shader_lib->sig_lf_gen, &shader_lib->shader_gen_lf_vert},
++      {_device, "gen_lf_blocks_hor", shader_lib->sig_lf_gen, &shader_lib->shader_gen_lf_hor},
++      {_device, "copy_plane", shader_lib->sig_copy_plane, &shader_lib->shader_copy_plane},
++      {_device, "copy_plane_10bit10x3", shader_lib->sig_copy_plane, &shader_lib->shader_copy_plane_10bit10x3},
++      {_device, "upscaling", shader_lib->sig_upscale, &shader_lib->shader_upscale},
++
++      {_device, "inter_2x2chroma", shader_lib->sig_inter_pred, &s8->inter_2x2},
++      {_device, "inter_compound", shader_lib->sig_inter_pred, &s8->inter_comp},
++      {_device, "inter_compound_2x2", shader_lib->sig_inter_pred, &s8->inter_comp_2x2},
++      {_device, "inter_compound_diff_chroma", shader_lib->sig_inter_pred, &s8->inter_comp_diff_uv},
++      {_device, "inter_compound_diff_luma", shader_lib->sig_inter_pred, &s8->inter_comp_diff_y},
++      {_device, "inter_compound_masked", shader_lib->sig_inter_pred, &s8->inter_comp_masked},
++      {_device, "inter_main", shader_lib->sig_inter_pred, &s8->inter_base},
++      {_device, "inter_obmc_above", shader_lib->sig_inter_pred, &s8->inter_obmc_above},
++      {_device, "inter_obmc_left", shader_lib->sig_inter_pred, &s8->inter_obmc_left},
++      {_device, "inter_warp", shader_lib->sig_inter_pred, &s8->inter_warp},
++      {_device, "inter_scale_warp_compound", shader_lib->sig_inter_pred, &s8->inter_warp_comp},
++      {_device, "intra_filter", shader_lib->sig_intra_pred, &s8->intra_filter},
++      {_device, "intra_main", shader_lib->sig_intra_pred, &s8->intra_main},
++      {_device, "inter_ext_borders", shader_lib->sig_common0110, &s8->inter_ext_borders},
++      {_device, "reconstruct_block", shader_lib->sig_intra_pred, &s8->reconstruct_block},
++      {_device, "loopfilter_vert", shader_lib->sig_lf, &s8->loopfilter_v},
++      {_device, "loopfilter_hor", shader_lib->sig_lf, &s8->loopfilter_h},
++
++      {_device, "inter_compound_2x2_hbd", shader_lib->sig_inter_pred, &hbd->inter_comp_2x2},
++      {_device, "inter_2x2chroma_hbd", shader_lib->sig_inter_pred, &hbd->inter_2x2},
++      {_device, "inter_compound_diff_chroma_hbd", shader_lib->sig_inter_pred, &hbd->inter_comp_diff_uv},
++      {_device, "inter_compound_diff_luma_hbd", shader_lib->sig_inter_pred, &hbd->inter_comp_diff_y},
++      {_device, "inter_compound_hbd", shader_lib->sig_inter_pred, &hbd->inter_comp},
++      {_device, "inter_compound_masked_hbd", shader_lib->sig_inter_pred, &hbd->inter_comp_masked},
++      {_device, "inter_main_hbd", shader_lib->sig_inter_pred, &hbd->inter_base},
++      {_device, "inter_obmc_above_hbd", shader_lib->sig_inter_pred, &hbd->inter_obmc_above},
++      {_device, "inter_obmc_left_hbd", shader_lib->sig_inter_pred, &hbd->inter_obmc_left},
++      {_device, "inter_scale_warp_compound_hbd", shader_lib->sig_inter_pred, &hbd->inter_warp_comp},
++      {_device, "inter_warp_hbd", shader_lib->sig_inter_pred, &hbd->inter_warp},
++      {_device, "intra_filter_hbd", shader_lib->sig_intra_pred, &hbd->intra_filter},
++      {_device, "intra_main_hbd", shader_lib->sig_intra_pred, &hbd->intra_main},
++      {_device, "inter_ext_borders_hbd", shader_lib->sig_common0110, &hbd->inter_ext_borders},
++      {_device, "reconstruct_block_hbd", shader_lib->sig_intra_pred, &hbd->reconstruct_block},
++      {_device, "loopfilter_vert_hbd", shader_lib->sig_lf, &hbd->loopfilter_v},
++      {_device, "loopfilter_hor_hbd", shader_lib->sig_lf, &hbd->loopfilter_h},
++
++      {_device, "inter_scale", shader_lib->sig_inter_pred, &s8->inter_scale},
++      {_device, "inter_scale_2x2chroma", shader_lib->sig_inter_pred, &s8->inter_scale_2x2},
++      {_device, "inter_scale_compound", shader_lib->sig_inter_pred, &s8->inter_scale_comp},
++      {_device, "inter_scale_compound_diff_chroma", shader_lib->sig_inter_pred, &s8->inter_scale_comp_diff_uv},
++      {_device, "inter_scale_compound_diff_luma", shader_lib->sig_inter_pred, &s8->inter_scale_comp_diff_y},
++      {_device, "inter_scale_compound_masked", shader_lib->sig_inter_pred, &s8->inter_scale_comp_masked},
++      {_device, "inter_scale_obmc_above", shader_lib->sig_inter_pred, &s8->inter_scale_obmc_above},
++      {_device, "inter_scale_obmc_left", shader_lib->sig_inter_pred, &s8->inter_scale_obmc_left},
++      {_device, "inter_scale_hbd", shader_lib->sig_inter_pred, &hbd->inter_scale},
++      {_device, "inter_scale_2x2chroma_hbd", shader_lib->sig_inter_pred, &hbd->inter_scale_2x2},
++      {_device, "inter_scale_compound_hbd", shader_lib->sig_inter_pred, &hbd->inter_scale_comp},
++      {_device, "inter_scale_compound_diff_chroma_hbd", shader_lib->sig_inter_pred, &hbd->inter_scale_comp_diff_uv},
++      {_device, "inter_scale_compound_diff_luma_hbd", shader_lib->sig_inter_pred, &hbd->inter_scale_comp_diff_y},
++      {_device, "inter_scale_compound_masked_hbd", shader_lib->sig_inter_pred, &hbd->inter_scale_comp_masked},
++      {_device, "inter_scale_obmc_above_hbd", shader_lib->sig_inter_pred, &hbd->inter_scale_obmc_above},
++      {_device, "inter_scale_obmc_left_hbd", shader_lib->sig_inter_pred, &hbd->inter_scale_obmc_left}};
+ 
+   const int size = sizeof(create_tasks) / sizeof(CreateShaderTask);
+-  shader_lib->threads = min(threads, MAX_CREATE_SHADER_THREADS);
++  shader_lib->threads = std::min(threads, (int)MAX_CREATE_SHADER_THREADS);
+   assert((size + shader_lib->threads) <= BUFFERS_COUNT);
+ 
+   if (!threads) {
+     // sync case
+     for (int i = 0; i < size; i++) {
+       CreateShaderTask* task = &create_tasks[i];
+-      err |= create_shader(task->device, task->src, task->size, task->sig, task->dst) != S_OK;
++      err |= create_shader(task->device, task->name, task->sig, task->dst) != 0;
+     }
+   } else {
+     // async case
+@@ -359,8 +207,7 @@ void* av1_create_pipeline_cache_handle(void* d3d12device, int threads) {
+     }
+     for (int i = 0; i < shader_lib->threads; i++) {
+       MTQueuePush(&shader_lib->task_queue, 0);
+-      pthread_create(&shader_lib->create_shader_threads[i], 0, (LPTHREAD_START_ROUTINE)create_shader_thread_hook,
+-                     shader_lib);
++      pthread_create(&shader_lib->create_shader_threads[i], 0, create_shader_thread_hook, shader_lib);
+     }
+   }
+   return err ? 0 : shader_lib;
+@@ -381,78 +228,43 @@ static int get_random_number_test(int val) {
+   return val;
+ }
+ 
+-HRESULT av1_upload_luts(Av1Core* dec) {
+-  ComPtr<ID3D12Resource> tmp_fg_luma;
+-  ComPtr<ID3D12Resource> tmp_fg_chroma;
+-  ComPtr<ID3D12Resource> tmp_fg_gaus;
+-  ComPtr<ID3D12Resource> tmp_pred_wedge;
+-  ComPtr<ID3D12Resource> tmp_warp_filt;
+-
++int av1_upload_luts(Av1Core* dec) {
+   GpuBufferObject* fg_luma = dec->filmgrain_random_luma;
+   GpuBufferObject* fg_chroma = dec->filmgrain_random_chroma;
+   GpuBufferObject* fg_gaus = dec->filmgrain_gaus;
+   GpuBufferObject* pred_lut = dec->inter_mask_lut;
+   GpuBufferObject* warp = dec->inter_warp_filter;
++  av1vk::Device* device = dec->compute.device;
+ 
+-  HRESULT hr;
+-  Microsoft::WRL::ComPtr<ID3D12Device> device = dec->compute.device;
+-  hr = device->CreateCommittedResource(&CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_NONE,
+-                                       &CD3DX12_RESOURCE_DESC::Buffer(fg_luma->size), D3D12_RESOURCE_STATE_GENERIC_READ,
+-                                       NULL, IID_PPV_ARGS(&tmp_fg_luma));
+-  hr |= device->CreateCommittedResource(&CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_NONE,
+-                                        &CD3DX12_RESOURCE_DESC::Buffer(fg_chroma->size),
+-                                        D3D12_RESOURCE_STATE_GENERIC_READ, NULL, IID_PPV_ARGS(&tmp_fg_chroma));
+-  hr |= device->CreateCommittedResource(&CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_NONE,
+-                                        &CD3DX12_RESOURCE_DESC::Buffer(fg_gaus->size),
+-                                        D3D12_RESOURCE_STATE_GENERIC_READ, NULL, IID_PPV_ARGS(&tmp_fg_gaus));
+-  hr |= device->CreateCommittedResource(&CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_NONE,
+-                                        &CD3DX12_RESOURCE_DESC::Buffer(pred_lut->size),
+-                                        D3D12_RESOURCE_STATE_GENERIC_READ, NULL, IID_PPV_ARGS(&tmp_pred_wedge));
+-  hr |= device->CreateCommittedResource(&CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_NONE,
+-                                        &CD3DX12_RESOURCE_DESC::Buffer(warp->size), D3D12_RESOURCE_STATE_GENERIC_READ,
+-                                        NULL, IID_PPV_ARGS(&tmp_warp_filt));
+-  if (FAILED(hr)) return hr;
+-
+-  int* dst = NULL;
+-  hr = tmp_fg_luma->Map(0, &CD3DX12_RANGE(0, 0), (void**)&dst);
+-  if (FAILED(hr)) return hr;
++  std::vector<int> tmp(65536);
+   for (int i = 0; i < 65536; i++) {
+     int random_register = i;
+     for (int j = 0; j < 82; j++) {
+       random_register = get_random_number_test(random_register);
+     }
+-    dst[i] = random_register;
++    tmp[i] = random_register;
+   }
+-  tmp_fg_luma->Unmap(0, NULL);
++  if (!device->Upload(fg_luma->dev, tmp.data(), tmp.size() * sizeof(int))) return -1;
+ 
+-  hr = tmp_fg_chroma->Map(0, &CD3DX12_RANGE(0, 0), (void**)&dst);
+-  if (FAILED(hr)) return hr;
+   for (int i = 0; i < 65536; i++) {
+     int random_register = i;
+     for (int j = 0; j < 44; j++) {
+       random_register = get_random_number_test(random_register);
+     }
+-    dst[i] = random_register;
++    tmp[i] = random_register;
+   }
+-  tmp_fg_chroma->Unmap(0, NULL);
+-
+-  hr = tmp_fg_gaus->Map(0, &CD3DX12_RANGE(0, 0), (void**)&dst);
+-  if (FAILED(hr)) return hr;
+-  memcpy(dst, dx_gaussian_sequence, sizeof(dx_gaussian_sequence));
+-  tmp_fg_gaus->Unmap(0, NULL);
+-
+-  hr = tmp_warp_filt->Map(0, &CD3DX12_RANGE(0, 0), (void**)&dst);
+-  if (FAILED(hr)) return hr;
++  if (!device->Upload(fg_chroma->dev, tmp.data(), tmp.size() * sizeof(int))) return -1;
++  if (!device->Upload(fg_gaus->dev, dx_gaussian_sequence, sizeof(dx_gaussian_sequence))) return -1;
+ 
+   const int16_t* wrp_src = &warped_filter[0][0];
+-  for (int i = 0; i < sizeof(warped_filter) / 2; ++i) {
+-    dst[i] = wrp_src[i];
++  tmp.assign(sizeof(warped_filter) / 2, 0);
++  for (size_t i = 0; i < sizeof(warped_filter) / 2; ++i) {
++    tmp[i] = wrp_src[i];
+   }
+-  tmp_warp_filt->Unmap(0, NULL);
++  if (!device->Upload(warp->dev, tmp.data(), tmp.size() * sizeof(int))) return -1;
+ 
+-  uint8_t* ptr = NULL;
+-  hr = tmp_pred_wedge->Map(0, &CD3DX12_RANGE(0, 0), (void**)&ptr);
+-  if (FAILED(hr)) return hr;
++  std::vector<uint8_t> wedge(pred_lut->size, 0);
++  uint8_t* ptr = wedge.data();
+   int offset = 0;
+   av1_init_wedge_masks();
+   for (int bsize = 0; bsize < BLOCK_SIZES_ALL; ++bsize) {
+@@ -519,54 +331,11 @@ HRESULT av1_upload_luts(Av1Core* dec) {
+       for (int x = 0; x < bw; ++x) ptr[offset + x + y * bw] = ii_weights1d[(y < x ? y : x) * size_scale];
+     offset += size;
+   }
+-  tmp_pred_wedge->Unmap(0, NULL);
+-
+-  ComPtr<ID3D12CommandAllocator> computeAllocator;
+-  hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&computeAllocator));
+-  if (FAILED(hr)) return hr;
+-
+-  ComPtr<ID3D12GraphicsCommandList> clist;
+-  hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, computeAllocator.Get(), NULL, IID_PPV_ARGS(&clist));
+-  if (FAILED(hr)) return hr;
+-
+-  clist->CopyResource(fg_luma->dev, tmp_fg_luma.Get());
+-  clist->CopyResource(fg_chroma->dev, tmp_fg_chroma.Get());
+-  clist->CopyResource(fg_gaus->dev, tmp_fg_gaus.Get());
+-  clist->CopyResource(pred_lut->dev, tmp_pred_wedge.Get());
+-  clist->CopyResource(warp->dev, tmp_warp_filt.Get());
+-
+-  D3D12_RESOURCE_BARRIER barriers[] = {
+-      CD3DX12_RESOURCE_BARRIER::Transition(fg_luma->dev, D3D12_RESOURCE_STATE_COPY_DEST,
+-                                           D3D12_RESOURCE_STATE_GENERIC_READ),
+-      CD3DX12_RESOURCE_BARRIER::Transition(fg_chroma->dev, D3D12_RESOURCE_STATE_COPY_DEST,
+-                                           D3D12_RESOURCE_STATE_GENERIC_READ),
+-      CD3DX12_RESOURCE_BARRIER::Transition(fg_gaus->dev, D3D12_RESOURCE_STATE_COPY_DEST,
+-                                           D3D12_RESOURCE_STATE_GENERIC_READ),
+-      CD3DX12_RESOURCE_BARRIER::Transition(pred_lut->dev, D3D12_RESOURCE_STATE_COPY_DEST,
+-                                           D3D12_RESOURCE_STATE_GENERIC_READ),
+-      CD3DX12_RESOURCE_BARRIER::Transition(warp->dev, D3D12_RESOURCE_STATE_COPY_DEST,
+-                                           D3D12_RESOURCE_STATE_GENERIC_READ),
+-  };
+-
+-  clist->ResourceBarrier(5, barriers);
+-  clist->Close();
+-
+-  ID3D12CommandList* cl[] = {clist.Get()};
+-  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue = dec->compute.queue_direct;
+-  queue->ExecuteCommandLists(1, cl);
+-
+-  ComPtr<ID3D12Fence> fence;
+-  hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+-  if (FAILED(hr)) return hr;
+-
+-  queue->Signal(fence.Get(), 1);
+-  HANDLE event = CreateEvent(nullptr, false, false, nullptr);
+-  fence->SetEventOnCompletion(1, event);
+-  WaitForSingleObject(event, INFINITE);
+-  return hr;
++  if (!device->Upload(pred_lut->dev, wedge.data(), wedge.size())) return -1;
++  return 0;
+ }
+ 
+-static const int dx_gaussian_sequence[2048] = {
++const int dx_gaussian_sequence[2048] = {
+     56,    568,   -180,  172,   124,   -84,   172,   -64,   -900,  24,    820,   224,   1248,  996,   272,   -8,
+     -916,  -388,  -732,  -104,  -188,  800,   112,   -652,  -320,  -376,  140,   -252,  492,   -168,  44,    -788,
+     588,   -584,  500,   -228,  12,    680,   272,   -476,  972,   -100,  652,   368,   432,   -196,  -720,  -192,
+diff --git a/dx/av1_compute.h b/dx/av1_compute.h
+index 703f6fd..035ba56 100644
+--- a/dx/av1_compute.h
++++ b/dx/av1_compute.h
+@@ -15,25 +15,21 @@
+  */
+ 
+ #pragma once
+-#include <wrl.h>
+-#include <d3d12.h>
+ #include <queue>
++#include "av1vk/av1vk.h"
+ #include "aom_util/aom_thread.h"
+ #include "dx/av1_thread.h"
+ 
+ #define MAX_CREATE_SHADER_THREADS 6
+ typedef struct {
+-  Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> signaturePtr;
+-  const BYTE* bytecode;
+-  size_t size;
++  av1vk::Pipeline* pso;
++  av1vk::RootSignature* signaturePtr;
+ } ComputeShader;
+ 
+ typedef struct {
+-  ID3D12Device* device;
+-  const BYTE* src;
+-  int size;
+-  ID3D12RootSignature* sig;
++  av1vk::Device* device;
++  const char* name;
++  av1vk::RootSignature* sig;
+   ComputeShader* dst;
+ } CreateShaderTask;
+ 
+@@ -85,21 +81,21 @@ typedef struct {
+   bitdepth_dependent_shaders shaders_8bit;
+   bitdepth_dependent_shaders shaders_hbd;
+ 
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_idct;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_copy_plane;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_common111;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_common0102;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_common0110;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_pred_blocks;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_intra_pred;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_inter_pred;
++  av1vk::RootSignature* sig_idct;
++  av1vk::RootSignature* sig_copy_plane;
++  av1vk::RootSignature* sig_common111;
++  av1vk::RootSignature* sig_common0102;
++  av1vk::RootSignature* sig_common0110;
++  av1vk::RootSignature* sig_pred_blocks;
++  av1vk::RootSignature* sig_intra_pred;
++  av1vk::RootSignature* sig_inter_pred;
+ 
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_lf;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_lf_gen;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_loop_rest;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_cdef_filter;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_film_grain;
+-  Microsoft::WRL::ComPtr<ID3D12RootSignature> sig_upscale;
++  av1vk::RootSignature* sig_lf;
++  av1vk::RootSignature* sig_lf_gen;
++  av1vk::RootSignature* sig_loop_rest;
++  av1vk::RootSignature* sig_cdef_filter;
++  av1vk::RootSignature* sig_film_grain;
++  av1vk::RootSignature* sig_upscale;
+ 
+   int compliled_ = 0;
+   int threads = 0;
+@@ -113,7 +109,7 @@ typedef struct {
+ int wait_shader_create_complete(compute_shader_lib* lib);
+ 
+ // struct Av1Core;
+-HRESULT av1_upload_luts(struct Av1Core* dec);
++int av1_upload_luts(struct Av1Core* dec);
+ 
+ static const int obmc_mask[16 * 4] = {
+     // mask_2
+diff --git a/dx/av1_core.cpp b/dx/av1_core.cpp
+index 01822f8..b05e5f5 100644
+--- a/dx/av1_core.cpp
++++ b/dx/av1_core.cpp
+@@ -18,16 +18,20 @@
+ #include "dx/av1_memory.h"
+ #include "dx/av1_compute.h"
+ #include <assert.h>
++#include <cstdlib>
++#include <cstring>
+ #include <new>
+ #include "dx/types.h"
+ #include "av1/decoder/decoder.h"
+-#include "av1\common\scan.h"
+-#include "av1\common\idct.h"
+-#include "av1\common\filter.h"
++#include "av1/common/scan.h"
++#include "av1/common/idct.h"
++#include "av1/common/filter.h"
+ #include "av1/common/reconinter.h"
+ #include "av1/common/warped_motion.h"
+ #include "av1/common/reconintra.h"
+ #include "aom_dsp/intrapred_common.h"
++#include "av1vk/av1gpu_stats.h"
++#include <chrono>
+ 
+ enum {
+   IdctBlockSize = 16,
+@@ -230,52 +234,6 @@ extern "C" int av1_query_memory_requirements(aom_codec_dec_cfg_t *cfg) {
+   return 0;
+ }
+ 
+-int create_device(dx_compute_context *context) {
+-  HRESULT hr = S_OK;
+-  if (context->device == 0) {
+-    UINT dxgiFactoryFlags = 0;
+-#if defined(_DEBUG)
+-    {
+-      ComPtr<ID3D12Debug> debugController;
+-      hr = D3D12GetDebugInterface(IID_PPV_ARGS(&debugController));
+-      if (SUCCEEDED(hr)) {
+-        debugController->EnableDebugLayer();
+-        dxgiFactoryFlags |= DXGI_CREATE_FACTORY_DEBUG;
+-      }
+-    }
+-#endif
+-
+-    ComPtr<IDXGIFactory4> factory;
+-    hr = CreateDXGIFactory2(dxgiFactoryFlags, IID_PPV_ARGS(&factory));
+-    if (FAILED(hr)) return hr;
+-
+-    ComPtr<IDXGIAdapter1> hardwareAdapter;
+-    hr = E_FAIL;
+-    for (int index = 0; DXGI_ERROR_NOT_FOUND != factory->EnumAdapters1(index, &hardwareAdapter); ++index) {
+-      DXGI_ADAPTER_DESC1 desc;
+-      hardwareAdapter->GetDesc1(&desc);
+-      if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+-      hr = D3D12CreateDevice(hardwareAdapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&context->device));
+-      if (SUCCEEDED(hr)) break;
+-    }
+-
+-    if (context->device == NULL || FAILED(hr)) return E_FAIL;
+-  }
+-
+-  Microsoft::WRL::ComPtr<ID3D12Device> device = context->device;
+-  D3D12_COMMAND_QUEUE_DESC desc = {};
+-  if (!context->queue) {
+-    desc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+-    desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+-    hr = device->CreateCommandQueue(&desc, IID_PPV_ARGS(&context->queue));
+-    if (FAILED(hr)) return hr;
+-  }
+-  context->queue_direct = context->queue;
+-
+-  if (FAILED(hr)) return hr;
+-  return hr;
+-}
+-
+ extern "C" int av1_create_gpu_decoder(Av1Core **gpu_dec, aom_codec_dec_cfg_t *cfg) {
+   if (cfg->host_size < sizeof(av1_memory_allocator)) return -1;
+ 
+@@ -288,9 +246,10 @@ extern "C" int av1_create_gpu_decoder(Av1Core **gpu_dec, aom_codec_dec_cfg_t *cf
+   memset(dec, 0, sizeof(*dec));
+   dec->memory = mem;
+ 
+-  dec->compute.device = static_cast<ID3D12Device *>(cfg->dx12device);
+-  dec->compute.queue = static_cast<ID3D12CommandQueue *>(cfg->dx12command_queue);
+-  if (FAILED(create_device(&dec->compute))) return -1;
++  dec->compute.device = static_cast<av1vk::Device *>(cfg->gpu_device);
++  dec->compute.command_list = NULL;
++  if (!dec->compute.device) return -1;
++  dec->stats = static_cast<av1gpu_stats *>(cfg->gpu_stats);
+   dx_compute_context *compute = &dec->compute;
+   mem->set_dx_context(compute);
+ 
+@@ -313,32 +272,22 @@ extern "C" int av1_create_gpu_decoder(Av1Core **gpu_dec, aom_codec_dec_cfg_t *cf
+   if (av1_allocate_buffers(dec, mem, rcfg, 1)) return -1;
+   memset(dec->idct_coefs->host_ptr, 0, dec->idct_coefs->size);
+ 
+-  Microsoft::WRL::ComPtr<ID3D12Device> device = compute->device;
++  av1vk::Device *device = compute->device;
+   dec->tryhdr10x3 = cfg->tryHDR10x3;
+-  HRESULT hr;
+ 
+   MTQueueInit(&dec->frame_data_pool);
+   for (int i = 0; i < FrameThreadDataCount; ++i) {
+     av1_frame_thread_data *td = &dec->frame_thread_data[i];
+     ComputeCommandBuffer *cb = &td->command_buffer;
+-    hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cb->allocator));
+-    if (FAILED(hr)) return -1;
++    cb->list = new (std::nothrow) av1vk::CommandList();
++    if (!cb->list || !cb->list->Init(device, 1024 * 1024)) return -1;
+     cb->fence_value = 0;
+-    hr = device->CreateFence(cb->fence_value, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cb->fence));
+-    if (FAILED(hr)) return -1;
+-    cb->event = CreateEvent(nullptr, false, false, nullptr);
+     td->frame_number = 0;
+     pthread_mutex_init(&td->sec_data_mutex, NULL);
+     MTQueuePush(&dec->frame_data_pool, td);
+   }
+ 
+-  hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+-                                 dec->frame_thread_data[0].command_buffer.allocator.Get(), NULL,
+-                                 IID_PPV_ARGS(&compute->command_list));
+-  if (FAILED(hr)) return -1;
+-  if (FAILED(compute->command_list->Close())) return -1;
+-
+-  if (FAILED(av1_upload_luts(dec))) return -1;
++  if (av1_upload_luts(dec)) return -1;
+ 
+   MTQueueInit(&dec->gpu_item_pool);
+   MTQueueInit(&dec->gpu_waiting_queue);
+@@ -430,7 +379,8 @@ void av1_destroy_gpu_decoder(Av1Core *dec) {
+ 
+   for (int i = 0; i < FrameThreadDataCount; ++i) {
+     av1_frame_thread_data *td = &dec->frame_thread_data[i];
+-    CloseHandle(td->command_buffer.event);
++    delete td->command_buffer.list;
++    td->command_buffer.list = NULL;
+     pthread_mutex_destroy(&td->sec_data_mutex);
+   }
+ 
+@@ -451,8 +401,8 @@ void av1_prepare_command_buffer(Av1Core *dec) {
+   av1_frame_thread_data *td = dec->curr_frame_data;
+   dx_compute_context *compute = &dec->compute;
+ 
+-  td->command_buffer.allocator->Reset();
+-  compute->command_list->Reset(td->command_buffer.allocator.Get(), NULL);
++  td->command_buffer.list->Begin();
++  compute->command_list = td->command_buffer.list;
+   td->command_buffer.Reset();
+ 
+   PutPerfMarker(td, &td->perf_markers[0]);
+@@ -465,16 +415,20 @@ void av1_commit_command_buffer(Av1Core *dec) {
+   dx_compute_context *compute = &dec->compute;
+   ComputeCommandBuffer *cb = &td->command_buffer;
+ 
+-  compute->command_list->Close();
+-  ID3D12CommandList *list[] = {compute->command_list.Get()};
+-
++  cb->list->End();
+   ++cb->fence_value;
+-  compute->queue->ExecuteCommandLists(1, list);
+-  compute->queue->Signal(cb->fence.Get(), cb->fence_value);
+-  cb->fence->SetEventOnCompletion(cb->fence_value, cb->event);
++  if (cb->list->Submit() != VK_SUCCESS) {
++    fprintf(stderr, "av1gpu: vkQueueSubmit failed\n");
++    if (dec->stats) dec->stats->gpu_errors++;
++  }
++  compute->command_list = NULL;
+ }
+ 
+-void PutPerfMarker(av1_frame_thread_data *td, volatile int64_t *marker) {}
++// Vulkan port: perf markers become GPU timestamps (only when the device was
++// created with timestamps on); the marker index names the stage that ended.
++void PutPerfMarker(av1_frame_thread_data *td, volatile int64_t *marker) {
++  td->command_buffer.list->Marker(static_cast<int>(marker - td->perf_markers));
++}
+ 
+ extern "C" void av1_setup_context_buffers(AV1Decoder *pbi) {
+   AV1_COMMON *cm = &pbi->common;
+@@ -538,9 +492,39 @@ extern "C" int get_output_frame(AV1Decoder *pbi, aom_image_t *dst) {
+   return 0;
+ }
+ 
+-void av1_sync_gpu(av1_frame_thread_data *td) {
++void av1_sync_gpu(Av1Core *dec, av1_frame_thread_data *td) {
+   ComputeCommandBuffer *cb = &td->command_buffer;
+-  WaitForSingleObject(cb->event, INFINITE);
++  const bool ok = cb->list->Wait();
++  // av1gpu debug: AV1GPU_DUMP=dir writes the residual buffer after each frame
++  // (works where device memory is host-visible, e.g. V3D and lavapipe).
++  if (const char *dump = getenv("AV1GPU_DUMP")) {
++    static int frame_no = 0;
++    void *p = dec->idct_residuals->dev->host_ptr();
++    if (p) {
++      dec->compute.device->InvalidateHost(dec->idct_residuals->dev, 0, 0);
++      char path[512];
++      snprintf(path, sizeof(path), "%s/res%03d.bin", dump, frame_no);
++      if (FILE *f = fopen(path, "wb")) {
++        fwrite(p, 1, dec->idct_residuals->size, f);
++        fclose(f);
++      }
++    }
++    ++frame_no;
++  }
++  av1gpu_stats *st = dec->stats;
++  if (!st) return;
++  if (!ok) st->gpu_errors++;
++  int stages[64];
++  double ms[64];
++  const int n = cb->list->ReadMarkers(stages, ms, 64);
++  for (int i = 0; i < n; ++i)
++    if (stages[i] >= 0 && stages[i] < AV1GPU_STAGES) st->stage_ms[stages[i]] += ms[i];
++  st->gpu_frames += n ? 1 : 0;
++  st->submits++;
++  st->dispatches += cb->list->dispatch_count();
++  st->barriers += cb->list->barrier_count();
++  st->record_ms += td->record_ms;
++  td->record_ms = 0;
+ }
+ 
+ int release_fb(Av1Core *dec, HwFrameBuffer *fb) {
+@@ -564,7 +548,7 @@ THREADFN gpu_thread_hook(void *data) {
+     av1_frame_thread_data *td = item->data;
+     if (td) {
+       // sync gpu
+-      av1_sync_gpu(td);
++      av1_sync_gpu(dec, td);
+       pthread_mutex_lock(&dec->fb_pool_mutex);
+       int signal = 0;
+       if (td->back_buffer0) signal |= release_fb(dec, td->back_buffer0);
+@@ -706,7 +690,7 @@ void av1_drain_gpu_decoder(Av1Core *dec) {
+   if (dec && dec->gpu_thread) {
+     MTQueuePush(&dec->gpu_waiting_queue, NULL);
+     pthread_join(dec->gpu_thread, 0);
+-    dec->gpu_thread = NULL;
++    dec->gpu_thread = 0;
+   }
+ }
+ 
+@@ -781,13 +765,18 @@ extern "C" void av1_setup_frame(AV1Decoder *pbi, AV1_COMMON *cm) {
+   fb->frame_number = dec->frame_number;
+   fb->hbd = td->is_hbd;
+   ++dec->frame_number;
++  // av1gpu debug: AV1GPU_SKIP=lf,cdef,lr turns in-loop filters off (compare
++  // with dav1d --inloopfilters none/nodeblock/...); never set in normal runs.
++  const char *skip = getenv("AV1GPU_SKIP");
++  const bool skip_cdef = skip && strstr(skip, "cdef");
++  const bool skip_lr = skip && strstr(skip, "lr");
+   td->do_superres = 1 && dec->enable_superres && cm->width != cm->superres_upscaled_width;
+-  td->do_loop_rest = 1 && (cm->rst_info[0].frame_restoration_type != RESTORE_NONE ||
++  td->do_loop_rest = !skip_lr && (cm->rst_info[0].frame_restoration_type != RESTORE_NONE ||
+                            cm->rst_info[1].frame_restoration_type != RESTORE_NONE ||
+                            cm->rst_info[2].frame_restoration_type != RESTORE_NONE);
+-  td->do_cdef = 1 && !cm->skip_loop_filter && !cm->coded_lossless &&
++  td->do_cdef = !skip_cdef && !cm->skip_loop_filter && !cm->coded_lossless &&
+                 (cm->cdef_info.cdef_bits || cm->cdef_info.cdef_strengths[0] || cm->cdef_info.cdef_uv_strengths[0]);
+-  td->do_filmgrain = 1 && cm->film_grain_params.apply_grain;
++  td->do_filmgrain = !(skip && strstr(skip, "fg")) && cm->film_grain_params.apply_grain;
+   td->dst_frame_buffer = fb;
+   td->back_buffer0 = NULL;
+   if (td->do_loop_rest || td->do_cdef || td->do_superres) {
+@@ -807,6 +796,14 @@ extern "C" void av1_setup_frame(AV1Decoder *pbi, AV1_COMMON *cm) {
+     td->frame_buffer = td->back_buffer0;
+     dec->back_buffer1.width = fb->width;
+     dec->back_buffer1.height = fb->height;
++    // av1gpu: the superres upscale reads its source's crop size; back_buffer1
++    // is that source when CDEF runs without loop restoration (upstream left
++    // these fields stale).
++    dec->back_buffer1.hbd = td->is_hbd;
++    dec->back_buffer1.y_crop_width = fb->y_crop_width;
++    dec->back_buffer1.uv_crop_width = fb->uv_crop_width;
++    dec->back_buffer1.y_crop_height = fb->y_crop_height;
++    dec->back_buffer1.uv_crop_height = fb->uv_crop_height;
+     memcpy(dec->back_buffer1.planes, fb->planes, sizeof(fb->planes));
+     dec->back_buffer1.planes[0].offset += static_cast<int>(dec->back_buffer1.base_offset - fb->base_offset);
+     dec->back_buffer1.planes[1].offset += static_cast<int>(dec->back_buffer1.base_offset - fb->base_offset);
+@@ -840,7 +837,7 @@ extern "C" void av1_setup_frame(AV1Decoder *pbi, AV1_COMMON *cm) {
+   }
+ 
+   assert(dec->thread_count <= EntropyThreadCount);
+-  if (!dec->gpu_thread) pthread_create(&dec->gpu_thread, 0, (LPTHREAD_START_ROUTINE)gpu_thread_hook, dec);
++  if (!dec->gpu_thread) pthread_create(&dec->gpu_thread, 0, gpu_thread_hook, dec);
+ 
+   td->scale_enable = 0;
+   for (int i = LAST_FRAME; i <= ALTREF_FRAME; ++i) {
+@@ -1014,7 +1011,10 @@ extern "C" void av1_decode_sef(AV1Decoder *pbi) {
+     td->dst_frame_buffer = buf->hw_buffer;
+     td->is_hbd = buf->bit_depth > 8;
+     td->shaders = td->is_hbd ? &dec->shader_lib->shaders_hbd : &dec->shader_lib->shaders_8bit;
+-    td->do_filmgrain = cm->film_grain_params.apply_grain;
++    {
++      const char *skip = getenv("AV1GPU_SKIP");
++      td->do_filmgrain = !(skip && strstr(skip, "fg")) && cm->film_grain_params.apply_grain;
++    }
+     dec->curr_frame_data = td;
+     memset(td->refs, 0, sizeof(td->refs));
+     td->back_buffer0 = 0;
+@@ -1034,15 +1034,21 @@ extern "C" void av1_decode_sef(AV1Decoder *pbi) {
+ extern "C" int av1_decode_frame_gpu(AV1Decoder *pbi) {
+   Av1Core *dec = pbi->gpu_decoder;
+   AV1_COMMON *cm = &pbi->common;
++  const auto t0 = std::chrono::steady_clock::now();
+   av1_prepare_command_buffer(dec);
+   av1_prediction_gen_blocks(pbi, dec);
+   av1_idct_run(dec);
+   av1_prediction_run_all(dec, cm, NULL);
+-  av1_loopfilter_gpu(dec, cm, &pbi->mb);
++  {
++    const char *skip = getenv("AV1GPU_SKIP");
++    if (!(skip && strstr(skip, "lf"))) av1_loopfilter_gpu(dec, cm, &pbi->mb);
++  }
+   av1_cdef_looprestoration(dec, cm, &pbi->lr_ctxt);
+   av1_inter_ext_borders(dec, cm);
+   av1_postprocess_copy_output(dec, cm);
+   av1_commit_command_buffer(dec);
++  dec->curr_frame_data->record_ms =
++      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+   GpuWorkItem *item = (GpuWorkItem *)MTQueueGet(&dec->gpu_item_pool);
+   item->data = dec->curr_frame_data;
+   item->image = NULL;
+diff --git a/dx/av1_core.h b/dx/av1_core.h
+index 1d88bbb..2a65b0a 100644
+--- a/dx/av1_core.h
++++ b/dx/av1_core.h
+@@ -19,8 +19,8 @@
+ 
+ #include "av1/decoder/decoder.h"
+ #include "aom/aom_frame_buffer.h"
+-#include "av1\common\blockd.h"
+-#include "av1\common\onyxc_int.h"
++#include "av1/common/blockd.h"
++#include "av1/common/onyxc_int.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+diff --git a/dx/av1_memory.cpp b/dx/av1_memory.cpp
+index ab660e8..44948ad 100644
+--- a/dx/av1_memory.cpp
++++ b/dx/av1_memory.cpp
+@@ -16,8 +16,8 @@
+ 
+ #include "dx/av1_memory.h"
+ #include "aom_dsp/aom_dsp_common.h"
+-#include <d3d12.h>
+ #include <assert.h>
++#include <string.h>
+ 
+ enum {
+   HostMemAlign = 32,
+@@ -38,83 +38,22 @@ void av1_memory_allocator::setup(uint8_t *host_mem, size_t host_size) {
+   memset(dev_buffer_pool, 0, sizeof(dev_buffer_pool));
+ }
+ 
+-HRESULT upload_helper(dx_compute_context *context, ID3D12Resource *dst, void *init, size_t size, size_t src_size) {
+-  Microsoft::WRL::ComPtr<ID3D12Device> device = context->device;
+-  ComPtr<ID3D12Resource> res;
+-  HRESULT hr = device->CreateCommittedResource(&CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD), D3D12_HEAP_FLAG_NONE,
+-                                               &CD3DX12_RESOURCE_DESC::Buffer(size), D3D12_RESOURCE_STATE_GENERIC_READ,
+-                                               NULL, IID_PPV_ARGS(&res));
+-
+-  if (FAILED(hr)) return hr;
+-
+-  void *ptr = NULL;
+-  hr = res->Map(0, &CD3DX12_RANGE(0, 0), &ptr);
+-  if (FAILED(hr)) return hr;
+-
+-  memcpy(ptr, init, src_size);
+-  res->Unmap(0, NULL);
+-
+-  ComPtr<ID3D12CommandAllocator> computeAllocator;
+-  hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&computeAllocator));
+-  if (FAILED(hr)) return hr;
+-
+-  ComPtr<ID3D12GraphicsCommandList> clist;
+-  hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, computeAllocator.Get(), NULL, IID_PPV_ARGS(&clist));
+-  if (FAILED(hr)) return hr;
+-
+-  clist->CopyResource(dst, res.Get());
+-  clist->ResourceBarrier(
+-      1, &CD3DX12_RESOURCE_BARRIER::Transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ));
+-  clist->Close();
+-
+-  ID3D12CommandList *cl[] = {clist.Get()};
+-  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue = context->queue_direct;
+-  queue->ExecuteCommandLists(1, cl);
+-
+-  ComPtr<ID3D12Fence> fence;
+-  hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
+-  if (FAILED(hr)) return hr;
+-
+-  queue->Signal(fence.Get(), 1);
+-  HANDLE event = CreateEvent(nullptr, false, false, nullptr);
+-  fence->SetEventOnCompletion(1, event);
+-
+-  WaitForSingleObject(event, INFINITE);
+-  return hr;
+-}
+-
+ GpuBufferObject *av1_memory_allocator::create_buffer(size_t size, MemoryType mem) {
+   assert(dev_obj_count < DevMemPoolSize);
+   GpuBufferObject *obj = &dev_buffer_pool[dev_obj_count++];
+   obj->host_ptr = NULL;
+   obj->memtype = mem;
+   obj->size = (size + DeviceMemAlign1) & (~(DeviceMemAlign1));
+-
+-  D3D12_HEAP_TYPE heapLut[] = {D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_TYPE_CUSTOM,
+-                               D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_CUSTOM };
+-  D3D12_RESOURCE_STATES stateLut[] = { D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_GENERIC_READ,
+-                               D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+-  D3D12_CPU_PAGE_PROPERTY pagePropLut[] = { D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+-                              D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE };
+-
+-  D3D12_HEAP_PROPERTIES heapProp;
+-  heapProp.Type = heapLut[mem];
+-  heapProp.CPUPageProperty = pagePropLut[mem];  //
+-  heapProp.MemoryPoolPreference = (mem == HostRW || mem == UploadUAV) ? D3D12_MEMORY_POOL_L0 : D3D12_MEMORY_POOL_UNKNOWN;
+-  heapProp.CreationNodeMask = 0;
+-  heapProp.VisibleNodeMask = 0;
+-
+-  const D3D12_RESOURCE_FLAGS flags =
+-      (mem == DeviceOnly || mem == UploadUAV) ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+-  HRESULT hr = context->device->CreateCommittedResource(&heapProp, D3D12_HEAP_FLAG_NONE,
+-                                                        &CD3DX12_RESOURCE_DESC::Buffer(obj->size, flags), stateLut[mem], NULL,
+-                                                        __uuidof(*obj->dev), reinterpret_cast<void **>(&obj->dev));
+-
+-  if (SUCCEEDED(hr) && mem != DeviceOnly && mem != DeviceOnlyConst) {
+-    hr = obj->dev->Map(0, &CD3DX12_RANGE(0, 0), &obj->host_ptr);
++  // Constant buffers are sub-allocated from DeviceUpload buffers and bound as
++  // dynamic uniform buffers with a fixed range: pad so every offset fits.
++  const size_t pad = (mem == DeviceUpload) ? context->device->cbv_range() : 0;
++  obj->dev = context->device->CreateBuffer(obj->size + pad, static_cast<av1vk::MemType>(mem), "av1");
++  if (!obj->dev) return NULL;
++  if (mem != DeviceOnly && mem != DeviceOnlyConst) {
++    obj->host_ptr = obj->dev->host_ptr();
++    if (!obj->host_ptr) return NULL;
+   }
+-
+-  return SUCCEEDED(hr) ? obj : NULL;
++  return obj;
+ }
+ 
+ void *av1_memory_allocator::host_allocate(size_t size, int align) {
+@@ -133,12 +72,8 @@ void av1_memory_allocator::release() {
+     GpuBufferObject *obj = &dev_buffer_pool[i];
+     if (!obj->dev) continue;
+ 
+-    if (obj->host_ptr) {
+-      obj->dev->Unmap(0, &CD3DX12_RANGE(0, 0));
+-      obj->host_ptr = NULL;
+-    }
+-
+-    obj->dev->Release();
++    obj->host_ptr = NULL;
++    context->device->DestroyBuffer(obj->dev);
+     obj->dev = NULL;
+   }
+ }
+diff --git a/dx/av1_memory.h b/dx/av1_memory.h
+index 38c2573..4e7b6b4 100644
+--- a/dx/av1_memory.h
++++ b/dx/av1_memory.h
+@@ -15,11 +15,10 @@
+  */
+ 
+ #pragma once
+-#include "dx\vp9dx_linear_allocator.h"
+-#include <d3d12.h>
+-#include <wrl.h>
+-#include <dxgi1_4.h>
+-#include <d3dx12.h>
++#include "dx/vp9dx_linear_allocator.h"
++#include <cstddef>
++#include <cstdint>
++#include "av1vk/av1vk.h"
+ 
+ enum {
+   DevMemPoolSize = 128,
+@@ -43,10 +42,8 @@ enum MemoryType {
+   UploadUAV = 5,
+ };
+ 
+-using Microsoft::WRL::ComPtr;
+-
+ struct GpuBufferObject {
+-  ID3D12Resource* dev;
++  av1vk::Buffer* dev;
+   void* host_ptr;
+   size_t size;
+   size_t max_size;
+@@ -54,11 +51,11 @@ struct GpuBufferObject {
+   const char* name;
+ };
+ 
++// Vulkan port: the device (explicit handles, see av1vk.h) and the command
++// list being recorded for the current frame.
+ struct dx_compute_context {
+-  Microsoft::WRL::ComPtr<ID3D12Device> device;
+-  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+-  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_direct;
+-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list;
++  av1vk::Device* device;
++  av1vk::CommandList* command_list;
+ };
+ 
+ class av1_memory_manager_base {
+diff --git a/dx/loopfilters.cpp b/dx/loopfilters.cpp
+index e52bbbe..77c7676 100644
+--- a/dx/loopfilters.cpp
++++ b/dx/loopfilters.cpp
+@@ -72,7 +72,7 @@ void av1_loopfilter_gpu(Av1Core *dec, AV1_COMMON *cm, MACROBLOCKD *xd) {
+   av1_frame_thread_data *td = dec->curr_frame_data;
+   HwFrameBuffer *dst = td->dst_frame_buffer;
+   ComputeCommandBuffer *cb = &td->command_buffer;
+-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list = dec->compute.command_list;
++  av1vk::CommandList *command_list = dec->compute.command_list;
+   ComputeShader *shader;
+ 
+   const int mi_cols_y = AOMMIN(cm->mi_cols, (dst->y_crop_width + 3) >> 2);
+@@ -126,13 +126,13 @@ void av1_loopfilter_gpu(Av1Core *dec, AV1_COMMON *cm, MACROBLOCKD *xd) {
+   GenLfSRT gen_srt;
+   shader = &dec->shader_lib->shader_gen_lf_vert;
+ 
+-  command_list->SetComputeRootSignature(shader->signaturePtr.Get());
++  command_list->SetComputeRootSignature(shader->signaturePtr);
+   command_list->SetComputeRootShaderResourceView(0, dec->mode_info_pool->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootShaderResourceView(1, td->mode_info_grid->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootUnorderedAccessView(2, dec->loopfilter_blocks->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootConstantBufferView(3, cbo.dev_address);
+ 
+-  command_list->SetPipelineState(shader->pso.Get());
++  command_list->SetPipelineState(shader->pso);
+   for (int plane = 0; plane < 3; ++plane) {
+     if ((plane == 1 && !cm->lf.filter_level_u) || (plane == 2 && !cm->lf.filter_level_v)) continue;
+ 
+@@ -148,7 +148,7 @@ void av1_loopfilter_gpu(Av1Core *dec, AV1_COMMON *cm, MACROBLOCKD *xd) {
+     command_list->Dispatch((gen_srt.wicount + 63) >> 6, 1, 1);
+   }
+   shader = &dec->shader_lib->shader_gen_lf_hor;
+-  command_list->SetPipelineState(shader->pso.Get());
++  command_list->SetPipelineState(shader->pso);
+   for (int plane = 0; plane < 3; ++plane) {
+     if ((plane == 1 && !cm->lf.filter_level_u) || (plane == 2 && !cm->lf.filter_level_v)) continue;
+ 
+@@ -163,7 +163,7 @@ void av1_loopfilter_gpu(Av1Core *dec, AV1_COMMON *cm, MACROBLOCKD *xd) {
+     command_list->SetComputeRoot32BitConstants(4, 6, &gen_srt, 0);
+     command_list->Dispatch((gen_srt.wicount + 63) >> 6, 1, 1);
+   }
+-  command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->loopfilter_blocks->dev));
++  command_list->UavBarrier();
+ 
+   cbo = cb->Alloc(sizeof(LoopfilterData));
+   LoopfilterData *data = (LoopfilterData *)cbo.host_ptr;
+@@ -176,11 +176,11 @@ void av1_loopfilter_gpu(Av1Core *dec, AV1_COMMON *cm, MACROBLOCKD *xd) {
+ 
+   LoopfilterSRT srt;
+   shader = &td->shaders->loopfilter_v;
+-  command_list->SetComputeRootSignature(shader->signaturePtr.Get());
++  command_list->SetComputeRootSignature(shader->signaturePtr);
+   command_list->SetComputeRootShaderResourceView(0, dec->loopfilter_blocks->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootUnorderedAccessView(1, dec->frame_buffer_pool->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootConstantBufferView(2, cbo.dev_address);
+-  command_list->SetPipelineState(shader->pso.Get());
++  command_list->SetPipelineState(shader->pso);
+   srt.block_id_offset = 0;
+   for (int p = 0; p < 3; ++p) {
+     if (p == 1 && !cm->lf.filter_level_u) continue;
+@@ -192,7 +192,7 @@ void av1_loopfilter_gpu(Av1Core *dec, AV1_COMMON *cm, MACROBLOCKD *xd) {
+     command_list->SetComputeRoot32BitConstants(3, 5, &srt, 0);
+     command_list->Dispatch((srt.wicount + 63) >> 6, 1, 1);
+   }
+-  command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++  command_list->UavBarrier();
+ 
+   srt.block_id_offset = 1;
+   for (int p = 0; p < 3; ++p) {
+@@ -206,10 +206,10 @@ void av1_loopfilter_gpu(Av1Core *dec, AV1_COMMON *cm, MACROBLOCKD *xd) {
+     command_list->Dispatch((srt.wicount + 63) >> 6, 1, 1);
+   }
+ 
+-  command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++  command_list->UavBarrier();
+ 
+   shader = &td->shaders->loopfilter_h;
+-  command_list->SetPipelineState(shader->pso.Get());
++  command_list->SetPipelineState(shader->pso);
+   for (int p = 0; p < 3; ++p) {
+     if (p == 1 && !cm->lf.filter_level_u) continue;
+     if (p == 2 && !cm->lf.filter_level_v) continue;
+@@ -221,7 +221,8 @@ void av1_loopfilter_gpu(Av1Core *dec, AV1_COMMON *cm, MACROBLOCKD *xd) {
+     command_list->SetComputeRoot32BitConstants(3, 5, &srt, 0);
+     command_list->Dispatch((srt.wicount + 63) >> 6, 1, 1);
+   }
+-  command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++  command_list->UavBarrier();
++  PutPerfMarker(td, &td->perf_markers[9]);
+ }
+ 
+ struct UpscaleData {
+@@ -238,7 +239,7 @@ struct UpscaleSRT {
+ void av1_superres(Av1Core *dec, HwFrameBuffer *src, HwFrameBuffer *dst, int iter) {
+   av1_frame_thread_data *td = dec->curr_frame_data;
+   ComputeCommandBuffer *cb = &td->command_buffer;
+-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list = dec->compute.command_list;
++  av1vk::CommandList *command_list = dec->compute.command_list;
+   ConstantBufferObject cbo = cb->Alloc(sizeof(UpscaleData));
+   UpscaleData *data = (UpscaleData *)cbo.host_ptr;
+   memcpy(data->src_planes, src->planes, sizeof(src->planes));
+@@ -255,8 +256,8 @@ void av1_superres(Av1Core *dec, HwFrameBuffer *src, HwFrameBuffer *dst, int iter
+ 
+   UpscaleSRT srt;
+   ComputeShader *shader = &dec->shader_lib->shader_upscale;
+-  command_list->SetPipelineState(shader->pso.Get());
+-  command_list->SetComputeRootSignature(shader->signaturePtr.Get());
++  command_list->SetPipelineState(shader->pso);
++  command_list->SetComputeRootSignature(shader->signaturePtr);
+   command_list->SetComputeRootUnorderedAccessView(0, dec->frame_buffer_pool->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootConstantBufferView(1, cbo.dev_address);
+   for (int plane = 0; plane < 3; ++plane) {
+@@ -269,7 +270,8 @@ void av1_superres(Av1Core *dec, HwFrameBuffer *src, HwFrameBuffer *dst, int iter
+     command_list->Dispatch((srt.wi_count + 63) >> 6, 1, 1);
+   }
+ 
+-  command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++  command_list->UavBarrier();
++  PutPerfMarker(td, &td->perf_markers[10]);
+ }
+ 
+ struct PlaneInfo1 {
+@@ -398,16 +400,16 @@ void av1_cdef_filter_run(Av1Core *dec, AV1_COMMON *cm, HwFrameBuffer *src, HwFra
+   data->dst_offset[1] = dst->planes[1].offset;
+   data->dst_offset[2] = dst->planes[2].offset;
+ 
+-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list = dec->compute.command_list;
++  av1vk::CommandList *command_list = dec->compute.command_list;
+   ComputeShader *shader = &dec->shader_lib->shader_cdef_filter;
+-  command_list->SetPipelineState(shader->pso.Get());
+-  command_list->SetComputeRootSignature(shader->signaturePtr.Get());
++  command_list->SetPipelineState(shader->pso);
++  command_list->SetComputeRootSignature(shader->signaturePtr);
+   command_list->SetComputeRootShaderResourceView(0, td->cdef_indexes->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootShaderResourceView(1, td->cdef_skips->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootUnorderedAccessView(2, dec->frame_buffer_pool->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootConstantBufferView(3, cbo.dev_address);
+   command_list->Dispatch((w + 31) >> 5, (h + 31) >> 5, 1);
+-  command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++  command_list->UavBarrier();
+   PutPerfMarker(td, &td->perf_markers[4]);
+ }
+ 
+@@ -488,10 +490,10 @@ void av1_looprestoration(Av1Core *dec, AV1_COMMON *cm, void *lr_ctxt) {
+     } cBuffer;
+     memcpy(data->Sgr_Params, sgr_params, sizeof(sgr_params));
+ 
+-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list = dec->compute.command_list;
++    av1vk::CommandList *command_list = dec->compute.command_list;
+     ComputeShader *shader = &dec->shader_lib->shader_loop_rest;
+-    command_list->SetPipelineState(shader->pso.Get());
+-    command_list->SetComputeRootSignature(shader->signaturePtr.Get());
++    command_list->SetPipelineState(shader->pso);
++    command_list->SetComputeRootSignature(shader->signaturePtr);
+     command_list->SetComputeRootShaderResourceView(0, dec->frame_buffer_pool->dev->GetGPUVirtualAddress());
+     command_list->SetComputeRootShaderResourceView(1, td->loop_rest_types->dev->GetGPUVirtualAddress());
+     command_list->SetComputeRootShaderResourceView(2, td->loop_rest_wiener->dev->GetGPUVirtualAddress());
+@@ -508,7 +510,7 @@ void av1_looprestoration(Av1Core *dec, AV1_COMMON *cm, void *lr_ctxt) {
+       command_list->Dispatch((w + 15) >> 4, (h + 3) >> 2, 1);
+     }
+ 
+-    command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++    command_list->UavBarrier();
+   }
+   PutPerfMarker(td, &td->perf_markers[5]);
+ }
+@@ -516,7 +518,7 @@ void av1_looprestoration(Av1Core *dec, AV1_COMMON *cm, void *lr_ctxt) {
+ void av1_cdef_looprestoration(Av1Core *dec, AV1_COMMON *cm, void *lr_ctxt) {
+   av1_frame_thread_data *td = dec->curr_frame_data;
+   ComputeCommandBuffer *cb = &td->command_buffer;
+-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list = dec->compute.command_list;
++  av1vk::CommandList *command_list = dec->compute.command_list;
+ 
+   PlaneRestorationData *pl_data[3] = {0, 0, 0};
+   RestorationData *lr_data = NULL;
+@@ -881,39 +883,39 @@ void av1_filmgrain_run(Av1Core *dec, AV1_COMMON *cm, int enable_chorma) {
+     }
+   }
+ 
+-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list = dec->compute.command_list;
++  av1vk::CommandList *command_list = dec->compute.command_list;
+   ComputeShader *shader = &dec->shader_lib->shader_filmgrain_luma_gen;
+-  command_list->SetPipelineState(shader->pso.Get());
+-  command_list->SetComputeRootSignature(shader->signaturePtr.Get());
++  command_list->SetPipelineState(shader->pso);
++  command_list->SetComputeRootSignature(shader->signaturePtr);
+   command_list->SetComputeRootShaderResourceView(0, dec->filmgrain_random_luma->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootShaderResourceView(1, dec->filmgrain_random_chroma->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootShaderResourceView(2, dec->filmgrain_gaus->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootUnorderedAccessView(3, dec->filmgrain_noise->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootConstantBufferView(4, cbo1.dev_address);
+   command_list->Dispatch(1, 1, 1);
+-  command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->filmgrain_noise->dev));
++  command_list->UavBarrier();
+ 
+   shader = &dec->shader_lib->shader_filmgrain_chroma_gen;
+-  command_list->SetPipelineState(shader->pso.Get());
+-  command_list->SetComputeRootSignature(shader->signaturePtr.Get());
++  command_list->SetPipelineState(shader->pso);
++  command_list->SetComputeRootSignature(shader->signaturePtr);
+   command_list->SetComputeRootShaderResourceView(0, dec->filmgrain_random_luma->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootShaderResourceView(1, dec->filmgrain_random_chroma->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootShaderResourceView(2, dec->filmgrain_gaus->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootUnorderedAccessView(3, dec->filmgrain_noise->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootConstantBufferView(4, cbo1.dev_address);
+   command_list->Dispatch(1, 2, 1);
+-  command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->filmgrain_noise->dev));
++  command_list->UavBarrier();
+ 
+   shader = &dec->shader_lib->shader_filmgrain_filter;
+-  command_list->SetPipelineState(shader->pso.Get());
+-  command_list->SetComputeRootSignature(shader->signaturePtr.Get());
++  command_list->SetPipelineState(shader->pso);
++  command_list->SetComputeRootSignature(shader->signaturePtr);
+   command_list->SetComputeRootShaderResourceView(0, dec->frame_buffer_pool->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootShaderResourceView(1, dec->filmgrain_noise->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootShaderResourceView(2, td->filmgrain_rand_offset->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootUnorderedAccessView(3, dec->frame_buffer_pool->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootConstantBufferView(4, cbo2.dev_address);
+   command_list->Dispatch(src->width / 32 + 1, src->height / 32 + 1, 1);
+-  command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++  command_list->UavBarrier();
+ 
+   PutPerfMarker(td, &td->perf_markers[7]);
+ }
+@@ -959,7 +961,7 @@ int av1_postprocess_copy_output(Av1Core *dec, AV1_COMMON *cm) {
+   frame_buffer_type fb_type = td->is_hbd ? (is_10x3 ? fbt10x3 : fbt10bit) : fbt8bit;
+   if (dec->cb_get_output_image)
+     err = dec->cb_get_output_image(dec->image_alloc_priv, size, src->y_crop_width, src->y_crop_height, fb_type, &fb);
+-  if (err || (fb.dx12_buffer == 0 && fb.dx12_texture[0] == 0)) {
++  if (err || fb.gpu_buffer == 0) {
+     aom_internal_error(&cm->error, AOM_CODEC_MEM_ERROR, "Failed to allocate output frame.");
+   }
+ 
+@@ -1003,12 +1005,12 @@ int av1_postprocess_copy_output(Av1Core *dec, AV1_COMMON *cm) {
+     av1_filmgrain_run(dec, cm, film_grain_chroma);
+   }
+ 
+-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list = dec->compute.command_list;
++  av1vk::CommandList *command_list = dec->compute.command_list;
+   if (!td->do_filmgrain || !film_grain_chroma) {
+     ComputeShader *shader =
+         is_10x3 ? &dec->shader_lib->shader_copy_plane_10bit10x3 : &dec->shader_lib->shader_copy_plane;
+-    command_list->SetComputeRootSignature(shader->signaturePtr.Get());
+-    command_list->SetPipelineState(shader->pso.Get());
++    command_list->SetComputeRootSignature(shader->signaturePtr);
++    command_list->SetPipelineState(shader->pso);
+     command_list->SetComputeRootUnorderedAccessView(0, dec->frame_buffer_pool->dev->GetGPUVirtualAddress());
+ 
+     CopyPlaneData data;
+@@ -1026,40 +1028,18 @@ int av1_postprocess_copy_output(Av1Core *dec, AV1_COMMON *cm) {
+       command_list->SetComputeRoot32BitConstants(1, 6, &data, 0);
+       command_list->Dispatch((data.cb_wi_count + 63) >> 6, 1, 1);
+     }
+-    command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++    command_list->UavBarrier();
+     PutPerfMarker(td, &td->perf_markers[6]);
+     PutPerfMarker(td, &td->perf_markers[7]);
+   }
+ 
+-  command_list->ResourceBarrier(
+-      1, &CD3DX12_RESOURCE_BARRIER::Transition(dec->frame_buffer_pool->dev, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+-                                               D3D12_RESOURCE_STATE_COPY_SOURCE));
+-  if (fb.dx12_buffer) {
+-    command_list->CopyBufferRegion(static_cast<ID3D12Resource *>(fb.dx12_buffer), 0, dec->frame_buffer_pool->dev,
++  if (fb.gpu_buffer) {
++    // Vulkan port: compute -> transfer -> host barriers live in CopyBufferRegion;
++    // the planar output is read straight from the host-visible buffer, so the
++    // D3D12 texture path is not needed.
++    command_list->CopyBufferRegion(static_cast<av1vk::Buffer *>(fb.gpu_buffer), 0, dec->frame_buffer_pool->dev,
+                                    dst->base_offset, size);
+   }
+-
+-  if (fb.dx12_texture[0]) {
+-    for (int i = 0; i < num_planes; i++) {
+-      ID3D12Resource *dst_texture = static_cast<ID3D12Resource *>(fb.dx12_texture[i]);
+-      if (!dst_texture) continue;
+-      UINT64 RequiredSize = 0;
+-      D3D12_PLACED_SUBRESOURCE_FOOTPRINT buffer_layout = {};
+-      buffer_layout.Offset = dst->planes[i].offset;
+-      buffer_layout.Footprint.Depth = 1;
+-      buffer_layout.Footprint.Format =
+-          img->hbd ? (is_10x3 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16_UNORM) : DXGI_FORMAT_R8_UNORM;
+-      buffer_layout.Footprint.Width = i ? dst_uv_texture_width : dst_y_texture_width;
+-      buffer_layout.Footprint.Height = i ? img->uv_crop_height : img->y_crop_height;
+-      buffer_layout.Footprint.RowPitch = dst->planes[i].stride;
+-
+-      CD3DX12_TEXTURE_COPY_LOCATION Dst(dst_texture, 0);
+-      CD3DX12_TEXTURE_COPY_LOCATION Src(dec->frame_buffer_pool->dev, buffer_layout);
+-      command_list->CopyTextureRegion(&Dst, 0, 0, 0, &Src, nullptr);
+-    }
+-  }
+-  command_list->ResourceBarrier(
+-      1, &CD3DX12_RESOURCE_BARRIER::Transition(dec->frame_buffer_pool->dev, D3D12_RESOURCE_STATE_COPY_SOURCE,
+-                                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
++  PutPerfMarker(td, &td->perf_markers[12]);
+   return 0;
+ }
+diff --git a/dx/prediction.cpp b/dx/prediction.cpp
+index 4332728..685a6ca 100644
+--- a/dx/prediction.cpp
++++ b/dx/prediction.cpp
+@@ -19,7 +19,7 @@
+ #include "dx/av1_memory.h"
+ #include "dx/av1_compute.h"
+ 
+-#include "av1\common\filter.h"
++#include "av1/common/filter.h"
+ #include "av1/common/reconinter.h"
+ #include "av1/common/reconintra.h"
+ #include "av1/common/warped_motion.h"
+@@ -619,10 +619,10 @@ void av1_prediction_gen_blocks(AV1Decoder *pbi, Av1Core *dec) {
+       offset += cnt;
+     }
+   }
+-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list = dec->compute.command_list;
++  av1vk::CommandList *command_list = dec->compute.command_list;
+   ComputeShader *shader = &dec->shader_lib->shader_gen_pred_blocks;
+-  command_list->SetComputeRootSignature(shader->signaturePtr.Get());
+-  command_list->SetPipelineState(shader->pso.Get());
++  command_list->SetComputeRootSignature(shader->signaturePtr);
++  command_list->SetPipelineState(shader->pso);
+   command_list->SetComputeRootShaderResourceView(0, dec->mode_info_pool->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootShaderResourceView(1, td->gen_mi_block_indexes->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootShaderResourceView(2, td->gen_block_map->dev->GetGPUVirtualAddress());
+@@ -660,9 +660,7 @@ void av1_prediction_gen_blocks(AV1Decoder *pbi, Av1Core *dec) {
+       }
+     }
+   }
+-  D3D12_RESOURCE_BARRIER barriers[] = {CD3DX12_RESOURCE_BARRIER::UAV(dec->prediction_blocks->dev),
+-                                       CD3DX12_RESOURCE_BARRIER::UAV(dec->prediction_blocks_warp->dev)};
+-  command_list->ResourceBarrier(2, barriers);
++  command_list->UavBarrier();
+   PutPerfMarker(td, &td->perf_markers[1]);
+ }
+ 
+@@ -731,7 +729,7 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+     do_inter |= tiles[i].have_inter;
+   }
+ 
+-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list = dec->compute.command_list;
++  av1vk::CommandList *command_list = dec->compute.command_list;
+   if (do_inter) {
+     ConstantBufferObject cbo = cb->Alloc(sizeof(PSSLInterData));
+     PSSLInterData *inter_data = (PSSLInterData *)cbo.host_ptr;
+@@ -812,7 +810,7 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+     }
+ 
+     ComputeShader *shader = &shaders->inter_base;
+-    command_list->SetComputeRootSignature(shader->signaturePtr.Get());
++    command_list->SetComputeRootSignature(shader->signaturePtr);
+     command_list->SetComputeRootShaderResourceView(0, dec->prediction_blocks->dev->GetGPUVirtualAddress());
+     command_list->SetComputeRootShaderResourceView(1, dec->idct_residuals->dev->GetGPUVirtualAddress());
+     command_list->SetComputeRootShaderResourceView(2, dec->inter_mask_lut->dev->GetGPUVirtualAddress());
+@@ -839,7 +837,7 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+ 
+         if (shader != shaders_inter[t]) {
+           shader = shaders_inter[t];
+-          command_list->SetPipelineState(shader->pso.Get());
++          command_list->SetPipelineState(shader->pso);
+         }
+         command_list->SetComputeRoot32BitConstants(7, 4, &srt, 0);
+         command_list->Dispatch((srt.wi_count + 63) >> 6, 1, 1);
+@@ -859,7 +857,7 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+ 
+         if (shader != &shaders->inter_warp_comp) {
+           shader = &shaders->inter_warp_comp;
+-          command_list->SetPipelineState(shader->pso.Get());
++          command_list->SetPipelineState(shader->pso);
+         }
+         command_list->SetComputeRoot32BitConstants(7, 4, &srt, 0);
+         command_list->Dispatch((srt.wi_count + 63) >> 6, 1, 1);
+@@ -874,13 +872,13 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+       srt.width_log2 = 0;
+       srt.height_log2 = 0;
+       srt.wi_count = count << td->scale_enable;
+-      command_list->SetPipelineState(shader->pso.Get());
++      command_list->SetPipelineState(shader->pso);
+       command_list->SetComputeRoot32BitConstants(7, 4, &srt, 0);
+       command_list->Dispatch((srt.wi_count + 63) >> 6, 1, 1);
+     }
+ 
+     // sync 0
+-    command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++    command_list->UavBarrier();
+ 
+     offsets = tiles->gen_block_map + (InterTypes::CompoundDiffUv - 1) * InterTypes::InterSizesAllCommon;
+     for (int i = 0; i < InterTypes::InterSizesAllCommon; ++i) {
+@@ -893,7 +891,7 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+       srt.wi_count = (wi_per_block << (srt.width_log2 + srt.height_log2)) * count;
+       if (shader != shaders_inter[InterTypes::CompoundDiffUv]) {
+         shader = shaders_inter[InterTypes::CompoundDiffUv];
+-        command_list->SetPipelineState(shader->pso.Get());
++        command_list->SetPipelineState(shader->pso);
+       }
+       command_list->SetComputeRoot32BitConstants(7, 4, &srt, 0);
+       command_list->Dispatch((srt.wi_count + 63) >> 6, 1, 1);
+@@ -911,7 +909,7 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+         srt.wi_count = (4 << (srt.width_log2 + srt.height_log2)) * count;
+         if (shader != &shaders->inter_warp_comp) {
+           shader = &shaders->inter_warp_comp;
+-          command_list->SetPipelineState(shader->pso.Get());
++          command_list->SetPipelineState(shader->pso);
+         }
+         command_list->SetComputeRoot32BitConstants(7, 4, &srt, 0);
+         command_list->Dispatch((srt.wi_count + 63) >> 6, 1, 1);
+@@ -929,14 +927,14 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+       srt.wi_count = (wi_per_block << (srt.width_log2 + srt.height_log2)) * count;
+       if (shader != shaders_inter[InterTypes::ObmcAbove]) {
+         shader = shaders_inter[InterTypes::ObmcAbove];
+-        command_list->SetPipelineState(shader->pso.Get());
++        command_list->SetPipelineState(shader->pso);
+       }
+       command_list->SetComputeRoot32BitConstants(7, 4, &srt, 0);
+       command_list->Dispatch((srt.wi_count + 63) >> 6, 1, 1);
+     }
+ 
+     // sync 1
+-    command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++    command_list->UavBarrier();
+ 
+     // pass 2: Obmc-left
+     offsets = tiles->gen_block_map + (ObmcLeft - 1) * InterTypes::InterSizesAllCommon;
+@@ -950,15 +948,16 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+       srt.wi_count = (wi_per_block << (srt.width_log2 + srt.height_log2)) * count;
+       if (shader != shaders_inter[InterTypes::ObmcLeft]) {
+         shader = shaders_inter[InterTypes::ObmcLeft];
+-        command_list->SetPipelineState(shader->pso.Get());
++        command_list->SetPipelineState(shader->pso);
+       }
+       command_list->SetComputeRoot32BitConstants(7, 4, &srt, 0);
+       command_list->Dispatch((srt.wi_count + 63) >> 6, 1, 1);
+     }
+ 
+-    command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++    command_list->UavBarrier();
+   }
+ 
++  PutPerfMarker(td, &td->perf_markers[8]);
+   const int recon_blocks =
+       tiles->gen_block_map[ReconBlockOffset + ReconstructBlockSizes] - tiles->gen_block_map[ReconBlockOffset];
+   if (td->intra_iters >= 0 || recon_blocks) {
+@@ -974,14 +973,14 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+     memcpy(data->mode_params_lut, intra_mode_shader_params, sizeof(intra_mode_shader_params));
+     for (int i = 0; i < 128; ++i) data->sm_weight_arrays[i][0] = sm_weight_arrays[i];
+ 
+-    command_list->SetComputeRootSignature(shader->signaturePtr.Get());
++    command_list->SetComputeRootSignature(shader->signaturePtr);
+     command_list->SetComputeRootShaderResourceView(0, dec->prediction_blocks->dev->GetGPUVirtualAddress());
+     command_list->SetComputeRootShaderResourceView(1, dec->idct_residuals->dev->GetGPUVirtualAddress());
+     command_list->SetComputeRootUnorderedAccessView(3, dec->frame_buffer_pool->dev->GetGPUVirtualAddress());
+     command_list->SetComputeRootConstantBufferView(4, cbo.dev_address);
+     if (recon_blocks) {
+       ComputeShader *shader = &shaders->reconstruct_block;
+-      command_list->SetPipelineState(shader->pso.Get());
++      command_list->SetPipelineState(shader->pso);
+       command_list->SetComputeRootShaderResourceView(2, td->palette_buffer->dev->GetGPUVirtualAddress());
+       PSSLReconSRT recon_srt;
+       recon_srt.fb_base_offset = static_cast<int>(td->frame_buffer->base_offset);
+@@ -999,7 +998,7 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+         }
+       }
+ 
+-      command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++      command_list->UavBarrier();
+     }
+ 
+     if (td->intra_iters >= 0) {
+@@ -1026,7 +1025,7 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+         if (srt.wi_count) {
+           if (shader != &shaders->intra_main) {
+             shader = &shaders->intra_main;
+-            command_list->SetPipelineState(shader->pso.Get());
++            command_list->SetPipelineState(shader->pso);
+           }
+           command_list->SetComputeRoot32BitConstants(5, 10, &srt, 0);
+           command_list->Dispatch((srt.wi_count + 255) >> 8, 1, 1);
+@@ -1040,14 +1039,14 @@ void av1_prediction_run_all(Av1Core *dec, AV1_COMMON *cm, TileInfo *tile) {
+           filt_srt[1] = offset;
+           if (shader != &shaders->intra_filter) {
+             shader = &shaders->intra_filter;
+-            command_list->SetPipelineState(shader->pso.Get());
++            command_list->SetPipelineState(shader->pso);
+           }
+           command_list->SetComputeRoot32BitConstants(5, 2, filt_srt, 0);
+           command_list->Dispatch(count, 1, 1);
+         }
+ 
+         if (count || srt.wi_count) {
+-          command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++          command_list->UavBarrier();
+         } else {
+           assert(0);
+         }
+@@ -1078,11 +1077,12 @@ void av1_inter_ext_borders(Av1Core *dec, AV1_COMMON *cm) {
+ 
+   ComputeShader *shader = &td->shaders->inter_ext_borders;
+   const int wi_count = buf->y_crop_height + buf->uv_crop_height * 2;
+-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list = dec->compute.command_list;
+-  command_list->SetComputeRootSignature(shader->signaturePtr.Get());
+-  command_list->SetPipelineState(shader->pso.Get());
++  av1vk::CommandList *command_list = dec->compute.command_list;
++  command_list->SetComputeRootSignature(shader->signaturePtr);
++  command_list->SetPipelineState(shader->pso);
+   command_list->SetComputeRootUnorderedAccessView(0, dec->frame_buffer_pool->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootConstantBufferView(1, cbo.dev_address);
+   command_list->Dispatch((wi_count + 63) / 64, 1, 1);
+-  command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->frame_buffer_pool->dev));
++  command_list->UavBarrier();
++  PutPerfMarker(td, &td->perf_markers[11]);
+ }
+diff --git a/dx/transform.cpp b/dx/transform.cpp
+index d087b86..89119ce 100644
+--- a/dx/transform.cpp
++++ b/dx/transform.cpp
+@@ -18,8 +18,8 @@
+ #include "dx/av1_core.h"
+ #include "dx/av1_memory.h"
+ #include "dx/av1_compute.h"
+-#include "av1\common\scan.h"
+-#include "av1\common\idct.h"
++#include "av1/common/scan.h"
++#include "av1/common/idct.h"
+ 
+ struct cb_sort_data {
+   int count;
+@@ -47,11 +47,11 @@ void av1_idct_run(Av1Core *dec) {
+   }
+ 
+   ComputeCommandBuffer *cb = &td->command_buffer;
+-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list = dec->compute.command_list;
++  av1vk::CommandList *command_list = dec->compute.command_list;
+   ComputeShader *shader = &dec->shader_lib->shader_fill_buffer;
+ 
+-  command_list->SetComputeRootSignature(shader->signaturePtr.Get());
+-  command_list->SetPipelineState(shader->pso.Get());
++  command_list->SetComputeRootSignature(shader->signaturePtr);
++  command_list->SetPipelineState(shader->pso);
+   command_list->SetComputeRootUnorderedAccessView(0, dec->idct_residuals->dev->GetGPUVirtualAddress());
+   int value[2];
+   value[0] = static_cast<int>(dec->idct_residuals->size >> 4);
+@@ -60,8 +60,8 @@ void av1_idct_run(Av1Core *dec) {
+   command_list->Dispatch((value[0] + 63) / 64, 1, 1);
+ 
+   shader = &dec->shader_lib->shader_idct_sort;
+-  command_list->SetComputeRootSignature(shader->signaturePtr.Get());
+-  command_list->SetPipelineState(shader->pso.Get());
++  command_list->SetComputeRootSignature(shader->signaturePtr);
++  command_list->SetPipelineState(shader->pso);
+   command_list->SetComputeRootShaderResourceView(0, td->idct_blocks_unordered->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootUnorderedAccessView(1, dec->idct_blocks->dev->GetGPUVirtualAddress());
+   for (int t = 0; t < tile_count; ++t) {
+@@ -81,9 +81,7 @@ void av1_idct_run(Av1Core *dec) {
+     }
+   }
+ 
+-  D3D12_RESOURCE_BARRIER barriers[] = {CD3DX12_RESOURCE_BARRIER::UAV(dec->idct_blocks->dev),
+-                                       CD3DX12_RESOURCE_BARRIER::UAV(dec->idct_residuals->dev)};
+-  command_list->ResourceBarrier(2, barriers);
++  command_list->UavBarrier();
+   ConstantBufferObject cbo = cb->Alloc(sizeof(idct_frame_data));
+   idct_frame_data *data = reinterpret_cast<idct_frame_data *>(cbo.host_ptr);
+   data->planes[0][0] = td->frame_buffer->planes[0].res_stride;
+@@ -95,7 +93,7 @@ void av1_idct_run(Av1Core *dec) {
+   data->bitdepth = td->bitdepth;
+   av1_tile_data *tdata = td->tile_data;
+ 
+-  command_list->SetComputeRootSignature(dec->shader_lib->sig_idct.Get());
++  command_list->SetComputeRootSignature(dec->shader_lib->sig_idct);
+   command_list->SetComputeRootShaderResourceView(0, dec->idct_blocks->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootUnorderedAccessView(1, dec->idct_residuals->dev->GetGPUVirtualAddress());
+   command_list->SetComputeRootUnorderedAccessView(2, dec->idct_coefs->dev->GetGPUVirtualAddress());
+@@ -128,10 +126,11 @@ void av1_idct_run(Av1Core *dec) {
+     int const_inline[2];
+     const_inline[0] = offset;
+     const_inline[1] = wi_per_block * count;
+-    command_list->SetPipelineState(dec->shader_lib->shader_idct[type].pso.Get());
++    command_list->SetPipelineState(dec->shader_lib->shader_idct[type].pso);
+     command_list->SetComputeRootConstantBufferView(3, scan_cbo.dev_address);
+     command_list->SetComputeRoot32BitConstants(5, 2, const_inline, 0);
+     command_list->Dispatch((const_inline[1] + 63) / 64, 1, 1);
+   }
+-  command_list->ResourceBarrier(1, &CD3DX12_RESOURCE_BARRIER::UAV(dec->idct_residuals->dev));
++  command_list->UavBarrier();
++  PutPerfMarker(td, &td->perf_markers[2]);
+ }
+diff --git a/dx/types.h b/dx/types.h
+index b689df8..9f5c8b3 100644
+--- a/dx/types.h
++++ b/dx/types.h
+@@ -96,14 +96,14 @@ struct ScaleFactor {
+ 
+ struct ConstantBufferObject {
+   void* host_ptr;
+-  D3D12_GPU_VIRTUAL_ADDRESS dev_address;
+-  ConstantBufferObject(void* ptr, D3D12_GPU_VIRTUAL_ADDRESS addr) : host_ptr(ptr), dev_address(addr) {}
++  av1vk::GpuVa dev_address;
++  ConstantBufferObject(void* ptr, av1vk::GpuVa addr) : host_ptr(ptr), dev_address(addr) {}
+ };
+ 
++// Vulkan port: the D3D12 allocator/fence/event triple becomes one
++// av1vk::CommandList (command pool + buffer + fence + timestamp queries).
+ struct ComputeCommandBuffer {
+-  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+-  Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+-  HANDLE event;
++  av1vk::CommandList* list;
+ 
+   GpuBufferObject* cb_alloc;
+   size_t cb_ptr;
+@@ -170,6 +170,7 @@ struct av1_frame_thread_data {
+   int scale_enable;
+   ScaleFactor scale_factors[8];
+   volatile int64_t perf_markers[16];
++  double record_ms;  // CPU time spent recording this frame's GPU work
+ };
+ 
+ typedef struct {
+@@ -240,6 +241,7 @@ typedef struct Av1Core {
+   DataPtrQueueMT gpu_waiting_queue;
+   pthread_t gpu_thread;
+   int tryhdr10x3;
++  struct av1gpu_stats* stats;  // optional, owned by the caller (Vulkan port)
+ } Av1Core;
+ 
+ void PutPerfMarker(av1_frame_thread_data* td, volatile int64_t* marker);

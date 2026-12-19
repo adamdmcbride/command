@@ -1,0 +1,110 @@
+--- a/src/gallium/drivers/v3d/images.cpp
++++ b/src/gallium/drivers/v3d/images.cpp
+@@ -2,13 +2,22 @@
+ // Specialize GL image stores on the bound image view before V3D packing.
+ // The SPIR-V/Vulkan compiler and the shared driver key are unchanged.
+ #include "images.h"
++#include "broadcom/common/v3d_limits.h"
+ #include "compiler/nir/nir_builder.h"
+ #include "util/format/u_format.h"
+ #include "util/mesa-blake3.h"
+ #include <algorithm>
+ 
+ static_assert(PIPE_MAX_SHADER_IMAGES <= 64 && PIPE_FORMAT_COUNT <= UINT16_MAX);
++static_assert(V3D_MAX_SAMPLES == 4, "Revisit the four_samples variant mask");
+ 
++// This is a stage-local sampler view, not a framebuffer or image-unit binding.
++extern "C" uint32_t command_texture_samples(const struct pipe_sampler_view *view) {
++    if (!view || !view->texture)
++        return 0;
++    return std::max<unsigned>(1, view->texture->nr_samples);
++}
++
+ namespace {
+ constexpr uint64_t bit(unsigned i) {
+     return uint64_t{1} << i;
+@@ -20,6 +29,7 @@
+     switch (op->intrinsic) {
+     case nir_intrinsic_image_store:
+     case nir_intrinsic_image_size:
++    case nir_intrinsic_image_samples:
+     case nir_intrinsic_image_load:
+     case nir_intrinsic_image_atomic:
+     case nir_intrinsic_image_atomic_swap:
+@@ -90,11 +100,36 @@
+     nir_src_rewrite(&op->src[1],
+                     nir_vec4(b, x, y, nir_channel(b, coord, 2), nir_channel(b, coord, 3)));
+ }
++// The image variant key includes format (zero for an unbound slot) and
++// four_samples. V3D accepts only one or four samples. Metadata queries do
++// not read texels, so neither the access flags nor a coordinate is needed.
++nir_def *image_samples(nir_builder *b, nir_intrinsic_instr *op,
++                       const command_images &views, unsigned n) {
++    auto count = [&](unsigned i) {
++        return nir_imm_intN_t(b, (views.four_samples & bit(i)) ? 4 : 1, op->def.bit_size);
++    };
++    auto result = nir_imm_intN_t(b, 0, op->def.bit_size);
++    if (nir_src_is_const(op->src[0])) {
++        const unsigned i = nir_src_as_uint(op->src[0]);
++        return i < n && views.format[i] ? count(i) : result;
++    }
++    for (unsigned i = 0; i < n; ++i) {
++        if (views.format[i])
++            result = nir_bcsel(b, nir_ieq_imm(b, op->src[0].ssa, i), count(i), result);
++    }
++    return result;
++}
++
+ void lower(nir_builder *b, nir_intrinsic_instr *op, const command_images &views) {
+     const bool direct = nir_src_is_const(op->src[0]);
+     const bool value = op->intrinsic != nir_intrinsic_image_store;
+     const unsigned n = slots(b->shader);
+     b->cursor = nir_before_instr(&op->instr);
++    if (op->intrinsic == nir_intrinsic_image_samples) {
++        nir_def_rewrite_uses(&op->def, image_samples(b, op, views, n));
++        nir_instr_remove(&op->instr);
++        return;
++    }
+     if (direct) {
+         auto slot = nir_src_as_uint(op->src[0]);
+         if (slot < n && active(views, op, slot)) {
+--- a/src/gallium/drivers/v3d/images.h
++++ b/src/gallium/drivers/v3d/images.h
+@@ -9,6 +9,7 @@
+     uint64_t readable, writable, four_samples;
+     uint16_t format[PIPE_MAX_SHADER_IMAGES];
+ };
++uint32_t command_texture_samples(const struct pipe_sampler_view *);
+ void command_image_cube_count(nir_shader *);
+ uint64_t command_image_mask(nir_shader *);
+ void command_image_digest(const struct command_images *, unsigned char *);
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -26,6 +26,7 @@
+ 
+ #include "v3d_context.h"
+ #include "cube_variant.hpp"
++#include "images.h"
+ #include "v3d_point.h"
+ #include "compiler/v3d_compiler.h"
+ 
+@@ -314,6 +315,11 @@
+                                                          data));
+                         break;
+ 
++                case QUNIFORM_TEXTURE_SAMPLES:
++                        cl_aligned_u32(&uniforms, command_texture_samples(
++                                data < texstate->num_textures && data < V3D_MAX_TEXTURE_SAMPLERS
++                                ? texstate->textures[data] : NULL));
++                        break;
+                 case QUNIFORM_TEXTURE_WIDTH:
+                 case QUNIFORM_TEXTURE_HEIGHT:
+                 case QUNIFORM_TEXTURE_DEPTH:
+@@ -507,6 +513,7 @@
+                 case QUNIFORM_TEXTURE_FIRST_LEVEL:
+                 case QUNIFORM_TEXRECT_SCALE_X:
+                 case QUNIFORM_TEXRECT_SCALE_Y:
++                case QUNIFORM_TEXTURE_SAMPLES:
+                 case QUNIFORM_TEXTURE_WIDTH:
+                 case QUNIFORM_TEXTURE_HEIGHT:
+                 case QUNIFORM_TEXTURE_DEPTH:

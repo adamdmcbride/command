@@ -1,0 +1,248 @@
+From baabdb5aaac7f1b885e182508739f38525c908b3 Mon Sep 17 00:00:00 2001
+From: Adam McBride <user@gmail.com>
+Date: Sat, 19 Dec 2026 10:02:26 -0500
+Subject: [PATCH 1/2] drm/v3d: tell long compute dispatches from stalled ones
+
+v3d_csd_job_timedout() resets when CFG4 and the 7.1 SG-ID count stop
+changing, which they do once every batch is dispatched and the last ones
+still run (FFV1 Vulkan decode at 1080p, long OpenCL kernels: V3D_ERR_STAT
+0x1000 after 500 ms). Also count V3D_CSD_STATUS changes as progress and,
+without progress, read performance counter slot 31 programmed to the
+QPU executed-instruction event (7.1: QPU-active, 4.2: executing valid
+instructions) while no perfmon owns the counters. Instructions still
+executing: keep waiting, up to v3d.csd_timeout_ms (default 5000, 0 = no
+limit). None in a whole 500 ms period: reset as before. Counter lost to
+a perfmon, old core or v3d.csd_hw_progress=N: busy, bounded by the limit.
+
+Build-tested only (r28 tree, LLVM 19, W=1 on drivers/gpu/drm/v3d: 0
+warnings; full Image.gz/dtbs/modules: same 8 warnings as plain r28).
+Not booted.
+---
+ drivers/gpu/drm/v3d/v3d_drv.c   |  17 +++++
+ drivers/gpu/drm/v3d/v3d_drv.h   |  14 +++-
+ drivers/gpu/drm/v3d/v3d_sched.c | 121 +++++++++++++++++++++++++++++++-
+ 3 files changed, 149 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/v3d/v3d_drv.c b/drivers/gpu/drm/v3d/v3d_drv.c
+index 155b0cc..3102b1f 100644
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -35,6 +35,23 @@
+ #include "v3d_drv.h"
+ #include "v3d_regs.h"
+ 
++/* Compute jobs: a dispatch whose remaining batches are all running shows no
++ * CSD progress until it ends. The timeout handler then asks the QPUs whether
++ * they still execute instructions (csd_hw_progress) and gives such a busy
++ * dispatch up to csd_timeout_ms before it resets the GPU. 0 means no limit
++ * while the QPUs are busy; a dispatch whose QPUs stop executing is reset at
++ * the next 500 ms check either way.
++ */
++unsigned int v3d_csd_timeout_ms = 5000;
++module_param_named(csd_timeout_ms, v3d_csd_timeout_ms, uint, 0644);
++MODULE_PARM_DESC(csd_timeout_ms,
++		 "Longest time in ms a compute dispatch may run without CSD progress while its QPUs are busy (0 = no limit, default 5000)");
++
++bool v3d_csd_hw_progress = true;
++module_param_named(csd_hw_progress, v3d_csd_hw_progress, bool, 0644);
++MODULE_PARM_DESC(csd_hw_progress,
++		 "Use the QPU instruction counter to tell a long compute dispatch from a stalled one (default Y; N: every dispatch without CSD progress counts as busy until csd_timeout_ms)");
++
+ #define DRIVER_NAME "v3d"
+ #define DRIVER_DESC "Broadcom V3D graphics"
+ #define DRIVER_MAJOR 1
+diff --git a/drivers/gpu/drm/v3d/v3d_drv.h b/drivers/gpu/drm/v3d/v3d_drv.h
+index b422520..c244851 100644
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -290,6 +290,9 @@ struct v3d_file_priv {
+ 	struct v3d_stats *stats[V3D_MAX_QUEUES];
+ };
+ 
++extern unsigned int v3d_csd_timeout_ms;
++extern bool v3d_csd_hw_progress;
++
+ struct v3d_bo {
+ 	struct drm_gem_shmem_object base;
+ 
+@@ -466,7 +469,16 @@ struct v3d_tfu_job {
+ struct v3d_csd_job {
+ 	struct v3d_job base;
+ 
+-	u32 timedout_batches, timedout_sg_ids;
++	u32 timedout_batches, timedout_sg_ids, timedout_status;
++
++	/* Hardware progress watch for dispatches whose last batches run long
++	 * (see v3d_csd_job_timedout()): the value of the QPU-instructions
++	 * counter in the watch slot at the last check, whether the slot is
++	 * armed for this job, and when the dispatch last showed CSD progress.
++	 */
++	u32 watch_last;
++	bool watch_armed;
++	unsigned long busy_since;
+ 
+ 	struct drm_v3d_submit_csd args;
+ };
+diff --git a/drivers/gpu/drm/v3d/v3d_sched.c b/drivers/gpu/drm/v3d/v3d_sched.c
+index fb1f7d7..89775b1 100644
+--- a/drivers/gpu/drm/v3d/v3d_sched.c
++++ b/drivers/gpu/drm/v3d/v3d_sched.c
+@@ -377,6 +377,93 @@ out_clean_job:
+ 	return fence;
+ }
+ 
++/* The CSD hardware progress watch.
++ *
++ * Performance counter slot 31 counts the instructions all QPUs execute. The
++ * slot is only programmed while no perfmon owns the counters; a perfmon that
++ * starts later rewrites the enable mask, which the check below notices, so a
++ * lost slot reads as "unknown", never as "stalled".
++ */
++#define V3D_CSD_WATCH_SLOT 31
++
++enum v3d_csd_watch {
++	V3D_CSD_WATCH_UNKNOWN,
++	V3D_CSD_WATCH_ADVANCED,
++	V3D_CSD_WATCH_STILL,
++};
++
++static int v3d_csd_watch_event(struct v3d_dev *v3d)
++{
++	if (v3d->ver >= V3D_GEN_71)
++		return 83;	/* QPU-active: executed shader instructions */
++	if (v3d->ver >= V3D_GEN_41)
++		return 16;	/* QPU-total-clk-cycles-executing-valid-instr */
++	return -1;
++}
++
++static bool v3d_csd_watch_slot_ours(struct v3d_dev *v3d, int event)
++{
++	u32 src = V3D_CORE_READ(0, V3D_V4_PCTR_0_SRC_X(V3D_CSD_WATCH_SLOT / 4));
++	u32 en = V3D_CORE_READ(0, V3D_V4_PCTR_0_EN);
++
++	return (en & BIT(V3D_CSD_WATCH_SLOT)) &&
++	       ((src & V3D_PCTR_S3_MASK(v3d->ver)) >> V3D_PCTR_S3_SHIFT(v3d->ver)) == event;
++}
++
++static void v3d_csd_watch_arm(struct v3d_dev *v3d, struct v3d_csd_job *job)
++{
++	int event = v3d_csd_watch_event(v3d);
++	u32 src;
++
++	job->watch_armed = false;
++	if (!v3d_csd_hw_progress || event < 0)
++		return;
++
++	guard(spinlock_irqsave)(&v3d->perfmon_state.lock);
++	if (v3d->perfmon_state.active || v3d->global_perfmon)
++		return;
++
++	src = V3D_CORE_READ(0, V3D_V4_PCTR_0_SRC_X(V3D_CSD_WATCH_SLOT / 4));
++	src &= ~V3D_PCTR_S3_MASK(v3d->ver);
++	src |= V3D_SET_FIELD_VER(event, V3D_PCTR_S3, v3d->ver);
++	V3D_CORE_WRITE(0, V3D_V4_PCTR_0_SRC_X(V3D_CSD_WATCH_SLOT / 4), src);
++	V3D_CORE_WRITE(0, V3D_V4_PCTR_0_EN,
++		       V3D_CORE_READ(0, V3D_V4_PCTR_0_EN) | BIT(V3D_CSD_WATCH_SLOT));
++	job->watch_last = V3D_CORE_READ(0, V3D_PCTR_0_PCTRX(V3D_CSD_WATCH_SLOT));
++	job->watch_armed = true;
++}
++
++static enum v3d_csd_watch
++v3d_csd_watch_sample(struct v3d_dev *v3d, struct v3d_csd_job *job)
++{
++	int event = v3d_csd_watch_event(v3d);
++	bool lost = false;
++	u32 val;
++
++	if (!job->watch_armed) {
++		v3d_csd_watch_arm(v3d, job);
++		return V3D_CSD_WATCH_UNKNOWN;
++	}
++
++	scoped_guard(spinlock_irqsave, &v3d->perfmon_state.lock) {
++		if (v3d->perfmon_state.active || v3d->global_perfmon ||
++		    !v3d_csd_watch_slot_ours(v3d, event)) {
++			lost = true;
++		} else {
++			val = V3D_CORE_READ(0, V3D_PCTR_0_PCTRX(V3D_CSD_WATCH_SLOT));
++		}
++	}
++	if (lost) {
++		v3d_csd_watch_arm(v3d, job);
++		return V3D_CSD_WATCH_UNKNOWN;
++	}
++	if (val != job->watch_last) {
++		job->watch_last = val;
++		return V3D_CSD_WATCH_ADVANCED;
++	}
++	return V3D_CSD_WATCH_STILL;
++}
++
+ static struct dma_fence *
+ v3d_csd_job_run(struct drm_sched_job *sched_job)
+ {
+@@ -413,6 +500,9 @@ v3d_csd_job_run(struct drm_sched_job *sched_job)
+ 
+ 	job->timedout_batches = job->args.cfg[4];
+ 	job->timedout_sg_ids = 0;
++	job->timedout_status = 0;
++	job->busy_since = jiffies;
++	v3d_csd_watch_arm(v3d, job);
+ 
+ 	trace_v3d_submit_csd(dev, to_v3d_fence(fence)->seqno);
+ 
+@@ -824,7 +914,9 @@ v3d_csd_job_timedout(struct drm_sched_job *sched_job)
+ 	struct v3d_csd_job *job = to_csd_job(sched_job);
+ 	struct v3d_dev *v3d = job->base.v3d;
+ 	u32 batches = V3D_CORE_READ(0, V3D_CSD_CURRENT_CFG4(v3d->ver));
++	u32 status = V3D_CORE_READ(0, V3D_CSD_STATUS);
+ 	u32 sg_ids = 0;
++	enum v3d_csd_watch watch;
+ 
+ 	/* Once the last batch has started, CFG4 no longer changes until the
+ 	 * dispatch completes. On V3D 7.x, supergroups that complete in that
+@@ -838,14 +930,39 @@ v3d_csd_job_timedout(struct drm_sched_job *sched_job)
+ 	/* If we've made progress, skip reset, add the job to the pending
+ 	 * list, and let the timer get rearmed.
+ 	 */
+-	if (job->timedout_batches != batches || job->timedout_sg_ids != sg_ids) {
++	if (job->timedout_batches != batches || job->timedout_sg_ids != sg_ids ||
++	    job->timedout_status != status) {
+ 		job->timedout_batches = batches;
+ 		job->timedout_sg_ids = sg_ids;
++		job->timedout_status = status;
++		job->busy_since = jiffies;
+ 
+ 		return DRM_GPU_SCHED_STAT_NO_HANG;
+ 	}
+ 
+-	return v3d_gpu_reset_for_timeout(v3d, sched_job, V3D_CSD);
++	/* No CSD progress: every remaining batch has been dispatched and is
++	 * still running, or the dispatch is hung. Ask the QPUs. Instructions
++	 * still executing mean a long shader (or one in an endless loop, which
++	 * csd_timeout_ms bounds); none in a whole timeout period means a real
++	 * stall, reset now. Unknown (a perfmon holds the counters, an old
++	 * core, or csd_hw_progress=N) counts as busy.
++	 */
++	watch = v3d_csd_hw_progress ? v3d_csd_watch_sample(v3d, job) :
++				      V3D_CSD_WATCH_UNKNOWN;
++	if (watch == V3D_CSD_WATCH_STILL) {
++		drm_warn(&v3d->drm, "CSD stalled: no QPU instructions in a timeout period, resetting\n");
++		return v3d_gpu_reset_for_timeout(v3d, sched_job, V3D_CSD);
++	}
++
++	if (v3d_csd_timeout_ms &&
++	    time_after(jiffies, job->busy_since + msecs_to_jiffies(v3d_csd_timeout_ms))) {
++		drm_warn(&v3d->drm, "CSD busy without progress for over %u ms (%s), resetting\n",
++			 v3d_csd_timeout_ms,
++			 watch == V3D_CSD_WATCH_ADVANCED ? "QPUs executing" : "QPU state unknown");
++		return v3d_gpu_reset_for_timeout(v3d, sched_job, V3D_CSD);
++	}
++
++	return DRM_GPU_SCHED_STAT_NO_HANG;
+ }
+ 
+ static const struct drm_sched_backend_ops v3d_bin_sched_ops = {
+-- 
+2.54.0 (Apple Git-157)
+

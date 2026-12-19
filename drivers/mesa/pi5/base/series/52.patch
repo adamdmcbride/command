@@ -1,0 +1,284 @@
+diff --git a/src/gallium/drivers/v3d/patch_caps.cpp b/src/gallium/drivers/v3d/patch_caps.cpp
+index 98d4cd0..703347b 100644
+--- a/src/gallium/drivers/v3d/patch_caps.cpp
++++ b/src/gallium/drivers/v3d/patch_caps.cpp
+@@ -3,6 +3,40 @@
+ #include "pipe/p_screen.h"
+ #include "patches/route.hpp"
+ 
++// This private feature path is entered only on the 7.1.10.2 patch + FP64
++// screen. Keep compatibility profiles and the ESSL feature level independent.
++static bool shader5_ready(const pipe_screen *dev, const pipe_caps &c,
++                          const pipe_shader_caps *stages)
++{
++    if (c.glsl_feature_level != 330 || !dev->load_fp64_library ||
++        !c.patch_restart_on_gpu || !c.sample_shading || !c.fs_sample_variables ||
++        !c.cube_map_array || !c.texture_multisample || !c.texture_query_lod ||
++        c.max_gs_invocations < 32 || c.max_geometry_output_vertices < 256 ||
++        c.max_geometry_total_output_components < 1024 ||
++        c.max_texture_gather_components < 4 || c.min_texture_gather_offset > -8 ||
++        c.max_texture_gather_offset < 7 || c.max_stream_output_buffers < 4 ||
++        c.max_shader_patch_varyings < 30)
++        return false;
++    for (auto s : { MESA_SHADER_VERTEX, MESA_SHADER_TESS_CTRL,
++                    MESA_SHADER_TESS_EVAL, MESA_SHADER_GEOMETRY, MESA_SHADER_FRAGMENT }) {
++        const auto &a = stages[s];
++        const auto *n = dev->nir_options[s];
++        if (!n || !a.integers || !a.indirect_const_addr ||
++            !(a.supported_irs & (1u << PIPE_SHADER_IR_NIR)) ||
++            a.max_const_buffers < 13 || a.max_texture_samplers < 16 ||
++            a.max_sampler_views < 16 || !n->lower_interpolate_at ||
++            !n->has_uclz || !n->lower_to_scalar ||
++            !(n->float_mul_add32 & nir_float_muladd_support_has_ffma) ||
++            !n->lower_mul_high || !n->lower_bitfield_insert ||
++            !n->lower_bitfield_extract || !n->lower_bitfield_reverse ||
++            !n->lower_bit_count || !n->lower_find_lsb || !n->lower_ufind_msb ||
++            !n->lower_ifind_msb || !n->force_indirect_unrolling_sampler ||
++            !(n->lower_doubles_options & nir_lower_fp64_full_software))
++            return false;
++    }
++    return true;
++}
++
+ extern "C" bool
+ v3d_init_patch_caps(const pipe_screen *dev, pipe_shader_caps *out, pipe_caps *base)
+ {
+@@ -45,5 +79,7 @@ v3d_init_patch_caps(const pipe_screen *dev, pipe_shader_caps *out, pipe_caps *ba
+     base->supported_prim_modes |= BITFIELD_BIT(MESA_PRIM_PATCHES);
+     base->supported_prim_modes_with_restart |= BITFIELD_BIT(MESA_PRIM_PATCHES);
+     base->patch_restart_on_gpu = true;
++    if (shader5_ready(dev, *base, out))
++        base->glsl_feature_level = 400;
+     return true;
+ }
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 32b1a5f..52fc12c 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "route.hpp"
+ #include "indexed.hpp"
++#include "fused_nir.hpp"
+ #include "scatter.hpp"
+ #include "primitive_ids.hpp"
+ #include "vertex.hpp"
+@@ -16,7 +17,8 @@
+ #include <cstdint>
+ #include <limits>
+ 
+-extern "C" bool v3d_static_samplers(nir_shader *s,unsigned limit) {
++extern "C" bool v3d_prepare_shader5(nir_shader *s,unsigned limit) {
++    shader5::lower_fma(s);
+     return mesh::indexed::lower(s,limit);
+ }
+ 
+@@ -82,7 +84,7 @@ bool ready(pipe_context *c) {
+ nir_shader *normalize(nir_shader *s) {
+     if(!s) return nullptr;
+     const unsigned limit=s->info.stage==MESA_SHADER_VERTEX?PIPE_MAX_SAMPLERS:PATCH_SAMPLERS;
+-    if(!v3d_static_samplers(s,limit)){
++    if(!v3d_prepare_shader5(s,limit)){
+         ralloc_free(s);
+         return nullptr;
+     }
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.h b/src/gallium/drivers/v3d/patches/dispatch.h
+index ac518f3..65051f2 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -64,7 +64,7 @@ struct patch_state {
+     enum patch_result last;
+     uint64_t calls, batches, patches, dispatched, indirect;
+ };
+-bool v3d_static_samplers(struct nir_shader *,unsigned limit);
++bool v3d_prepare_shader5(struct nir_shader *,unsigned limit);
+ bool v3d_patch_keep_gs(const struct nir_shader *);
+ void v3d_patch_begin_count(struct patch_state *,struct patch_counter *);
+ void v3d_patch_end_count(struct patch_state *,struct patch_counter *);
+diff --git a/src/gallium/drivers/v3d/patches/fused.hpp b/src/gallium/drivers/v3d/patches/fused.hpp
+new file mode 100644
+index 0000000..66e6f04
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/fused.hpp
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdint>
++
++namespace shader5 {
++// Emit the same word operations in the scalar oracle and in NIR. Inputs and
++// output are binary32 bits. Arithmetic is unsigned, including the biased
++// exponents. No shader-side table, branch, 64-bit op or FP rounding step.
++template<class Ops> struct Fused {
++    using W = typename Ops::Word;
++    Ops op;
++    W k(uint32_t x) const { return op.constant(x); }
++    struct Pair { W hi, lo; };
++    struct Parts { W sig, exp, sign, mag; };
++    static constexpr uint32_t bias = 512;
++    Parts split(W x) const {
++        W mag = x & k(0x7fffffff), e = mag >> k(23);
++        W sig = (mag & k(0x7fffff)) | op.pick(e == k(0), k(0), k(0x800000));
++        W n = k(23) - op.msb(sig | k(1));
++        return {sig << n, op.pick(e == k(0), k(1), e) + k(bias - 127) - n,
++                x & k(0x80000000), mag};
++    }
++    // Shift a two-word significand right and fold lost bits into bit zero.
++    Pair align(Pair a, W n) const {
++        W d = n & k(31);
++        W h = op.pick(n < k(32), a.hi, k(0));
++        W l = op.pick(n < k(32), a.lo, op.pick(n < k(64), a.hi, k(0)));
++        W discarded = (l & ((k(1) << d) - k(1))) |
++                      op.pick(n < k(32), k(0), a.lo) |
++                      op.pick(n < k(64), k(0), a.hi);
++        W carry = op.pick(d == k(0), k(0), h << ((k(32) - d) & k(31)));
++        return {h >> d, (l >> d) | carry | op.pick(discarded == k(0), k(0), k(1))};
++    }
++    W run(W x, W y, W z) const {
++        auto a = split(x), b = split(y), c = split(z);
++        W zero = k(0), one = k(1), inf = k(0x7f800000), sign = a.sign ^ b.sign;
++        // Exact 24x24 product from three base-4096 coefficients. Align its
++        // leading bit and the addend's at bit 62, leaving a carry position.
++        W al = a.sig & k(4095), ah = a.sig >> k(12);
++        W bl = b.sig & k(4095), bh = b.sig >> k(12);
++        W cross = al * bh + ah * bl;
++        W low = al * bl + ((cross & k(4095)) << k(12));
++        W high = ah * bh + (cross >> k(12)) + (low >> k(24));
++        low = low & k(0xffffff);
++        W top = high >> k(23);
++        Pair p{(high << (k(8) - top)) | (low >> (k(16) + top)),
++               low << (k(16) - top)};
++        Pair q{c.sig << k(7), zero};
++        c.exp = op.pick(c.mag == zero, zero, c.exp);
++        W pe = a.exp + b.exp - k(bias) + top;
++        auto swap = (pe < c.exp) | ((pe == c.exp) & (p.hi < q.hi));
++        W exp = op.pick(swap, c.exp, pe);
++        W resultSign = op.pick(swap, c.sign, sign);
++        Pair big{op.pick(swap, q.hi, p.hi), op.pick(swap, q.lo, p.lo)};
++        Pair small = align({op.pick(swap, p.hi, q.hi), op.pick(swap, p.lo, q.lo)},
++                            exp - op.pick(swap, pe, c.exp));
++        auto same = sign == c.sign;
++        W add = big.lo + small.lo;
++        W lo = op.pick(same, add, big.lo - small.lo);
++        W hi = op.pick(same, big.hi + small.hi + op.pick(add < big.lo, one, zero),
++                       big.hi - small.hi - op.pick(big.lo < small.lo, one, zero));
++        // Normalize. A carry needs one right shift. Cancellation can expose
++        // the low word. Keep the sticky bit through gradual underflow.
++        W carry = hi >> k(31);
++        Pair norm = align({hi, lo}, carry);
++        W left = op.pick(norm.hi == zero, k(62) - op.msb(norm.lo | one),
++                         k(30) - op.msb(norm.hi | one));
++        W d = left & k(31);
++        W h = op.pick(left < k(32), norm.hi, norm.lo);
++        W l = op.pick(left < k(32), norm.lo, zero);
++        h = (h << d) | op.pick(d == zero, zero, l >> ((k(32) - d) & k(31)));
++        exp = exp + carry - left;
++        W minExp = k(bias - 126);
++        W shift = op.pick(exp < minExp, minExp - exp, zero);
++        Pair r = align({h, l << d}, shift);
++        W tail = (r.hi & k(63)) | r.lo | ((r.hi >> k(7)) & one);
++        W up = ((r.hi >> k(6)) & one) & op.pick(tail == zero, zero, one);
++        W rounded = ((exp + shift - minExp) << k(23)) + (r.hi >> k(7)) + up;
++        W out = resultSign | op.pick(exp < k(bias + 128), rounded, inf);
++        out = op.pick((hi | lo) == zero, zero, out);
++        // A zero addend must not participate in magnitude sorting. Its
++        // exponent is placed below every nonzero product before sorting.
++        auto zeroProduct = (a.mag == zero) | (b.mag == zero);
++        out = op.pick(zeroProduct, op.pick(c.mag == zero, sign & c.sign, z), out);
++        auto infiniteProduct = (a.mag == inf) | (b.mag == inf);
++        out = op.pick(c.mag == inf, z, op.pick(infiniteProduct, sign | inf, out));
++        auto invalid = (inf < a.mag) | (inf < b.mag) | (inf < c.mag) |
++                       (infiniteProduct & (zeroProduct | ((c.mag == inf) & (sign != c.sign))));
++        return op.pick(invalid, k(0x7fc00000), out);
++    }
++};
++} // namespace shader5
+diff --git a/src/gallium/drivers/v3d/patches/fused_nir.hpp b/src/gallium/drivers/v3d/patches/fused_nir.hpp
+new file mode 100644
+index 0000000..a68f0f7
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/fused_nir.hpp
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "fused.hpp"
++#include "compiler/nir/nir_builder.h"
++
++namespace shader5 {
++struct WordIR {
++    nir_builder *b;
++    nir_def *v;
++    WordIR operator+(WordIR r) const { return {b, nir_iadd(b, v, r.v)}; }
++    WordIR operator-(WordIR r) const { return {b, nir_isub(b, v, r.v)}; }
++    WordIR operator*(WordIR r) const { return {b, nir_imul(b, v, r.v)}; }
++    WordIR operator^(WordIR r) const { return {b, nir_ixor(b, v, r.v)}; }
++    WordIR operator&(WordIR r) const { return {b, nir_iand(b, v, r.v)}; }
++    WordIR operator|(WordIR r) const { return {b, nir_ior(b, v, r.v)}; }
++    WordIR operator<<(WordIR r) const { return {b, nir_ishl(b, v, r.v)}; }
++    WordIR operator>>(WordIR r) const { return {b, nir_ushr(b, v, r.v)}; }
++    WordIR operator<(WordIR r) const { return {b, nir_ult(b, v, r.v)}; }
++    WordIR operator==(WordIR r) const { return {b, nir_ieq(b, v, r.v)}; }
++    WordIR operator!=(WordIR r) const { return {b, nir_ine(b, v, r.v)}; }
++};
++struct Emit {
++    using Word = WordIR;
++    nir_builder *b;
++    Word constant(uint32_t k) const { return {b, nir_imm_int(b, int32_t(k))}; }
++    Word msb(Word x) const { return constant(31) - Word{b, nir_uclz(b, x.v)}; }
++    Word pick(Word test, Word a, Word c) const {
++        return {b, nir_bcsel(b, test.v, a.v, c.v)};
++    }
++};
++
++inline bool expand(nir_builder *b, nir_alu_instr *alu, void *)
++{
++    if ((alu->op != nir_op_ffma_weak && alu->op != nir_op_ffma) ||
++        alu->def.bit_size != 32)
++        return false;
++    b->cursor = nir_before_instr(&alu->instr);
++    nir_def *src[3];
++    for (unsigned i = 0; i < 3; ++i)
++        src[i] = nir_ssa_for_alu_src(b, alu, i);
++    nir_def *out[NIR_MAX_VEC_COMPONENTS];
++    for (unsigned i = 0; i < alu->def.num_components; ++i) {
++        auto channel = [&](unsigned j) { return WordIR{b, nir_channel(b, src[j], i)}; };
++        out[i] = Fused<Emit>{{b}}.run(channel(0), channel(1), channel(2)).v;
++    }
++    auto *value = nir_vec(b, out, alu->def.num_components);
++    nir_def_rewrite_uses(&alu->def, value);
++    nir_instr_remove(&alu->instr);
++    return true;
++}
++inline void lower_fma(nir_shader *s) {
++    if ((s->options->float_mul_add32 & nir_float_muladd_support_has_ffma) &&
++        nir_shader_alu_pass(s, expand, nir_metadata_control_flow, nullptr))
++        nir_validate_shader(s, "V3D shader5 single-round FP32 multiply-add");
++}
++} // namespace shader5
+diff --git a/src/gallium/drivers/v3d/screen_opts.c b/src/gallium/drivers/v3d/screen_opts.c
+index 170fc2c..d432ff3 100644
+--- a/src/gallium/drivers/v3d/screen_opts.c
++++ b/src/gallium/drivers/v3d/screen_opts.c
+@@ -15,6 +15,7 @@ const nir_shader_compiler_options v3d_default_options = {
+  * only after checking the revision and capabilities of the actual screen.
+  */
+ const nir_shader_compiler_options v3d_soft64_options = {
++    .float_mul_add32 = nir_float_muladd_support_has_ffma,
+ #include "screen_opts.inc"
+     .lower_doubles_options =
+         nir_lower_fp64_full_software | nir_lower_ddiv | nir_lower_dsub |
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 09aab95..88ed00d 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -375,8 +375,8 @@ v3d_uncompiled_shader_create(struct pipe_context *pctx,
+                          type_size, (nir_lower_io_options)0);
+         }
+ 
+-        /* Resolve array bindings before per-texture specialization and hashing. */
+-        if (!v3d_static_samplers(s, V3D_MAX_TEXTURE_SAMPLERS)) {
++        /* Lower FMA and resolve sampler arrays before specialization and hashing. */
++        if (!v3d_prepare_shader5(s, V3D_MAX_TEXTURE_SAMPLERS)) {
+                 ralloc_free(s);
+                 free(so);
+                 return NULL;

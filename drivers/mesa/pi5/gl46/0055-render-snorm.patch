@@ -1,0 +1,103 @@
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 0b6b7b5..67be06d 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -464,6 +464,10 @@ struct v3d_fs_key {
+         uint8_t norm_16;
+         /* Mask of which render targets need to be written as snorms. */
+         uint8_t snorm;
++        /* Of those, the 8-bit ones (EXT_render_snorm: 8I tile buffer
++         * targets; norm_16 is set for them too, converted in software).
++         */
++        uint8_t snorm_8;
+ 
+         uint8_t ucp_enables;
+         /* Cull distances written by the last pre-raster stage. */
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 200d7d0..f45661c 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -1767,6 +1767,22 @@ lower_16bit_norm(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+          */
+         bool needs_sw = c->devinfo->ver < 71;
+         bool norm_signed = c->fs_key->snorm & (1 << rt);
++        if (c->fs_key->snorm_8 & (1 << rt)) {
++                /* 8-bit snorm in an 8I target. */
++                static const unsigned bits_8[] = {8, 8, 8, 8};
++                if (intr->intrinsic == nir_intrinsic_store_output) {
++                        b->cursor = nir_before_instr(&intr->instr);
++                        nir_src_rewrite(&intr->src[0],
++                                        nir_format_float_to_snorm(b, intr->src[0].ssa, bits_8));
++                } else {
++                        b->cursor = nir_after_instr(&intr->instr);
++                        /* Sign-extend the 8 bits whatever the read gives. */
++                        nir_def *v = nir_format_snorm_to_float(
++                                b, nir_ishr_imm(b, nir_ishl_imm(b, &intr->def, 24), 24), bits_8);
++                        nir_def_rewrite_uses_after(&intr->def, v);
++                }
++                return true;
++        }
+ 
+         bool is_store = intr->intrinsic == nir_intrinsic_store_output;
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 0a67476..6b23f01 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -1187,6 +1187,10 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+                 if (desc->is_snorm) {
+                         if (desc->channel[0].size == 16)
+                                 key->norm_16 |= 1 << i;
++                        if (desc->channel[0].size == 8) {
++                                key->norm_16 |= 1 << i;
++                                key->snorm_8 |= 1 << i;
++                        }
+                         key->snorm |= 1 << i;
+                         key->f32_color_rb |= 1 << i;
+                 }
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index be23dcb..ed173c8 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -2277,6 +2277,15 @@ v3d_tlb_clear(struct v3d_job *job, unsigned buffers,
+                         break;
+                 case V3D_INTERNAL_TYPE_8I:
+                 case V3D_INTERNAL_TYPE_8UI:
++                        if (util_format_is_snorm(psurf->format)) {
++                                /* EXT_render_snorm: 8-bit snorm targets
++                                 * are 8I in the tile buffer.
++                                 */
++                                util_pack_color(clamped_color.f,
++                                                PIPE_FORMAT_R8G8B8A8_SNORM, &uc);
++                                job->clear_color[i][0] = uc.ui[0];
++                                break;
++                        }
+                         job->clear_color[i][0] = ((clamped_color.ui[0] & 0xff) |
+                                                   (clamped_color.ui[1] & 0xff) << 8 |
+                                                   (clamped_color.ui[2] & 0xff) << 16 |
+diff --git a/src/gallium/drivers/v3d/v3dx_format_table.c b/src/gallium/drivers/v3d/v3dx_format_table.c
+index 09d9182..175f0be 100644
+--- a/src/gallium/drivers/v3d/v3dx_format_table.c
++++ b/src/gallium/drivers/v3d/v3dx_format_table.c
+@@ -67,7 +67,7 @@ static const struct v3d_format format_table[] = {
+         FORMAT(R8G8B8X8_UNORM,    RGBA8,        RGBA8,       SWIZ_XYZ1, 16, 0, true),
+         FORMAT(R8G8B8A8_SRGB,     SRGB8_ALPHA8, RGBA8,       SWIZ_XYZW, 16, 0, true),
+         FORMAT(R8G8B8X8_SRGB,     SRGB8_ALPHA8, RGBA8,       SWIZ_XYZ1, 16, 0, true),
+-        FORMAT(R8G8B8A8_SNORM,    NO,           RGBA8_SNORM, SWIZ_XYZW, 16, 0, true),
++        FORMAT(R8G8B8A8_SNORM,    RGBA8I,       RGBA8_SNORM, SWIZ_XYZW, 16, 0, true),
+         FORMAT(R8G8B8X8_SNORM,    NO,           RGBA8_SNORM, SWIZ_XYZ1, 16, 0, true),
+         FORMAT(R10G10B10A2_UNORM, RGB10_A2,     RGB10_A2,    SWIZ_XYZW, 16, 0, true),
+         FORMAT(B10G10R10A2_UNORM, RGB10_A2,     RGB10_A2,    SWIZ_ZYXW, 16, 0, true),
+@@ -84,10 +84,10 @@ static const struct v3d_format format_table[] = {
+         FORMAT(R8_UNORM,          R8,           R8,          SWIZ_X001, 16, 0, true),
+         /* EXT_texture_sRGB_R8: the TMU decodes sRGB for any format (transfer_func). */
+         FORMAT(R8_SRGB,           NO,           R8,          SWIZ_X001, 16, 0, true),
+-        FORMAT(R8_SNORM,          NO,           R8_SNORM,    SWIZ_X001, 16, 0, true),
++        FORMAT(R8_SNORM,          R8I,          R8_SNORM,    SWIZ_X001, 16, 0, true),
+         FORMAT(R8G8_UNORM,        RG8,          RG8,         SWIZ_XY01, 16, 0, true),
+         FORMAT(R8G8_SRGB,         NO,           RG8,         SWIZ_XY01, 16, 0, true),
+-        FORMAT(R8G8_SNORM,        NO,           RG8_SNORM,   SWIZ_XY01, 16, 0, true),
++        FORMAT(R8G8_SNORM,        RG8I,         RG8_SNORM,   SWIZ_XY01, 16, 0, true),
+ 
+         FORMAT(R16_UNORM,         R16UI,        R16,         SWIZ_X001, 32, 1, true),
+         FORMAT(R16_SNORM,         R16I,         R16_SNORM,   SWIZ_X001, 32, 1, true),

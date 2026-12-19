@@ -1,0 +1,401 @@
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index e875df6..7c00881 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -4030,9 +4030,10 @@ emit_load_local_invocation_index(struct v3d_compile *c)
+ static enum v3d_qpu_cond
+ setup_subgroup_control_flow_condition(struct v3d_compile *c)
+ {
+-        assert(c->s->info.stage == MESA_SHADER_FRAGMENT ||
+-               c->s->info.stage == MESA_SHADER_COMPUTE);
+-
++        /* Every stage: the QPU leaves lanes without an invocation (the tail
++         * of a vertex batch, unused TCS lanes) out of the vote flags, so
++         * VS, TCS, TES and GS votes are native too (hw lane, LOG E17).
++         */
+         enum v3d_qpu_cond cond = V3D_QPU_COND_NONE;
+ 
+         /* We need to make sure that terminated lanes in fragment shaders are
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 990ab57..6388f3f 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -8,6 +8,8 @@ files_libv3d = files(
+   'patches/dispatch.cpp',
+   'patch_caps.cpp',
+   'view_array.cpp',
++  'v3d_level_alias.cpp',
++  'v3d_level_alias.h',
+   'cube_nir.cpp',
+   'fixed_compute.cpp',
+   'images.cpp',
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index fee2736..e33afb2 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -21,37 +21,6 @@
+ #include <cstdint>
+ #include <limits>
+ // ARB_shader_group_vote allows an invocation to be its own group.
+-// V3D has native participation masks for CS and FS. Preserve those,
+-// and lower boolean votes for other graphics stages before a patch
+-// shader is validated or translated into a compute kernel.
+-static void lower_graphics_votes(nir_shader *s) {
+-    switch (s->info.stage) {
+-    case MESA_SHADER_VERTEX:
+-    case MESA_SHADER_TESS_CTRL:
+-    case MESA_SHADER_TESS_EVAL:
+-    case MESA_SHADER_GEOMETRY:
+-        break;
+-    default:
+-        return;
+-    }
+-    nir_lower_subgroups_options opts{};
+-    opts.subgroup_size = 1;
+-    opts.ballot_bit_size = 32;
+-    opts.ballot_components = 1;
+-    opts.lower_vote_trivial = true;
+-    opts.filter = [](const nir_intrinsic_instr *i, const void *) {
+-        switch (i->intrinsic) {
+-        case nir_intrinsic_vote_any:
+-        case nir_intrinsic_vote_all:
+-        case nir_intrinsic_vote_ieq:
+-            return nir_src_bit_size(i->src[0]) == 1;
+-        default:
+-            return false;
+-        }
+-    };
+-    nir_lower_subgroups(s, &opts);
+-}
+-
+ #include "short_inputs.hpp"
+ 
+ extern "C" bool command_short_draw(bool indexed,bool indirect,bool other,bool points,
+@@ -67,7 +36,6 @@ extern "C" bool command_valid_divisor(const void *data,unsigned bytes,unsigned s
+ extern "C" bool command_prepare_variant(nir_shader *s,unsigned limit,bool use_variant,unsigned *slot) {
+     if(s->info.stage == MESA_SHADER_FRAGMENT && s->options == &v3d_soft64_options)
+         v3d_opt_short_inputs(s);
+-    lower_graphics_votes(s);
+     if (!vertex64::split(s)) return false;
+     binary32::lower(s,use_variant,slot);
+     shader5::lower_fma(s);
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 255638e..6366870 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -220,6 +220,11 @@ struct v3d_sampler_view {
+          * previous BO to to point to the new one.
+          */
+         uint32_t serial_id;
++
++        /* texture is an uncompressed alias of one level and layer of the
++         * compressed base.texture (v3d_level_alias.cpp), not a shadow copy.
++         */
++        bool level_alias;
+ };
+ 
+ struct v3d_sampler_state {
+diff --git a/src/gallium/drivers/v3d/v3d_level_alias.cpp b/src/gallium/drivers/v3d/v3d_level_alias.cpp
+new file mode 100644
+index 0000000..07b03a4
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_level_alias.cpp
+@@ -0,0 +1,142 @@
++// SPDX-License-Identifier: MIT
++// hw lane: an uncompressed single-level view of one level and layer of a compressed texture.
++//
++// A compressed resource lays out its slices in blocks (v3d_setup_slices divides by the block
++// size), so one level of, say, ASTC (16-byte blocks) has exactly the layout of an RGBA32UI texture
++// of nblocksx x nblocksy texels with that slice's tiling, UIF padding and XOR. The alias is a
++// v3d_resource that shares the parent's BO and copies that slice description, offset to the
++// level and layer, as v3dv's create_image_mip_level_alias() does for copies. The texture state
++// then samples it as a level-0-only texture.
++// Use: st's GPU ASTC decode reads the blocks of the native resource straight from the TMU instead
++// of mapping the resource on the CPU and re-uploading them (gl46 0065).
++// C functions of the driver whose headers have no C++ guards (v3d_bufmgr.h is not C++ at all:
++// its BO has a field named private, so BO references go through v3d_level_alias_take_bo in C): declared here first with C linkage,
++// which their later header declarations keep ([dcl.link]).
++#include <cstdint>
++extern "C" {
++struct v3d_bo;
++struct pipe_resource;
++uint32_t v3d_layer_offset(struct pipe_resource *prsc, uint32_t level, uint32_t layer);
++uint32_t v3d_utile_height(int cpp);
++}
++#include "v3d_level_alias.h"
++
++#include "util/format/u_format.h"
++#include "util/u_inlines.h"
++#include "util/u_math.h"
++#include "util/u_surface.h"
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include <cstdlib>
++
++// The texture state can only describe a level-0 UIF image whose column height is its own height
++// in UIF blocks plus a 4-bit pad. Levels whose padded height (power-of-two based from level 2 on)
++// differs more than that, and non-UIF levels (their tiling is implied by the size), are refused.
++static bool
++alias_fill(struct v3d_resource *alias, struct v3d_resource *parent, unsigned level, unsigned layer)
++{
++    v3d_resource_slice slice = parent->slices[level];
++    if (slice.tiling != V3D_TILING_UIF_NO_XOR && slice.tiling != V3D_TILING_UIF_XOR)
++        return false;
++    const uint32_t ub_h = 2 * v3d_utile_height(parent->cpp);
++    const uint32_t own = DIV_ROUND_UP(alias->base.height0, ub_h);
++    const uint32_t col = slice.padded_height / ub_h;
++    if (slice.padded_height % ub_h || col < own || col - own > 15)
++        return false;
++    slice.ub_pad = col - own;
++    slice.offset = v3d_layer_offset(&parent->base, level, layer);
++    v3d_level_alias_take_bo(alias, parent);
++    alias->slices[0] = slice;
++    alias->cube_map_stride = parent->cube_map_stride;
++    alias->tiled = parent->tiled;
++    alias->size = parent->size;
++    alias->serial_id = parent->serial_id;
++    return true;
++}
++
++extern "C" bool
++v3d_level_alias_wanted(const pipe_resource *parent, enum pipe_format view_format)
++{
++    return parent->target != PIPE_BUFFER && parent->nr_samples <= 1 &&
++           util_format_is_compressed(parent->format) && !util_format_is_compressed(view_format) &&
++           util_format_get_blocksize(parent->format) == util_format_get_blocksize(view_format) &&
++           v3d_resource(const_cast<pipe_resource *>(parent))->tiled;
++}
++
++extern "C" pipe_resource *
++v3d_level_alias_create(pipe_resource *pparent, enum pipe_format format, unsigned level, unsigned layer)
++{
++    struct v3d_resource *parent = v3d_resource(pparent);
++    struct v3d_resource *alias = CALLOC_STRUCT(v3d_resource);
++    if (!alias)
++        return nullptr;
++    pipe_resource *p = &alias->base;
++    p->target = PIPE_TEXTURE_2D;
++    p->format = format;
++    p->width0 = util_format_get_nblocksx(pparent->format, u_minify(pparent->width0, level));
++    p->height0 = util_format_get_nblocksy(pparent->format, u_minify(pparent->height0, level));
++    p->depth0 = 1;
++    p->array_size = 1;
++    p->last_level = 0;
++    p->bind = PIPE_BIND_SAMPLER_VIEW;
++    p->screen = pparent->screen;
++    pipe_reference_init(&p->reference, 1);
++    alias->cpp = util_format_get_blocksize(format);
++    if (!alias_fill(alias, parent, level, layer)) {
++        free(alias);
++        return nullptr;
++    }
++    return p;
++}
++
++extern "C" void
++v3d_level_alias_refresh(pipe_resource *alias, pipe_resource *parent, unsigned level, unsigned layer)
++{
++    // Same level, same size: a replaced BO has the same slice layout, so this cannot fail.
++    alias_fill(v3d_resource(alias), v3d_resource(parent), level, layer);
++}
++
++// resource_copy_region: a copy from a compressed texture into an uncompressed one with texels of
++// the block size (glCopyImageSubData, st's payload for the GPU ASTC decode) samples the source
++// level through an alias and blits on the GPU, instead of util_resource_copy_region mapping both
++// resources on the CPU. Anything else, or a level that cannot be aliased, keeps the util path.
++extern "C" void
++v3d_resource_copy_region(pipe_context *pctx, pipe_resource *dst, unsigned dst_level, unsigned dstx,
++                         unsigned dsty, unsigned dstz, pipe_resource *src, unsigned src_level,
++                         const pipe_box *src_box)
++{
++    const bool gpu = dst->target != PIPE_BUFFER && src->target != PIPE_TEXTURE_3D &&
++                     src_box->depth == 1 && v3d_level_alias_wanted(src, dst->format) &&
++                     !util_format_is_compressed(dst->format) &&
++                     pctx->screen->is_format_supported(pctx->screen, dst->format, dst->target,
++                                                       dst->nr_samples, dst->nr_storage_samples,
++                                                       PIPE_BIND_RENDER_TARGET);
++    pipe_resource *alias = gpu ? v3d_level_alias_create(src, dst->format, src_level, src_box->z) : nullptr;
++    if (!alias) {
++        util_resource_copy_region(pctx, dst, dst_level, dstx, dsty, dstz, src, src_level, src_box);
++        return;
++    }
++    const unsigned bw = util_format_get_blockwidth(src->format), bh = util_format_get_blockheight(src->format);
++    pipe_blit_info b = {};
++    b.src.resource = alias;
++    b.src.format = dst->format;
++    b.src.level = 0;
++    b.src.box.x = src_box->x / bw;
++    b.src.box.y = src_box->y / bh;
++    b.src.box.width = DIV_ROUND_UP(src_box->width, bw);
++    b.src.box.height = DIV_ROUND_UP(src_box->height, bh);
++    b.src.box.depth = 1;
++    b.dst.resource = dst;
++    b.dst.format = dst->format;
++    b.dst.level = dst_level;
++    b.dst.box.x = dstx;
++    b.dst.box.y = dsty;
++    b.dst.box.z = dstz;
++    b.dst.box.width = b.src.box.width;
++    b.dst.box.height = b.src.box.height;
++    b.dst.box.depth = 1;
++    b.mask = PIPE_MASK_RGBA;
++    b.filter = PIPE_TEX_FILTER_NEAREST;
++    pctx->blit(pctx, &b);
++    pipe_resource_reference(&alias, nullptr);
++}
+diff --git a/src/gallium/drivers/v3d/v3d_level_alias.h b/src/gallium/drivers/v3d/v3d_level_alias.h
+new file mode 100644
+index 0000000..0c5be0f
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_level_alias.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: MIT
++#ifndef V3D_LEVEL_ALIAS_H
++#define V3D_LEVEL_ALIAS_H
++#include "v3d_resource.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* True if a sampler view of view_format over parent reads one level and layer of a compressed
++ * texture as uncompressed texels of the same size (one texel a block). */
++bool v3d_level_alias_wanted(const struct pipe_resource *parent, enum pipe_format view_format);
++/* NULL if the level cannot be described as a level-0 UIF image. */
++struct pipe_resource *v3d_level_alias_create(struct pipe_resource *parent, enum pipe_format format,
++                                             unsigned level, unsigned layer);
++/* Point the alias at the parent's current BO again (after the parent's storage was replaced). */
++void v3d_level_alias_refresh(struct pipe_resource *alias, struct pipe_resource *parent,
++                             unsigned level, unsigned layer);
++/* alias->bo becomes parent->bo, with a reference (v3d_resource.c: BOs are C-only). */
++void v3d_level_alias_take_bo(struct v3d_resource *alias, struct v3d_resource *parent);
++/* pipe_context::resource_copy_region: compressed -> same-size uncompressed copies on the GPU. */
++void v3d_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
++                              unsigned dst_level, unsigned dstx, unsigned dsty, unsigned dstz,
++                              struct pipe_resource *src, unsigned src_level,
++                              const struct pipe_box *src_box);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index 33cf3a7..cb58898 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -38,6 +38,7 @@
+ #include "drm-uapi/drm_fourcc.h"
+ #include "v3d_screen.h"
+ #include "v3d_context.h"
++#include "v3d_level_alias.h"
+ #include "v3d_resource.h"
+ #include "v3d_point.h"
+ #include "v3d_stride.h"
+@@ -191,6 +192,11 @@ rebind_sampler_views(struct v3d_context *v3d,
+                         if (sview->serial_id == rsc->serial_id)
+                                 continue;
+ 
++                        if (sview->level_alias)
++                                v3d_level_alias_refresh(sview->texture, &rsc->base,
++                                                        psview->u.tex.first_level,
++                                                        psview->u.tex.first_layer);
++
+                         struct v3d_device_info *devinfo =
+                                 &v3d->screen->devinfo;
+ 
+@@ -1278,6 +1284,16 @@ v3d_clear_buffer(struct pipe_context *pctx,
+                                clear_value_size);
+ }
+ 
++void
++v3d_level_alias_take_bo(struct v3d_resource *alias, struct v3d_resource *parent)
++{
++        if (alias->bo == parent->bo)
++                return;
++        struct v3d_bo *old = alias->bo;
++        alias->bo = v3d_bo_reference(parent->bo);
++        v3d_bo_unreference(&old);
++}
++
+ void
+ v3d_resource_context_init(struct pipe_context *pctx)
+ {
+@@ -1288,7 +1304,7 @@ v3d_resource_context_init(struct pipe_context *pctx)
+         pctx->texture_unmap = u_transfer_helper_transfer_unmap;
+         pctx->buffer_subdata = u_default_buffer_subdata;
+         pctx->texture_subdata = v3d_texture_subdata;
+-        pctx->resource_copy_region = util_resource_copy_region;
++        pctx->resource_copy_region = v3d_resource_copy_region;
+         pctx->clear_buffer = v3d_clear_buffer;
+         pctx->blit = v3d_blit;
+         pctx->generate_mipmap = v3d_generate_mipmap;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 53f7bf8..f4bb672 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -161,8 +161,13 @@ v3d_predraw_check_stage_inputs(struct pipe_context *pctx,
+                 struct v3d_sampler_view *view = v3d_sampler_view(pview);
+ 
+                 if (view->texture != view->base.texture &&
+-                    view->base.format != PIPE_FORMAT_X32_S8X24_UINT)
++                    view->base.format != PIPE_FORMAT_X32_S8X24_UINT &&
++                    !view->level_alias)
+                         v3d_update_shadow_texture(pctx, &view->base);
++                if (view->level_alias)
++                        v3d_flush_jobs_writing_resource(v3d, view->base.texture,
++                                                        V3D_FLUSH_NOT_CURRENT_JOB,
++                                                        s == MESA_SHADER_COMPUTE);
+ 
+                 v3d_flush_jobs_writing_resource(v3d, view->texture,
+                                                 V3D_FLUSH_NOT_CURRENT_JOB,
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index 15374ff..0346500 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -37,6 +37,7 @@
+ #include "util/u_upload_mgr.h"
+ 
+ #include "v3d_context.h"
++#include "v3d_level_alias.h"
+ #include "v3d_stride.h"
+ #include "v3d_point.h"
+ #include "broadcom/common/v3d_tiling.h"
+@@ -1082,6 +1083,10 @@ v3dX(create_texture_shader_state_bo)(struct v3d_context *v3d,
+ 
+         v3dx_pack(map, TEXTURE_SHADER_STATE, tex) {
+                 if (prsc->target != PIPE_BUFFER) {
++                        if (so->level_alias)
++                                v3d_setup_texture_shader_state(&v3d->screen->devinfo,
++                                                               &tex, prsc, 0, 0, 0, 0, false);
++                        else
+                         v3d_setup_texture_shader_state(&v3d->screen->devinfo,
+                                                        &tex, prsc,
+                                                        cso->u.tex.first_level,
+@@ -1325,6 +1330,18 @@ v3d_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *prsc,
+                 assert(rsc->tiled);
+ 
+                 so->texture = prsc;
++        } else if (v3d_level_alias_wanted(prsc, cso->format)) {
++                so->texture = v3d_level_alias_create(prsc, cso->format,
++                                                     cso->u.tex.first_level,
++                                                     cso->u.tex.first_layer);
++                if (!so->texture) {
++                        pipe_resource_reference(&so->base.texture, NULL);
++                        free(so);
++                        return NULL;
++                }
++                so->level_alias = true;
++                prsc = so->texture;
++                rsc = v3d_resource(prsc);
+         } else {
+                 pipe_resource_reference(&so->texture, prsc);
+         }
+@@ -1373,6 +1390,11 @@ v3d_set_sampler_views(struct pipe_context *pctx,
+                         struct v3d_sampler_view *so =
+                                 v3d_sampler_view(stage_tex->textures[i]);
+                         struct v3d_resource *rsc = v3d_resource(so->texture);
++                        if (so->level_alias &&
++                            rsc->serial_id != v3d_resource(so->base.texture)->serial_id)
++                                v3d_level_alias_refresh(so->texture, so->base.texture,
++                                                        so->base.u.tex.first_level,
++                                                        so->base.u.tex.first_layer);
+                         if (so->serial_id != rsc->serial_id)
+                                 v3dX(create_texture_shader_state_bo)(v3d, so);
+                 }

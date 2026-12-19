@@ -1,0 +1,222 @@
+diff --git a/src/gallium/drivers/crocus/crocus_screen.c b/src/gallium/drivers/crocus/crocus_screen.c
+index afdd5f0..65a40b3 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.c
++++ b/src/gallium/drivers/crocus/crocus_screen.c
+@@ -221,6 +221,9 @@ crocus_init_compute_caps(struct crocus_screen *screen)
+    const uint32_t max_invocations = 32 * devinfo->max_cs_workgroup_threads;
+ 
+    caps->address_bits = 32;
++   /* GTT addresses are below 2^31 (2 GiB context GTT), so bit 31 tags shared and private
++    * memory in generic pointers (nir_address_format_32bit_generic). */
++   caps->generic_address_space = true;
+ 
+    caps->grid_dimension = 3;
+ 
+diff --git a/src/gallium/frontends/rusticl/api/device.rs b/src/gallium/frontends/rusticl/api/device.rs
+index dee5c13..182716b 100644
+--- a/src/gallium/frontends/rusticl/api/device.rs
++++ b/src/gallium/frontends/rusticl/api/device.rs
+@@ -101,7 +101,9 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
+             CL_DEVICE_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR if dev.memory_sharing_supported() => {
+                 v.write::<&[cl_external_memory_handle_type_khr]>(SUPPORTED_EXTERNAL_MEMORY_TYPES)
+             }
+-            CL_DEVICE_GENERIC_ADDRESS_SPACE_SUPPORT => v.write::<bool>(false),
++            CL_DEVICE_GENERIC_ADDRESS_SPACE_SUPPORT => {
++                v.write::<bool>(dev.generic_address_space())
++            }
+             CL_DEVICE_GLOBAL_MEM_CACHE_TYPE => v.write::<cl_device_mem_cache_type>(CL_NONE),
+             CL_DEVICE_GLOBAL_MEM_CACHE_SIZE => v.write::<cl_ulong>(0),
+             CL_DEVICE_GLOBAL_MEM_CACHELINE_SIZE => v.write::<cl_uint>(0),
+diff --git a/src/gallium/frontends/rusticl/core/device.rs b/src/gallium/frontends/rusticl/core/device.rs
+index bc04765..6262eba 100644
+--- a/src/gallium/frontends/rusticl/core/device.rs
++++ b/src/gallium/frontends/rusticl/core/device.rs
+@@ -714,6 +714,11 @@ impl DeviceBase {
+             add_feat(1, 0, 0, "__opencl_c_int64");
+         }
+ 
++        if self.generic_address_space() {
++            add_cap(SpvCapability::SpvCapabilityGenericPointer);
++            add_feat(1, 0, 0, "__opencl_c_generic_address_space");
++        }
++
+         if self.kernel_clock_supported() {
+             add_cap(SpvCapability::SpvCapabilityShaderClockKHR);
+             add_ext(1, 0, 0, "cl_khr_kernel_clock");
+@@ -884,6 +889,11 @@ impl DeviceBase {
+             .shader_caps(mesa_shader_stage::MESA_SHADER_COMPUTE)
+     }
+ 
++    /// OpenCL generic address space (tagged 32-bit generic pointers, see SPIRVToNirOptions).
++    pub fn generic_address_space(&self) -> bool {
++        self.screen.compute_caps().generic_address_space && self.address_bits() == 32
++    }
++
+     pub fn address_bits(&self) -> cl_uint {
+         self.screen.compute_caps().address_bits
+     }
+@@ -1407,6 +1417,7 @@ impl DeviceBase {
+             extended_bit_ops: true,
+             fp16: self.fp16_supported(),
+             fp64: self.fp64_supported(),
++            generic_address_space: self.generic_address_space(),
+             int64: self.int64_supported(),
+             images: self.caps.has_images,
+             images_depth: self.caps.has_depth_images,
+@@ -1470,6 +1481,7 @@ impl DeviceBase {
+             caps: &self.spirv_caps,
+             address_bits: self.address_bits(),
+             float_controls: spirv_float_controls,
++            generic32: self.generic_address_space(),
+         }
+     }
+ 
+diff --git a/src/gallium/frontends/rusticl/core/kernel.rs b/src/gallium/frontends/rusticl/core/kernel.rs
+index 9382daf..ada288f 100644
+--- a/src/gallium/frontends/rusticl/core/kernel.rs
++++ b/src/gallium/frontends/rusticl/core/kernel.rs
+@@ -843,6 +843,7 @@ fn compile_nir_variant(
+     let address_bits_base_type;
+     let global_address_format;
+     let shared_address_format;
++    let mut generic32 = false;
+ 
+     let nir_options = unsafe {
+         &*dev
+@@ -872,6 +873,9 @@ fn compile_nir_variant(
+         address_bits_base_type = glsl_base_type::GLSL_TYPE_UINT;
+         global_address_format = nir_address_format::nir_address_format_32bit_global;
+         shared_address_format = nir_address_format::nir_address_format_32bit_offset;
++        // Tagged 32-bit generic pointers: global, local and private memory and generic pointers
++        // all use nir_address_format_32bit_generic (vtn was given the same formats).
++        generic32 = dev.generic_address_space();
+     }
+ 
+     if variant == NirKernelVariant::Optimized {
+@@ -1052,22 +1056,48 @@ fn compile_nir_variant(
+         );
+     }
+ 
+-    nir_pass!(
+-        nir,
+-        nir_lower_explicit_io,
+-        nir_variable_mode::nir_var_mem_global | nir_variable_mode::nir_var_mem_constant,
+-        global_address_format,
+-    );
++    if generic32 {
++        nir_pass!(
++            nir,
++            nir_lower_explicit_io,
++            nir_variable_mode::nir_var_mem_constant,
++            global_address_format,
++        );
++        // All generic modes in one call, as nir_lower_explicit_io requires.
++        nir_pass!(
++            nir,
++            nir_lower_explicit_io,
++            nir_variable_mode::nir_var_mem_global
++                | nir_variable_mode::nir_var_mem_shared
++                | nir_variable_mode::nir_var_function_temp
++                | nir_variable_mode::nir_var_mem_generic,
++            nir_address_format::nir_address_format_32bit_generic,
++        );
++        nir_pass!(nir, rusticl_lower_intrinsics, &mut lower_state);
++        nir_pass!(
++            nir,
++            nir_lower_explicit_io,
++            nir_variable_mode::nir_var_uniform,
++            shared_address_format,
++        );
++    } else {
++        nir_pass!(
++            nir,
++            nir_lower_explicit_io,
++            nir_variable_mode::nir_var_mem_global | nir_variable_mode::nir_var_mem_constant,
++            global_address_format,
++        );
+ 
+-    nir_pass!(nir, rusticl_lower_intrinsics, &mut lower_state);
+-    nir_pass!(
+-        nir,
+-        nir_lower_explicit_io,
+-        nir_variable_mode::nir_var_mem_shared
+-            | nir_variable_mode::nir_var_function_temp
+-            | nir_variable_mode::nir_var_uniform,
+-        shared_address_format,
+-    );
++        nir_pass!(nir, rusticl_lower_intrinsics, &mut lower_state);
++        nir_pass!(
++            nir,
++            nir_lower_explicit_io,
++            nir_variable_mode::nir_var_mem_shared
++                | nir_variable_mode::nir_var_function_temp
++                | nir_variable_mode::nir_var_uniform,
++            shared_address_format,
++        );
++    }
+ 
+     // spirv64 on a 32-bit device: 64-bit pointers and layouts, 32-bit memory accesses.
+     if kernel_address_bits > dev.address_bits() {
+@@ -1901,8 +1931,10 @@ impl Kernel {
+                                         variable_local_size.to_ne_bytes();
+                                     exec_builder.add_values(&variable_local_size);
+                                 } else {
++                                    // tagged generic pointers: local memory is tag 0b10
++                                    let tag = if ctx.dev.generic_address_space() { 2u32 << 30 } else { 0 };
+                                     let variable_local_size: [u8; 4] =
+-                                        (variable_local_size as u32).to_ne_bytes();
++                                        (variable_local_size as u32 | tag).to_ne_bytes();
+                                     exec_builder.add_values(&variable_local_size);
+                                 }
+                                 variable_local_size += *size as u64;
+diff --git a/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs b/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
+index 96da1d2..573f72b 100644
+--- a/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
++++ b/src/gallium/frontends/rusticl/mesa/compiler/clc/spirv.rs
+@@ -100,6 +100,9 @@ pub struct SPIRVToNirOptions<'a> {
+     pub caps: &'a spirv_capabilities,
+     pub address_bits: u32,
+     pub float_controls: float_controls,
++    /// 32-bit modules use tagged generic pointers (nir_address_format_32bit_generic) for global,
++    /// local and private memory, so generic pointers can reach all three.
++    pub generic32: bool,
+ }
+ 
+ impl SPIRVBin {
+@@ -333,7 +336,12 @@ impl SPIRVBin {
+         let global_addr_format;
+         let offset_addr_format;
+ 
+-        if options.address_bits == 32 {
++        let mut constant_addr_format = None;
++        if options.address_bits == 32 && options.generic32 {
++            global_addr_format = nir_address_format::nir_address_format_32bit_generic;
++            offset_addr_format = nir_address_format::nir_address_format_32bit_generic;
++            constant_addr_format = Some(nir_address_format::nir_address_format_32bit_global);
++        } else if options.address_bits == 32 {
+             global_addr_format = nir_address_format::nir_address_format_32bit_global;
+             offset_addr_format = nir_address_format::nir_address_format_32bit_offset;
+         } else {
+@@ -353,7 +361,7 @@ impl SPIRVBin {
+             float_controls_execution_mode: options.float_controls.0,
+             printf: true,
+             capabilities: options.caps,
+-            constant_addr_format: global_addr_format,
++            constant_addr_format: constant_addr_format.unwrap_or(global_addr_format),
+             global_addr_format: global_addr_format,
+             shared_addr_format: offset_addr_format,
+             temp_addr_format: offset_addr_format,
+diff --git a/src/gallium/include/pipe/p_defines.h b/src/gallium/include/pipe/p_defines.h
+index 5866125..576deed 100644
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -858,6 +858,9 @@ struct pipe_compute_caps {
+    unsigned max_variable_threads_per_block;
+    uint64_t max_mem_alloc_size;
+    uint64_t max_global_size;
++   /* OpenCL generic address space through nir_address_format_32bit_generic
++    * (tagged 32-bit pointers): global addresses fit in 31 bits. */
++   bool generic_address_space;
+ };
+ 
+ struct pipe_mesh_caps {

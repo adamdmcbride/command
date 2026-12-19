@@ -1,0 +1,311 @@
+diff --git a/src/gallium/auxiliary/util/u_draw.c b/src/gallium/auxiliary/util/u_draw.c
+index ffc87c5..1c9e806 100644
+--- a/src/gallium/auxiliary/util/u_draw.c
++++ b/src/gallium/auxiliary/util/u_draw.c
+@@ -150,18 +150,22 @@ util_draw_indirect_read(struct pipe_context *pipe,
+          debug_printf("%s: failed to map indirect draw count buffer\n", __func__);
+          return NULL;
+       }
+-      draw_count = dc_param[0];
++      draw_count = MIN2(draw_count, dc_param[0]);
+       pipe_buffer_unmap(pipe, dc_transfer);
+    }
+    if (!draw_count) {
+       *num_draws = draw_count;
+       return NULL;
+    }
++   uint64_t bytes = (uint64_t)(draw_count - 1) * indirect->stride +
++                    num_params * sizeof(uint32_t);
++   if (bytes + indirect->offset > indirect->buffer->width0)
++      return NULL;
+    draws = malloc(sizeof(struct u_indirect_params) * draw_count);
+    if (!draws)
+       return NULL;
+ 
+-   unsigned map_size = (draw_count - 1) * indirect->stride + (num_params * sizeof(uint32_t));
++   unsigned map_size = (unsigned)bytes;
+    params = pipe_buffer_map_range(pipe,
+                                   indirect->buffer,
+                                   indirect->offset,
+@@ -181,7 +185,8 @@ util_draw_indirect_read(struct pipe_context *pipe,
+       draws[i].draw.start = params[2];
+       draws[i].draw.index_bias = info_in->index_size ? params[3] : 0;
+       draws[i].info.start_instance = info_in->index_size ? params[4] : params[3];
+-      params += indirect->stride / 4;
++      if (i + 1 < draw_count)
++         params += indirect->stride / 4;
+    }
+    pipe_buffer_unmap(pipe, transfer);
+    *num_draws = draw_count;
+@@ -227,13 +232,16 @@ util_draw_indirect(struct pipe_context *pipe,
+    if (!draw_count)
+       return;
+ 
+-   if (indirect->stride)
+-      num_params = MIN2(indirect->stride / 4, num_params);
++   /* Cover padding and the complete last record even with overlapping strides. */
++   uint64_t bytes = (uint64_t)(draw_count - 1) * indirect->stride +
++                    num_params * sizeof(uint32_t);
++   if (bytes + indirect->offset > indirect->buffer->width0)
++      return;
+    params = (uint32_t *)
+       pipe_buffer_map_range(pipe,
+                             indirect->buffer,
+                             indirect->offset,
+-                            (num_params * indirect->draw_count) * sizeof(uint32_t),
++                            (unsigned)bytes,
+                             PIPE_MAP_READ,
+                             &transfer);
+    if (!transfer) {
+@@ -252,7 +260,8 @@ util_draw_indirect(struct pipe_context *pipe,
+ 
+       pipe->draw_vbo(pipe, &info, i + drawid_offset, NULL, &draw, 1);
+ 
+-      params += indirect->stride / 4;
++      if (i + 1 < draw_count)
++         params += indirect->stride / 4;
+    }
+    pipe_buffer_unmap(pipe, transfer);
+ }
+diff --git a/src/gallium/auxiliary/util/u_vbuf.c b/src/gallium/auxiliary/util/u_vbuf.c
+index 5d7ba3d..f33f240 100644
+--- a/src/gallium/auxiliary/util/u_vbuf.c
++++ b/src/gallium/auxiliary/util/u_vbuf.c
+@@ -1428,7 +1428,7 @@ u_vbuf_split_indexed_multidraw(struct u_vbuf *mgr, struct pipe_draw_info *info,
+       draw.index_bias = indirect_data[offset + 3];
+       info->start_instance = indirect_data[offset + 4];
+ 
+-      u_vbuf_draw_vbo(mgr->pipe, info, drawid_offset, NULL, &draw, 1);
++      u_vbuf_draw_vbo(mgr->pipe, info, drawid_offset + i, NULL, &draw, 1);
+    }
+ }
+ 
+@@ -1497,6 +1497,7 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
+             pipe_buffer_read(pipe, indirect->indirect_draw_count,
+                              indirect->indirect_draw_count_offset,
+                              4, &draw_count);
++            draw_count = MIN2(draw_count, indirect->draw_count);
+          } else {
+             draw_count = indirect->draw_count;
+          }
+@@ -1504,8 +1505,11 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
+          if (!draw_count)
+             return;
+ 
+-         unsigned data_size = (draw_count - 1) * indirect->stride +
+-                              (new_info.index_size ? 20 : 16);
++         uint64_t bytes = (uint64_t)(draw_count - 1) * indirect->stride +
++                          (new_info.index_size ? 20 : 16);
++         if (bytes + indirect->offset > indirect->buffer->width0)
++            return;
++         unsigned data_size = (unsigned)bytes;
+          unsigned *data = malloc(data_size);
+          if (!data)
+             return; /* report an error? */
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 7825153..1b80fc5 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -27,6 +27,8 @@ files_libv3d = files(
+   'v3d_clear_plan.h',
+   'v3d_draw_plan.cpp',
+   'v3d_draw_plan.h',
++  'v3d_count.cpp',
++  'v3d_count.h',
+   'v3d_context.c',
+   'v3d_context.h',
+   'v3d_disk_cache.c',
+diff --git a/src/gallium/drivers/v3d/v3d_count.cpp b/src/gallium/drivers/v3d/v3d_count.cpp
+new file mode 100644
+index 0000000..494af29
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_count.cpp
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: MIT
++#include "v3d_count.h"
++#include "pipe/p_context.h"
++#include "util/u_inlines.h"
++#include <cstdint>
++#include <cstring>
++
++// Like launch_grid, read only the scalar that controls submission. Keep
++// the actual indirect command stream in its original GPU buffer.
++bool v3d_resolve_count(pipe_context *ctx, const pipe_draw_info *info,
++                       const pipe_draw_indirect_info *in, pipe_draw_indirect_info *out)
++{
++   if (!in->buffer || in->count_from_stream_output ||
++       ((in->offset | in->stride) & 3) || in->draw_count > INT32_MAX)
++      return false;
++   uint32_t count = in->draw_count;
++   if (auto *param = in->indirect_draw_count; param && count) {
++      unsigned offset = in->indirect_draw_count_offset;
++      if ((offset & 3) || uint64_t(offset) + 4 > param->width0)
++         return false;
++      pipe_transfer *transfer = nullptr;
++      const void *data = pipe_buffer_map_range(ctx, param, offset, 4, PIPE_MAP_READ, &transfer);
++      if (!data || !transfer)
++         return false;
++      uint32_t requested;
++      std::memcpy(&requested, data, sizeof(requested));
++      pipe_buffer_unmap(ctx, transfer);
++      if (requested < count)
++         count = requested;
++   }
++   const unsigned size = info->index_size ? 20 : 16;
++   if (count && (uint64_t(in->offset) + uint64_t(count - 1) * in->stride + size >
++                 in->buffer->width0))
++      return false;
++   *out = *in;
++   out->draw_count = count;
++   out->indirect_draw_count = nullptr;
++   out->indirect_draw_count_offset = 0;
++   return true;
++}
+diff --git a/src/gallium/drivers/v3d/v3d_count.h b/src/gallium/drivers/v3d/v3d_count.h
+new file mode 100644
+index 0000000..e09f8b4
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_count.h
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdbool.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct pipe_context;
++struct pipe_draw_info;
++struct pipe_draw_indirect_info;
++bool v3d_resolve_count(struct pipe_context *, const struct pipe_draw_info *,
++                       const struct pipe_draw_indirect_info *,
++                       struct pipe_draw_indirect_info *);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 2eadc9b..70a65fe 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -37,6 +37,7 @@
+ #include "v3d_resource.h"
+ #include "v3d_clear_plan.h"
+ #include "v3d_draw_plan.h"
++#include "v3d_count.h"
+ #include "v3d_point.h"
+ #include "geometry.h"
+ #include "v3d_cl.h"
+@@ -1174,6 +1175,33 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         }
+ #endif
+ 
++#if V3D_VERSION == 71
++        struct pipe_draw_indirect_info resolved;
++        if (indirect && indirect->buffer &&
++            (indirect->indirect_draw_count || indirect->stride > 1020)) {
++                if (!v3d_resolve_count(pctx, info, indirect, &resolved)) {
++                        mesa_loge("Failed to resolve V3D indirect count");
++                        return;
++                }
++                if (!resolved.draw_count)
++                        return;
++                if (resolved.stride > 1020) {
++                        /* The indirect packet has only eight stride bits. */
++                        unsigned count = resolved.draw_count;
++                        unsigned step = resolved.stride;
++                        resolved.draw_count = 1;
++                        resolved.stride = info->index_size ? 20 : 16;
++                        for (unsigned i = 0; i < count; i++) {
++                                resolved.offset = indirect->offset + i * step;
++                                v3d_draw_vbo(pctx, info, drawid_offset + i,
++                                             &resolved, draws, 1);
++                        }
++                        return;
++                }
++                indirect = &resolved;
++        }
++#endif
++
+         unsigned point = POINT_NORMAL;
+         uint32_t point_extent = 0;
+         for (unsigned stage = 0; stage < MESA_SHADER_COMPUTE; ++stage) {
+diff --git a/src/mesa/main/draw.c b/src/mesa/main/draw.c
+index 8e4486e..04998bd 100644
+--- a/src/mesa/main/draw.c
++++ b/src/mesa/main/draw.c
+@@ -2319,7 +2319,7 @@ _mesa_DrawArraysIndirect(GLenum mode, const GLvoid *indirect)
+        !_mesa_validate_DrawArraysIndirect(ctx, mode, indirect))
+       return;
+ 
+-   st_indirect_draw_vbo(ctx, mode, 0, (GLintptr)indirect, 0, 1, 16);
++   st_indirect_draw_vbo(ctx, mode, 0, (GLintptr)indirect, -1, 1, 16);
+ }
+ 
+ 
+@@ -2376,7 +2376,7 @@ _mesa_DrawElementsIndirect(GLenum mode, GLenum type, const GLvoid *indirect)
+        !_mesa_validate_DrawElementsIndirect(ctx, mode, type, indirect))
+       return;
+ 
+-   st_indirect_draw_vbo(ctx, mode, type, (GLintptr)indirect, 0, 1, 20);
++   st_indirect_draw_vbo(ctx, mode, type, (GLintptr)indirect, -1, 1, 20);
+ }
+ 
+ 
+@@ -2451,7 +2451,7 @@ _mesa_MultiDrawArraysIndirect(GLenum mode, const GLvoid *indirect,
+                                                primcount, stride))
+       return;
+ 
+-   st_indirect_draw_vbo(ctx, mode, 0, (GLintptr)indirect, 0, primcount, stride);
++   st_indirect_draw_vbo(ctx, mode, 0, (GLintptr)indirect, -1, primcount, stride);
+ }
+ 
+ 
+@@ -2553,7 +2553,7 @@ _mesa_MultiDrawElementsIndirect(GLenum mode, GLenum type,
+                                                  primcount, stride))
+       return;
+ 
+-   st_indirect_draw_vbo(ctx, mode, type, (GLintptr)indirect, 0, primcount, stride);
++   st_indirect_draw_vbo(ctx, mode, type, (GLintptr)indirect, -1, primcount, stride);
+ }
+ 
+ 
+diff --git a/src/mesa/state_tracker/st_draw.c b/src/mesa/state_tracker/st_draw.c
+index cc779bc..f454a3c 100644
+--- a/src/mesa/state_tracker/st_draw.c
++++ b/src/mesa/state_tracker/st_draw.c
+@@ -273,7 +273,11 @@ st_indirect_draw_vbo(struct gl_context *ctx,
+                      GLsizei draw_count, GLsizei stride)
+ {
+    struct gl_buffer_object *indirect_data = ctx->DrawIndirectBuffer;
+-   struct gl_buffer_object *indirect_draw_count = ctx->ParameterBuffer;
++   /* Ordinary indirect calls pass -1. Zero is a valid CountARB offset,
++    * including when the same parameter buffer stays bound across calls.
++    */
++   struct gl_buffer_object *indirect_draw_count =
++      indirect_draw_count_offset >= 0 ? ctx->ParameterBuffer : NULL;
+    struct st_context *st = st_context(ctx);
+    struct pipe_draw_info info;
+    struct pipe_draw_indirect_info indirect;
+@@ -341,6 +345,11 @@ st_indirect_draw_vbo(struct gl_context *ctx,
+    } else {
+       indirect.draw_count = draw_count;
+       indirect.stride = stride;
++      if (indirect_draw_count) {
++         indirect.indirect_draw_count =
++            indirect_draw_count->buffer;
++         indirect.indirect_draw_count_offset = indirect_draw_count_offset;
++      }
+       if (!st->screen->caps.multi_draw_indirect_partial_stride && stride &&
+           (draw_count > 1 || indirect_draw_count)) {
+          /* DrawElementsIndirectCommand or DrawArraysIndirectCommand */
+@@ -350,11 +359,6 @@ st_indirect_draw_vbo(struct gl_context *ctx,
+             return;
+          }
+       }
+-      if (indirect_draw_count) {
+-         indirect.indirect_draw_count =
+-            indirect_draw_count->buffer;
+-         indirect.indirect_draw_count_offset = indirect_draw_count_offset;
+-      }
+       ctx->Driver.DrawGallium(ctx, &info, 0, &indirect, &draw, 1);
+    }
+ 

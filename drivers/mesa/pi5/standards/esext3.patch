@@ -1,0 +1,245 @@
+diff --git a/src/mesa/glapi/glapi/gen/gl_API.xml b/src/mesa/glapi/glapi/gen/gl_API.xml
+index 63e40b2..14ba299 100644
+--- a/src/mesa/glapi/glapi/gen/gl_API.xml
++++ b/src/mesa/glapi/glapi/gen/gl_API.xml
+@@ -10765,6 +10765,30 @@
+   </function>
+ </category>
+ 
++<category name="GL_EXT_debug_marker" number="440">
++  <function name="InsertEventMarkerEXT" es1="1.1" es2="2.0">
++    <param name="length" type="GLsizei"/>
++    <param name="marker" type="const GLchar *"/>
++  </function>
++
++  <function name="PushGroupMarkerEXT" es1="1.1" es2="2.0">
++    <param name="length" type="GLsizei"/>
++    <param name="marker" type="const GLchar *"/>
++  </function>
++
++  <function name="PopGroupMarkerEXT" es1="1.1" es2="2.0"/>
++</category>
++
++<category name="GL_QCOM_alpha_test">
++  <enum name="ALPHA_TEST_QCOM" value="0x0BC0"/>
++  <enum name="ALPHA_TEST_FUNC_QCOM" value="0x0BC1"/>
++  <enum name="ALPHA_TEST_REF_QCOM" value="0x0BC2"/>
++  <function name="AlphaFuncQCOM" es2="2.0" alias="AlphaFunc">
++    <param name="func" type="GLenum"/>
++    <param name="ref" type="GLclampf"/>
++  </function>
++</category>
++
+ <xi:include href="AMD_gpu_shader_int64.xml" xmlns:xi="http://www.w3.org/2001/XInclude"/>
+ 
+ <category name="GL_NV_fill_rectangle" number="466">
+diff --git a/src/mesa/glapi/glapi/gen/static_data.py b/src/mesa/glapi/glapi/gen/static_data.py
+index 23b6e23..cbd16bd 100644
+--- a/src/mesa/glapi/glapi/gen/static_data.py
++++ b/src/mesa/glapi/glapi/gen/static_data.py
+@@ -1669,6 +1669,9 @@ all_functions = [
+     "GetnHistogramARB",
+     "GetnMinmaxARB",
+     "GetnSeparableFilterARB",
++    "InsertEventMarkerEXT",
++    "PushGroupMarkerEXT",
++    "PopGroupMarkerEXT",
+ ]
+ 
+ offsets = {}
+diff --git a/src/mesa/main/debug_marker.cpp b/src/mesa/main/debug_marker.cpp
+new file mode 100644
+index 0000000..65304a1
+--- /dev/null
++++ b/src/mesa/main/debug_marker.cpp
+@@ -0,0 +1,50 @@
++/*
++ * Copyright 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * GL_EXT_debug_marker. Markers go to the driver's string-marker hook (the
++ * same path as GL_GREMEDY_string_marker) when the driver has one, so GPU
++ * traces see them; tools that intercept GL calls see them either way.
++ * The spec defines no errors for these calls and an empty pop is allowed.
++ */
++
++#include <cstring>
++
++#include "context.h"
++#include "mtypes.h"
++#include "api_exec_decl.h"
++#include "pipe/p_context.h"
++
++namespace {
++
++void
++emit_marker(struct gl_context *ctx, GLsizei length, const GLchar *marker)
++{
++   if (!marker || !ctx->pipe || !ctx->pipe->emit_string_marker)
++      return;
++   if (length <= 0)
++      length = (GLsizei)strlen(marker);
++   if (length > 0)
++      ctx->pipe->emit_string_marker(ctx->pipe, marker, length);
++}
++
++}
++
++extern "C" void GLAPIENTRY
++_mesa_InsertEventMarkerEXT(GLsizei length, const GLchar *marker)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   emit_marker(ctx, length, marker);
++}
++
++extern "C" void GLAPIENTRY
++_mesa_PushGroupMarkerEXT(GLsizei length, const GLchar *marker)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   emit_marker(ctx, length, marker);
++}
++
++extern "C" void GLAPIENTRY
++_mesa_PopGroupMarkerEXT(void)
++{
++}
+diff --git a/src/mesa/main/enable.c b/src/mesa/main/enable.c
+index 70314f5..12dbf4d 100644
+--- a/src/mesa/main/enable.c
++++ b/src/mesa/main/enable.c
+@@ -486,7 +486,8 @@ _mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
+ {
+    switch (cap) {
+       case GL_ALPHA_TEST:
+-         if (!_mesa_is_desktop_gl_compat(ctx) && !_mesa_is_gles1(ctx))
++         if (!_mesa_is_desktop_gl_compat(ctx) && !_mesa_is_gles1(ctx) &&
++             !_mesa_has_QCOM_alpha_test(ctx))
+             goto invalid_enum_error;
+          if (ctx->Color.AlphaEnabled == state)
+             return;
+@@ -1099,7 +1100,8 @@ _mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
+ 
+       /* GL_ARB_multisample */
+       case GL_MULTISAMPLE_ARB:
+-         if (!_mesa_is_desktop_gl(ctx) && !_mesa_is_gles1(ctx))
++         if (!_mesa_is_desktop_gl(ctx) && !_mesa_is_gles1(ctx) &&
++             !_mesa_has_EXT_multisampled_compatibility(ctx))
+             goto invalid_enum_error;
+          _mesa_set_multisample(ctx, state);
+          return;
+@@ -1112,7 +1114,8 @@ _mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
+          ctx->Multisample.SampleAlphaToCoverage = state;
+          break;
+       case GL_SAMPLE_ALPHA_TO_ONE_ARB:
+-         if (!_mesa_is_desktop_gl(ctx) && !_mesa_is_gles1(ctx))
++         if (!_mesa_is_desktop_gl(ctx) && !_mesa_is_gles1(ctx) &&
++             !_mesa_has_EXT_multisampled_compatibility(ctx))
+             goto invalid_enum_error;
+          if (ctx->Multisample.SampleAlphaToOne == state)
+             return;
+@@ -1659,7 +1662,8 @@ _mesa_IsEnabled( GLenum cap )
+ 
+    switch (cap) {
+       case GL_ALPHA_TEST:
+-         if (!_mesa_is_desktop_gl_compat(ctx) && !_mesa_is_gles1(ctx))
++         if (!_mesa_is_desktop_gl_compat(ctx) && !_mesa_is_gles1(ctx) &&
++             !_mesa_has_QCOM_alpha_test(ctx))
+             goto invalid_enum_error;
+          return ctx->Color.AlphaEnabled;
+       case GL_AUTO_NORMAL:
+@@ -1935,13 +1939,15 @@ _mesa_IsEnabled( GLenum cap )
+ 
+       /* GL_ARB_multisample */
+       case GL_MULTISAMPLE_ARB:
+-         if (!_mesa_is_desktop_gl(ctx) && !_mesa_is_gles1(ctx))
++         if (!_mesa_is_desktop_gl(ctx) && !_mesa_is_gles1(ctx) &&
++             !_mesa_has_EXT_multisampled_compatibility(ctx))
+             goto invalid_enum_error;
+          return ctx->Multisample.Enabled;
+       case GL_SAMPLE_ALPHA_TO_COVERAGE_ARB:
+          return ctx->Multisample.SampleAlphaToCoverage;
+       case GL_SAMPLE_ALPHA_TO_ONE_ARB:
+-         if (!_mesa_is_desktop_gl(ctx) && !_mesa_is_gles1(ctx))
++         if (!_mesa_is_desktop_gl(ctx) && !_mesa_is_gles1(ctx) &&
++             !_mesa_has_EXT_multisampled_compatibility(ctx))
+             goto invalid_enum_error;
+          return ctx->Multisample.SampleAlphaToOne;
+       case GL_SAMPLE_COVERAGE_ARB:
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index 4f2ae93..e6f4f9d 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -238,6 +238,7 @@ EXT(EXT_conservative_depth                  , ARB_conservative_depth
+ EXT(EXT_copy_image                          , OES_copy_image                         ,  x ,  x ,  x ,  30, 2014)
+ EXT(EXT_copy_texture                        , dummy_true                             , GLL,  x ,  x ,  x , 1995)
+ EXT(EXT_debug_label                         , dummy_true                             , GLL, GLC,  11, ES2, 2013)
++EXT(EXT_debug_marker                        , dummy_true                             , GLL, GLC,  11, ES2, 2013)
+ EXT(EXT_demote_to_helper_invocation         , EXT_demote_to_helper_invocation        , GLL, GLC, ES1, ES2, 2019)
+ EXT(EXT_depth_bounds_test                   , EXT_depth_bounds_test                  , GLL, GLC,  x ,  x , 2002)
+ EXT(EXT_depth_clamp                         , ARB_depth_clamp                        ,  x ,  x ,  x , ES2, 2019)
+@@ -273,6 +274,7 @@ EXT(EXT_memory_object_win32                 , EXT_memory_object_win32
+ EXT(EXT_mesh_shader                         , EXT_mesh_shader                        ,  45,  45,  x ,  32, 2025)
+ EXT(EXT_multi_draw_arrays                   , dummy_true                             , GLL,  x , ES1, ES2, 1999)
+ EXT(EXT_multi_draw_indirect                 , ARB_draw_indirect                      ,  x ,  x,  x ,   31, 2014)
++EXT(EXT_multisampled_compatibility          , dummy_true                             ,  x ,  x ,  x ,  30, 2014)
+ EXT(EXT_multisampled_render_to_texture      , EXT_multisampled_render_to_texture     ,  x ,  x ,  x , ES2, 2016)
+ EXT(EXT_multisampled_render_to_texture2     , EXT_multisampled_render_to_texture     ,  x ,  x ,  x , ES2, 2016)
+ EXT(EXT_multiview_timer_query                 , OVR_multiview                          ,   x,   x,   x,  30, 2017)
+@@ -524,6 +526,7 @@ EXT(OES_viewport_array                      , OES_viewport_array
+ EXT(OVR_multiview                           , OVR_multiview                          , GLL, GLC,  x ,  30, 2018)
+ EXT(OVR_multiview2                          , OVR_multiview2                         , GLL, GLC,  x ,  30, 2018)
+ EXT(OVR_multiview_multisampled_render_to_texture, OVR_multiview_multisampled_render_to_texture, GLL, GLC,  x ,  30, 2018)
++EXT(QCOM_alpha_test                         , dummy_true                             ,  x ,  x ,  x , ES2, 2013)
+ EXT(S3_s3tc                                 , ANGLE_texture_compression_dxt          , GLL, GLC,  x ,  x , 1999)
+ 
+ EXT(SGIS_generate_mipmap                    , dummy_true                             , GLL,  x ,  x ,  x , 1997)
+diff --git a/src/mesa/main/get.c b/src/mesa/main/get.c
+index a94506b..04e54f6 100644
+--- a/src/mesa/main/get.c
++++ b/src/mesa/main/get.c
+@@ -543,6 +543,9 @@ static const int extra_ARB_framebuffer_object_or_EXT_framebuffer_multisample_or_
+ };
+ 
+ EXTRA_EXT(EXT_texture_array);
++/* Always on where the get_hash block lists them (dummy_true, ES2 / ES 3.0). */
++static const int extra_QCOM_alpha_test[] = { EXTRA_API_ES2, EXTRA_END };
++static const int extra_EXT_multisampled_compatibility[] = { EXTRA_API_ES3, EXTRA_END };
+ EXTRA_EXT(NV_fog_distance);
+ EXTRA_EXT(EXT_texture_filter_anisotropic);
+ EXTRA_EXT(NV_texture_rectangle);
+diff --git a/src/mesa/main/get_hash_params.py b/src/mesa/main/get_hash_params.py
+index a971677..661bf40 100644
+--- a/src/mesa/main/get_hash_params.py
++++ b/src/mesa/main/get_hash_params.py
+@@ -268,6 +268,19 @@ descriptor=[
+ ]},
+ 
+ # Enums in GLES2, GLES3
++{ "apis": ["GLES2"], "params": [
++# QCOM_alpha_test
++  [ "ALPHA_TEST", "CONTEXT_BOOL(Color.AlphaEnabled), extra_QCOM_alpha_test" ],
++  [ "ALPHA_TEST_FUNC", "CONTEXT_ENUM16(Color.AlphaFunc), extra_QCOM_alpha_test" ],
++  [ "ALPHA_TEST_REF", "LOC_CUSTOM, TYPE_FLOATN, 0, extra_QCOM_alpha_test" ],
++]},
++
++{ "apis": ["GLES3"], "params": [
++# EXT_multisampled_compatibility
++  [ "MULTISAMPLE_ARB", "CONTEXT_BOOL(Multisample.Enabled), extra_EXT_multisampled_compatibility" ],
++  [ "SAMPLE_ALPHA_TO_ONE_ARB", "CONTEXT_BOOL(Multisample.SampleAlphaToOne), extra_EXT_multisampled_compatibility" ],
++]},
++
+ { "apis": ["GLES2", "GLES3"], "params": [
+   [ "GPU_DISJOINT_EXT", "LOC_CUSTOM, TYPE_INT, 0, extra_EXT_disjoint_timer_query" ],
+ # ANGLE_pack_reverse_row_order
+diff --git a/src/mesa/meson.build b/src/mesa/meson.build
+index 7bd5718..fba2304 100644
+--- a/src/mesa/meson.build
++++ b/src/mesa/meson.build
+@@ -134,6 +134,7 @@ files_libmesa = files(
+   'main/multisample.c',
+   'main/multisample.h',
+   'main/objectlabel.c',
++  'main/debug_marker.cpp',
+   'main/pack.c',
+   'main/pack.h',
+   'main/pbo.c',

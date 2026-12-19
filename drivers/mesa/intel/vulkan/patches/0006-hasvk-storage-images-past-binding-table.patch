@@ -1,0 +1,791 @@
+diff --git a/src/intel/vulkan_hasvk/anv_command_images.cpp b/src/intel/vulkan_hasvk/anv_command_images.cpp
+new file mode 100644
+index 0000000..8be3442
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_command_images.cpp
+@@ -0,0 +1,449 @@
++/*
++ * Command HasVK: storage images and storage texel buffers past the binding
++ * table on Haswell.
++ *
++ * Gen7.5 reaches at most 250 surfaces per shader stage per draw (8-bit
++ * binding table index, 250..255 reserved; no bindless surface state before
++ * Gen9: see components/intel/mesa/vulkan/STATUS.md, "Proof").  Arrays that
++ * don't fit are reached through their memory instead: the descriptor holds
++ * the image's isl_image_param (as for Gen7's lowered storage images) and the
++ * arena address of the image plane, and every access becomes a global
++ * load/store/atomic at the tiled address, with the format conversion done in
++ * the shader.  The global ops then go to the arena surfaces
++ * (anv_command_lower_addresses), so everything stays on the GPU.
++ *
++ * Learned from: Mesa's elk_nir_lower_storage_image.c (image_address(), the
++ * Gen7 X/Y tiling and bit-6 swizzle walk, which this rewrites), i965's
++ * brw_fs_surface_builder (the original of that code), and
++ * nir_format_convert.c (pack/unpack for every plain format).
++ *
++ * Bindings stay in the binding table while the shader's surfaces fit, so
++ * ordinary applications pay nothing; only the largest storage-image arrays
++ * of a shader that overflows the table take this path.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_command_images.h"
++
++#include "isl/isl.h"
++#include "nir/nir_builder.h"
++#include "nir/nir_format_convert.h"
++#include "util/format/u_format.h"
++
++#include <algorithm>
++#include <vector>
++
++static_assert(ANV_COMMAND_IMAGE_ADDRESS_OFFSET == ISL_IMAGE_PARAM_SIZE * 4,
++              "arena address follows the image param");
++
++namespace {
++
++struct FarImages {
++   unsigned set_count;
++   const anv_command_set_info *sets;
++   unsigned budget;
++   /* far[set][binding] */
++   std::vector<std::vector<bool>> far;
++};
++
++nir_variable *
++deref_var(nir_src src)
++{
++   return nir_deref_instr_get_variable(nir_src_as_deref(src));
++}
++
++bool
++is_image_intrinsic(nir_intrinsic_op op)
++{
++   switch (op) {
++   case nir_intrinsic_image_deref_load:
++   case nir_intrinsic_image_deref_store:
++   case nir_intrinsic_image_deref_atomic:
++   case nir_intrinsic_image_deref_atomic_swap:
++   case nir_intrinsic_image_deref_size:
++   case nir_intrinsic_image_deref_samples:
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* Which (set, binding) pairs the shader touches, with a surface. */
++void
++gather_bindings(nir_shader *nir, std::vector<std::vector<bool>> &used,
++                std::vector<std::vector<bool>> &pinned)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            nir_variable *var = nullptr;
++            unsigned set = 0, binding = 0;
++            if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++               if (in->intrinsic == nir_intrinsic_vulkan_resource_index) {
++                  set = nir_intrinsic_desc_set(in);
++                  binding = nir_intrinsic_binding(in);
++               } else if (is_image_intrinsic(in->intrinsic)) {
++                  var = deref_var(in->src[0]);
++                  /* Formatless loads/stores need the typed messages: keep
++                   * such bindings in the binding table.
++                   */
++                  if (var->data.image.format == PIPE_FORMAT_NONE &&
++                      (in->intrinsic == nir_intrinsic_image_deref_load ||
++                       in->intrinsic == nir_intrinsic_image_deref_store) &&
++                      var->data.descriptor_set < pinned.size() &&
++                      var->data.binding < pinned[var->data.descriptor_set].size())
++                     pinned[var->data.descriptor_set][var->data.binding] = true;
++               } else {
++                  continue;
++               }
++            } else if (instr->type == nir_instr_type_tex) {
++               nir_tex_instr *tex = nir_instr_as_tex(instr);
++               int i = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++               if (i < 0)
++                  continue;
++               var = deref_var(tex->src[i].src);
++            } else {
++               continue;
++            }
++            if (var) {
++               set = var->data.descriptor_set;
++               binding = var->data.binding;
++            }
++            if (set < used.size() && binding < used[set].size())
++               used[set][binding] = true;
++         }
++      }
++   }
++}
++
++/* Pick the far bindings: none while every surface the shader uses fits,
++ * else the largest storage-image / texel-buffer arrays until the rest fit.
++ * Storage buffers aren't counted: anv_nir_apply_pipeline_layout() already
++ * sends those past the table to their arena address.
++ */
++bool
++choose_far(nir_shader *nir, FarImages &s)
++{
++   std::vector<std::vector<bool>> used(s.set_count);
++   for (unsigned set = 0; set < s.set_count; set++)
++      used[set].assign(s.sets[set].binding_count, false);
++   s.far = used;
++   std::vector<std::vector<bool>> pinned = used;
++   gather_bindings(nir, used, pinned);
++
++   struct Candidate { unsigned set, binding, size; };
++   std::vector<Candidate> candidates;
++   uint64_t surfaces = 0;
++   for (unsigned set = 0; set < used.size(); set++) {
++      for (unsigned b = 0; b < used[set].size(); b++) {
++         if (!used[set][b])
++            continue;
++         const anv_command_binding_info &bl = s.sets[set].bindings[b];
++         surfaces += bl.surfaces;
++         if (bl.by_address && bl.surfaces && !pinned[set][b])
++            candidates.push_back({set, b, bl.surfaces});
++      }
++   }
++
++   const unsigned budget = s.budget;
++   if (surfaces <= budget)
++      return false;
++
++   std::stable_sort(candidates.begin(), candidates.end(),
++                    [](const Candidate &a, const Candidate &b) {
++                       return a.size > b.size;
++                    });
++   bool any = false;
++   for (const Candidate &c : candidates) {
++      if (surfaces <= budget)
++         break;
++      s.far[c.set][c.binding] = true;
++      surfaces -= c.size;
++      any = true;
++   }
++   return any;
++}
++
++nir_def *
++load_param(nir_builder *b, nir_deref_instr *deref, unsigned dw_offset,
++           unsigned comps)
++{
++   nir_intrinsic_instr *load =
++      nir_intrinsic_instr_create(b->shader,
++                                 nir_intrinsic_image_deref_load_param_intel);
++   load->src[0] = nir_src_for_ssa(&deref->def);
++   assert(dw_offset % 4 == 0);
++   nir_intrinsic_set_base(load, dw_offset / 4);
++   load->num_components = comps;
++   nir_def_init(&load->instr, &load->def, comps, 32);
++   nir_builder_instr_insert(b, &load->instr);
++   return &load->def;
++}
++
++/* The image's arena address (anv_command_write_address). */
++nir_def *
++image_base(nir_builder *b, nir_deref_instr *deref)
++{
++   nir_def *addr = load_param(b, deref, ISL_IMAGE_PARAM_SIZE, 2);
++   return nir_pack_64_2x32(b, addr);
++}
++
++/* Coordinates as image_address() wants them: 1D arrays as 2D arrays. */
++nir_def *
++image_coord(nir_builder *b, nir_intrinsic_instr *in, nir_def *coord)
++{
++   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(in);
++   const bool array = nir_intrinsic_image_array(in);
++   const unsigned comps = nir_image_intrinsic_coord_components(in);
++   if (dim == GLSL_SAMPLER_DIM_1D && array)
++      return nir_vec3(b, nir_channel(b, coord, 0), nir_imm_int(b, 0),
++                      nir_channel(b, coord, 1));
++   return nir_trim_vector(b, coord, comps);
++}
++
++nir_def *
++in_bounds(nir_builder *b, nir_intrinsic_instr *in, nir_deref_instr *deref,
++          nir_def *coord)
++{
++   const unsigned comps = nir_image_intrinsic_coord_components(in);
++   nir_def *size = load_param(b, deref, ISL_IMAGE_PARAM_SIZE_OFFSET, 3);
++   nir_def *ok = nir_imm_true(b);
++   nir_def *c = nir_trim_vector(b, coord, comps);
++   for (unsigned i = 0; i < comps; i++)
++      ok = nir_iand(b, ok, nir_ult(b, nir_channel(b, c, i),
++                                   nir_channel(b, size, i)));
++   return ok;
++}
++
++/* Byte offset of a texel from the start of the surface: the X/Y tiling and
++ * Haswell's bit-6 address swizzle, as elk's image_address().
++ */
++nir_def *
++texel_offset(nir_builder *b, nir_deref_instr *deref, nir_def *coord)
++{
++   nir_def *offset = load_param(b, deref, ISL_IMAGE_PARAM_OFFSET_OFFSET, 2);
++   nir_def *tiling = load_param(b, deref, ISL_IMAGE_PARAM_TILING_OFFSET, 3);
++   nir_def *stride = load_param(b, deref, ISL_IMAGE_PARAM_STRIDE_OFFSET, 4);
++
++   nir_def *xy = coord->num_components == 1 ?
++                 nir_vec2(b, coord, nir_imm_int(b, 0)) :
++                 nir_trim_vector(b, coord, 2);
++   xy = nir_iadd(b, xy, offset);
++
++   if (coord->num_components > 2) {
++      /* Slices: rows of 2^tiling.z per row (3D), qpitch in stride.w. */
++      nir_def *z = nir_channel(b, coord, 2);
++      nir_def *z_x = nir_ubfe(b, z, nir_imm_int(b, 0), nir_channel(b, tiling, 2));
++      nir_def *z_y = nir_ushr(b, z, nir_channel(b, tiling, 2));
++      xy = nir_iadd(b, xy, nir_imul(b, nir_vec2(b, z_x, z_y),
++                                    nir_channels(b, stride, 0xc)));
++   }
++
++   if (coord->num_components == 1) {
++      nir_def *idx = nir_iadd(b, nir_channel(b, xy, 0),
++                              nir_imul(b, nir_channel(b, xy, 1),
++                                       nir_channel(b, stride, 1)));
++      return nir_imul(b, idx, nir_channel(b, stride, 0));
++   }
++
++   nir_def *tile2 = nir_trim_vector(b, tiling, 2);
++   nir_def *minor = nir_ubfe(b, xy, nir_imm_int(b, 0), tile2);
++   nir_def *major = nir_ushr(b, xy, tile2);
++   nir_def *idx_x = nir_ishl(b, nir_channel(b, major, 0), nir_channel(b, tiling, 1));
++   idx_x = nir_iadd(b, idx_x, nir_channel(b, minor, 1));
++   idx_x = nir_ishl(b, idx_x, nir_channel(b, tiling, 0));
++   idx_x = nir_iadd(b, idx_x, nir_channel(b, minor, 0));
++   nir_def *idx_y = nir_ishl(b, nir_channel(b, major, 1), nir_channel(b, tiling, 1));
++   nir_def *idx = nir_iadd(b, nir_imul(b, idx_y, nir_channel(b, stride, 1)), idx_x);
++   nir_def *addr = nir_imul(b, idx, nir_channel(b, stride, 0));
++
++   /* Haswell X/Y-tile address swizzle (0xff shifts disable it). */
++   nir_def *swz = load_param(b, deref, ISL_IMAGE_PARAM_SWIZZLING_OFFSET, 2);
++   nir_def *s0 = nir_ushr(b, addr, nir_channel(b, swz, 0));
++   nir_def *s1 = nir_ushr(b, addr, nir_channel(b, swz, 1));
++   nir_def *bit = nir_iand_imm(b, nir_ixor(b, s0, s1), 1 << 6);
++   return nir_ixor(b, addr, bit);
++}
++
++nir_def *
++texel_address(nir_builder *b, nir_intrinsic_instr *in, nir_deref_instr *deref,
++              nir_def *coord)
++{
++   nir_def *off = texel_offset(b, deref, image_coord(b, in, coord));
++   return nir_iadd(b, image_base(b, deref), nir_u2u64(b, off));
++}
++
++unsigned
++format_bits(enum pipe_format fmt)
++{
++   return util_format_get_blocksizebits(fmt);
++}
++
++/* Raw load of one texel: a 32-bit word (8/16-bit formats zero-extended), or
++ * 2 / 4 words.
++ */
++nir_def *
++load_texel(nir_builder *b, nir_def *addr, unsigned bits, enum gl_access_qualifier access)
++{
++   if (bits < 32) {
++      nir_def *v = nir_build_load_global(b, 1, bits, addr,
++                                         .access = access,
++                                         .align_mul = bits / 8);
++      return nir_u2u32(b, v);
++   }
++   return nir_build_load_global(b, bits / 32, 32, addr, .access = access,
++                                .align_mul = bits == 128 ? 16 : bits / 8);
++}
++
++void
++store_texel(nir_builder *b, nir_def *addr, nir_def *packed, unsigned bits,
++            enum gl_access_qualifier access)
++{
++   if (bits < 32) {
++      nir_def *v = bits == 8 ? nir_u2u8(b, nir_channel(b, packed, 0)) :
++                               nir_u2u16(b, nir_channel(b, packed, 0));
++      nir_build_store_global(b, v, addr, .access = access, .align_mul = bits / 8);
++      return;
++   }
++   nir_build_store_global(b, nir_trim_vector(b, packed, bits / 32), addr,
++                          .access = access,
++                          .align_mul = bits == 128 ? 16 : bits / 8);
++}
++
++enum gl_access_qualifier
++access_of(nir_intrinsic_instr *in, nir_variable *var)
++{
++   unsigned a = var->data.access;
++   if (nir_intrinsic_has_access(in))
++      a |= nir_intrinsic_access(in);
++   return (enum gl_access_qualifier)(a & (ACCESS_COHERENT | ACCESS_VOLATILE |
++                                          ACCESS_RESTRICT));
++}
++
++/* Result for a load that misses the image: zero, alpha one (robust image
++ * access returns (0,0,0,1) or (0,0,0,0); the format's defaults match what
++ * the typed path gives).
++ */
++nir_def *
++oob_value(nir_builder *b, enum pipe_format fmt, unsigned comps, unsigned bit_size)
++{
++   nir_def *zero = nir_imm_zero(b, 1, bit_size);
++   nir_def *c[4] = { zero, zero, zero, zero };
++   (void)fmt;
++   return nir_vec(b, c, comps);
++}
++
++bool
++lower_one(nir_builder *b, nir_intrinsic_instr *in, FarImages &s)
++{
++   if (!is_image_intrinsic(in->intrinsic))
++      return false;
++   nir_deref_instr *deref = nir_src_as_deref(in->src[0]);
++   nir_variable *var = nir_deref_instr_get_variable(deref);
++   const unsigned set = var->data.descriptor_set;
++   const unsigned binding = var->data.binding;
++   if (set >= s.far.size() || binding >= s.far[set].size() || !s.far[set][binding])
++      return false;
++
++   b->cursor = nir_before_instr(&in->instr);
++   const enum pipe_format fmt = var->data.image.format;
++   const enum gl_access_qualifier access = access_of(in, var);
++
++   switch (in->intrinsic) {
++   case nir_intrinsic_image_deref_samples:
++      nir_def_replace(&in->def, nir_imm_int(b, 1));
++      return true;
++
++   case nir_intrinsic_image_deref_size: {
++      nir_def *size = load_param(b, deref, ISL_IMAGE_PARAM_SIZE_OFFSET, 3);
++      const unsigned comps = nir_image_intrinsic_coord_components(in);
++      nir_def *c[4];
++      for (unsigned i = 0; i < in->def.num_components; i++)
++         c[i] = i < comps ? nir_channel(b, size, i) : nir_imm_int(b, 1);
++      nir_def_replace(&in->def, nir_vec(b, c, in->def.num_components));
++      return true;
++   }
++
++   case nir_intrinsic_image_deref_load: {
++      if (fmt == PIPE_FORMAT_NONE)
++         return false; /* shaderStorageImageReadWithoutFormat is off */
++      nir_def *coord = in->src[1].ssa;
++      const unsigned bits = format_bits(fmt);
++      nir_def *ok = in_bounds(b, in, deref, coord);
++      nir_push_if(b, ok);
++      nir_def *packed = load_texel(b, texel_address(b, in, deref, coord), bits, access);
++      nir_def *rgba = nir_format_unpack_rgba(b, packed, fmt);
++      if (in->def.bit_size == 16)
++         rgba = util_format_is_pure_integer(fmt) ? nir_u2u16(b, rgba) : nir_f2f16(b, rgba);
++      rgba = nir_trim_vector(b, rgba, in->def.num_components);
++      nir_push_else(b, nullptr);
++      nir_def *zero = oob_value(b, fmt, in->def.num_components, in->def.bit_size);
++      nir_pop_if(b, nullptr);
++      nir_def_replace(&in->def, nir_if_phi(b, rgba, zero));
++      return true;
++   }
++
++   case nir_intrinsic_image_deref_store: {
++      if (fmt == PIPE_FORMAT_NONE)
++         return false; /* kept in the binding table, see choose_far */
++      nir_def *coord = in->src[1].ssa;
++      nir_def *value = in->src[3].ssa;
++      if (value->bit_size == 16)
++         value = util_format_is_pure_integer(fmt) ?
++                 (util_format_is_pure_sint(fmt) ? nir_i2i32(b, value) : nir_u2u32(b, value)) :
++                 nir_f2f32(b, value);
++      const unsigned bits = format_bits(fmt);
++      nir_push_if(b, in_bounds(b, in, deref, coord));
++      nir_def *packed = nir_format_pack_rgba(b, fmt, nir_pad_vec4(b, value));
++      store_texel(b, texel_address(b, in, deref, coord), packed, bits, access);
++      nir_pop_if(b, nullptr);
++      nir_instr_remove(&in->instr);
++      return true;
++   }
++
++   case nir_intrinsic_image_deref_atomic:
++   case nir_intrinsic_image_deref_atomic_swap: {
++      nir_def *coord = in->src[1].ssa;
++      const bool swap = in->intrinsic == nir_intrinsic_image_deref_atomic_swap;
++      nir_push_if(b, in_bounds(b, in, deref, coord));
++      nir_def *addr = texel_address(b, in, deref, coord);
++      nir_def *r;
++      if (swap)
++         r = nir_global_atomic_swap(b, in->def.bit_size, addr, in->src[3].ssa,
++                                    in->src[4].ssa,
++                                    .atomic_op = nir_intrinsic_atomic_op(in));
++      else
++         r = nir_global_atomic(b, in->def.bit_size, addr, in->src[3].ssa,
++                               .atomic_op = nir_intrinsic_atomic_op(in));
++      nir_push_else(b, nullptr);
++      nir_def *zero = nir_imm_zero(b, 1, in->def.bit_size);
++      nir_pop_if(b, nullptr);
++      nir_def_replace(&in->def, nir_if_phi(b, r, zero));
++      return true;
++   }
++
++   default:
++      return false;
++   }
++}
++
++} /* namespace */
++
++extern "C" bool
++anv_command_lower_far_images(nir_shader *nir, unsigned set_count,
++                             const struct anv_command_set_info *sets,
++                             unsigned bt_budget)
++{
++   FarImages s{set_count, sets, bt_budget, {}};
++   if (!choose_far(nir, s))
++      return false;
++
++   return nir_shader_intrinsics_pass(
++      nir,
++      [](nir_builder *b, nir_intrinsic_instr *in, void *data) {
++         return lower_one(b, in, *static_cast<FarImages *>(data));
++      },
++      nir_metadata_none, &s);
++}
+diff --git a/src/intel/vulkan_hasvk/anv_command_images.h b/src/intel/vulkan_hasvk/anv_command_images.h
+new file mode 100644
+index 0000000..b59e8d9
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_command_images.h
+@@ -0,0 +1,38 @@
++/*
++ * Command HasVK: storage images past the binding table (anv_command_images.cpp).
++ * Plain C types only, so the C++ unit doesn't need anv_private.h.
++ * SPDX-License-Identifier: MIT
++ */
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "nir/nir.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct anv_command_binding_info {
++   uint32_t surfaces;    /* binding-table entries the binding needs, 0 if none */
++   bool by_address;      /* storage image / texel buffer with an arena address */
++};
++
++struct anv_command_set_info {
++   uint32_t binding_count;
++   const struct anv_command_binding_info *bindings;
++};
++
++/* Byte offset of the arena address in a storage descriptor (after the
++ * isl_image_param, ISL_IMAGE_PARAM_SIZE dwords).
++ */
++#define ANV_COMMAND_IMAGE_ADDRESS_OFFSET (20 * 4)
++
++bool anv_command_lower_far_images(nir_shader *nir, unsigned set_count,
++                                  const struct anv_command_set_info *sets,
++                                  unsigned bt_budget);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/intel/vulkan_hasvk/anv_descriptor_set.c b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+index dc2ac3a..841e316 100644
+--- a/src/intel/vulkan_hasvk/anv_descriptor_set.c
++++ b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+@@ -31,6 +31,7 @@
+ #include "vk_util.h"
+ 
+ #include "anv_private.h"
++#include "anv_command_images.h"
+ 
+ /*
+  * Descriptor set layouts.
+@@ -69,6 +70,8 @@ anv_descriptor_data_for_type(const struct anv_physical_device *device,
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+       data = ANV_DESCRIPTOR_SURFACE_STATE;
+       data |= ANV_DESCRIPTOR_IMAGE_PARAM;
++      if (device->info.verx10 == 75)
++         data |= ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS;
+       break;
+ 
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+@@ -165,6 +168,9 @@ anv_descriptor_data_size(enum anv_descriptor_data data)
+    if (data & ANV_DESCRIPTOR_IMAGE_PARAM)
+       size += ISL_IMAGE_PARAM_SIZE * 4;
+ 
++   if (data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS)
++      size += sizeof(struct anv_address_range_descriptor);
++
+    if (data & ANV_DESCRIPTOR_ADDRESS_RANGE)
+       size += sizeof(struct anv_address_range_descriptor);
+ 
+@@ -339,7 +345,8 @@ void anv_GetDescriptorSetLayoutSupport(
+                             !anv_descriptor_data_supports_bindless(pdevice, desc_data, false) &&
+                             /* Command HasVK: arena storage buffers spill out of the table */
+                             !(device->command_arena &&
+-                              (desc_data & ANV_DESCRIPTOR_ADDRESS_RANGE));
++                              (desc_data & (ANV_DESCRIPTOR_ADDRESS_RANGE |
++                                            ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS)));
+       }
+ 
+       switch (binding->descriptorType) {
+@@ -375,7 +382,9 @@ void anv_GetDescriptorSetLayoutSupport(
+          /* Command HasVK: with the arena, storage buffers that don't fit
+           * are reached by address (anv_nir_apply_pipeline_layout).
+           */
+-         if (device->command_arena && (desc_data & ANV_DESCRIPTOR_ADDRESS_RANGE))
++         if (device->command_arena &&
++             (desc_data & (ANV_DESCRIPTOR_ADDRESS_RANGE |
++                           ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS)))
+             break;
+ 
+          anv_foreach_stage(s, binding->stageFlags)
+@@ -408,7 +417,9 @@ void anv_GetDescriptorSetLayoutSupport(
+          vdcls->maxVariableDescriptorCount = left;
+       } else if (varying_desc_type != VK_DESCRIPTOR_TYPE_MAX_ENUM) {
+          vdcls->maxVariableDescriptorCount =
+-            (device->command_arena && varying_desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) ||
++            (device->command_arena && (varying_desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
++                                       varying_desc_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
++                                       varying_desc_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)) ||
+             (pdevice->has_bindless_samplers && varying_desc_type == VK_DESCRIPTOR_TYPE_SAMPLER) ?
+             (1u << 20) : UINT16_MAX;
+       } else {
+@@ -1355,6 +1366,32 @@ VkResult anv_FreeDescriptorSets(
+    return VK_SUCCESS;
+ }
+ 
++/* Command HasVK: the arena address of a storage image plane or texel buffer
++ * range, after the image param (ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS); read
++ * by anv_command_images.cpp for arrays past the binding table.
++ */
++static void
++anv_command_write_address(const struct anv_device *device, void *desc_map,
++                          struct anv_address addr, uint64_t range)
++{
++   const bool arena = device->command_arena && addr.bo == device->command_arena;
++   const struct anv_address_range_descriptor desc = {
++      .address = arena ? (1ull << 32) + addr.offset : 0,
++      .range = (uint32_t)MIN2(range, UINT32_MAX),
++   };
++   memcpy((char *)desc_map + ANV_COMMAND_IMAGE_ADDRESS_OFFSET, &desc, sizeof(desc));
++}
++
++static void
++anv_command_write_image_address(const struct anv_device *device, void *desc_map,
++                                const struct anv_image *image, uint32_t plane)
++{
++   const struct anv_surface *surface = &image->planes[plane].primary_surface;
++   anv_command_write_address(device, desc_map,
++                             anv_image_address(image, &surface->memory_range),
++                             surface->memory_range.size);
++}
++
+ static void
+ anv_descriptor_set_write_image_param(uint32_t *param_desc_map,
+                                      const struct isl_image_param *param)
+@@ -1503,6 +1540,9 @@ anv_descriptor_set_write_image_view(struct anv_device *device,
+          &image_view->planes[0].lowered_storage_image_param;
+ 
+       anv_descriptor_set_write_image_param(desc_map, image_param);
++      if (data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS)
++         anv_command_write_image_address(device, desc_map,
++            image_view->image, image_view->planes[0].image_plane);
+    }
+ 
+    if (data & ANV_DESCRIPTOR_TEXTURE_SWIZZLE) {
+@@ -1584,6 +1624,9 @@ anv_descriptor_set_write_buffer_view(struct anv_device *device,
+    if (data & ANV_DESCRIPTOR_IMAGE_PARAM) {
+       anv_descriptor_set_write_image_param(desc_map,
+          &buffer_view->lowered_storage_image_param);
++      if (data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS)
++         anv_command_write_address(device, desc_map, buffer_view->address,
++                                   buffer_view->range);
+    }
+ }
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 0a45d2a..036eefd 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -925,12 +925,15 @@ get_properties_1_2(const struct anv_physical_device *pdevice,
+        */
+       p->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 1u << 20;
+       p->maxPerStageDescriptorUpdateAfterBindSampledImages  = 200;
+-      p->maxPerStageDescriptorUpdateAfterBindStorageImages  = MAX_IMAGES;
++      /* Storage images and texel buffers past the binding table use their
++       * arena address too (anv_command_images.cpp).
++       */
++      p->maxPerStageDescriptorUpdateAfterBindStorageImages  = 1u << 20;
+       p->maxPerStageUpdateAfterBindResources                = 1u << 20;
+       p->maxDescriptorSetUpdateAfterBindSamplers            = uab_samplers;
+       p->maxDescriptorSetUpdateAfterBindStorageBuffers      = 1u << 20;
+       p->maxDescriptorSetUpdateAfterBindSampledImages       = 9 * 200;
+-      p->maxDescriptorSetUpdateAfterBindStorageImages       = 6 * MAX_IMAGES;
++      p->maxDescriptorSetUpdateAfterBindStorageImages       = 1u << 20;
+    }
+ 
+    /* We support all of the depth resolve modes */
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 5c138fb..684a341 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -55,6 +55,10 @@ struct apply_pipeline_layout_state {
+       uint8_t desc_offset;
+ 
+       uint8_t *use_count;
++      /* Command HasVK: uses that need the binding's surfaces (all but
++       * image parameter loads); storage images reached by address have none.
++       */
++      uint8_t *surface_use_count;
+       uint8_t *surface_offsets;
+       uint8_t *sampler_offsets;
+    } set[MAX_SETS];
+@@ -140,9 +144,19 @@ get_used_bindings(UNUSED nir_builder *_b, nir_instr *instr, void *_state)
+       case nir_intrinsic_image_deref_atomic_swap:
+       case nir_intrinsic_image_deref_size:
+       case nir_intrinsic_image_deref_samples:
+-      case nir_intrinsic_image_deref_load_param_intel:
+       case nir_intrinsic_image_deref_load_raw_intel:
+-      case nir_intrinsic_image_deref_store_raw_intel:
++      case nir_intrinsic_image_deref_store_raw_intel: {
++         add_deref_src_binding(state, intrin->src[0]);
++         nir_variable *var =
++            nir_deref_instr_get_variable(nir_src_as_deref(intrin->src[0]));
++         uint8_t *n = &state->set[var->data.descriptor_set]
++                         .surface_use_count[var->data.binding];
++         if (*n < UINT8_MAX)
++            (*n)++;
++         break;
++      }
++
++      case nir_intrinsic_image_deref_load_param_intel:
+          add_deref_src_binding(state, intrin->src[0]);
+          break;
+ 
+@@ -1262,6 +1276,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+    for (unsigned s = 0; s < layout->num_sets; s++) {
+       const unsigned count = layout->set[s].layout->binding_count;
+       state.set[s].use_count = rzalloc_array(mem_ctx, uint8_t, count);
++      state.set[s].surface_use_count = rzalloc_array(mem_ctx, uint8_t, count);
+       state.set[s].surface_offsets = rzalloc_array(mem_ctx, uint8_t, count);
+       state.set[s].sampler_offsets = rzalloc_array(mem_ctx, uint8_t, count);
+    }
+@@ -1358,6 +1373,12 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       if (arena_buffers && (binding->data & ANV_DESCRIPTOR_ADDRESS_RANGE) &&
+           map->surface_count + array_size > MAX_BINDING_TABLE_SIZE - 2) {
+          state.set[set].surface_offsets[b] = BINDLESS_OFFSET;
++      } else if ((binding->data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS) &&
++                 state.set[set].surface_use_count[b] == 0) {
++         /* Command HasVK: storage images and texel buffers reached by their
++          * address (anv_command_lower_far_images) need no surfaces.
++          */
++         state.set[set].surface_offsets[b] = BINDLESS_OFFSET;
+       } else if (binding->data & ANV_DESCRIPTOR_SURFACE_STATE) {
+          assert(map->surface_count + array_size <= MAX_BINDING_TABLE_SIZE);
+          assert(!anv_descriptor_requires_bindless(pdevice, binding, false));
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index 411e11a..d1a5198 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -37,6 +37,7 @@
+ #include "compiler/elk/elk_nir.h"
+ #include "compiler/intel_nir.h"
+ #include "anv_nir.h"
++#include "anv_command_images.h"
+ #include "nir/nir_xfb_info.h"
+ #include "spirv/nir_spirv.h"
+ #include "vk_pipeline.h"
+@@ -505,6 +506,41 @@ shared_type_info(const struct glsl_type *type, unsigned *size, unsigned *align)
+    *align = comp_size * (length == 3 ? 4 : length);
+ }
+ 
++/* Command HasVK: describe the layout's bindings for the far storage-image
++ * pass (anv_command_images.cpp) and run it.
++ */
++static void
++anv_pipeline_lower_far_images(nir_shader *nir,
++                              const struct anv_pipeline_layout *layout)
++{
++   struct anv_command_set_info sets[MAX_SETS] = { 0 };
++   void *mem = ralloc_context(NULL);
++   for (unsigned s = 0; s < layout->num_sets; s++) {
++      const struct anv_descriptor_set_layout *sl = layout->set[s].layout;
++      if (!sl)
++         continue;
++      struct anv_command_binding_info *info =
++         rzalloc_array(mem, struct anv_command_binding_info, sl->binding_count);
++      for (unsigned b = 0; b < sl->binding_count; b++) {
++         const struct anv_descriptor_set_binding_layout *bl = &sl->binding[b];
++         /* Storage buffers past the table already use their arena address. */
++         if ((bl->data & ANV_DESCRIPTOR_SURFACE_STATE) &&
++             !(bl->data & ANV_DESCRIPTOR_ADDRESS_RANGE))
++            info[b].surfaces = bl->array_size * MAX2(1, bl->max_plane_count);
++         info[b].by_address = (bl->data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS) != 0;
++      }
++      sets[s].binding_count = sl->binding_count;
++      sets[s].bindings = info;
++   }
++   /* Room the layout pass may add on top: render targets, one descriptor
++    * buffer per set, constants, workgroup count, the two arena surfaces.
++    */
++   const unsigned reserve = MAX_RTS + MAX_SETS + 4;
++   NIR_PASS(_, nir, anv_command_lower_far_images, layout->num_sets, sets,
++            MAX_BINDING_TABLE_SIZE - reserve);
++   ralloc_free(mem);
++}
++
+ static void
+ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+                        void *mem_ctx,
+@@ -539,6 +575,13 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+     * doesn't know.  Put non-uniform image accesses in their loop first,
+     * while they are still image_deref intrinsics.
+     */
++   /* Command HasVK: storage-image arrays past the binding table go to
++    * their memory (anv_command_images.cpp), before any of the image
++    * lowering below.
++    */
++   if (anv_device_arena_buffers(pipeline->device) && pdevice->info.verx10 == 75)
++      anv_pipeline_lower_far_images(nir, layout);
++
+    if (!pdevice->has_a64_buffer_access) {
+       const enum nir_lower_non_uniform_access_type image_types =
+          (enum nir_lower_non_uniform_access_type)(nir_lower_non_uniform_image_access | nir_lower_non_uniform_image_query);
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 4aab33a..8480024 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1592,6 +1592,11 @@ enum anv_descriptor_data {
+    ANV_DESCRIPTOR_STORAGE_IMAGE  = (1 << 7),
+    /** Storage image handles */
+    ANV_DESCRIPTOR_TEXTURE_SWIZZLE  = (1 << 8),
++   /** Command HasVK: the arena address of a storage image's or texel
++    *  buffer's memory (struct anv_address_range_descriptor, after the image
++    *  param), for arrays past the binding table.
++    */
++   ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS = (1 << 9),
+ };
+ 
+ struct anv_descriptor_set_binding_layout {
+diff --git a/src/intel/vulkan_hasvk/meson.build b/src/intel/vulkan_hasvk/meson.build
+index cb605f7..1f1576d 100644
+--- a/src/intel/vulkan_hasvk/meson.build
++++ b/src/intel/vulkan_hasvk/meson.build
+@@ -142,6 +142,7 @@ libanv_files = files(
+   'anv_perf.c',
+   'anv_pipeline.c',
+   'anv_command_nir.cpp',
++  'anv_command_images.cpp',
+   'anv_hsw_shader.cpp',
+   'anv_hsw_fp16.cpp',
+   'anv_pipeline_cache.c',

@@ -1,0 +1,544 @@
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 14d3cd5a757..2dc00d78528 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -23,6 +23,8 @@ files_libv3d = files(
+   'v3d_cl.c',
+   'v3d_cl.h',
+   'v3d_feedback_query.cpp',
++  'v3d_tf_gaps.cpp',
++  'v3d_tf_gaps.h',
+   'v3d_feedback_query.h',
+   'v3d_stride.cpp',
+   'v3d_stride.h',
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index 2b40ba41ddd..a8ccd82cd06 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -45,6 +45,7 @@
+ #include "broadcom/common/v3d_device_info.h"
+ #include "broadcom/common/v3d_util.h"
+ #include "broadcom/common/v3d_priority.h"
++#include "v3d_tf_gaps.h"
+ 
+ void
+ v3d_flush(struct pipe_context *pctx)
+@@ -162,6 +163,147 @@ v3d_flush_pending_feedback(struct v3d_context *v3d)
+                 v3d_job_submit(v3d, v3d->pending_tf);
+ }
+ 
++/*
++ * Binds a private packed target in place of each application target of
++ * `stream` whose layout has gaps (v3d_tf_gaps.h), with room for as many
++ * rows as the application's target has left; *staged gets the slots
++ * swapped. The caller retires the pass's job, then calls v3d_tf_stage_end.
++ * False, with everything as it was, when the pass cannot be captured: the
++ * packed layout must never reach the application's buffers, so the caller
++ * skips the pass and the capture reports an error.
++ */
++bool
++v3d_tf_stage_begin(struct v3d_context *v3d, struct v3d_uncompiled_shader *so,
++                   unsigned stream, unsigned *staged_out)
++{
++        struct pipe_context *pctx = &v3d->base;
++        unsigned staged = 0;
++
++        *staged_out = 0;
++        if (!(so->tf_gap_streams & BITFIELD_BIT(stream)))
++                return true;
++        const bool compute = pctx->bind_compute_state && pctx->set_shader_buffers &&
++                             (v3d->stats_grid || pctx->launch_grid);
++        for (unsigned i = 0; i < v3d->streamout.num_targets; i++) {
++                struct pipe_stream_output_target *pt = v3d->streamout.targets[i];
++                const unsigned packed = so->tf_packed[i];
++                const unsigned stride = so->base.stream_output.stride[i];
++                if (!pt || !packed || !stride || v3d->tf_stage_saved[i] ||
++                    !v3d_tf_target_in_pass(so, stream, i))
++                        continue;
++                const uint32_t offset = v3d_stream_output_target(pt)->offset;
++                const uint32_t space = pt->buffer_size / (4 * stride);
++                const uint32_t rows = space > offset ? space - offset : 0;
++                const uint32_t bytes = rows * packed * 4;
++                struct pipe_resource **buf = &v3d->tf_stage_buf[i];
++                if (!*buf || (*buf)->width0 < MAX2(bytes, 4)) {
++                        pipe_resource_reference(buf, NULL);
++                        *buf = pipe_buffer_create(pctx->screen,
++                                                  PIPE_BIND_STREAM_OUTPUT |
++                                                  PIPE_BIND_SHADER_BUFFER,
++                                                  PIPE_USAGE_DEFAULT,
++                                                  MAX2(bytes, 4));
++                }
++                struct pipe_stream_output_target *st = compute && *buf ?
++                        pctx->create_stream_output_target(pctx, *buf, 0, bytes) : NULL;
++                if (!st) {
++                        mesa_loge("V3D: cannot capture a transform feedback layout with gaps");
++                        u_foreach_bit(j, staged) {
++                                pipe_so_target_reference(&v3d->streamout.targets[j], NULL);
++                                v3d->streamout.targets[j] = v3d->tf_stage_saved[j];
++                                v3d->tf_stage_saved[j] = NULL;
++                        }
++                        v3d_feedback_event(v3d_stream_feedback(v3d, stream),
++                                           true, 1, false, 0);
++                        return false;
++                }
++                v3d->tf_stage_saved[i] = pt;
++                v3d->streamout.targets[i] = st;
++                staged |= BITFIELD_BIT(i);
++        }
++        if (staged)
++                v3d->dirty |= V3D_DIRTY_STREAMOUT;
++        *staged_out = staged;
++        return true;
++}
++
++/*
++ * Puts the application's targets back and copies the rows captured into
++ * each private target to their fields, at the application's cursor, with a
++ * compute pass; then advances that cursor as a direct capture would have.
++ */
++void
++v3d_tf_stage_end(struct v3d_context *v3d, struct v3d_uncompiled_shader *so,
++                 unsigned stream, unsigned staged)
++{
++        struct pipe_context *pctx = &v3d->base;
++        if (!staged)
++                return;
++
++        void *saved_cs = v3d->prog.bind_compute;
++        struct pipe_shader_buffer saved_sb[2] = { 0 };
++        for (unsigned j = 0; j < 2; j++) {
++                const struct pipe_shader_buffer *sb = &v3d->ssbo[MESA_SHADER_COMPUTE].sb[j];
++                saved_sb[j].buffer_offset = sb->buffer_offset;
++                saved_sb[j].buffer_size = sb->buffer_size;
++                pipe_resource_reference(&saved_sb[j].buffer, sb->buffer);
++        }
++        bool used_compute = false;
++
++        u_foreach_bit(i, staged) {
++                struct pipe_stream_output_target *st = v3d->streamout.targets[i];
++                struct pipe_stream_output_target *pt = v3d->tf_stage_saved[i];
++                v3d->streamout.targets[i] = pt;
++                v3d->tf_stage_saved[i] = NULL;
++                const uint32_t rows = v3d_stream_output_target(st)->recorded_vertex_count;
++                struct v3d_stream_output_target *dst = v3d_stream_output_target(pt);
++                const unsigned stride = so->base.stream_output.stride[i];
++                const unsigned packed = so->tf_packed[i];
++                void *cs = rows ? v3d_tf_scatter_shader(&v3d->tf_scatter, pctx,
++                                                        &so->base.stream_output,
++                                                        i, packed) : NULL;
++                if (rows && !cs) {
++                        /* The rows are lost: the capture reports an error. */
++                        mesa_loge("V3D: failed to place transform feedback with gaps");
++                        v3d_feedback_event(v3d_stream_feedback(v3d, stream),
++                                           true, 1, false, 0);
++                } else if (rows) {
++                        struct pipe_shader_buffer views[2] = {
++                                { st->buffer, 0, rows * packed * 4 },
++                                { pt->buffer, pt->buffer_offset + dst->offset * stride * 4,
++                                  rows * stride * 4 },
++                        };
++                        pctx->bind_compute_state(pctx, cs);
++                        pctx->set_shader_buffers(pctx, MESA_SHADER_COMPUTE, 0, 2,
++                                                 views, 0x2);
++                        struct pipe_grid_info grid = { 0 };
++                        grid.work_dim = 1;
++                        grid.block[0] = 16;
++                        grid.block[1] = grid.block[2] = 1;
++                        grid.grid[0] = DIV_ROUND_UP(rows, 16);
++                        grid.grid[1] = grid.grid[2] = 1;
++                        /* Not an application dispatch: bypass the
++                         * pipeline statistics wrapper. */
++                        if (v3d->stats_grid)
++                                v3d->stats_grid(pctx, &grid);
++                        else
++                                pctx->launch_grid(pctx, &grid);
++                        used_compute = true;
++                        dst->offset += rows;
++                        dst->recorded_vertex_count += rows;
++                }
++                pipe_so_target_reference(&st, NULL);
++        }
++
++        if (used_compute) {
++                pctx->bind_compute_state(pctx, saved_cs);
++                pctx->set_shader_buffers(pctx, MESA_SHADER_COMPUTE, 0, 2, saved_sb, 0);
++        }
++        for (unsigned j = 0; j < 2; j++)
++                pipe_resource_reference(&saved_sb[j].buffer, NULL);
++        v3d->dirty |= V3D_DIRTY_STREAMOUT;
++}
++
+ static bool
+ v3d_patch_replay_count(struct pipe_context *ctx,
+                        struct pipe_stream_output_target *target,
+@@ -331,6 +473,10 @@ v3d_context_destroy(struct pipe_context *pctx)
+ 
+         v3d_flush(pctx);
+         v3d_yuv_context_destroy(&v3d->yuv);
++        v3d_tf_scatter_cache_destroy(v3d->tf_scatter, pctx);
++        v3d->tf_scatter = NULL;
++        for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; i++)
++                pipe_resource_reference(&v3d->tf_stage_buf[i], NULL);
+ 
+         if (v3d->cl_default_sampler)
+                 pctx->delete_sampler_state(pctx, v3d->cl_default_sampler);
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 2f52a8687e8..05820565616 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -283,6 +283,12 @@ struct v3d_uncompiled_shader {
+          */
+         struct v3d_tf_layout *tf_streams;
+         uint8_t tf_stream_buffers[V3D_MAX_VERTEX_STREAMS];
++        /* Geometry shader streams whose layout has gaps: their layouts
++         * above are packed, and tf_packed[b] is the packed width of each
++         * such buffer (v3d_tf_gaps.h).
++         */
++        uint8_t tf_gap_streams;
++        uint8_t tf_packed[PIPE_MAX_SO_BUFFERS];
+ 
+         uint64_t command_image_mask;
+         uint32_t command_geometry_stride;
+@@ -909,6 +915,14 @@ struct v3d_context {
+         uint32_t tess_index_buf_count;
+         struct v3d_vertexbuf_stateobj vertexbuf;
+         struct v3d_streamout_stateobj streamout;
++        /* Transform feedback gaps (v3d_tf_gaps.h): the application's target
++         * while a private packed one is bound in its slot, the private
++         * buffers, and the scatter kernels.
++         */
++        struct pipe_stream_output_target *tf_stage_saved[PIPE_MAX_SO_BUFFERS];
++        struct pipe_resource *tf_stage_buf[PIPE_MAX_SO_BUFFERS];
++        struct v3d_tf_scatter_cache *tf_scatter;
++        bool tf_staging_draw;
+         struct v3d_bo *current_oq;
+         uint32_t current_oq_offset;
+         struct pipe_resource *prim_counts;
+@@ -1216,6 +1230,10 @@ int v3d_fence_context_init(struct v3d_context *v3d);
+ void v3d_fence_context_finish(struct v3d_context *v3d);
+ 
+ void v3d_flush_pending_feedback(struct v3d_context *v3d);
++bool v3d_tf_stage_begin(struct v3d_context *v3d, struct v3d_uncompiled_shader *so,
++                        unsigned stream, unsigned *staged);
++void v3d_tf_stage_end(struct v3d_context *v3d, struct v3d_uncompiled_shader *so,
++                      unsigned stream, unsigned staged);
+ void v3d_update_primitive_counters(struct v3d_context *v3d);
+ 
+ bool v3d_line_smoothing_enabled(struct v3d_context *v3d);
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index a9006a112b8..e9075bb181e 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -46,6 +46,7 @@
+ #include "shader_clock.hpp"
+ #include "images.h"
+ #include "geometry.h"
++#include "v3d_tf_gaps.h"
+ /* packets here are the same across V3D versions. */
+ #include "broadcom/cle/v3d_packet_v42_pack.h"
+ 
+@@ -232,6 +233,47 @@ v3d_build_tf_layout(struct v3d_uncompiled_shader *so,
+         return true;
+ }
+ 
++/*
++ * A geometry shader stream whose layout skips components captures packed
++ * and is scattered to its fields after each pass (v3d_tf_gaps.h): the
++ * hardware cannot skip words, and filling them overwrites data GL leaves
++ * alone, such as another stream's fields in the same memory.
++ */
++static bool
++v3d_tf_gap_layouts(struct v3d_uncompiled_shader *so,
++                   const struct pipe_stream_output_info *stream_output,
++                   uint8_t streams)
++{
++        if (so->base.ir.nir->info.stage != MESA_SHADER_GEOMETRY)
++                return true;
++        for (unsigned s = 0; s < V3D_MAX_VERTEX_STREAMS; s++) {
++                if (!(streams & BITFIELD_BIT(s)))
++                        continue;
++                struct pipe_stream_output_info compact;
++                uint8_t packed[PIPE_MAX_SO_BUFFERS];
++                const unsigned gaps = v3d_tf_compact(stream_output, s, &compact, packed);
++                if (!gaps)
++                        continue;
++                uint16_t stride[PIPE_MAX_SO_BUFFERS];
++                memcpy(stride, so->base.stream_output.stride, sizeof(stride));
++                struct v3d_tf_layout l = { 0 };
++                const bool ok = v3d_build_tf_layout(so, &compact, s, &l);
++                /* The application's strides stay the reference. */
++                memcpy(so->base.stream_output.stride, stride, sizeof(stride));
++                if (!ok)
++                        return false;
++                if (s == 0)
++                        v3d_tf_layout_swap(so, &l);
++                else
++                        so->tf_streams[s - 1] = l;
++                so->tf_gap_streams |= BITFIELD_BIT(s);
++                for (unsigned b = 0; b < PIPE_MAX_SO_BUFFERS; b++)
++                        if (gaps & BITFIELD_BIT(b))
++                                so->tf_packed[b] = packed[b];
++        }
++        return true;
++}
++
+ static bool
+ v3d_set_transform_feedback_outputs(struct v3d_uncompiled_shader *so,
+                                    const struct pipe_stream_output_info *stream_output)
+@@ -257,7 +299,7 @@ v3d_set_transform_feedback_outputs(struct v3d_uncompiled_shader *so,
+         v3d_tf_layout_swap(so, &zero);
+ 
+         if (!(streams & ~1u))
+-                return true;
++                return v3d_tf_gap_layouts(so, stream_output, streams);
+         so->tf_streams = rzalloc_array(so->base.ir.nir, struct v3d_tf_layout,
+                                        V3D_MAX_VERTEX_STREAMS - 1);
+         if (!so->tf_streams)
+@@ -268,7 +310,7 @@ v3d_set_transform_feedback_outputs(struct v3d_uncompiled_shader *so,
+                                          &so->tf_streams[k - 1]))
+                         return false;
+         }
+-        return true;
++        return v3d_tf_gap_layouts(so, stream_output, streams);
+ }
+ 
+ static unsigned
+diff --git a/src/gallium/drivers/v3d/v3d_tf_gaps.cpp b/src/gallium/drivers/v3d/v3d_tf_gaps.cpp
+new file mode 100644
+index 00000000000..888eac31ec1
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_tf_gaps.cpp
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: MIT
++#include "v3d_tf_gaps.h"
++#include "patches/scatter.hpp"
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include <cstring>
++#include <vector>
++
++namespace {
++/* What a scatter kernel depends on: the stride, the packed width and the
++ * named fields of one buffer, in capture order. */
++struct Key {
++    uint32_t stride = 0, packed = 0;
++    std::vector<uint32_t> fields; /* dst_offset << 8 | num_components */
++    bool operator==(const Key &o) const
++    {
++        return stride == o.stride && packed == o.packed && fields == o.fields;
++    }
++};
++
++Key key_of(const pipe_stream_output_info &layout, unsigned buffer, unsigned packed)
++{
++    Key k;
++    k.stride = layout.stride[buffer];
++    k.packed = packed;
++    for (unsigned i = 0; i < layout.num_outputs; i++) {
++        const auto &o = layout.output[i];
++        if (o.output_buffer == buffer)
++            k.fields.push_back(uint32_t(o.dst_offset) << 8 | o.num_components);
++    }
++    return k;
++}
++} // namespace
++
++struct v3d_tf_scatter_cache {
++    std::vector<std::pair<Key, void *>> entries;
++};
++
++extern "C" unsigned
++v3d_tf_compact(const struct pipe_stream_output_info *in, unsigned stream,
++               struct pipe_stream_output_info *out, uint8_t packed[PIPE_MAX_SO_BUFFERS])
++{
++    *out = *in;
++    unsigned gaps = 0;
++    for (unsigned b = 0; b < PIPE_MAX_SO_BUFFERS; b++) {
++        unsigned pos = 0;
++        bool used = false;
++        for (unsigned i = 0; i < out->num_outputs; i++) {
++            auto &o = out->output[i];
++            if (o.stream != stream || o.output_buffer != b)
++                continue;
++            used = true;
++            o.dst_offset = pos;
++            pos += o.num_components;
++        }
++        packed[b] = 0;
++        if (!used || pos >= in->stride[b]) {
++            if (used) {
++                /* No gap: keep the buffer exactly as it was. */
++                for (unsigned i = 0; i < out->num_outputs; i++)
++                    if (out->output[i].stream == stream && out->output[i].output_buffer == b)
++                        out->output[i].dst_offset = in->output[i].dst_offset;
++            }
++            continue;
++        }
++        /* pos > 0 here, so a packed row is never empty. */
++        out->stride[b] = pos;
++        packed[b] = uint8_t(pos);
++        gaps |= 1u << b;
++    }
++    return gaps;
++}
++
++extern "C" void *
++v3d_tf_scatter_shader(struct v3d_tf_scatter_cache **cache, struct pipe_context *pctx,
++                      const struct pipe_stream_output_info *layout, unsigned buffer,
++                      unsigned packed)
++{
++    if (!*cache) {
++        *cache = new (std::nothrow) v3d_tf_scatter_cache;
++        if (!*cache)
++            return nullptr;
++    }
++    Key k = key_of(*layout, buffer, packed);
++    for (auto &e : (*cache)->entries)
++        if (e.first == k)
++            return e.second;
++
++    pipe_screen *dev = pctx->screen;
++    auto shader = mesh::feedback::scatter_kernel(dev->nir_options[MESA_SHADER_COMPUTE],
++                                                 buffer, *layout, packed);
++    if (!shader)
++        return nullptr;
++    if (dev->finalize_nir)
++        dev->finalize_nir(dev, shader.get(), true);
++    pipe_compute_state desc{};
++    desc.ir_type = PIPE_SHADER_IR_NIR;
++    desc.prog = shader.release();
++    void *cs = pctx->create_compute_state(pctx, &desc);
++    if (cs)
++        (*cache)->entries.emplace_back(std::move(k), cs);
++    return cs;
++}
++
++extern "C" void
++v3d_tf_scatter_cache_destroy(struct v3d_tf_scatter_cache *cache, struct pipe_context *pctx)
++{
++    if (!cache)
++        return;
++    for (auto &e : cache->entries)
++        pctx->delete_compute_state(pctx, e.second);
++    delete cache;
++}
+diff --git a/src/gallium/drivers/v3d/v3d_tf_gaps.h b/src/gallium/drivers/v3d/v3d_tf_gaps.h
+new file mode 100644
+index 00000000000..45aeec56422
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_tf_gaps.h
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: MIT
++/*
++ * Transform feedback layouts with skipped components (gl_SkipComponents,
++ * gl_NextBuffer gaps, xfb_offset holes). V3D writes captured values back to
++ * back, so a gap can only be filled, which overwrites words GL says are left
++ * alone (another stream or buffer binding may own them). A geometry shader
++ * stream with gaps captures compactly into a private buffer instead, and a
++ * compute pass then stores only the named fields (v3d_context.c).
++ */
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++#include "pipe/p_state.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct pipe_context;
++struct v3d_tf_scatter_cache;
++
++/* Copies `in` to `out` with the outputs of `stream` packed back to back in
++ * each of its buffers and those strides narrowed to match. Returns the
++ * buffers of `stream` that had gaps, with their packed widths in packed[]. */
++unsigned v3d_tf_compact(const struct pipe_stream_output_info *in, unsigned stream,
++                        struct pipe_stream_output_info *out,
++                        uint8_t packed[PIPE_MAX_SO_BUFFERS]);
++
++/* The compute state that copies rows of buffer `buffer` from the packed
++ * layout (SSBO 0) to `layout` (SSBO 1), 16 rows per workgroup; one per
++ * distinct field layout, owned by the cache. */
++void *v3d_tf_scatter_shader(struct v3d_tf_scatter_cache **cache, struct pipe_context *pctx,
++                            const struct pipe_stream_output_info *layout,
++                            unsigned buffer, unsigned packed);
++
++void v3d_tf_scatter_cache_destroy(struct v3d_tf_scatter_cache *cache,
++                                  struct pipe_context *pctx);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 009a8731afc..38c4cf2773e 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1576,11 +1576,18 @@ v3d_draw_streams(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                 if (v3d->job && v3d->job->draw_calls_queued)
+                         v3d_job_submit(v3d, v3d->job);
+                 v3d_stream_pass(v3d, k);
++                unsigned staged = 0;
++                if (feedback && !v3d_tf_stage_begin(v3d, gs, k, &staged)) {
++                        v3d_stream_pass(v3d, k);
++                        v3d->tf_stream = 0;
++                        continue;
++                }
+                 v3d_draw_vbo(pctx, info, drawid_offset, indirect, draws, 1);
+                 if (v3d->pending_tf)
+                         v3d_flush_pending_feedback(v3d);
+                 if (v3d->job && v3d->job->draw_calls_queued)
+                         v3d_job_submit(v3d, v3d->job);
++                v3d_tf_stage_end(v3d, gs, k, staged);
+                 v3d_stream_pass(v3d, k);
+                 v3d->tf_stream = 0;
+         }
+@@ -1679,10 +1686,35 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         }
+ #endif
+ 
+-        if (!v3d->tf_stream && v3d->prog.bind_gs &&
++        if (!v3d->tf_stream && !v3d->tf_staging_draw && v3d->prog.bind_gs &&
+             (v3d->prog.bind_gs->base.ir.nir->info.gs.active_stream_mask & ~1u))
+                 v3d_draw_streams(pctx, info, drawid_offset, indirect, draws);
+ 
++        /* Stream zero with gaps: capture packed, then scatter (v3d_tf_gaps.h). */
++        if (!v3d->tf_stream && !v3d->tf_staging_draw && v3d->prog.bind_gs &&
++            (v3d->prog.bind_gs->tf_gap_streams & 1) &&
++            v3d->streamout.num_targets && v3d_transform_feedback_enabled(v3d)) {
++                struct v3d_uncompiled_shader *gs = v3d->prog.bind_gs;
++                if (v3d->pending_tf)
++                        v3d_flush_pending_feedback(v3d);
++                if (v3d->job && v3d->job->draw_calls_queued)
++                        v3d_job_submit(v3d, v3d->job);
++                unsigned staged = 0;
++                if (!v3d_tf_stage_begin(v3d, gs, 0, &staged))
++                        return;
++                if (staged) {
++                        v3d->tf_staging_draw = true;
++                        v3d_draw_vbo(pctx, info, drawid_offset, indirect, draws, num_draws);
++                        v3d->tf_staging_draw = false;
++                        if (v3d->pending_tf)
++                                v3d_flush_pending_feedback(v3d);
++                        if (v3d->job && v3d->job->draw_calls_queued)
++                                v3d_job_submit(v3d, v3d->job);
++                        v3d_tf_stage_end(v3d, gs, 0, staged);
++                        return;
++                }
++        }
++
+ #if V3D_VERSION == 71
+         if (indirect && indirect->buffer && info->index_size && info->primitive_restart &&
+             info->restart_index != util_prim_restart_index_from_size(info->index_size)) {
+@@ -2252,7 +2284,11 @@ v3d_draw_prepared(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                                 if (!pt || !v3d_tf_target_in_pass(shader, v3d->tf_stream, i))
+                                         continue;
+                                 struct v3d_stream_output_target *so = v3d_stream_output_target(pt);
+-                                unsigned words = shader->base.stream_output.stride[i];
++                                /* A private packed target (v3d_tf_gaps.h)
++                                 * holds rows of the packed width. */
++                                unsigned words = v3d->tf_stage_saved[i] ?
++                                        shader->tf_packed[i] :
++                                        shader->base.stream_output.stride[i];
+                                 capture->targets[capture->count++] =
+                                         (struct v3d_feedback_destination) {
+                                                 &so->recorded_vertex_count, &so->offset,

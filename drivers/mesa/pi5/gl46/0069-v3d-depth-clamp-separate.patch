@@ -1,0 +1,247 @@
+v3d: AMD_depth_clamp_separate (one plane clamped, the other a clip distance)
+
+V3D 7.1 has one Z clip mode for both planes. With one plane clamped, Z clipping is
+off and Z clamped, and the plane that must still clip is written by the last
+pre-raster stage as a clip distance after its own clip and cull distances; V3D
+clips user distances in the FS, so the FS key enables that one. Shaders that use
+all 8 distances leave no room (then neither plane clips). The decision and the
+distance are C++ (broadcom/compiler/v3d_depth_clip.cpp). Probe depthclampsep.
+
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index a0446f1..f501ae5 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -25,6 +25,7 @@ libbroadcom_compiler_files = files(
+   'v3d_nir_lower_atomic_wrap.c',
+   'v3d_nir_lower_io.c',
+   'v3d_viewport.cpp',
++  'v3d_depth_clip.cpp',
+   'v3d_packed.cpp',
+   'v3d_nir_lower_image_load_store.c',
+   'v3d_nir_lower_line_smooth.c',
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index e55176c..fd93e9c 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -383,6 +383,10 @@ struct v3d_key {
+          * viewport centre (16K framebuffers, viewports wider than 8192).
+          */
+         bool fb_window_xform;
++        /* AMD_depth_clamp_separate: the clip distance the last pre-raster
++         * stage adds (v3d_depth_clip.h), or 0.
++         */
++        uint8_t depth_clip_plane;
+         /* NV_viewport_swizzle of each viewport for the last pre-raster
+          * stage: per component 3 bits of enum pipe_viewport_swizzle (x in
+          * bits 0-2 ... w in 9-11), XORed with V3D_VIEWPORT_SWIZZLE_IDENTITY
+diff --git a/src/broadcom/compiler/v3d_depth_clip.cpp b/src/broadcom/compiler/v3d_depth_clip.cpp
+new file mode 100644
+index 0000000..3d5e51a
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_depth_clip.cpp
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: MIT
++// AMD_depth_clamp_separate on V3D 7.1. The hardware has one Z clip mode for both
++// planes (v3d_packet.xml: NONE, MIN_ONE_TO_ONE, ZERO_TO_ONE). With one plane
++// clamped, the driver turns Z clipping off and clamps Z, and the plane that
++// must still clip is a clip distance written by the last pre-raster stage
++// after its own clip and cull distances, clipped like the user's in the FS.
++#include "v3d_depth_clip.h"
++
++// The key for the last pre-raster stage, or 0 when no plane needs it (both
++// clip or both clamp) or the shader leaves no clip distance free.
++extern "C" uint8_t v3d_depth_clip_plane_key(bool clip_near, bool clip_far,
++                                             bool halfz, unsigned used)
++{
++    if (clip_near == clip_far || used >= 8)
++        return 0;
++    return V3D_DEPTH_CLIP_ACTIVE | (clip_far ? V3D_DEPTH_CLIP_FAR : 0) |
++           (halfz ? V3D_DEPTH_CLIP_HALFZ : 0) | used;
++}
++
++// The distance to the plane that clips, in clip coordinates: far z <= w; near
++// z >= -w, or z >= 0 with zero-to-one depth (ARB_clip_control).
++extern "C" nir_def *v3d_depth_clip_distance(nir_builder *b, uint8_t key,
++                                             nir_def *z, nir_def *w)
++{
++    if (key & V3D_DEPTH_CLIP_FAR)
++        return nir_fsub(b, w, z);
++    return (key & V3D_DEPTH_CLIP_HALFZ) ? z : nir_fadd(b, z, w);
++}
+diff --git a/src/broadcom/compiler/v3d_depth_clip.h b/src/broadcom/compiler/v3d_depth_clip.h
+new file mode 100644
+index 0000000..554bed4
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_depth_clip.h
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: MIT
++// AMD_depth_clamp_separate on V3D: one plane clamped, the other clipped as an extra
++// clip distance (see v3d_depth_clip.cpp).
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++#include "compiler/nir/nir_builder.h"
++
++/* v3d_key::depth_clip_plane: 0, or ACTIVE | the clip distance index | flags. */
++#define V3D_DEPTH_CLIP_ACTIVE 0x08
++#define V3D_DEPTH_CLIP_FAR    0x10
++#define V3D_DEPTH_CLIP_HALFZ  0x20
++#define V3D_DEPTH_CLIP_INDEX(key) ((key) & 7)
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++uint8_t v3d_depth_clip_plane_key(bool clip_near, bool clip_far, bool halfz,
++                                 unsigned used_distances);
++nir_def *v3d_depth_clip_distance(nir_builder *b, uint8_t key, nir_def *z,
++                                 nir_def *w);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/broadcom/compiler/v3d_nir_lower_io.c b/src/broadcom/compiler/v3d_nir_lower_io.c
+index 73fa3e4..ade0ed1 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_io.c
++++ b/src/broadcom/compiler/v3d_nir_lower_io.c
+@@ -24,6 +24,7 @@
+ #include "compiler/v3d_compiler.h"
+ #include "compiler/nir/nir_builder.h"
+ #include "v3d_viewport.h"
++#include "v3d_depth_clip.h"
+ #include "v3d_packed.h"
+ 
+ /**
+@@ -597,6 +598,22 @@ v3d_nir_emit_ff_vpm_outputs(struct v3d_compile *c, nir_builder *b,
+ 
+         v3d_viewport_swizzle(c, b, state);
+ 
++        const uint8_t dc = c->key->depth_clip_plane;
++        if (dc && c->key->is_last_geometry_stage) {
++                const unsigned k = V3D_DEPTH_CLIP_INDEX(dc);
++                const int off = v3d_varying_slot_vpm_offset(
++                        c, k < 4 ? VARYING_SLOT_CLIP_DIST0 : VARYING_SLOT_CLIP_DIST1,
++                        k % 4);
++                if (off != -1) {
++                        BITSET_SET(state->varyings_stored, off);
++                        v3d_nir_store_output(b, state->varyings_vpm_offset + off,
++                                             offset_reg,
++                                             v3d_depth_clip_distance(b, dc,
++                                                                     state->pos[2],
++                                                                     state->pos[3]));
++                }
++        }
++
+         nir_def *rcp_wc = nir_frcp(b, state->pos[3]);
+ 
+         if (state->pos_vpm_offset != -1) {
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index f507e3e..d5a2cf0 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -1170,6 +1170,7 @@ bool v3d_line_smoothing_enabled(struct v3d_context *v3d);
+ float v3d_get_real_line_width(struct v3d_context *v3d);
+ 
+ void v3d_ensure_prim_counts_allocated(struct v3d_context *ctx);
++uint8_t v3d_depth_clip_key(struct v3d_context *v3d);
+ 
+ uint16_t v3d_wrap_emulation(const struct pipe_sampler_state *ss,
+                             enum pipe_texture_target target);
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 2b7cf33..4ae455b 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -36,6 +36,7 @@
+ #include "compiler/nir/nir_serialize.h"
+ #include "nir/tgsi_to_nir.h"
+ #include "compiler/v3d_compiler.h"
++#include "compiler/v3d_depth_clip.h"
+ #include "v3d_context.h"
+ #include "cube_variant.hpp"
+ #include "v3d_point.h"
+@@ -1074,6 +1075,9 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         memset(key, 0, sizeof(*key));
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_FRAGMENT]);
+         key->ucp_enables = v3d->rasterizer->base.clip_plane_enable;
++        const uint8_t depth_clip = v3d_depth_clip_key(v3d);
++        if (depth_clip)
++                key->ucp_enables |= 1 << V3D_DEPTH_CLIP_INDEX(depth_clip);
+         key->count_invocations = v3d->stats_queries && v3d->active_queries;
+         /* A render window of a large framebuffer starts at fb_window->x/y. */
+         const unsigned ox = v3d->fb_window ? v3d->fb_window->x : 0;
+@@ -1268,6 +1272,22 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         }
+ }
+ 
++/** AMD_depth_clamp_separate: the last pre-raster stage's depth_clip_plane. */
++uint8_t
++v3d_depth_clip_key(struct v3d_context *v3d)
++{
++        struct v3d_uncompiled_shader *last =
++                v3d->prog.bind_gs ? v3d->prog.bind_gs : v3d->prog.bind_vs;
++        if (!last || !v3d->rasterizer)
++                return 0;
++        const struct shader_info *info = &last->base.ir.nir->info;
++        const struct pipe_rasterizer_state *r = &v3d->rasterizer->base;
++        return v3d_depth_clip_plane_key(r->depth_clip_near, r->depth_clip_far,
++                                        r->clip_halfz,
++                                        info->clip_distance_array_size +
++                                        info->cull_distance_array_size);
++}
++
+ static void
+ v3d_update_compiled_gs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+ {
+@@ -1299,6 +1319,7 @@ v3d_update_compiled_gs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_GEOMETRY]);
+         key->base.is_last_geometry_stage = true;
+         key->base.fb_window_xform = v3d->vp_xform;
++        key->base.depth_clip_plane = v3d_depth_clip_key(v3d);
+         memcpy(key->base.viewport_swizzle, v3d->viewport_swizzle,
+                sizeof(key->base.viewport_swizzle));
+         key->command_view_unit = v3d->views.active ? V3D_VIEW_UNIFORM : 0;
+@@ -1376,6 +1397,8 @@ v3d_update_compiled_vs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_VERTEX]);
+         key->base.is_last_geometry_stage = !v3d->prog.bind_gs;
+         key->base.fb_window_xform = !v3d->prog.bind_gs && v3d->vp_xform;
++        if (!v3d->prog.bind_gs)
++                key->base.depth_clip_plane = v3d_depth_clip_key(v3d);
+         if (!v3d->prog.bind_gs)
+                 memcpy(key->base.viewport_swizzle, v3d->viewport_swizzle,
+                        sizeof(key->base.viewport_swizzle));
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index b4a8630..39618f4 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -551,6 +551,8 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+ 
+         caps->clip_planes = 0;
+         caps->depth_clip_disable = screen->devinfo.ver >= 71;
++        /* AMD_depth_clamp_separate: v3d_depth_clip_key. */
++        caps->depth_clip_disable_separate = screen->devinfo.ver >= 71;
+         caps->clip_halfz = screen->devinfo.ver >= 71;
+ 
+         caps->min_line_width =
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index 6f39586..8cc50b2 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -406,11 +406,18 @@ v3dX(emit_state)(struct pipe_context *pctx)
+ #if V3D_VERSION >= 71
+                         uint32_t z_clip_mode = v3d->rasterizer->base.clip_halfz ?
+                            V3D_Z_CLIP_MODE_ZERO_TO_ONE : V3D_Z_CLIP_MODE_MIN_ONE_TO_ONE;
+-                        config.z_clipping_mode = v3d->rasterizer->base.depth_clip_near ||
++                        /* AMD_depth_clamp_separate: with one plane
++                         * clamped, Z is clamped and the other plane is a
++                         * clip distance (v3d_depth_clip_key).
++                         */
++                        const bool separate = v3d->rasterizer->base.depth_clip_near !=
++                           v3d->rasterizer->base.depth_clip_far;
++                        config.z_clipping_mode = v3d->rasterizer->base.depth_clip_near &&
+                            v3d->rasterizer->base.depth_clip_far ?
+                            z_clip_mode : V3D_Z_CLIP_MODE_NONE;
+ 
+-                        config.z_clamp_mode = v3d->rasterizer->base.depth_clamp;
++                        config.z_clamp_mode = v3d->rasterizer->base.depth_clamp ||
++                           separate;
+                         /* EXT_depth_bounds_test, as v3dv: tests the stored
+                          * depth, so only with a depth buffer bound.
+                          */

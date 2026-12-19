@@ -1,0 +1,520 @@
+From a610a7658909250964ea545ea0268c8adb49e680 Mon Sep 17 00:00:00 2001
+From: Claude perf lane <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 08:07:49 -0500
+Subject: [PATCH] v3d, v3dv: per-submission GPU scheduling priority
+ (DRM_V3D_SUBMIT_PRIORITY_*)
+
+v3d: EGL_IMG_context_priority. The context_priority_mask comes from DRM_V3D_PARAM_PRIORITY_MASK
+(no extension on older kernels). A context created with PIPE_CONTEXT_HIGH/LOW_PRIORITY ORs its
+priority bits into the flags of every CL, TFU and CSD submit, so contexts that share the
+screen fd keep independent priorities.
+v3dv: VK_KHR/EXT_global_priority and EXT_global_priority_query report the levels the kernel
+allows. Each queue keeps the bits of its VkDeviceQueueGlobalPriorityCreateInfo level and
+applies them to every submit; levels the kernel does not allow give VK_ERROR_NOT_PERMITTED.
+Helpers in src/broadcom/common/v3d_priority.cpp. The UAPI copy matches the kernel patch
+(Command-private: get_param 0x1000, submit flag bits 30-31).
+---
+ include/drm-uapi/v3d_drm.h            | 21 +++++++++++++
+ src/broadcom/common/v3d_priority.cpp  | 37 ++++++++++++++++++++++
+ src/broadcom/common/v3d_priority.h    | 40 ++++++++++++++++++++++++
+ src/broadcom/meson.build              |  1 +
+ src/broadcom/vulkan/v3dv_device.c     | 44 +++++++++++++++++++--------
+ src/broadcom/vulkan/v3dv_device.h     |  7 +++++
+ src/broadcom/vulkan/v3dv_queue.c      | 11 +++++++
+ src/gallium/drivers/v3d/v3d_context.c |  8 +++++
+ src/gallium/drivers/v3d/v3d_context.h |  3 ++
+ src/gallium/drivers/v3d/v3d_job.c     |  2 +-
+ src/gallium/drivers/v3d/v3d_screen.c  | 11 +++++++
+ src/gallium/drivers/v3d/v3d_screen.h  |  2 ++
+ src/gallium/drivers/v3d/v3dx_draw.c   |  1 +
+ src/gallium/drivers/v3d/v3dx_tfu.c    |  6 ++++
+ 14 files changed, 181 insertions(+), 13 deletions(-)
+ create mode 100644 src/broadcom/common/v3d_priority.cpp
+ create mode 100644 src/broadcom/common/v3d_priority.h
+
+diff --git a/include/drm-uapi/v3d_drm.h b/include/drm-uapi/v3d_drm.h
+index 2750a6fbb6b..2c66d93a407 100644
+--- a/include/drm-uapi/v3d_drm.h
++++ b/include/drm-uapi/v3d_drm.h
+@@ -791,6 +791,27 @@ struct drm_v3d_perfmon_set_global {
+ 	__u32 id;
+ };
+ 
++/* Command-private get_param value (outside the enum so that it cannot collide with
++ * parameters upstream adds next): bit N is set if this file may submit at priority N.
++ */
++#define DRM_V3D_PARAM_PRIORITY_MASK 0x1000
++
++#define DRM_V3D_PRIORITY_LOW    0
++#define DRM_V3D_PRIORITY_NORMAL 1
++#define DRM_V3D_PRIORITY_HIGH   2
++
++/* Command-private submit flag bits (top bits, clear of the flags upstream adds from the
++ * bottom), accepted by the CL, TFU, CSD and CPU submit ioctls. They choose the GPU
++ * scheduling priority of the jobs of this submission: their jobs are picked ahead of
++ * (HIGH) or behind (LOW) waiting NORMAL jobs; running jobs are not preempted. Each
++ * priority has its own scheduler entities per file, so a context's priority does not
++ * affect other contexts that share the file. HIGH needs CAP_SYS_NICE or DRM master.
++ */
++#define DRM_V3D_SUBMIT_PRIORITY_SHIFT 30
++#define DRM_V3D_SUBMIT_PRIORITY_MASK  (3u << DRM_V3D_SUBMIT_PRIORITY_SHIFT)
++#define DRM_V3D_SUBMIT_PRIORITY_LOW   (1u << DRM_V3D_SUBMIT_PRIORITY_SHIFT)
++#define DRM_V3D_SUBMIT_PRIORITY_HIGH  (2u << DRM_V3D_SUBMIT_PRIORITY_SHIFT)
++
+ #if defined(__cplusplus)
+ }
+ #endif
+diff --git a/src/broadcom/common/v3d_priority.cpp b/src/broadcom/common/v3d_priority.cpp
+new file mode 100644
+index 00000000000..b69c5f5b04b
+--- /dev/null
++++ b/src/broadcom/common/v3d_priority.cpp
+@@ -0,0 +1,37 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "common/v3d_priority.h"
++#include "drm-uapi/v3d_drm.h"
++
++namespace {
++constexpr uint32_t bit(v3d_priority p) { return 1u << p; }
++static_assert(V3D_PRIORITY_LOW == DRM_V3D_PRIORITY_LOW && V3D_PRIORITY_NORMAL == DRM_V3D_PRIORITY_NORMAL &&
++              V3D_PRIORITY_HIGH == DRM_V3D_PRIORITY_HIGH, "priority values follow the kernel UAPI");
++}
++
++uint32_t v3d_priority_mask(int fd, v3d_ioctl_fun ioctl_fn)
++{
++   drm_v3d_get_param p{};
++   p.param = DRM_V3D_PARAM_PRIORITY_MASK;
++   if (ioctl_fn(fd, DRM_IOCTL_V3D_GET_PARAM, &p) != 0)
++      return bit(V3D_PRIORITY_NORMAL);
++   return (uint32_t(p.value) & (bit(V3D_PRIORITY_LOW) | bit(V3D_PRIORITY_NORMAL) | bit(V3D_PRIORITY_HIGH))) |
++          bit(V3D_PRIORITY_NORMAL);
++}
++
++uint32_t v3d_priority_submit_flags(v3d_priority priority)
++{
++   switch (priority) {
++   case V3D_PRIORITY_LOW: return DRM_V3D_SUBMIT_PRIORITY_LOW;
++   case V3D_PRIORITY_HIGH: return DRM_V3D_SUBMIT_PRIORITY_HIGH;
++   default: return 0;
++   }
++}
++
++uint32_t v3d_priority_apply(uint32_t flags, uint32_t priority_flags)
++{
++   return (flags & ~DRM_V3D_SUBMIT_PRIORITY_MASK) | priority_flags;
++}
+diff --git a/src/broadcom/common/v3d_priority.h b/src/broadcom/common/v3d_priority.h
+new file mode 100644
+index 00000000000..4470302d1fb
+--- /dev/null
++++ b/src/broadcom/common/v3d_priority.h
+@@ -0,0 +1,40 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++/* GPU scheduling priority of v3d submissions (kernel DRM_V3D_SUBMIT_PRIORITY_* flags). */
++
++#ifndef V3D_PRIORITY_H
++#define V3D_PRIORITY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "common/v3d_device_info.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum v3d_priority {
++   V3D_PRIORITY_LOW = 0,
++   V3D_PRIORITY_NORMAL = 1,
++   V3D_PRIORITY_HIGH = 2,
++};
++
++/* Bit (1 << enum v3d_priority) for each priority this file may submit at. NORMAL only on a
++ * kernel without submission priorities.
++ */
++uint32_t v3d_priority_mask(int fd, v3d_ioctl_fun ioctl_fn);
++
++/* The submit-ioctl flag bits for a priority (0 for NORMAL). */
++uint32_t v3d_priority_submit_flags(enum v3d_priority priority);
++
++/* Replaces the priority bits of a submit ioctl's flags. */
++uint32_t v3d_priority_apply(uint32_t flags, uint32_t priority_flags);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/broadcom/meson.build b/src/broadcom/meson.build
+index 63eefdd1e1f..f214fe2a96d 100644
+--- a/src/broadcom/meson.build
++++ b/src/broadcom/meson.build
+@@ -62,6 +62,7 @@ libbroadcom_v3d = static_library(
+   'broadcom_v3d',
+   [
+     files('common/v3d_debug.c', 'common/v3d_device_info.c', 'common/v3d_submit_util.c', 'clif/clif_dump.c', 'common/v3d_util.c', 'common/v3d_csd_sg.cpp'),
++    files('common/v3d_priority.cpp'),
+     v3d_xml_pack,
+   ],
+   include_directories : [inc_include, inc_src, inc_broadcom],
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 59dbb85ca8c..cecd4b8da1b 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -57,6 +57,7 @@
+ #include "util/u_debug.h"
+ #include "util/format/u_format.h"
+ #include "perfcntrs/v3d_perfcntrs.h"
++#include "common/v3d_priority.h"
+ #include "vk_buffer.h"
+ #include "vk_shader_module.h"
+ #include "vk_format.h"
+@@ -191,6 +192,8 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_format_feature_flags2            = true,
+       .KHR_get_memory_requirements2         = true,
+       .KHR_global_priority                  = true,
++      .EXT_global_priority                  = true,
++      .EXT_global_priority_query            = true,
+       .KHR_image_format_list                = true,
+       .KHR_imageless_framebuffer            = true,
+       .KHR_index_type_uint8                 = true,
+@@ -608,9 +611,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* VK_KHR_push_descriptor (feature added on promotion to Vulkan 1.4) */
+       .pushDescriptor = true,
+ 
+-      /* VK_KHR_global_priority: we only expose MEDIUM, but the query must
+-       * be supported.
+-       */
++      /* VK_KHR_global_priority: the levels the kernel lets this process set. */
+       .globalPriorityQuery = true,
+ 
+       /* VK_KHR_shader_float_controls2 */
+@@ -1653,6 +1654,7 @@ create_physical_device(struct v3dv_instance *instance,
+ 
+    device->has_tfu_ccol = v3d_has_feature(device,
+                                           DRM_V3D_PARAM_SUPPORTS_TFU_CCOL);
++   device->priority_mask = v3d_priority_mask(device->render_fd, v3d_ioctl);
+ 
+    result = init_uuids(device);
+    if (result != VK_SUCCESS)
+@@ -1953,6 +1955,7 @@ v3dv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
+                                              uint32_t *pQueueFamilyPropertyCount,
+                                              VkQueueFamilyProperties2 *pQueueFamilyProperties)
+ {
++   V3DV_FROM_HANDLE(v3dv_physical_device, pdevice, physicalDevice);
+    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2, out,
+                           pQueueFamilyProperties, pQueueFamilyPropertyCount);
+ 
+@@ -1963,11 +1966,15 @@ v3dv_GetPhysicalDeviceQueueFamilyProperties2(VkPhysicalDevice physicalDevice,
+          switch (sType) {
+          case VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES: {
+             VkQueueFamilyGlobalPriorityProperties *props = (void *)ext;
+-            /* The v3d kernel driver schedules all contexts at normal
+-             * priority, so MEDIUM is the only level we can honour.
++            /* Levels the kernel lets this process set (DRM_V3D_PARAM_PRIORITY_MASK);
++             * MEDIUM only on a kernel without the priority ioctl.
+              */
+-            props->priorityCount = 1;
+-            props->priorities[0] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
++            props->priorityCount = 0;
++            if (pdevice->priority_mask & (1u << V3D_PRIORITY_LOW))
++               props->priorities[props->priorityCount++] = VK_QUEUE_GLOBAL_PRIORITY_LOW;
++            props->priorities[props->priorityCount++] = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM;
++            if (pdevice->priority_mask & (1u << V3D_PRIORITY_HIGH))
++               props->priorities[props->priorityCount++] = VK_QUEUE_GLOBAL_PRIORITY_HIGH;
+             break;
+          }
+          default:
+@@ -2077,6 +2084,18 @@ destroy_queue_syncs(struct v3dv_queue *queue)
+    }
+ }
+ 
++/* The v3d priority of a VK_KHR_global_priority level (REALTIME is not offered). */
++static enum v3d_priority
++queue_priority(const VkDeviceQueueGlobalPriorityCreateInfo *info)
++{
++   switch (info->globalPriority) {
++   case VK_QUEUE_GLOBAL_PRIORITY_LOW: return V3D_PRIORITY_LOW;
++   case VK_QUEUE_GLOBAL_PRIORITY_HIGH:
++   case VK_QUEUE_GLOBAL_PRIORITY_REALTIME: return V3D_PRIORITY_HIGH;
++   default: return V3D_PRIORITY_NORMAL;
++   }
++}
++
+ static VkResult
+ queue_init(struct v3dv_device *device, struct v3dv_queue *queue,
+            const VkDeviceQueueCreateInfo *create_info,
+@@ -2099,6 +2118,10 @@ queue_init(struct v3dv_device *device, struct v3dv_queue *queue,
+    queue->device = device;
+    queue->vk.driver_submit = v3dv_queue_driver_submit;
+ 
++   const VkDeviceQueueGlobalPriorityCreateInfo *prio_info =
++      vk_find_struct_const(create_info->pNext, DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO);
++   queue->submit_flags = prio_info ? v3d_priority_submit_flags(queue_priority(prio_info)) : 0;
++
+    for (int i = 0; i < V3DV_QUEUE_COUNT; i++) {
+       queue->last_job_syncs.first[i] = true;
+       int ret = drmSyncobjCreate(device->fd, DRM_SYNCOBJ_CREATE_SIGNALED,
+@@ -2223,15 +2246,12 @@ v3dv_CreateDevice(VkPhysicalDevice physicalDevice,
+       assert(pCreateInfo->pQueueCreateInfos[i].queueCount <= V3DV_MAX_QUEUES);
+       if (pCreateInfo->pQueueCreateInfos[i].flags != 0)
+          return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
+-      /* VK_KHR_global_priority: only MEDIUM is advertised for our queue
+-       * family, so any other level cannot be honoured.
+-       */
+       const VkDeviceQueueGlobalPriorityCreateInfo *prio_info =
+          vk_find_struct_const(pCreateInfo->pQueueCreateInfos[i].pNext,
+                               DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO);
+       if (prio_info &&
+-          prio_info->globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM)
+-         return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
++          !(physical_device->priority_mask & (1u << queue_priority(prio_info))))
++         return vk_error(instance, VK_ERROR_NOT_PERMITTED);
+       total_queues += pCreateInfo->pQueueCreateInfos[i].queueCount;
+    }
+    assert(total_queues <= V3DV_MAX_QUEUES);
+diff --git a/src/broadcom/vulkan/v3dv_device.h b/src/broadcom/vulkan/v3dv_device.h
+index 5092e014096..3e2766b6c16 100644
+--- a/src/broadcom/vulkan/v3dv_device.h
++++ b/src/broadcom/vulkan/v3dv_device.h
+@@ -93,6 +93,10 @@ struct v3dv_physical_device {
+ 
+    bool has_tfu_ccol;
+ 
++   /* (1 << enum v3d_priority) for each priority the render fd may set. */
++
++   uint32_t priority_mask;
++
+ #if USE_V3D_SIMULATOR
+    struct v3d_simulator_file *sim_file;
+ #endif
+@@ -165,6 +169,9 @@ struct v3dv_queue {
+ 
+    struct v3dv_last_job_sync last_job_syncs;
+ 
++   /* DRM_V3D_SUBMIT_PRIORITY_* bits for every job of this queue (VK_KHR_global_priority). */
++   uint32_t submit_flags;
++
+    /* If a driver submit finishes with a barrier this is used to merge it at
+     * the start of the next driver submit, so we don't lose the barrier.
+     */
+diff --git a/src/broadcom/vulkan/v3dv_queue.c b/src/broadcom/vulkan/v3dv_queue.c
+index 79192e95784..9f00c8427ce 100644
+--- a/src/broadcom/vulkan/v3dv_queue.c
++++ b/src/broadcom/vulkan/v3dv_queue.c
+@@ -23,6 +23,7 @@
+ 
+ #include "drm.h"
+ #include "v3dv_device.h"
++#include "common/v3d_priority.h"
+ #include "v3dv_cmd_buffer.h"
+ #include "v3dv_image.h"
+ #include "v3dv_entrypoints.h"
+@@ -306,6 +307,7 @@ handle_reset_query_cpu_job(struct v3dv_queue *queue,
+     * submitted work to complete before executing (which we accomplish by using
+     * V3DV_BARRIER_ALL on them) and that includes reset jobs submitted to the CPU queue.
+     */
++   submit.flags = v3d_priority_apply(submit.flags, queue->submit_flags);
+    int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
+ 
+    free(syncs);
+@@ -530,6 +532,8 @@ handle_copy_query_results_cpu_job(struct v3dv_queue *queue,
+    submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
+    submit.extensions = (uintptr_t)(void *)&ms;
+ 
++   submit.flags = v3d_priority_apply(submit.flags, queue->submit_flags);
++
+    int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
+ 
+    free(kperfmon_ids);
+@@ -668,6 +672,8 @@ handle_csd_indirect_cpu_job(struct v3dv_queue *queue,
+    submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
+    submit.extensions = (uintptr_t)(void *)&ms.ext;
+ 
++   submit.flags = v3d_priority_apply(submit.flags, queue->submit_flags);
++
+    int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CPU, &submit);
+ 
+    free(bo_handles);
+@@ -811,6 +817,7 @@ handle_cl_job(struct v3dv_queue *queue,
+    submit.out_sync = 0;
+ 
+    v3dv_clif_dump(device, job, &submit);
++   submit.flags = v3d_priority_apply(submit.flags, queue->submit_flags);
+    int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CL, &submit);
+ 
+    static bool warned = false;
+@@ -856,6 +863,8 @@ handle_tfu_job(struct v3dv_queue *queue,
+    job->tfu.in_sync = 0;
+    job->tfu.out_sync = 0;
+ 
++   job->tfu.flags = v3d_priority_apply(job->tfu.flags, queue->submit_flags);
++
+    int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_TFU, &job->tfu);
+ 
+    v3d_multisync_free(&ms);
+@@ -916,6 +925,8 @@ handle_csd_job(struct v3dv_queue *queue,
+    device->last_perfmon_id = submit->perfmon_id;
+    mtx_unlock(&device->queue_mutex);
+ 
++   submit->flags = v3d_priority_apply(submit->flags, queue->submit_flags);
++
+    int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CSD, submit);
+ 
+    static bool warned = false;
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index f3edc685fac..9b8ee913d8e 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -40,6 +40,7 @@
+ #include "v3d_resource.h"
+ #include "broadcom/common/v3d_device_info.h"
+ #include "broadcom/common/v3d_util.h"
++#include "broadcom/common/v3d_priority.h"
+ 
+ void
+ v3d_flush(struct pipe_context *pctx)
+@@ -449,6 +450,13 @@ v3d_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
+ 
+         v3d->screen = screen;
+ 
++        if ((flags & PIPE_CONTEXT_HIGH_PRIORITY) &&
++            (screen->priority_mask & (1u << V3D_PRIORITY_HIGH)))
++                v3d->submit_priority_flags = v3d_priority_submit_flags(V3D_PRIORITY_HIGH);
++        else if ((flags & PIPE_CONTEXT_LOW_PRIORITY) &&
++                 (screen->priority_mask & (1u << V3D_PRIORITY_LOW)))
++                v3d->submit_priority_flags = v3d_priority_submit_flags(V3D_PRIORITY_LOW);
++
+         int ret = drmSyncobjCreate(screen->fd, DRM_SYNCOBJ_CREATE_SIGNALED,
+                                    &v3d->out_sync);
+         if (ret) {
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index c47d6ec7655..ed0a7ed1cee 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -608,6 +608,9 @@ struct v3d_job {
+ 
+ struct v3d_context {
+         struct pipe_context base;
++
++        /* DRM_V3D_SUBMIT_PRIORITY_* bits for every job this context submits. */
++        uint32_t submit_priority_flags;
+         struct patch_state patches;
+ 
+         int fd;
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index 49d8261cdae..fa24ee6d63e 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -676,7 +676,7 @@ v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job)
+                 job->submit.in_sync_bcl = v3d->out_sync;
+         }
+ 
+-        job->submit.flags = 0;
++        job->submit.flags = v3d->submit_priority_flags;
+         if (job->tmu_dirty_rcl && screen->has_cache_flush)
+                 job->submit.flags |= DRM_V3D_SUBMIT_CL_FLUSH_CACHE;
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index dc5f3647d70..3df5d03ccc7 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -24,6 +24,7 @@
+ 
+ #include "common/v3d_device_info.h"
+ #include "common/v3d_limits.h"
++#include "common/v3d_priority.h"
+ #include "fixed_compute.hpp"
+ #include "util/os_misc.h"
+ #include "pipe/p_defines.h"
+@@ -318,6 +319,15 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+ 
+         caps->compute = screen->has_csd;
+ 
++        /* EGL_IMG_context_priority: each context submits its jobs with its own priority
++         * flags, so contexts sharing the screen's fd keep independent priorities.
++         */
++        if (screen->priority_mask != (1u << V3D_PRIORITY_NORMAL)) /* old kernel: no extension */
++                caps->context_priority_mask =
++                ((screen->priority_mask & (1u << V3D_PRIORITY_LOW)) ? PIPE_CONTEXT_PRIORITY_LOW : 0) |
++                PIPE_CONTEXT_PRIORITY_MEDIUM |
++                ((screen->priority_mask & (1u << V3D_PRIORITY_HIGH)) ? PIPE_CONTEXT_PRIORITY_HIGH : 0);
++
+         caps->generate_mipmap = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_TFU);
+         caps->hw_clear_buffer_sizes = screen->has_tfu_ccol ? 1 | 2 | 4 | 8 | 16 : 0;
+ 
+@@ -848,6 +858,7 @@ v3d_screen_create(int fd, const struct pipe_screen_config *config,
+         screen->has_cpu_queue = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_CPU_QUEUE);
+         screen->has_multisync = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT);
+         screen->has_tfu_ccol = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_TFU_CCOL);
++        screen->priority_mask = v3d_priority_mask(screen->fd, v3d_ioctl);
+ 
+         v3d_fence_screen_init(screen);
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_screen.h b/src/gallium/drivers/v3d/v3d_screen.h
+index 2caa2f9a6c6..40f6bbf3dbd 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.h
++++ b/src/gallium/drivers/v3d/v3d_screen.h
+@@ -99,6 +99,8 @@ struct v3d_screen {
+         bool has_cpu_queue;
+         bool has_multisync;
+         bool has_tfu_ccol;
++        /* (1 << enum v3d_priority) for each priority this fd may set. */
++        uint32_t priority_mask;
+ 
+         float heap_memory_percent;
+ 
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index d4ad3015824..8b1c2b48712 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1999,6 +1999,7 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+                         v3d_job_free(v3d, job);
+                         goto release_uniforms;
+                 }
++                submit.flags |= v3d->submit_priority_flags;
+                 int ret = v3d_ioctl(screen->fd, DRM_IOCTL_V3D_SUBMIT_CSD,
+                                     &submit);
+                 if (ret) {
+diff --git a/src/gallium/drivers/v3d/v3dx_tfu.c b/src/gallium/drivers/v3d/v3dx_tfu.c
+index 4e61d905ec7..4505f05af86 100644
+--- a/src/gallium/drivers/v3d/v3dx_tfu.c
++++ b/src/gallium/drivers/v3d/v3dx_tfu.c
+@@ -201,6 +201,8 @@ v3dX(tfu)(struct pipe_context *pctx,
+         tfu.v71.ioc |= (last_level - base_level) << V3D71_TFU_IOC_NUMMM_SHIFT;
+ #endif /* V3D_VERSION >= 71*/
+ 
++        tfu.flags |= v3d->submit_priority_flags;
++
+         int ret = v3d_ioctl(screen->fd, DRM_IOCTL_V3D_SUBMIT_TFU, &tfu);
+         if (ret != 0) {
+                 mesa_loge("Failed to submit TFU job: %d", ret);
+@@ -304,6 +306,8 @@ v3dX(tfu_sand)(struct pipe_context *pctx,
+                         V3D71_TFU_IOC_STRIDE_SHIFT;
+         }
+ 
++        tfu.flags |= v3d->submit_priority_flags;
++
+         int ret = v3d_ioctl(screen->fd, DRM_IOCTL_V3D_SUBMIT_TFU, &tfu);
+         if (ret != 0) {
+                 mesa_loge("Failed to submit TFU job: %d", ret);
+@@ -403,6 +407,8 @@ v3dX(tfu_clear_buffer)(struct pipe_context *pctx,
+                         },
+                 };
+ 
++                tfu.flags |= v3d->submit_priority_flags;
++
+                 int ret = v3d_ioctl(screen->fd, DRM_IOCTL_V3D_SUBMIT_TFU, &tfu);
+                 if (ret != 0) {
+                         mesa_loge("Failed to submit TFU clear job: %d", ret);
+-- 
+2.54.0 (Apple Git-157)
+

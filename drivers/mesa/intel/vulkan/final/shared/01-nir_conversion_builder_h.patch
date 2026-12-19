@@ -1,0 +1,99 @@
+diff --git a/src/compiler/nir/nir_conversion_builder.h b/src/compiler/nir/nir_conversion_builder.h
+index ecc7de7..7e12b0e 100644
+--- a/src/compiler/nir/nir_conversion_builder.h
++++ b/src/compiler/nir/nir_conversion_builder.h
+@@ -54,6 +54,73 @@ nir_round_float_to_int(nir_builder *b, nir_def *src,
+    UNREACHABLE("unexpected rounding mode");
+ }
+ 
++/* f64 -> f32 with a directed rounding mode (ru, rd, rtz), done on the bits.
++ *
++ * The generic path below converts with the default mode and then steps one
++ * ulp with nextafter.  When the f32 result is denormal and f32 denormals are
++ * flushed, the hardware conversion and nextafter work on flushed values: a
++ * tiny positive double rounded up gives the smallest normal float (2^-126)
++ * instead of the smallest denormal (or zero), and rtz of a tiny negative double
++ * can come out positive.  Rounding the 53-bit significand with integer
++ * arithmetic gives the exact result for normal, denormal, overflowing, zero,
++ * infinite and NaN inputs whatever the float-controls mode is.  Only these
++ * three modes come here, so the default rte conversion is unchanged.
++ */
++static inline nir_def *
++nir_round_f64_to_f32_bits(nir_builder *b, nir_def *src, nir_rounding_mode round)
++{
++   nir_def *hi = nir_unpack_64_2x32_split_y(b, src);
++   nir_def *sign = nir_iand_imm(b, hi, 0x80000000u);
++   nir_def *exp = nir_iand_imm(b, nir_ushr_imm(b, hi, 20), 0x7ff);
++   nir_def *man = nir_iand_imm(b, src, 0x000fffffffffffffull);
++   nir_def *m = nir_bcsel(b, nir_ieq_imm(b, exp, 0), man,
++                          nir_ior_imm(b, man, 1ull << 52));
++
++   /* biased f32 exponent of the value; <= 0 means a denormal f32 result */
++   nir_def *e = nir_iadd_imm(b, exp, -(1023 - 127));
++   nir_def *normal = nir_ige_imm(b, e, 1);
++   /* 29 bits drop for a normal result, more for a denormal; 63 drops all */
++   nir_def *shift = nir_bcsel(b, normal, nir_imm_int(b, 29),
++                              nir_imin(b, nir_isub(b, nir_imm_int(b, 30), e),
++                                       nir_imm_int(b, 63)));
++   nir_def *q = nir_u2u32(b, nir_ushr(b, m, shift));
++   nir_def *mask = nir_iadd_imm(b, nir_ishl(b, nir_imm_int64(b, 1), shift), -1);
++   nir_def *inexact = nir_ine_imm(b, nir_iand(b, m, mask), 0);
++
++   nir_def *negative = nir_ine_imm(b, sign, 0);
++   nir_def *away; /* rounding toward infinity of the value's own sign */
++   switch (round) {
++   case nir_rounding_mode_ru:
++      away = nir_inot(b, negative);
++      break;
++   case nir_rounding_mode_rd:
++      away = negative;
++      break;
++   default:
++      away = nir_imm_false(b);
++      break;
++   }
++   q = nir_iadd(b, q, nir_b2i32(b, nir_iand(b, inexact, away)));
++
++   /* a carry out of the significand moves into the exponent by itself */
++   nir_def *bits = nir_bcsel(b, normal,
++                             nir_iadd(b, nir_ishl_imm(b, nir_iadd_imm(b, e, -1), 23), q),
++                             q);
++   nir_def *overflow = nir_ior(b, nir_ige_imm(b, e, 255),
++                               nir_uge_imm(b, bits, 0x7f800000u));
++   bits = nir_bcsel(b, overflow,
++                    nir_bcsel(b, away, nir_imm_int(b, 0x7f800000),
++                              nir_imm_int(b, 0x7f7fffff)),
++                    bits);
++
++   /* infinity stays infinity, NaN becomes a quiet NaN */
++   nir_def *special = nir_bcsel(b, nir_ieq_imm(b, man, 0),
++                                nir_imm_int(b, 0x7f800000),
++                                nir_imm_int(b, 0x7fc00000));
++   bits = nir_bcsel(b, nir_ieq_imm(b, exp, 0x7ff), special, bits);
++   return nir_ior(b, sign, bits);
++}
++
+ static inline nir_def *
+ nir_round_float_to_float(nir_builder *b, nir_def *src,
+                          unsigned dest_bit_size,
+@@ -63,6 +130,11 @@ nir_round_float_to_float(nir_builder *b, nir_def *src,
+    if (dest_bit_size > src_bit_size)
+       return src; /* No rounding is needed for an up-convert */
+ 
++   if (src_bit_size == 64 && dest_bit_size == 32 &&
++       (round == nir_rounding_mode_ru || round == nir_rounding_mode_rd ||
++        round == nir_rounding_mode_rtz))
++      return nir_round_f64_to_f32_bits(b, src, round);
++
+    nir_op low_conv = nir_type_conversion_op(nir_type_float | src_bit_size,
+                                             nir_type_float | dest_bit_size,
+                                             nir_rounding_mode_undef);
+@@ -94,7 +166,7 @@ nir_round_float_to_float(nir_builder *b, nir_def *src,
+       return nir_bcsel(b, cmp, nir_nextafter(b, lower_prec, neg_inf), lower_prec);
+    }
+    case nir_rounding_mode_rtz:
+-      return nir_bcsel(b, nir_flt_imm(b, src, 1),
++      return nir_bcsel(b, nir_flt_imm(b, src, 0),
+                        nir_round_float_to_float(b, src, dest_bit_size,
+                                                 nir_rounding_mode_ru),
+                        nir_round_float_to_float(b, src, dest_bit_size,

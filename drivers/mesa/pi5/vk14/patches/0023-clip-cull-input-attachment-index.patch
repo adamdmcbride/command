@@ -1,0 +1,86 @@
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 0266cc5..0c8f7d0 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -330,14 +330,26 @@ lower_tlb_input_attachment_instr(nir_builder *b, nir_tex_instr *tex, void *data)
+       return false;
+    }
+ 
++   /* texture_index is the decoration's input_attachment_index; an array
++    * element adds its index (descriptor indexing). A dynamically indexed
++    * element can be any attachment: read it through the texture path.
++    */
++   uint32_t index = tex->texture_index;
++   int d = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++   if (d >= 0) {
++      nir_deref_instr *deref = nir_src_as_deref(tex->src[d].src);
++      if (deref->deref_type == nir_deref_type_array) {
++         if (!nir_src_is_const(deref->arr.index))
++            return false;
++         index += nir_src_as_uint(deref->arr.index);
++      }
++   }
++
+    const struct v3dv_subpass *subpass = data;
+-   if (tex->texture_index >= subpass->input_count ||
+-       tex->texture_index >= MAX_INPUT_ATTACHMENTS) {
++   if (index >= subpass->input_count || index >= MAX_INPUT_ATTACHMENTS)
+       return false;
+-   }
+ 
+-   uint32_t location =
+-      subpass->tlb_input_attachment_location[tex->texture_index];
++   uint32_t location = subpass->tlb_input_attachment_location[index];
+    if (location == UINT8_MAX)
+       return false;
+ 
+@@ -1924,15 +1936,25 @@ cull_mask_var(nir_shader *nir, nir_variable_mode mode, unsigned i)
+ static unsigned
+ pipeline_lower_cull_distance_out(nir_shader *nir)
+ {
+-   /* vk_nir merges gl_CullDistance into the VARYING_SLOT_CLIP_DIST0
+-    * array, after the clip distances.
++   /* nir_merge_clip_cull_distance_vars keeps gl_CullDistance as its own
++    * compact array, packed right after the clip distances: at
++    * VARYING_SLOT_CLIP_DIST0 + clip / 4, component clip % 4. Its own
++    * indices start at 0.
+     */
+    unsigned base = nir->info.clip_distance_array_size;
+    unsigned count = nir->info.cull_distance_array_size;
+-   nir_variable *cull = nir_find_variable_with_location(nir, nir_var_shader_out,
+-                                                        VARYING_SLOT_CLIP_DIST0);
++   nir_variable *cull = NULL;
++   nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
++      if (var->data.compact &&
++          (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
++           var->data.location == VARYING_SLOT_CLIP_DIST1) &&
++          (var->data.location - VARYING_SLOT_CLIP_DIST0) * 4 +
++          var->data.location_frac == base) {
++         cull = var;
++      }
++   }
+    if (!cull || !glsl_type_is_array(cull->type) || count == 0 ||
+-       glsl_get_length(cull->type) < base + count)
++       glsl_get_length(cull->type) < count)
+       return 0;
+ 
+    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+@@ -1952,9 +1974,6 @@ pipeline_lower_cull_distance_out(nir_shader *nir)
+          if (deref->deref_type == nir_deref_type_array &&
+              nir_src_is_const(deref->arr.index)) {
+             unsigned i = nir_src_as_uint(deref->arr.index);
+-            if (i < base)
+-               continue;
+-            i -= base;
+             nir_def *m = nir_b2f32(&b, nir_fge_imm(&b, nir_channel(&b, v, 0), 0.0));
+             nir_store_var(&b, cull_mask_var(nir, nir_var_shader_out, i / 4),
+                           nir_replicate(&b, m, 4), 1u << (i % 4));
+@@ -1963,7 +1982,7 @@ pipeline_lower_cull_distance_out(nir_shader *nir)
+              * back after the store and write all masks.
+              */
+             for (unsigned i = 0; i < count; i++) {
+-               nir_def *e = nir_load_array_var_imm(&b, cull, base + i);
++               nir_def *e = nir_load_array_var_imm(&b, cull, i);
+                nir_def *m = nir_b2f32(&b, nir_fge_imm(&b, e, 0.0));
+                nir_store_var(&b, cull_mask_var(nir, nir_var_shader_out, i / 4),
+                              nir_replicate(&b, m, 4), 1u << (i % 4));

@@ -1,0 +1,44 @@
+--- a/src/gallium/frontends/lavapipe/nir/lvp_nir_ray_tracing.c
++++ b/src/gallium/frontends/lavapipe/nir/lvp_nir_ray_tracing.c
+@@ -501,8 +501,9 @@
+       nir_def *node_addr = nir_iadd(b, base, nir_u2uN(b, offset, base->bit_size));
+ 
+       nir_def *node_data[LVP_BVH_NODE_PREFETCH_SIZE / 4];
+-      for (uint32_t i = 0; i < ARRAY_SIZE(node_data); i++)
+-         node_data[i] = nir_load_global(b, 1, 32, nir_iadd_imm(b, node_addr, i * 4));
++      STATIC_ASSERT(sizeof(struct lvp_bvh_triangle_node) <= LVP_BVH_NODE_PREFETCH_SIZE);
++      STATIC_ASSERT(sizeof(struct lvp_bvh_aabb_node) <= LVP_BVH_NODE_PREFETCH_SIZE);
++      STATIC_ASSERT(sizeof(struct lvp_bvh_box_node) == LVP_BVH_NODE_PREFETCH_SIZE);
+ 
+       nir_def *tmax = nir_load_deref(b, args->vars.tmax);
+ 
+@@ -513,11 +514,12 @@
+          {
+             nir_push_if(b, nir_ieq_imm(b, node_type, lvp_bvh_node_aabb));
+             {
++               command_load_node(b, node_addr, node_data, sizeof(struct lvp_bvh_aabb_node));
+                lvp_build_aabb_case(b, args, &ray_flags, node_addr, node_data);
+             }
+             nir_push_else(b, NULL);
+             {
+-               /* instance */
++               command_load_node(b, node_addr, node_data, LVP_BVH_NODE_PREFETCH_SIZE);
+                nir_store_deref(b, args->vars.instance_addr, node_addr, 1);
+ 
+                nir_def *wto_matrix[3];
+@@ -555,6 +557,7 @@
+          }
+          nir_push_else(b, NULL);
+          {
++            command_load_node(b, node_addr, node_data, sizeof(struct lvp_bvh_box_node));
+             nir_def *result = lvp_build_intersect_ray_box(
+                b, node_data, tmax,
+                nir_load_deref(b, args->vars.origin), nir_load_deref(b, args->vars.dir),
+@@ -572,6 +575,7 @@
+       }
+       nir_push_else(b, NULL);
+       {
++         command_load_node(b, node_addr, node_data, sizeof(struct lvp_bvh_triangle_node));
+          nir_def *result = lvp_build_intersect_ray_tri(
+             b, node_data, tmax, nir_load_deref(b, args->vars.origin),
+             nir_load_deref(b, args->vars.dir), nir_load_deref(b, args->vars.inv_dir));

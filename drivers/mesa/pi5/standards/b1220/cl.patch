@@ -1,0 +1,434 @@
+diff --git a/meson.options b/meson.options
+index f3b9e88..253098c 100644
+--- a/meson.options
++++ b/meson.options
+@@ -140,7 +140,7 @@ option(
+   'gallium-rusticl-enable-drivers',
+   type : 'array',
+   value : ['auto'],
+-  choices : ['auto', 'asahi', 'freedreno', 'panfrost', 'radeonsi'],
++  choices : ['auto', 'asahi', 'freedreno', 'panfrost', 'radeonsi', 'v3d'],
+   description : 'List of gallium drivers for which rusticl will be enabled ' +
+                 'by default',
+ )
+diff --git a/src/broadcom/compiler/v3d_nir_lower_io.c b/src/broadcom/compiler/v3d_nir_lower_io.c
+index 98fe285..f069ba4 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_io.c
++++ b/src/broadcom/compiler/v3d_nir_lower_io.c
+@@ -556,6 +556,25 @@ v3d_nir_lower_load_kernel_input(nir_builder *b, nir_intrinsic_instr *instr)
+         b->cursor = nir_before_instr(&instr->instr);
+         nir_def *old = &instr->def;
+ 
++        /* Uniform loads are 32-bit only. 64-bit kernel arguments (OpenCL
++         * long, ulong, double and pointers on 64-bit hosts) are read as
++         * pairs of 32-bit words, one load per component, so that the int64
++         * lowering only ever sees pack/unpack splits.
++         */
++        if (old->bit_size == 64) {
++                nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++                for (unsigned i = 0; i < old->num_components; i++) {
++                        nir_def *w = nir_load_uniform(b, 2, 32, instr->src->ssa,
++                                                      .base = nir_intrinsic_base(instr) + 8 * i,
++                                                      .range = nir_intrinsic_range(instr),
++                                                      .dest_type = nir_type_uint32);
++                        comps[i] = nir_pack_64_2x32_split(b, nir_channel(b, w, 0),
++                                                          nir_channel(b, w, 1));
++                }
++                nir_def_replace(old, nir_vec(b, comps, old->num_components));
++                return;
++        }
++
+         nir_def *load =
+                 nir_load_uniform(b, old->num_components,
+                                     old->bit_size, instr->src->ssa,
+diff --git a/src/gallium/drivers/v3d/cl_samplers.c b/src/gallium/drivers/v3d/cl_samplers.c
+new file mode 100644
+index 0000000..5c1ff2a
+--- /dev/null
++++ b/src/gallium/drivers/v3d/cl_samplers.c
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: MIT
++/*
++ * OpenCL binds images (sampler views) and samplers independently, and a
++ * kernel may pair any image with any sampler. The V3D compiler and the
++ * uniform writer assume GL's combined units (sampler N belongs to texture N):
++ * the TMU return size comes from key->sampler[unit], and the P1 uniform
++ * reads samplers[unit] plus textures[unit] for border-colour variants.
++ *
++ * For OpenCL kernels, give every (image, sampler) pair used by the kernel its
++ * own combined unit and remember where it came from. Launches remap the
++ * bound views and samplers into those units (v3dX(launch_grid)). Image
++ * reads without a sampler (read_image with integer coordinates, size
++ * queries) get a unit whose sampler is a default nearest/clamp state, as the
++ * V3D 7.x TMU still reads parameter 1 for them.
++ *
++ * GL shaders never reach this: it only runs on MESA_SHADER_KERNEL NIR.
++ */
++#include "v3d_context.h"
++#include "compiler/nir/nir_builder.h"
++
++static int
++find_slot(struct v3d_uncompiled_shader *so, int tex, int sampler)
++{
++        for (unsigned k = 0; k < so->cl_slots; k++) {
++                if (so->cl_tex[k] == tex &&
++                    (sampler < 0 || so->cl_sampler[k] == sampler))
++                        return k;
++        }
++        if (so->cl_slots >= V3D_MAX_TEXTURE_SAMPLERS)
++                return -1;
++        so->cl_tex[so->cl_slots] = tex;
++        so->cl_sampler[so->cl_slots] = sampler;
++        return so->cl_slots++;
++}
++
++bool
++v3d_pair_cl_samplers(nir_shader *s, struct v3d_uncompiled_shader *so)
++{
++        so->cl_slots = 0;
++        nir_foreach_function_impl(impl, s) {
++                nir_foreach_block(block, impl) {
++                        nir_foreach_instr(instr, block) {
++                                if (instr->type != nir_instr_type_tex)
++                                        continue;
++                                nir_tex_instr *tex = nir_instr_as_tex(instr);
++                                for (unsigned i = 0; i < tex->num_srcs; i++) {
++                                        switch (tex->src[i].src_type) {
++                                        case nir_tex_src_texture_deref:
++                                        case nir_tex_src_sampler_deref:
++                                        case nir_tex_src_texture_offset:
++                                        case nir_tex_src_sampler_offset:
++                                        case nir_tex_src_texture_handle:
++                                        case nir_tex_src_sampler_handle:
++                                                return false;
++                                        default:
++                                                break;
++                                        }
++                                }
++                        }
++                }
++        }
++        /* Paired samplers first, so sampler-less reads reuse their unit. */
++        for (unsigned pass = 0; pass < 2; pass++) {
++                nir_foreach_function_impl(impl, s) {
++                        nir_foreach_block(block, impl) {
++                                nir_foreach_instr(instr, block) {
++                                        if (instr->type != nir_instr_type_tex)
++                                                continue;
++                                        nir_tex_instr *tex = nir_instr_as_tex(instr);
++                                        bool need = nir_tex_instr_need_sampler(tex);
++                                        if ((pass == 0) != need)
++                                                continue;
++                                        int k = find_slot(so, tex->texture_index,
++                                                          need ? (int)tex->sampler_index : -1);
++                                        if (k < 0)
++                                                return false;
++                                        tex->texture_index = k;
++                                        tex->sampler_index = k;
++                                }
++                        }
++                        nir_progress(true, impl, nir_metadata_control_flow);
++                }
++        }
++        nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
++        return true;
++}
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 6bec2e0..301c535 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -12,6 +12,7 @@ files_libv3d = files(
+   'cube_nir.cpp',
+   'fixed_compute.cpp',
+   'images.cpp',
++  'cl_samplers.c',
+   'geometry.cpp',
+   'v3d_blit.c',
+   'v3d_bufmgr.c',
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index fcee795..7b35e2f 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -328,6 +328,9 @@ v3d_context_destroy(struct pipe_context *pctx)
+ 
+         v3d_flush(pctx);
+ 
++        if (v3d->cl_default_sampler)
++                pctx->delete_sampler_state(pctx, v3d->cl_default_sampler);
++
+         /* Make sure all jobs are done before destroying the context */
+         drmSyncobjWait(v3d->fd, &v3d->out_sync, 1, INT64_MAX,
+                        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 5fb7404..955a1f5 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -266,6 +266,11 @@ struct v3d_uncompiled_shader {
+ 
+         uint64_t command_image_mask;
+         uint32_t command_geometry_stride;
++        /* OpenCL kernels: combined unit -> bound view / sampler (cl_samplers.c). */
++        uint8_t cl_slots;
++        bool cl_kernel;
++        int8_t cl_tex[V3D_MAX_TEXTURE_SAMPLERS];
++        int8_t cl_sampler[V3D_MAX_TEXTURE_SAMPLERS];
+         unsigned divisor_slot;
+         struct nir_shader *bounded_nir;
+         unsigned char bounded_digest[BLAKE3_KEY_LEN];
+@@ -275,6 +280,8 @@ struct v3d_uncompiled_shader {
+         unsigned char blake3[BLAKE3_KEY_LEN];
+ };
+ 
++bool v3d_pair_cl_samplers(struct nir_shader *s, struct v3d_uncompiled_shader *so);
++
+ struct v3d_compiled_shader {
+         uint32_t point_extent;
+         uint16_t point_mode;
+@@ -799,6 +806,8 @@ struct v3d_context {
+         struct util_dynarray global_buffers;
+         unsigned command_base_vertex;
+         /** @} */
++        /* Nearest/clamp sampler for OpenCL image reads without a sampler. */
++        void *cl_default_sampler;
+ };
+ 
+ struct v3d_rasterizer_state {
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index dd3dff9..c38ee62 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -399,8 +399,10 @@ command_uncompiled(struct pipe_context *pctx,
+                 s = tgsi_to_nir(ir, pctx->screen, false);
+         }
+ 
+-        if (s->info.stage == MESA_SHADER_KERNEL)
++        if (s->info.stage == MESA_SHADER_KERNEL) {
+                 s->info.stage = MESA_SHADER_COMPUTE;
++                so->cl_kernel = true;
++        }
+ 
+         if (s->info.stage == MESA_SHADER_FRAGMENT &&
+             s->info.outputs_written & BITFIELD_BIT(FRAG_RESULT_COLOR)) {
+@@ -465,6 +467,12 @@ command_uncompiled(struct pipe_context *pctx,
+          */
+         NIR_PASS(_, s, v3d_nir_lower_uniform_offset_to_bytes);
+ 
++        if (so->cl_kernel && !v3d_pair_cl_samplers(s, so)) {
++                ralloc_free(s);
++                free(so);
++                return NULL;
++        }
++
+         NIR_PASS(_, s, v3d_nir_lower_textures);
+ 
+         /* Garbage collect dead instructions */
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index c485de1..623b271 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -40,6 +40,8 @@
+ #include "util/u_transfer_helper.h"
+ #include "util/ralloc.h"
+ #include "util/xmlconfig.h"
++#include "util/mesa-blake3.h"
++#include "util/build_id.h"
+ 
+ #include <xf86drm.h>
+ #include "v3d_screen.h"
+@@ -192,6 +194,13 @@ v3d_init_shader_caps(struct v3d_screen *screen)
+                         screen->has_cache_flush ? PIPE_MAX_SHADER_IMAGES : 0;
+ 
+                 caps->supported_irs = 1 << PIPE_SHADER_IR_NIR;
++
++                /* V3D 7.1 has native 16-bit float add/mul/min/max and the
++                 * compiler widens the rest (as v3dv's shaderFloat16). Compute
++                 * only: it gives OpenCL cl_khr_fp16; ES compute shaders may
++                 * then run mediump at 16 bits, which ES allows. */
++                caps->fp16 = i == MESA_SHADER_COMPUTE &&
++                             screen->devinfo.ver >= 71;
+         }
+ }
+ 
+@@ -245,6 +254,7 @@ v3d_init_compute_caps(struct v3d_screen *screen)
+ 
+         caps->max_compute_units = 1;
+         caps->subgroup_sizes = 16;
++        caps->max_subgroups = caps->max_threads_per_block / 16;
+ }
+ 
+ static void
+@@ -304,7 +314,13 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+ 
+         caps->query_timestamp =
+         caps->query_time_elapsed = screen->has_cpu_queue && screen->has_multisync;
+-        caps->texture_sampler_independent = false;
++        /* We take timestamps on the CPU and the clocks on both Pi4 and Pi5
++         * run at 54MHz (upstream Mesa).
++         */
++        caps->timer_resolution = 19;
++        /* Only rusticl reads this. OpenCL kernels get combined units
++         * built from their image/sampler pairs (cl_samplers.c). */
++        caps->texture_sampler_independent = true;
+ 
+         /* We can't enable this flag, because it results in load_ubo
+          * intrinsics across a 16b boundary, but v3d's TMU general
+@@ -427,6 +443,7 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+                 screen->devinfo.compat_rev == 2 && screen->has_cache_flush && screen->has_csd;
+ 
+         caps->native_fence_fd = true;
++        caps->cl_gl_sharing = true;
+ 
+         caps->clip_planes = 0;
+         caps->depth_clip_disable = screen->devinfo.ver >= 71;
+@@ -472,7 +489,12 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+               PIPE_SHADER_SUBGROUP_FEATURE_BALLOT | PIPE_SHADER_SUBGROUP_FEATURE_SHUFFLE |
+               PIPE_SHADER_SUBGROUP_FEATURE_SHUFFLE_RELATIVE |
+               PIPE_SHADER_SUBGROUP_FEATURE_VOTE | PIPE_SHADER_SUBGROUP_FEATURE_ARITHMETIC |
+-              PIPE_SHADER_SUBGROUP_FEATURE_QUAD;
++              PIPE_SHADER_SUBGROUP_FEATURE_QUAD |
++              /* Lowered by the shared compiler (lower_reduce,
++               * lower_rotate_to_shuffle), as v3dv exposes them. */
++              PIPE_SHADER_SUBGROUP_FEATURE_CLUSTERED |
++              PIPE_SHADER_SUBGROUP_FEATURE_ROTATE |
++              PIPE_SHADER_SUBGROUP_FEATURE_ROTATE_CLUSTERED;
+            caps->shader_subgroup_quad_all_stages = false;
+    }
+ }
+@@ -803,6 +825,35 @@ v3d_screen_get_fd(struct pipe_screen *pscreen)
+         return screen->fd;
+ }
+ 
++/* Same device UUID as v3dv (init_uuids), so GL, Vulkan and OpenCL agree that
++ * they run on one device (CL/GL sharing, EXT_external_objects). */
++static void
++v3d_screen_get_device_uuid(struct pipe_screen *pscreen, char *uuid)
++{
++        struct v3d_screen *screen = v3d_screen(pscreen);
++        uint32_t vendor_id = 0x14E4;
++        uint32_t device_id = screen->devinfo.ver == 42 ? 0xBE485FD3 : 0x55701C33;
++        uint8_t blake3[BLAKE3_KEY_LEN];
++        blake3_hasher ctx;
++
++        _mesa_blake3_init(&ctx);
++        _mesa_blake3_update(&ctx, &vendor_id, sizeof(vendor_id));
++        _mesa_blake3_update(&ctx, &device_id, sizeof(device_id));
++        _mesa_blake3_final(&ctx, blake3);
++        memcpy(uuid, blake3, PIPE_UUID_SIZE);
++}
++
++static void
++v3d_screen_get_driver_uuid(struct pipe_screen *pscreen, char *uuid)
++{
++        const struct build_id_note *note =
++                build_id_find_nhdr_for_addr(v3d_screen_get_driver_uuid);
++
++        memset(uuid, 0, PIPE_UUID_SIZE);
++        if (note && build_id_length(note) >= PIPE_UUID_SIZE)
++                memcpy(uuid, build_id_data(note), PIPE_UUID_SIZE);
++}
++
+ struct pipe_screen *
+ v3d_screen_create(int fd, const struct pipe_screen_config *config,
+                   struct renderonly *ro)
+@@ -814,6 +865,8 @@ v3d_screen_create(int fd, const struct pipe_screen_config *config,
+ 
+         pscreen->destroy = v3d_screen_destroy;
+         pscreen->get_screen_fd = v3d_screen_get_fd;
++        pscreen->get_device_uuid = v3d_screen_get_device_uuid;
++        pscreen->get_driver_uuid = v3d_screen_get_driver_uuid;
+         pscreen->context_create = v3d_context_create;
+         pscreen->is_format_supported = v3d_screen_is_format_supported;
+         pscreen->get_canonical_format = v3d_screen_get_compatible_tlb_format;
+@@ -932,6 +985,11 @@ v3d_screen_create(int fd, const struct pipe_screen_config *config,
+                                          (struct pipe_shader_caps *)pscreen->shader_caps,
+                                          (struct pipe_caps *)&pscreen->caps))
+                         goto fail;
++                /* 64-bit integers are lowered to 32-bit pairs by nir_lower_int64
++                 * (lower_int64_options), which the soft-FP64 library already
++                 * depends on. Advertising them gives OpenCL its full profile.
++                 */
++                ((struct pipe_caps *)&pscreen->caps)->int64 = true;
+         }
+ 
+         return pscreen;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index a4ce21d..cacee8e 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -2938,6 +2938,54 @@ v3d_set_global_binding(struct pipe_context *pctx,
+         }
+ }
+ 
++
++/* OpenCL kernels address combined units (cl_samplers.c). Present the bound
++ * views and samplers in that layout for the duration of the launch. */
++static void
++v3d_launch_grid_cl(struct pipe_context *pctx, const struct pipe_grid_info *info)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        struct v3d_uncompiled_shader *cs = v3d->prog.bind_compute;
++
++        if (!cs || !cs->cl_kernel || !cs->cl_slots) {
++                v3d_launch_grid(pctx, info);
++                return;
++        }
++
++        struct v3d_texture_stateobj *t = &v3d->tex[MESA_SHADER_COMPUTE];
++        struct v3d_texture_stateobj saved = *t;
++
++        if (!v3d->cl_default_sampler) {
++                const struct pipe_sampler_state def = {
++                        .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
++                        .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
++                        .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
++                        .min_img_filter = PIPE_TEX_FILTER_NEAREST,
++                        .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
++                        .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
++                };
++                v3d->cl_default_sampler = pctx->create_sampler_state(pctx, &def);
++        }
++
++        memset(t->textures, 0, sizeof(t->textures));
++        memset(t->samplers, 0, sizeof(t->samplers));
++        for (unsigned k = 0; k < cs->cl_slots; k++) {
++                int tex = cs->cl_tex[k], smp = cs->cl_sampler[k];
++
++                t->textures[k] = tex < (int)saved.num_textures ? saved.textures[tex] : NULL;
++                t->samplers[k] = smp >= 0 && smp < (int)saved.num_samplers &&
++                                 saved.samplers[smp] ? saved.samplers[smp] :
++                                 v3d->cl_default_sampler;
++        }
++        t->num_textures = t->num_samplers = cs->cl_slots;
++        v3d->dirty |= V3D_DIRTY_COMPTEX;
++
++        v3d_launch_grid(pctx, info);
++
++        *t = saved;
++        v3d->dirty |= V3D_DIRTY_COMPTEX;
++}
++
+ void
+ v3dX(draw_init)(struct pipe_context *pctx)
+ {
+@@ -2947,7 +2995,7 @@ v3dX(draw_init)(struct pipe_context *pctx)
+         pctx->clear_render_target = v3d_clear_render_target;
+         pctx->clear_depth_stencil = v3d_clear_depth_stencil;
+         if (v3d_context(pctx)->screen->has_csd) {
+-                pctx->launch_grid = v3d_launch_grid;
++                pctx->launch_grid = v3d_launch_grid_cl;
+                 pctx->set_global_binding = v3d_set_global_binding;
+         }
+ }
+diff --git a/src/gallium/frontends/rusticl/mesa/pipe/device.rs b/src/gallium/frontends/rusticl/mesa/pipe/device.rs
+index 1b28128..9c5ad78 100644
+--- a/src/gallium/frontends/rusticl/mesa/pipe/device.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/device.rs
+@@ -80,6 +80,8 @@ fn get_enabled_devs() -> HashMap<String, u32> {
+         "panfrost",
+         #[cfg(rusticl_enable_radeonsi)]
+         "radeonsi",
++        #[cfg(rusticl_enable_v3d)]
++        "v3d",
+     ];
+ 
+     // I wished we could use different iterators, but that's not really working out.

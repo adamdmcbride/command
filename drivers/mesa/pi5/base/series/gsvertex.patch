@@ -1,0 +1,62 @@
+--- a/src/compiler/nir/nir_lower_io_indirect_loads.c
++++ b/src/compiler/nir/nir_lower_io_indirect_loads.c
+@@ -29,6 +29,7 @@
+    nir_variable *var[INTERP_MODE_COUNT];
+    nir_variable *centroid[INTERP_MODE_COUNT];
+    nir_variable *sample[INTERP_MODE_COUNT];
++   nir_variable **gs_vertices;
+    unsigned first_comp;
+    unsigned last_comp;
+    bool declared;
+@@ -76,7 +77,7 @@
+ }
+ 
+ static nir_variable **
+-get_load_once_variable(mesa_shader_stage stage, nir_intrinsic_instr *intr,
++get_load_once_variable(nir_shader *shader, nir_intrinsic_instr *intr,
+                        lower_io_indir_loads_state *state)
+ {
+    if (intr->intrinsic == nir_intrinsic_load_interpolated_input) {
+@@ -105,9 +106,31 @@
+       /* The per-vertex input is loaded at the beginning (not in place) only
+        * if the vertex index is constant.
+        */
+-      if (!nir_scalar_is_const(nir_scalar_resolved(intr->src[0].ssa, 0)))
++      nir_scalar vertex = nir_scalar_resolved(intr->src[0].ssa, 0);
++      if (!nir_scalar_is_const(vertex))
+          return NULL;
+-   } else if (stage == MESA_SHADER_TESS_CTRL && nir_is_output_load(intr)) {
++
++      /* Slot-only lowering builds one temporary for one vertex.  The same
++       * array location on a different GS input vertex has different data.
++       * Full vertex lowering already builds a two-dimensional temporary.
++       */
++      if (shader->info.stage == MESA_SHADER_GEOMETRY &&
++          intr->intrinsic == nir_intrinsic_load_per_vertex_input &&
++          !(state->options & nir_io_indirect_loads_lower_vertex_index)) {
++         unsigned count = shader->info.gs.vertices_in;
++         unsigned v = nir_scalar_as_uint(vertex);
++         if (v >= count)
++            return NULL;
++
++         var_info *var = get_load_var(intr, state);
++         if (!var->gs_vertices) {
++            var->gs_vertices = rzalloc_array(shader, nir_variable *, count);
++            if (!var->gs_vertices)
++               return NULL;
++         }
++         return &var->gs_vertices[v];
++      }
++   } else if (shader->info.stage == MESA_SHADER_TESS_CTRL && nir_is_output_load(intr)) {
+       /* TCS output arrays are reloaded at every indirect load. */
+       return NULL;
+    }
+@@ -190,7 +213,7 @@
+           (vertex_index_src && !nir_scalar_is_const(vertex_index))) {
+          nir_variable *temp = NULL;
+          nir_variable **array =
+-            get_load_once_variable(b->shader->info.stage, intr, state);
++            get_load_once_variable(b->shader, intr, state);
+          unsigned first_comp, last_comp;
+          unsigned intr_component = nir_intrinsic_component(intr);
+ 

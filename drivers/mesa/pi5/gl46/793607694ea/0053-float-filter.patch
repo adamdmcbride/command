@@ -1,0 +1,284 @@
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 4ae54131c98..b5d2854a723 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -512,6 +512,14 @@ struct v3d_key {
+ #define V3D_WRAP_CLAMP                  3  /* GL_CLAMP, linear */
+ #define V3D_WRAP_MIPMAP                 (1 << 6)  /* min filter uses mip levels */
+ #define V3D_WRAP_MIP_LINEAR             (1 << 7)
++/* The same field, bits 8-12: linear filtering of a 32-bit float texture,
++ * which the TMU cannot filter; lower_float_filter filters in the shader.
++ */
++#define V3D_FF_ON                       (1 << 8)
++#define V3D_FF_MAG_LINEAR               (1 << 9)
++#define V3D_FF_MIN_LINEAR               (1 << 10)
++#define V3D_FF_MIPMAP                   (1 << 11)
++#define V3D_FF_MIP_LINEAR               (1 << 12)
+ 
+ struct v3d_fs_key {
+         struct v3d_key base;
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 440735b2386..40d180ea8d5 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -1044,6 +1044,166 @@ lower_wrap_emulation(nir_builder *b, nir_tex_instr *tex, void *data)
+         return true;
+ }
+ 
++/* Linear filtering of 32-bit float textures (V3D_FF_*): the TMU returns
++ * their texels unfiltered, so each footprint texel is read with a lookup at
++ * its centre (the hardware wrap and border still apply, and a centred
++ * lookup returns the texel whatever the filter does) and blended here, per
++ * mip level, as GL's filtering rules say: the magnification filter when the
++ * LOD is <= 0, otherwise the minification filter on the nearest level or on
++ * the two nearest levels. Texel offsets are folded into the coordinate.
++ */
++static nir_def *
++ff_level(nir_builder *b, nir_tex_instr *tex, nir_def *coord, nir_def *offset,
++         nir_def *level, nir_def *lod, bool linear)
++{
++        const bool rect = tex->sampler_dim == GLSL_SAMPLER_DIM_RECT;
++        const unsigned n = tex->coord_components - (tex->is_array ? 1 : 0);
++        nir_def *size = rect ? NULL : wrap_level_size(b, tex, level);
++        nir_def *u[3], *inv[3] = { NULL, NULL, NULL };
++        for (unsigned j = 0; j < n; j++) {
++                nir_def *c = nir_channel(b, coord, j);
++                if (!rect)
++                        inv[j] = nir_frcp(b, nir_channel(b, size, j));
++                u[j] = rect ? c : nir_fmul(b, c, nir_channel(b, size, j));
++                if (offset)
++                        u[j] = nir_fadd(b, u[j], nir_i2f32(b, nir_channel(b, offset, j)));
++        }
++        nir_def *layer = tex->is_array ? nir_channel(b, coord, n) : NULL;
++        nir_def *comp[4];
++        if (!linear) {
++                for (unsigned j = 0; j < n; j++)
++                        comp[j] = rect ? u[j] : nir_fmul(b, u[j], inv[j]);
++                if (layer)
++                        comp[n] = layer;
++                return wrap_lookup_lod(b, tex, nir_vec(b, comp, tex->coord_components), lod);
++        }
++        nir_def *i0[3], *f[3];
++        for (unsigned j = 0; j < n; j++) {
++                nir_def *t = nir_fadd_imm(b, u[j], -0.5);
++                i0[j] = nir_ffloor(b, t);
++                f[j] = nir_fsub(b, t, i0[j]);
++        }
++        nir_def *r[8];
++        for (unsigned k = 0; k < (1u << n); k++) {
++                for (unsigned j = 0; j < n; j++) {
++                        nir_def *centre = nir_fadd_imm(b, i0[j], ((k >> j) & 1) ? 1.5 : 0.5);
++                        comp[j] = rect ? centre : nir_fmul(b, centre, inv[j]);
++                }
++                if (layer)
++                        comp[n] = layer;
++                r[k] = wrap_lookup_lod(b, tex, nir_vec(b, comp, tex->coord_components), lod);
++        }
++        /* Blend along s, then t, then r. */
++        for (unsigned j = 0; j < n; j++) {
++                unsigned half = 1u << (n - 1 - j);
++                for (unsigned k = 0; k < half; k++)
++                        r[k] = v3d_lerp(b, r[2 * k], r[2 * k + 1], nir_f2fN(b, f[j], r[2 * k]->bit_size));
++                /* r[2k] and r[2k+1] differ in the lowest remaining axis. */
++        }
++        return r[0];
++}
++
++static bool
++lower_float_filter(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++        const struct v3d_key *key = data;
++
++        if (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
++            tex->op != nir_texop_txl)
++                return false;
++        if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
++            tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
++            tex->sampler_dim != GLSL_SAMPLER_DIM_3D &&
++            tex->sampler_dim != GLSL_SAMPLER_DIM_RECT)
++                return false;
++        if (tex->is_sparse || tex->is_shadow ||
++            nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
++            nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0 ||
++            nir_tex_instr_src_index(tex, nir_tex_src_projector) >= 0 ||
++            tex->sampler_index >= ARRAY_SIZE(key->wrap_emulation))
++                return false;
++        const uint16_t mode = key->wrap_emulation[tex->sampler_index];
++        if (!(mode & V3D_FF_ON))
++                return false;
++        int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++        if (ci < 0)
++                return false;
++
++        b->cursor = nir_before_instr(&tex->instr);
++        nir_def *coord = tex->src[ci].src.ssa;
++        int oi = nir_tex_instr_src_index(tex, nir_tex_src_offset);
++        int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
++        nir_def *offset = oi >= 0 ? tex->src[oi].src.ssa : NULL;
++        const bool mag_linear = mode & V3D_FF_MAG_LINEAR;
++        const bool min_linear = mode & V3D_FF_MIN_LINEAR;
++        nir_def *zero = nir_imm_float(b, 0.0);
++
++        nir_def *result;
++        if (tex->sampler_dim == GLSL_SAMPLER_DIM_RECT) {
++                /* No levels and no LOD query: the magnification filter. */
++                result = ff_level(b, tex, coord, offset, zero, zero, mag_linear);
++                nir_def_replace(&tex->def, result);
++                return true;
++        }
++
++        nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels,
++                                                  1, nir_type_int32, false, false);
++        nir_def *top = nir_i2f32(b, nir_iadd_imm(b, levels, -1));
++        nir_def *raw, *level;
++        if (tex->op == nir_texop_txl) {
++                raw = nir_f2f32(b, tex->src[nir_tex_instr_src_index(tex, nir_tex_src_lod)].src.ssa);
++                level = nir_fclamp(b, raw, zero, top);
++        } else {
++                nir_def *q = nir_build_texture_query(b, tex, nir_texop_lod, 2,
++                                                     nir_type_float32, true, false);
++                if (bi >= 0) {
++                        raw = nir_fadd(b, nir_channel(b, q, 1),
++                                       nir_f2f32(b, tex->src[bi].src.ssa));
++                        level = nir_fclamp(b, raw, zero, top);
++                } else {
++                        raw = nir_channel(b, q, 1);
++                        level = nir_fclamp(b, nir_channel(b, q, 0), zero, top);
++                }
++        }
++
++        if (!(mode & V3D_FF_MIPMAP) && mag_linear == min_linear) {
++                result = ff_level(b, tex, coord, offset, zero, raw, mag_linear);
++        } else {
++                nir_push_if(b, nir_fle_imm(b, raw, 0.0));
++                nir_def *mag = ff_level(b, tex, coord, offset, zero, raw, mag_linear);
++                nir_push_else(b, NULL);
++                nir_def *min;
++                if (!(mode & V3D_FF_MIPMAP)) {
++                        min = ff_level(b, tex, coord, offset, zero, raw, min_linear);
++                } else if (mode & V3D_FF_MIP_LINEAR) {
++                        nir_def *l0 = nir_ffloor(b, level);
++                        nir_def *l1 = nir_fmin(b, nir_fadd_imm(b, l0, 1.0), top);
++                        nir_def *f = nir_fsub(b, level, l0);
++                        nir_def *r0 = ff_level(b, tex, coord, offset, l0, l0, min_linear);
++                        nir_def *r1 = ff_level(b, tex, coord, offset, l1, l1, min_linear);
++                        min = v3d_lerp(b, r0, r1, nir_f2fN(b, f, r0->bit_size));
++                } else {
++                        nir_def *l = nir_fmax(b, nir_fadd_imm(b, nir_fceil(b,
++                                                  nir_fadd_imm(b, level, 0.5)), -1.0), zero);
++                        min = ff_level(b, tex, coord, offset, l, l, min_linear);
++                }
++                nir_pop_if(b, NULL);
++                result = nir_if_phi(b, mag, min);
++        }
++        nir_def_replace(&tex->def, result);
++        return true;
++}
++
++static bool
++v3d_has_float_filter(const struct v3d_key *key)
++{
++        for (unsigned i = 0; i < ARRAY_SIZE(key->wrap_emulation); i++) {
++                if (key->wrap_emulation[i] & V3D_FF_ON)
++                        return true;
++        }
++        return false;
++}
++
+ static bool
+ v3d_has_wrap_emulation(const struct v3d_key *key)
+ {
+@@ -1140,7 +1300,7 @@ v3d_lower_nir(struct v3d_compile *c)
+                 NIR_PASS(_, c->s, nir_shader_tex_pass, lower_compute_implicit_lod,
+                          nir_metadata_control_flow, NULL);
+         NIR_PASS(_, c->s, v3d_nir_lower_atomic_wrap);
+-        if (v3d_has_wrap_emulation(c->key)) {
++        if (v3d_has_wrap_emulation(c->key) || v3d_has_float_filter(c->key)) {
+                 /* Projection and gradients first, so the wrap emulation
+                  * sees the final coordinate and an explicit LOD.
+                  */
+@@ -1152,6 +1312,8 @@ v3d_lower_nir(struct v3d_compile *c)
+                 NIR_PASS(_, c->s, nir_lower_tex, &pre);
+                 NIR_PASS(_, c->s, nir_shader_tex_pass, lower_wrap_emulation,
+                          nir_metadata_control_flow, (void *)c->key);
++                NIR_PASS(_, c->s, nir_shader_tex_pass, lower_float_filter,
++                         nir_metadata_none, (void *)c->key);
+         }
+         NIR_PASS(_, c->s, nir_lower_tex, &tex_options);
+         NIR_PASS(_, c->s, nir_lower_system_values);
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 426ad761d39..060b8e10126 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -1226,6 +1226,8 @@ void v3d_ensure_prim_counts_allocated(struct v3d_context *ctx);
+ 
+ uint16_t v3d_wrap_emulation(const struct pipe_sampler_state *ss,
+                             enum pipe_texture_target target);
++uint16_t v3d_float_filter_emulation(const struct pipe_sampler_state *ss,
++                                    const struct pipe_sampler_view *view);
+ void v3d_flag_dirty_sampler_state(struct v3d_context *v3d,
+                                   mesa_shader_stage shader);
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 92fae6b7cdf..1c8134361cf 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -937,6 +937,32 @@ v3d_wrap_emulation(const struct pipe_sampler_state *ss, enum pipe_texture_target
+         return m;
+ }
+ 
++/* OES_texture_float_linear and desktop GL: the TMU returns 32-bit float
++ * texels unfiltered, so a linear filter on one is done in the shader
++ * (V3D_FF_*). Cube maps keep the hardware result (their seams would need
++ * the face selection in the shader too).
++ */
++uint16_t
++v3d_float_filter_emulation(const struct pipe_sampler_state *ss,
++                           const struct pipe_sampler_view *view)
++{
++        enum pipe_format f = view->format;
++        if (view->target == PIPE_TEXTURE_CUBE || view->target == PIPE_TEXTURE_CUBE_ARRAY ||
++            view->target == PIPE_BUFFER || !util_format_is_float(f) ||
++            util_format_is_depth_or_stencil(f) ||
++            util_format_get_component_bits(f, UTIL_FORMAT_COLORSPACE_RGB,
++                                           util_format_get_first_non_void_channel(f)) != 32)
++                return 0;
++        const bool mag = ss->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
++        const bool min = ss->min_img_filter == PIPE_TEX_FILTER_LINEAR;
++        const bool mipl = ss->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR;
++        if (!mag && !min && !mipl)
++                return 0;
++        return V3D_FF_ON | (mag ? V3D_FF_MAG_LINEAR : 0) | (min ? V3D_FF_MIN_LINEAR : 0) |
++               (ss->min_mip_filter != PIPE_TEX_MIPFILTER_NONE ? V3D_FF_MIPMAP : 0) |
++               (mipl ? V3D_FF_MIP_LINEAR : 0);
++}
++
+ static void
+ v3d_setup_shared_key(struct v3d_context *v3d, struct v3d_key *key,
+                      struct v3d_texture_stateobj *texstate)
+@@ -955,8 +981,10 @@ v3d_setup_shared_key(struct v3d_context *v3d, struct v3d_key *key,
+                 const struct pipe_sampler_state *ss =
+                         i < texstate->num_samplers ? texstate->samplers[i] : NULL;
+                 if (ss && i < ARRAY_SIZE(key->wrap_emulation) &&
+-                    sampler->target != PIPE_BUFFER)
+-                        key->wrap_emulation[i] = v3d_wrap_emulation(ss, sampler->target);
++                    sampler->target != PIPE_BUFFER) {
++                        key->wrap_emulation[i] = v3d_wrap_emulation(ss, sampler->target) |
++                                                 v3d_float_filter_emulation(ss, sampler);
++                }
+ 
+                 uint8_t return_size =
+                         v3d_get_tex_return_size(devinfo, sampler->format);
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index ecc938b764e..9e544f049f5 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -316,6 +316,8 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->signed_vertex_buffer_offset = true;
+         caps->shader_pack_half_float = true;
+         caps->texture_half_float_linear = true;
++        /* 32-bit float filtering in the shader (v3d_float_filter_emulation). */
++        caps->texture_float_linear = true;
+         caps->framebuffer_no_attachment = true;
+         caps->fs_face_is_integer_sysval = true;
+         caps->tgsi_texcoord = true;

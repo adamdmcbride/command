@@ -1,0 +1,274 @@
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 509b21b..8febe88 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -1067,6 +1067,37 @@ ntq_fsign(struct v3d_compile *c, struct qreg src)
+         return vir_MOV(c, t);
+ }
+ 
++/* EXT_window_rectangles. A pixel is inside [min, max) exactly when
++ * (x - minx) | (maxx - 1 - x) | (y - miny) | (maxy - 1 - y) is not negative,
++ * and inside any rectangle when the AND of those words is not negative.
++ */
++static void
++ntq_emit_window_rects(struct v3d_compile *c)
++{
++        const struct v3d_fs_key *key = c->fs_key;
++        struct qreg acc = vir_uniform_ui(c, ~0u);
++        if (key->window_count) {
++                struct qreg x = vir_XCD(c);
++                struct qreg y = vir_YCD(c);
++                for (unsigned i = 0; i < key->window_count; i++) {
++                        const uint16_t *r = key->window_rects[i];
++                        struct qreg v =
++                                vir_OR(c,
++                                       vir_OR(c, vir_SUB(c, x, vir_uniform_ui(c, r[0])),
++                                              vir_SUB(c, vir_uniform_ui(c, r[2] - 1), x)),
++                                       vir_OR(c, vir_SUB(c, y, vir_uniform_ui(c, r[1])),
++                                              vir_SUB(c, vir_uniform_ui(c, r[3] - 1), y)));
++                        acc = i ? vir_AND(c, acc, v) : v;
++                }
++        }
++        /* Include: drop pixels outside every rectangle (acc negative).
++         * Exclude: drop pixels inside one (acc not negative).
++         */
++        vir_set_pf(c, vir_MOV_dest(c, vir_nop_reg(), acc), V3D_QPU_PF_PUSHN);
++        vir_set_cond(vir_SETMSF_dest(c, vir_nop_reg(), vir_uniform_ui(c, 0)),
++                     key->window_include ? V3D_QPU_COND_IFA : V3D_QPU_COND_IFNA);
++}
++
+ static void
+ emit_fragcoord_input(struct v3d_compile *c, int attr)
+ {
+@@ -5321,6 +5352,8 @@ nir_to_vir(struct v3d_compile *c)
+                 break;
+         case MESA_SHADER_FRAGMENT:
+                 ntq_setup_fs_inputs(c);
++                if (c->fs_key->window_include || c->fs_key->window_count)
++                        ntq_emit_window_rects(c);
+                 break;
+         case MESA_SHADER_COMPUTE:
+                 break;
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index b54d267..8552203 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -388,6 +388,12 @@ struct v3d_fs_key {
+         struct v3d_key base;
+         /* ARB_pipeline_statistics_query: count invocations. */
+         bool count_invocations;
++        /* EXT_window_rectangles: keep fragments inside (include) or
++         * outside any of the rectangles, [minx, miny, maxx, maxy).
++         */
++        bool window_include;
++        uint8_t window_count;
++        uint16_t window_rects[8][4];
+         bool command_views;
+         bool is_points;
+         bool is_lines;
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 30d386a..3d13ed4 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -1377,6 +1377,12 @@ v3d_nir_lower_fs_late(struct v3d_compile *c)
+                 nir_progress(true, impl, nir_metadata_none);
+         }
+ 
++        /* EXT_window_rectangles: the test itself is emitted at the top of
++         * the VIR program (ntq_emit_window_rects).
++         */
++        if (c->fs_key->window_include || c->fs_key->window_count)
++                c->s->info.fs.uses_discard = true;
++
+         /* Cull distances: see v3d_nir_lower_cull.c. */
+         if (c->fs_key->cull_count)
+                 NIR_PASS(_, c->s, v3d_nir_lower_cull_fs, c->fs_key->cull_count);
+diff --git a/src/gallium/drivers/v3d/v3d_blit.c b/src/gallium/drivers/v3d/v3d_blit.c
+index b886b72..84caabd 100644
+--- a/src/gallium/drivers/v3d/v3d_blit.c
++++ b/src/gallium/drivers/v3d/v3d_blit.c
+@@ -1315,6 +1315,34 @@ v3d_blit(struct pipe_context *pctx, const struct pipe_blit_info *blit_info)
+         if (v3d_blackhole(v3d))
+                 return;
+         v3d->noop_bypass++;
+-        v3d_blit_inner(pctx, blit_info);
++        if (blit_info->window_rectangle_include || blit_info->num_window_rectangles ||
++            v3d->window_rects.include || v3d->window_rects.num) {
++                /* A blit is limited by its own window rectangles (none for
++                 * internal blits), drawn through the fragment shader.
++                 */
++                const struct v3d_window_rects saved = v3d->window_rects;
++                const unsigned off = v3d->window_rects_off;
++                v3d->window_rects_off = 0;
++                v3d_set_window_rectangles(pctx, blit_info->window_rectangle_include,
++                                          blit_info->num_window_rectangles,
++                                          blit_info->window_rectangles);
++                struct pipe_blit_info info = *blit_info;
++                if (info.render_condition_enable && !v3d_render_condition_check(v3d)) {
++                        info.mask = 0;
++                } else if (info.window_rectangle_include || info.num_window_rectangles) {
++                        /* Keep the TLB and TFU paths out: draw it. */
++                        v3d_stencil_blit(pctx, &info);
++                        v3d_render_blit(pctx, &info);
++                        if (info.mask)
++                                mesa_loge("v3d: blit with window rectangles not drawn");
++                } else {
++                        v3d_blit_inner(pctx, &info);
++                }
++                v3d->window_rects = saved;
++                v3d->window_rects_off = off;
++                v3d->dirty |= V3D_DIRTY_UNCOMPILED_FS;
++        } else {
++                v3d_blit_inner(pctx, blit_info);
++        }
+         v3d->noop_bypass--;
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index 632d428..7b1826e 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -432,6 +432,19 @@ v3d_render_condition_check(struct v3d_context *v3d)
+ static const struct pipe_stream_output_info *
+ v3d_linked_capture(struct pipe_context *, struct patch_bindings *);
+ 
++void
++v3d_set_window_rectangles(struct pipe_context *pctx, bool include,
++                          unsigned num, const struct pipe_scissor_state *rects)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        v3d->window_rects.include = include;
++        v3d->window_rects.num = MIN2(num, PIPE_MAX_WINDOW_RECTANGLES);
++        if (num)
++                memcpy(v3d->window_rects.rects, rects,
++                       v3d->window_rects.num * sizeof(*rects));
++        v3d->dirty |= V3D_DIRTY_UNCOMPILED_FS;
++}
++
+ static void
+ v3d_set_frontend_noop(struct pipe_context *pctx, bool enable)
+ {
+@@ -484,6 +497,7 @@ v3d_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
+         pctx->memory_barrier = v3d_memory_barrier;
+         pctx->set_debug_callback = u_default_set_debug_callback;
+         pctx->set_frontend_noop = v3d_set_frontend_noop;
++        pctx->set_window_rectangles = v3d_set_window_rectangles;
+         pctx->emit_string_marker = v3d_emit_string_marker;
+         pctx->invalidate_resource = v3d_invalidate_resource;
+         pctx->get_sample_position = v3d_get_sample_position;
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index f018205..bbbd596 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -789,6 +789,16 @@ struct v3d_context {
+          */
+         bool frontend_noop;
+         unsigned noop_bypass;
++        /* EXT_window_rectangles: tested in the fragment shader. A blit
++         * uses its own rectangles; clears of a surface ignore them
++         * (window_rects_off).
++         */
++        struct v3d_window_rects {
++                bool include;
++                uint8_t num;
++                struct pipe_scissor_state rects[PIPE_MAX_WINDOW_RECTANGLES];
++        } window_rects;
++        unsigned window_rects_off;
+         struct v3d_feedback_totals stream_feedback[V3D_MAX_VERTEX_STREAMS];
+         uint32_t stream_tf_prims[V3D_MAX_VERTEX_STREAMS];
+         uint32_t stream_prims_generated[V3D_MAX_VERTEX_STREAMS];
+@@ -967,6 +977,8 @@ struct pipe_context *v3d_context_create(struct pipe_screen *pscreen,
+ void v3d_program_init(struct pipe_context *pctx);
+ void v3d_program_fini(struct pipe_context *pctx);
+ void v3d_query_init(struct pipe_context *pctx);
++void v3d_set_window_rectangles(struct pipe_context *pctx, bool include,
++                               unsigned num, const struct pipe_scissor_state *rects);
+ bool v3d_vs_layer_needed(struct v3d_context *v3d, const struct pipe_draw_info *info);
+ void v3d_vs_layer_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
+                        unsigned drawid_offset,
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 20bfb7e..878e664 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -975,6 +975,18 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_FRAGMENT]);
+         key->ucp_enables = v3d->rasterizer->base.clip_plane_enable;
+         key->count_invocations = v3d->stats_queries && v3d->active_queries;
++        if (!v3d->window_rects_off &&
++            (v3d->window_rects.include || v3d->window_rects.num)) {
++                key->window_include = v3d->window_rects.include;
++                key->window_count = v3d->window_rects.num;
++                for (unsigned i = 0; i < v3d->window_rects.num; i++) {
++                        const struct pipe_scissor_state *r = &v3d->window_rects.rects[i];
++                        key->window_rects[i][0] = r->minx;
++                        key->window_rects[i][1] = r->miny;
++                        key->window_rects[i][2] = r->maxx;
++                        key->window_rects[i][3] = r->maxy;
++                }
++        }
+         {
+                 /* Cull distances of the last pre-raster stage. */
+                 struct v3d_uncompiled_shader *last =
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index d78518a..cfa31c4 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -318,6 +318,8 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->image_atomic_inc_wrap = true;
+         /* AMD_vertex_shader_layer/viewport_index: v3d_vs_layer.c. */
+         caps->vs_layer_viewport = true;
++        /* EXT_window_rectangles: fragment shader test (v3d_program.c). */
++        caps->max_window_rectangles = PIPE_MAX_WINDOW_RECTANGLES;
+         caps->query_pipeline_statistics = true;
+         caps->query_pipeline_statistics_single = true;
+         caps->memobj = true;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index a0bb226..f17948e 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -2637,14 +2637,44 @@ v3d_set_global_binding(struct pipe_context *pctx,
+         }
+ }
+ 
++/* Surface clears ignore EXT_window_rectangles. */
++static void
++v3d_clear_render_target_whole(struct pipe_context *pctx, struct pipe_surface *ps,
++                              const union pipe_color_union *color,
++                              unsigned x, unsigned y, unsigned w, unsigned h,
++                              bool render_condition_enabled)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        v3d->window_rects_off++;
++        v3d->dirty |= V3D_DIRTY_UNCOMPILED_FS;
++        v3d_clear_render_target(pctx, ps, color, x, y, w, h, render_condition_enabled);
++        v3d->window_rects_off--;
++        v3d->dirty |= V3D_DIRTY_UNCOMPILED_FS;
++}
++
++static void
++v3d_clear_depth_stencil_whole(struct pipe_context *pctx, struct pipe_surface *ps,
++                              unsigned buffers, double depth, unsigned stencil,
++                              unsigned x, unsigned y, unsigned w, unsigned h,
++                              bool render_condition_enabled)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        v3d->window_rects_off++;
++        v3d->dirty |= V3D_DIRTY_UNCOMPILED_FS;
++        v3d_clear_depth_stencil(pctx, ps, buffers, depth, stencil, x, y, w, h,
++                                render_condition_enabled);
++        v3d->window_rects_off--;
++        v3d->dirty |= V3D_DIRTY_UNCOMPILED_FS;
++}
++
+ void
+ v3dX(draw_init)(struct pipe_context *pctx)
+ {
+         pctx->draw_vbo = v3d_draw_vbo;
+         pctx->draw_vbo_buffers = util_draw_vbo_buffers;
+         pctx->clear = v3d_clear;
+-        pctx->clear_render_target = v3d_clear_render_target;
+-        pctx->clear_depth_stencil = v3d_clear_depth_stencil;
++        pctx->clear_render_target = v3d_clear_render_target_whole;
++        pctx->clear_depth_stencil = v3d_clear_depth_stencil_whole;
+         if (v3d_context(pctx)->screen->has_csd) {
+                 pctx->launch_grid = v3d_launch_grid;
+                 pctx->set_global_binding = v3d_set_global_binding;

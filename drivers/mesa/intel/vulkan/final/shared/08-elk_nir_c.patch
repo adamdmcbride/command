@@ -1,0 +1,59 @@
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index 5f04df9..4f38d26 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -1534,6 +1534,8 @@ hsw_vec4_word(nir_builder *b, const nir_alu_src *input, unsigned lane,
+          return NULL;
+       if (nir_src_is_const(input->src))
+          return nir_imm_int(b, nir_src_comp_as_uint(input->src, c));
++      if (nir_def_instr(input->src.ssa)->type == nir_instr_type_undef)
++         return nir_imm_int(b, 0);
+       nir_alu_instr *src = nir_src_as_alu(input->src);
+       if (!src)
+          return NULL;
+@@ -1547,6 +1549,17 @@ hsw_vec4_word(nir_builder *b, const nir_alu_src *input, unsigned lane,
+          lane = c;
+          continue;
+       }
++      if (src->op == nir_op_b2f16 || src->op == nir_op_b2i16 ||
++          src->op == nir_op_b2i8) {
++         /* nir_opt_algebraic folds f2f16(b2f32(a)) back to b2f16 */
++         nir_def *cond = nir_channel(b, src->src[0].src.ssa,
++                                     src->src[0].swizzle[c]);
++         if (cond->bit_size != 1)
++            cond = nir_ine_imm(b, cond, 0);
++         return nir_bcsel(b, cond,
++                          nir_imm_int(b, src->op == nir_op_b2f16 ? 0x3c00 : 1),
++                          nir_imm_int(b, 0));
++      }
+       unsigned from = src->src[0].src.ssa->bit_size;
+       if (from != 32) {
+          if ((from != 8 && from != 16) ||
+@@ -1610,6 +1623,12 @@ hsw_vec4_extend(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+    case nir_op_u2u32:
+    case nir_op_f2f32:
+       break;
++   case nir_op_f2i32:
++   case nir_op_f2u32:
++      /* nir_opt_algebraic folds f2i32(f2f32(a@16)) to f2i32(a) */
++      if (bits != 16)
++         return false;
++      break;
+    case nir_op_pack_32_2x16_split:
+    case nir_op_pack_32_4x8_split:
+       parts = 32 / bits;
+@@ -1632,8 +1651,13 @@ hsw_vec4_extend(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+       }
+       if (alu->op == nir_op_i2i32)
+          v = nir_ishr_imm(b, nir_ishl_imm(b, v, 32 - bits), 32 - bits);
+-      if (alu->op == nir_op_f2f32)
++      if (alu->op == nir_op_f2f32 || alu->op == nir_op_f2i32 ||
++          alu->op == nir_op_f2u32)
+          v = nir_channel(b, nir_unpack_half_2x16(b, v), 0);
++      if (alu->op == nir_op_f2i32)
++         v = nir_f2i32(b, v);
++      else if (alu->op == nir_op_f2u32)
++         v = nir_f2u32(b, v);
+       out[i] = v;
+    }
+    nir_def_rewrite_uses(&alu->def, nir_vec(b, out, alu->def.num_components));

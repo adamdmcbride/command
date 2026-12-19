@@ -1,0 +1,411 @@
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -14,6 +14,14 @@
+ #include <array>
+ #include <cstdint>
+ #include <limits>
++
++extern "C" capture_plan v3d_pack_stream_output(const pipe_stream_output_info *src,
++                                              pipe_stream_output_info *dst){
++    mesh::feedback::Packing plan;
++    const auto result=plan.build(*src);
++    if(result==CAPTURE_PACK)*dst=plan.dense;
++    return result;
++}
+ 
+ extern "C" bool v3d_patch_keep_gs(const nir_shader *s){
+     if(!s||s->info.stage!=MESA_SHADER_GEOMETRY)return false;
+--- a/src/gallium/drivers/v3d/patches/dispatch.h
++++ b/src/gallium/drivers/v3d/patches/dispatch.h
+@@ -45,7 +45,13 @@
+     PATCH_IDLE, PATCH_OK, PATCH_EMPTY, PATCH_BAD_DRAW, PATCH_BAD_STAGE,
+     PATCH_BAD_BINDING, PATCH_CAPACITY, PATCH_ALLOC, PATCH_COMPILE, PATCH_NO_REPLY
+ };
++enum capture_plan { CAPTURE_BAD, CAPTURE_DIRECT, CAPTURE_PACK };
++enum capture_plan v3d_pack_stream_output(const struct pipe_stream_output_info *,
++                                         struct pipe_stream_output_info *);
+ struct patch_state {
++    const struct pipe_stream_output_info *(*capture)(struct pipe_context *,struct patch_bindings *);
++    enum mesa_prim capture_mode;
++    bool in_capture;
+     struct patch_counter *generated;
+     pipe_draw_func forward;
+     struct nir_shader *control, *evaluation;
+--- a/src/gallium/drivers/v3d/patches/route.hpp
++++ b/src/gallium/drivers/v3d/patches/route.hpp
+@@ -4,6 +4,7 @@
+ #include "stages.hpp"
+ #include "feedback.hpp"
+ #include <new>
++#include "interleave.hpp"
+ 
+ namespace mesh {
+ patch_result execute(pipe_context *,patch_state &,patch_bindings &,
+@@ -42,6 +43,10 @@
+                      const pipe_draw_indirect_info *args,const pipe_draw_start_count_bias *range,unsigned n) {
+         auto &state=*lookup(c,nullptr);
+         if (info->mode!=MESA_PRIM_PATCHES) {
++            if(!state.in_capture && state.capture && state.capture(c,nullptr)){
++                state.last=feedback::draw(c,state,info,id,args,range,n);
++                return;
++            }
+             state.forward(c,info,id,args,range,n);
+             return;
+         }
+--- a/src/gallium/drivers/v3d/patches/scatter.hpp
++++ b/src/gallium/drivers/v3d/patches/scatter.hpp
+@@ -72,9 +72,9 @@
+     }
+     patch_result prepare(pipe_context *c,const patch_bindings &b,
+                          const pipe_stream_output_info &layout,
+-                         const pipe_stream_output_info &dense,unsigned max_rows){
++                         const pipe_stream_output_info &dense,unsigned max_rows,bool ordinary=false){
+         if(!b.target_count||b.target_count>PIPE_MAX_SO_BUFFERS||
+-           !max_rows||max_rows>16u*index_stride)return PATCH_CAPACITY;
++           !max_rows||(!ordinary&&max_rows>16u*index_stride))return PATCH_CAPACITY;
+         if(ctx){
+             for(unsigned i=0;i<b.target_count;++i)
+                 if(stride[i]!=layout.stride[i]||packed[i]!=dense.stride[i])return PATCH_BAD_STAGE;
+@@ -101,9 +101,10 @@
+             pipe_so_target_reference(&original[i],dst);
+         }
+         for(unsigned i=0;i<b.target_count;++i){
+-            const auto bytes=4*std::max(1u,available)*packed[i];
+-            if(4ull*available*stride[i]>dev->caps.max_shader_buffer_size||
+-               bytes>dev->caps.max_shader_buffer_size)return PATCH_CAPACITY;
++            const auto bytes=4ull*std::max(1u,available)*packed[i];
++            if((!ordinary&&4ull*available*stride[i]>dev->caps.max_shader_buffer_size)||
++               4ull*stride[i]>dev->caps.max_shader_buffer_size||
++               bytes>UINT32_MAX||(!ordinary&&bytes>dev->caps.max_shader_buffer_size))return PATCH_CAPACITY;
+             auto storage=pipe_buffer_create(dev,PIPE_BIND_STREAM_OUTPUT|PIPE_BIND_SHADER_BUFFER,
+                                             PIPE_USAGE_DEFAULT,bytes);
+             if(!storage)return PATCH_ALLOC;
+@@ -154,17 +155,23 @@
+             auto &cursor=*b.targets[i].offset;
+             auto dst=original[i];
+             if(b.submit_readers)b.submit_readers(ctx,dst->buffer);
+-            pipe_shader_buffer views[]={
+-                {stage[i]->buffer,0,unsigned(4*rows*packed[i])},
+-                {dst->buffer,dst->buffer_offset+4*cursor*stride[i],unsigned(4*rows*stride[i])}
+-            };
++            const unsigned chunk=std::min<uint64_t>(16u*index_stride,
++                ctx->screen->caps.max_shader_buffer_size/(4*stride[i]));
+             ctx->bind_compute_state(ctx,code[i]);
+-            ctx->set_shader_buffers(ctx,MESA_SHADER_COMPUTE,0,2,views,2);
+-            pipe_grid_info grid{};
+-            grid.work_dim=1;
+-            grid.block[0]=lanes;grid.block[1]=grid.block[2]=1;
+-            grid.grid[0]=unsigned((rows+lanes-1)/lanes);grid.grid[1]=grid.grid[2]=1;
+-            ctx->launch_grid(ctx,&grid);
++            for(unsigned first=0;first<rows;){
++                const unsigned count=std::min(chunk,unsigned(rows)-first);
++                pipe_shader_buffer views[]={
++                    {stage[i]->buffer,4*first*packed[i],4*count*packed[i]},
++                    {dst->buffer,dst->buffer_offset+4*(cursor+first)*stride[i],4*count*stride[i]}
++                };
++                ctx->set_shader_buffers(ctx,MESA_SHADER_COMPUTE,0,2,views,2);
++                pipe_grid_info grid{};
++                grid.work_dim=1;
++                grid.block[0]=lanes;grid.block[1]=grid.block[2]=1;
++                grid.grid[0]=(count+lanes-1)/lanes;grid.grid[1]=grid.grid[2]=1;
++                ctx->launch_grid(ctx,&grid);
++                first+=count;
++            }
+             cursor+=unsigned(rows);
+             *b.targets[i].recorded=cursor;
+         }
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/interleave.hpp
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "scatter.hpp"
++
++namespace mesh::feedback {
++// Gallium buffer numbers may be sparse. V3D writes packed contiguous
++// words. Keep the public bindings in slot[] and number only live outputs.
++struct Packing {
++    pipe_stream_output_info layout{},dense{};
++    unsigned slot[PIPE_MAX_SO_BUFFERS]{},count{};
++    capture_plan build(const pipe_stream_output_info &src){
++        if(!src.num_outputs||src.num_outputs>PIPE_MAX_SO_OUTPUTS)return CAPTURE_BAD;
++        unsigned used[PIPE_MAX_SO_BUFFERS]={},words=0;
++        for(unsigned j=0;j<src.num_outputs;++j){
++            const auto &v=src.output[j];
++            const unsigned i=v.output_buffer;
++            if(i>=PIPE_MAX_SO_BUFFERS||v.stream||!v.num_components||
++               v.num_components+v.start_component>4||src.stride[i]>64||
++               v.dst_offset<used[i]||v.dst_offset+v.num_components>src.stride[i])
++                return CAPTURE_BAD;
++            used[i]=v.dst_offset+v.num_components;
++            words+=v.num_components;
++        }
++        if(words>64)return CAPTURE_BAD;
++        for(unsigned i=0;i<PIPE_MAX_SO_BUFFERS;++i){
++            if(!used[i])continue;
++            slot[count]=i;
++            layout.stride[count]=src.stride[i];
++            for(unsigned j=0;j<src.num_outputs;++j){
++                if(src.output[j].output_buffer!=i)continue;
++                auto &v=layout.output[layout.num_outputs++];
++                v=src.output[j];
++                v.output_buffer=count;
++            }
++            ++count;
++        }
++        dense=layout;
++        // Bound every target to the shortest whole primitive, even
++        // when multiple interleaved buffers have no internal gaps.
++        return compact(dense)||count!=1||slot[0]?CAPTURE_PACK:CAPTURE_DIRECT;
++    }
++};
++
++inline patch_result draw(pipe_context *c,patch_state &s,const pipe_draw_info *info,
++                         unsigned id,const pipe_draw_indirect_info *args,
++                         const pipe_draw_start_count_bias *range,unsigned n){
++    patch_bindings b{};
++    const auto *out=s.capture(c,&b);
++    const auto mode=s.capture_mode;
++    const unsigned width=mode==MESA_PRIM_POINTS?1:mode==MESA_PRIM_LINES?2:
++                         mode==MESA_PRIM_TRIANGLES?3:0;
++    Packing plan;
++    if(!width||!out||plan.build(*out)!=CAPTURE_PACK||
++       b.target_count>PIPE_MAX_SO_BUFFERS||!b.target_count)return PATCH_BAD_BINDING;
++    if(!n||(!args&&!info->instance_count))return PATCH_EMPTY;
++    const unsigned total=b.target_count;
++    // Preserve all bindings, including inactive ones. The state tracker
++    // can use the first bound target as the DrawTransformFeedback count.
++    pipe_stream_output_target *orig[PIPE_MAX_SO_BUFFERS]={};
++    uint32_t *recorded[PIPE_MAX_SO_BUFFERS]={};
++    for(unsigned i=0;i<total;++i){
++        orig[i]=b.stream[i];
++        recorded[i]=b.targets[i].recorded;
++    }
++    for(unsigned i=0;i<plan.count;++i){
++        const unsigned j=plan.slot[i];
++        if(j>=total||!orig[j])return PATCH_BAD_BINDING;
++        b.targets[i]=b.targets[j];
++        b.stream[i]=orig[j];
++    }
++    b.target_count=plan.count;
++    // A vertex can occur in up to three output vertices per input
++    // element on average for triangle strips/fans. For indirect draws
++    // and GS amplification the destination size supplies a hard bound.
++    unsigned limit=~0u;
++    if(!args&&range&&n==1&&!b.bound_gs){
++        const uint64_t input=uint64_t(range->count)*info->instance_count;
++        if(!input)return PATCH_EMPTY;
++        if(input<=limit/width)limit=unsigned(input)*width;
++    }
++    Scatter copy;
++    auto rc=copy.prepare(c,b,plan.layout,plan.dense,limit,true);
++    if(rc!=PATCH_OK)return rc;
++    pipe_stream_output_target *held[PIPE_MAX_SO_BUFFERS]={};
++    unsigned resume[PIPE_MAX_SO_BUFFERS];
++    for(unsigned i=0;i<total;++i){
++        pipe_so_target_reference(&held[i],orig[i]);
++        resume[i]=~0u;
++    }
++    pipe_resource *saved[2]={};
++    for(unsigned i=0;i<2;++i)pipe_resource_reference(&saved[i],b.ssbo[i].buffer);
++    s.in_capture=true;
++    const auto before=copy.start(b,mode);
++    s.forward(c,info,id,args,range,n);
++    const uint32_t written=b.capture_count(c)-before;
++    c->set_stream_output_targets(c,total,held,resume,mode);
++    const bool ok=copy.store(b,uint64_t(written)*width);
++    c->bind_compute_state(c,b.cs);
++    c->set_shader_buffers(c,MESA_SHADER_COMPUTE,0,2,b.ssbo,3);
++    s.in_capture=false;
++    for(auto &p:saved)pipe_resource_reference(&p,nullptr);
++    for(unsigned i=0;i<total;++i){
++        if(ok&&recorded[i])*recorded[i]=*b.targets[0].recorded;
++        pipe_so_target_reference(&held[i],nullptr);
++    }
++    return ok?PATCH_OK:PATCH_BAD_BINDING;
++}
++}
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -172,6 +172,8 @@
+         uint32_t num_verts = u_vertices_for_prims(prim_type,
+                                                   prims_after - prims_before);
+         for (int i = 0; i < v3d->streamout.num_targets; i++) {
++                if (!v3d->streamout.targets[i])
++                        continue;
+                 struct v3d_stream_output_target *so =
+                         v3d_stream_output_target(v3d->streamout.targets[i]);
+                 so->recorded_vertex_count += num_verts;
+@@ -422,6 +424,9 @@
+         return true;
+ }
+ 
++static const struct pipe_stream_output_info *
++v3d_linked_capture(struct pipe_context *, struct patch_bindings *);
++
+ struct pipe_context *
+ v3d_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
+ {
+@@ -500,8 +505,11 @@
+         util_dynarray_init(&v3d->global_buffers, v3d);
+ 
+         if (devinfo->ver == 71 && devinfo->rev == 10 && devinfo->compat_rev == 2 &&
+-            screen->has_csd && screen->has_cache_flush)
+-                v3d_patch_install(pctx);
++            screen->has_csd && screen->has_cache_flush) {
++                if (!v3d_patch_install(pctx))
++                        goto fail;
++                v3d->patches.capture = v3d_linked_capture;
++        }
+         return &v3d->base;
+ 
+ fail:
+@@ -524,6 +532,35 @@
+         v3d_update_primitive_counters(v);
+         v->dirty |= V3D_DIRTY_STREAMOUT;
+         return v->tf_prims_generated;
++}
++
++static const struct pipe_stream_output_info *
++v3d_linked_capture(struct pipe_context *ctx, struct patch_bindings *b)
++{
++        struct v3d_context *v = v3d_context(ctx);
++        const struct v3d_uncompiled_shader *prog =
++                v->prog.bind_gs ? v->prog.bind_gs : v->prog.bind_vs;
++        if (!v->streamout.num_targets || !prog || !prog->linked_capture)
++                return NULL;
++        if (b) {
++                b->cs = v->prog.bind_compute;
++                b->bound_gs = v->prog.bind_gs;
++                b->capture_count = v3d_patch_capture_count;
++                b->submit_readers = v3d_patch_submit_readers;
++                memcpy(b->ssbo, v->ssbo[MESA_SHADER_COMPUTE].sb, 2 * sizeof(b->ssbo[0]));
++                b->target_count = v->streamout.num_targets;
++                for (unsigned i = 0; i < b->target_count; ++i) {
++                        struct pipe_stream_output_target *pt = v->streamout.targets[i];
++                        if (!pt)
++                                continue;
++                        struct v3d_stream_output_target *so = v3d_stream_output_target(pt);
++                        b->targets[i].offset = &so->offset;
++                        b->targets[i].recorded = &so->recorded_vertex_count;
++                        b->targets[i].bytes = pt->buffer_size;
++                        b->stream[i] = pt;
++                }
++        }
++        return prog->linked_capture;
+ }
+ 
+ struct patch_state *
+@@ -543,7 +580,8 @@
+                         b->geometry = gs->base.ir.nir;
+                         b->bound_gs = v->prog.bind_gs;
+                         b->original_gs = gs->patch_gs;
+-                        b->geometry_output = &gs->base.stream_output;
++                        b->geometry_output = gs->linked_capture ?
++                                gs->linked_capture : &gs->base.stream_output;
+                         /* Retire the current GS job while its counter source
+                          * is still selected, before another program can bind. */
+                         if (b->generated)
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -249,6 +249,7 @@
+         uint64_t command_image_mask;
+         uint32_t command_geometry_stride;
+         struct nir_shader *patch_gs;
++        const struct pipe_stream_output_info *linked_capture;
+         /* For caching */
+         unsigned char blake3[BLAKE3_KEY_LEN];
+ };
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -455,6 +455,18 @@
+ v3d_shader_state_create(struct pipe_context *pctx,
+                         const struct pipe_shader_state *cso)
+ {
++        struct pipe_stream_output_info dense;
++        const struct pipe_stream_output_info *output = &cso->stream_output;
++        if (output->num_outputs && v3d_context(pctx)->patches.capture) {
++                enum capture_plan plan = v3d_pack_stream_output(output, &dense);
++                if (plan == CAPTURE_BAD) {
++                        if (cso->type == PIPE_SHADER_IR_NIR)
++                                ralloc_free(cso->ir.nir);
++                        return NULL;
++                }
++                if (plan == CAPTURE_PACK)
++                        output = &dense;
++        }
+         /* Keep a pre-lowering copy only for geometry programs needing
+          * private numbering or compact transform feedback. */
+         struct nir_shader *saved = NULL;
+@@ -478,10 +490,19 @@
+                 ralloc_steal(so->base.ir.nir, saved);
+                 so->patch_gs = saved;
+         }
+-        if (cso->stream_output.num_outputs &&
++        if (output == &dense) {
++                so->linked_capture = ralloc_memdup(so->base.ir.nir,
++                                                   &cso->stream_output, sizeof(dense));
++                if (!so->linked_capture) {
++                        ralloc_free(so->base.ir.nir);
++                        free(so);
++                        return NULL;
++                }
++        }
++        if (output->num_outputs &&
+             so->base.ir.nir->info.stage == MESA_SHADER_GEOMETRY)
+-                so->base.stream_output = cso->stream_output;
+-        v3d_set_transform_feedback_outputs(so, &cso->stream_output);
++                so->base.stream_output = *output;
++        v3d_set_transform_feedback_outputs(so, output);
+ 
+         return so;
+ }
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -1359,6 +1359,7 @@
+         unsigned i;
+ 
+         assert(num_targets <= ARRAY_SIZE(so->targets));
++        ctx->patches.capture_mode = output_prim;
+ 
+         /* Update recorded vertex counts when we are ending the recording of
+          * transform feedback. We do this when we switch primitive types
+@@ -1372,8 +1373,10 @@
+          * buffer at the existing offset.
+          */
+         for (i = 0; i < num_targets; i++) {
+-                if (offsets[i] != (unsigned)-1)
++                if (targets[i] && offsets[i] != (unsigned)-1) {
+                         v3d_stream_output_target(targets[i])->offset = offsets[i];
++                        v3d_stream_output_target(targets[i])->recorded_vertex_count = 0;
++                }
+ 
+                 pipe_so_target_reference(&so->targets[i], targets[i]);
+         }
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -547,6 +547,8 @@
+                         uint32_t vertices_written =
+                                 map[V3D_PRIM_COUNTS_TF_WRITTEN] * mesa_vertices_per_prim(prim_mode);
+                         for (int i = 0; i < v3d->streamout.num_targets; i++) {
++                                if (!v3d->streamout.targets[i])
++                                        continue;
+                                 v3d_stream_output_target(v3d->streamout.targets[i])->offset +=
+                                         vertices_written;
+                         }
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1456,9 +1456,12 @@
+          * vertices were written.
+          */
+         if (!v3d->prog.gs && !v3d->prim_restart) {
+-                for (int i = 0; i < v3d->streamout.num_targets; i++)
++                for (int i = 0; i < v3d->streamout.num_targets; i++) {
++                        if (!v3d->streamout.targets[i])
++                                continue;
+                         v3d_stream_output_target(v3d->streamout.targets[i])->offset +=
+                                 u_stream_outputs_for_vertices(info->mode, draws[0].count);
++                }
+         }
+ 
+         v3d_update_job_tlb_load_store(job);

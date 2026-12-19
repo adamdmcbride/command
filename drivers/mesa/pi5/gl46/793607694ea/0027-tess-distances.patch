@@ -1,0 +1,72 @@
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index a2e91543ada..99143a67e71 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -11,9 +11,20 @@ static_assert(pitch==8192);
+ // A TES output becomes a vertex-stage output for the existing fragment
+ // shader. Keep the linked semantic and component, even across location holes.
+ // Mesa's unlowering pass expects static stores to use a single zero-based slot.
++// gl_ClipDistance and gl_CullDistance written by the final TES. They stay
++// compact outputs of the vertex-stage program, which the V3D vertex shader
++// lowers as it does for an application VS (clip planes, 0003's culling).
++static constexpr uint64_t distance_slots=VARYING_BIT_CLIP_DIST0|VARYING_BIT_CLIP_DIST1|
++                                         VARYING_BIT_CULL_DIST0|VARYING_BIT_CULL_DIST1;
+ static bool valid_output(nir_intrinsic_instr *o,bool intermediate=false){
+     auto sem=nir_intrinsic_io_semantics(o);
+     const unsigned slot=sem.location;
++    if(slot<64&&(distance_slots&BITFIELD64_BIT(slot))){
++        auto value=o->src[0].ssa;
++        return !intermediate&&value->bit_size==32&&value->num_components&&
++               nir_intrinsic_component(o)+value->num_components<=4&&
++               !sem.high_16bits&&nir_src_is_const(o->src[1]);
++    }
+     auto value=o->src[0].ssa;
+     const unsigned n=value->num_components, component=nir_intrinsic_component(o);
+     const unsigned mask=nir_intrinsic_write_mask(o);
+@@ -143,7 +154,8 @@ static nir_shader *lower(nir_shader *tes,const Grid &g,uint64_t patch_bytes,uint
+     if(!g.fits(UINT32_MAX,patch_bytes)||xy_bytes>UINT32_MAX||patches*pitch*8>xy_bytes||
+        tes->info.stage!=MESA_SHADER_TESS_EVAL||
+        tes->info.num_ssbos||!exec_list_is_empty(&tes->variables)||
+-       (tes->info.outputs_written&~(VARYING_BIT_POS|VARYING_BIT_PSIZ|Grid::generic)))return nullptr;
++       (tes->info.outputs_written&~(VARYING_BIT_POS|VARYING_BIT_PSIZ|Grid::generic|
++                                    (g.geometry?0:distance_slots))))return nullptr;
+     const auto mode=tes->info.tess._primitive_mode;
+     if(mode!=TESS_PRIMITIVE_TRIANGLES&&mode!=TESS_PRIMITIVE_QUADS&&mode!=TESS_PRIMITIVE_ISOLINES)return nullptr;
+     auto s=nir_shader_clone(nullptr,tes);
+diff --git a/src/gallium/drivers/v3d/patches/tess/control.hpp b/src/gallium/drivers/v3d/patches/tess/control.hpp
+index 885be0f8d0f..37009232069 100644
+--- a/src/gallium/drivers/v3d/patches/tess/control.hpp
++++ b/src/gallium/drivers/v3d/patches/tess/control.hpp
+@@ -16,8 +16,11 @@ struct Grid {
+     uint32_t in, out, patches, instances;
+     uint32_t patch_slots=1, first_patch=0, first_instance=0;
+     static constexpr uint64_t generic = BITFIELD64_RANGE(VARYING_SLOT_VAR0,MAX_VARYING);
++    // gl_ClipDistance and gl_CullDistance (both compact float arrays).
+     static constexpr uint64_t clip = BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0) |
+-                                     BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST1);
++                                     BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST1) |
++                                     BITFIELD64_BIT(VARYING_SLOT_CULL_DIST0) |
++                                     BITFIELD64_BIT(VARYING_SLOT_CULL_DIST1);
+     uint64_t mask = VARYING_BIT_POS | VARYING_BIT_VAR(0);
+     // Mesa Poly's poly_load_per_vertex_input uses the VS mask, separately
+     // from the TCS output mask. V3D uses offsets in a private SSBO.
+@@ -133,14 +136,17 @@ static inline void guard_patches(nir_function_impl *fn,const Grid &g,unsigned ta
+ // component can be expressed either as CLIP_DIST1, or CLIP_DIST0 plus
+ // one vec4. Resolve it exactly once, before counting occupied slots.
+ static inline bool clip_slot(unsigned loc) {
+-    return loc == VARYING_SLOT_CLIP_DIST0 || loc == VARYING_SLOT_CLIP_DIST1;
++    return loc == VARYING_SLOT_CLIP_DIST0 || loc == VARYING_SLOT_CLIP_DIST1 ||
++           loc == VARYING_SLOT_CULL_DIST0 || loc == VARYING_SLOT_CULL_DIST1;
+ }
+ static inline bool valid_clip(nir_io_semantics sem, nir_src offset, const Grid &g) {
+     if (!clip_slot(sem.location) || !sem.num_slots ||
+         offset.ssa->bit_size != 32 || offset.ssa->num_components != 1 ||
+         !nir_src_is_const(offset)) return false;
+     const unsigned index = nir_src_as_uint(offset);
+-    if (index >= sem.num_slots || index > unsigned(VARYING_SLOT_CLIP_DIST1 - sem.location))
++    const unsigned last = sem.location <= VARYING_SLOT_CLIP_DIST1 ? VARYING_SLOT_CLIP_DIST1 :
++                                                                   VARYING_SLOT_CULL_DIST1;
++    if (index >= sem.num_slots || index > last - sem.location)
+         return false;
+     return (g.mask & BITFIELD64_BIT(sem.location + index)) != 0;
+ }

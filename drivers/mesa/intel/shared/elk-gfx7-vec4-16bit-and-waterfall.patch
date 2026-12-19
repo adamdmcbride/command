@@ -1,0 +1,164 @@
+diff --git a/src/intel/compiler/elk/elk_compiler.c b/src/intel/compiler/elk/elk_compiler.c
+index 767493f..795d777 100644
+--- a/src/intel/compiler/elk/elk_compiler.c
++++ b/src/intel/compiler/elk/elk_compiler.c
+@@ -85,6 +85,12 @@ elk_compiler_create(void *mem_ctx, const struct intel_device_info *devinfo)
+           * range. Small loops still use the normal unroller. */
+          if (devinfo->platform == INTEL_PLATFORM_HSW && i == MESA_SHADER_GEOMETRY)
+             nir_options->max_unroll_iterations = 8;
++         /* Gfx7 has no HF arithmetic and the vec4 backend has no 16-bit
++          * ALU fallback: don't let nir_opt_algebraic narrow fmin, fmax,
++          * bcsel or comparisons to 16 bits after the driver widened them.
++          */
++         if (devinfo->ver < 8)
++            nir_options->support_16bit_alu = false;
+       }
+ 
+       /* Prior to Gfx6, there are no three source operations, and Gfx11 loses
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index 5f04df9..4f38d26 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -1534,6 +1534,8 @@ hsw_vec4_word(nir_builder *b, const nir_alu_src *input, unsigned lane,
+          return NULL;
+       if (nir_src_is_const(input->src))
+          return nir_imm_int(b, nir_src_comp_as_uint(input->src, c));
++      if (nir_def_instr(input->src.ssa)->type == nir_instr_type_undef)
++         return nir_imm_int(b, 0);
+       nir_alu_instr *src = nir_src_as_alu(input->src);
+       if (!src)
+          return NULL;
+@@ -1547,6 +1549,17 @@ hsw_vec4_word(nir_builder *b, const nir_alu_src *input, unsigned lane,
+          lane = c;
+          continue;
+       }
++      if (src->op == nir_op_b2f16 || src->op == nir_op_b2i16 ||
++          src->op == nir_op_b2i8) {
++         /* nir_opt_algebraic folds f2f16(b2f32(a)) back to b2f16 */
++         nir_def *cond = nir_channel(b, src->src[0].src.ssa,
++                                     src->src[0].swizzle[c]);
++         if (cond->bit_size != 1)
++            cond = nir_ine_imm(b, cond, 0);
++         return nir_bcsel(b, cond,
++                          nir_imm_int(b, src->op == nir_op_b2f16 ? 0x3c00 : 1),
++                          nir_imm_int(b, 0));
++      }
+       unsigned from = src->src[0].src.ssa->bit_size;
+       if (from != 32) {
+          if ((from != 8 && from != 16) ||
+@@ -1610,6 +1623,12 @@ hsw_vec4_extend(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+    case nir_op_u2u32:
+    case nir_op_f2f32:
+       break;
++   case nir_op_f2i32:
++   case nir_op_f2u32:
++      /* nir_opt_algebraic folds f2i32(f2f32(a@16)) to f2i32(a) */
++      if (bits != 16)
++         return false;
++      break;
+    case nir_op_pack_32_2x16_split:
+    case nir_op_pack_32_4x8_split:
+       parts = 32 / bits;
+@@ -1632,8 +1651,13 @@ hsw_vec4_extend(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+       }
+       if (alu->op == nir_op_i2i32)
+          v = nir_ishr_imm(b, nir_ishl_imm(b, v, 32 - bits), 32 - bits);
+-      if (alu->op == nir_op_f2f32)
++      if (alu->op == nir_op_f2f32 || alu->op == nir_op_f2i32 ||
++          alu->op == nir_op_f2u32)
+          v = nir_channel(b, nir_unpack_half_2x16(b, v), 0);
++      if (alu->op == nir_op_f2i32)
++         v = nir_f2i32(b, v);
++      else if (alu->op == nir_op_f2u32)
++         v = nir_f2u32(b, v);
+       out[i] = v;
+    }
+    nir_def_rewrite_uses(&alu->def, nir_vec(b, out, alu->def.num_components));
+diff --git a/src/intel/compiler/elk/elk_vec4_generator.cpp b/src/intel/compiler/elk/elk_vec4_generator.cpp
+index e6d2f12..7a33e12 100644
+--- a/src/intel/compiler/elk/elk_vec4_generator.cpp
++++ b/src/intel/compiler/elk/elk_vec4_generator.cpp
+@@ -1978,7 +1978,34 @@ generate_code(struct elk_codegen *p,
+ 
+       case ELK_SHADER_OPCODE_BROADCAST:
+          assert(inst->force_writemask_all);
+-         elk_broadcast(p, dst, src[0], src[1]);
++         if (inst->src[2].file == IMM) {
++            /* Command HasVK (read_first_invocation): copy the chosen
++             * vertex's vec4 into both SIMD4x2 halves, not only the first.
++             * src[1] is 0 or 1 in the first half (FIND_LIVE_CHANNEL).
++             */
++            elk_push_insn_state(p);
++            elk_set_default_mask_control(p, ELK_MASK_DISABLE);
++            elk_set_default_exec_size(p, ELK_EXECUTE_8);
++            if (src[0].file == ELK_IMMEDIATE_VALUE || src[0].vstride == 0) {
++               elk_MOV(p, dst, retype(src[0], dst.type));
++               elk_pop_insn_state(p);
++               break;
++            }
++            elk_inst *sel_flag =
++               elk_MOV(p, retype(elk_null_reg(), ELK_REGISTER_TYPE_UD),
++                       stride(elk_swizzle(src[1], ELK_SWIZZLE_XXXX), 0, 4, 1));
++            elk_inst_set_pred_control(p->devinfo, sel_flag, ELK_PREDICATE_NONE);
++            elk_inst_set_cond_modifier(p->devinfo, sel_flag, ELK_CONDITIONAL_NZ);
++            elk_inst_set_flag_reg_nr(p->devinfo, sel_flag, 1);
++            const struct elk_reg v = retype(src[0], dst.type);
++            elk_inst *sel = elk_SEL(p, dst, stride(suboffset(v, 4), 0, 4, 1),
++                                    stride(v, 0, 4, 1));
++            elk_inst_set_pred_control(p->devinfo, sel, ELK_PREDICATE_NORMAL);
++            elk_inst_set_flag_reg_nr(p->devinfo, sel, 1);
++            elk_pop_insn_state(p);
++         } else {
++            elk_broadcast(p, dst, src[0], src[1]);
++         }
+          break;
+ 
+       case ELK_VS_OPCODE_UNPACK_FLAGS_SIMD4X2:
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index f6cc96c..9b0bdd0 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -794,6 +794,25 @@ vec4_visitor::nir_emit_intrinsic(nir_intrinsic_instr *instr)
+       break;
+    }
+ 
++   case nir_intrinsic_read_first_invocation: {
++      /* nir_lower_non_uniform_access loops: in SIMD4x2 the first live
++       * channel picks one of the two vertices, and BROADCAST copies its
++       * whole vec4.
++       */
++      assert(instr->def.bit_size == 32);
++      src = get_nir_src(instr->src[0], ELK_REGISTER_TYPE_UD,
++                        instr->def.num_components);
++      dest = get_nir_def(instr->def, ELK_REGISTER_TYPE_UD);
++      dest.writemask = nir_component_mask(instr->def.num_components);
++      const src_reg chan_index(this, glsl_uint_type());
++      emit(ELK_SHADER_OPCODE_FIND_LIVE_CHANNEL, dst_reg(chan_index))
++         ->force_writemask_all = true;
++      /* src[2] marks the both-halves form (elk_vec4_generator.cpp) */
++      emit(ELK_SHADER_OPCODE_BROADCAST, dest, src, chan_index, elk_imm_ud(1))
++         ->force_writemask_all = true;
++      break;
++   }
++
+    default:
+       UNREACHABLE("Unknown intrinsic");
+    }
+diff --git a/src/intel/compiler/elk/elk_vec4_visitor.cpp b/src/intel/compiler/elk/elk_vec4_visitor.cpp
+index f63a602..45a7883 100644
+--- a/src/intel/compiler/elk/elk_vec4_visitor.cpp
++++ b/src/intel/compiler/elk/elk_vec4_visitor.cpp
+@@ -769,7 +769,12 @@ vec4_visitor::emit_uniformize(const src_reg &src)
+ 
+    emit(ELK_SHADER_OPCODE_FIND_LIVE_CHANNEL, dst_reg(chan_index))
+       ->force_writemask_all = true;
+-   emit(ELK_SHADER_OPCODE_BROADCAST, dst, src, chan_index)
++   /* Both SIMD4x2 halves get the value (src[2], elk_vec4_generator.cpp):
++    * a uniformized value can be uniformized again (an indirect surface
++    * index of a read_first_invocation result) while only the second
++    * vertex is live, and then reads the upper half.
++    */
++   emit(ELK_SHADER_OPCODE_BROADCAST, dst, src, chan_index, elk_imm_ud(1))
+       ->force_writemask_all = true;
+ 
+    return src_reg(dst);

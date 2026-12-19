@@ -1,0 +1,960 @@
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 72ff69b..0147545 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -20,6 +20,8 @@ files_libv3d = files(
+   'v3d_feedback_query.h',
+   'v3d_stride.cpp',
+   'v3d_stride.h',
++  'v3d_point.cpp',
++  'v3d_point.h',
+   'v3d_clear_plan.cpp',
+   'v3d_clear_plan.h',
+   'v3d_context.c',
+diff --git a/src/gallium/drivers/v3d/v3d_clear_plan.cpp b/src/gallium/drivers/v3d/v3d_clear_plan.cpp
+index 14ca1d0..bf4e64e 100644
+--- a/src/gallium/drivers/v3d/v3d_clear_plan.cpp
++++ b/src/gallium/drivers/v3d/v3d_clear_plan.cpp
+@@ -134,3 +134,44 @@ v3d_plan_color_clear(const pipe_framebuffer_state *fb, uint32_t bo_base,
+     std::copy_n(pending, count, out);
+     return count;
+ }
++
++extern "C" bool
++v3d_plan_color_region(const pipe_framebuffer_state *fb, uint32_t bo_base,
++                      uint32_t bo_size, const pipe_scissor_state *scissor,
++                      v3d_clear_region *out, unsigned capacity, unsigned *count)
++{
++    if (!out || !count || (scissor && (scissor->minx > scissor->maxx ||
++                                       scissor->miny > scissor->maxy)))
++        return false;
++    v3d_clear_window windows[V3D_CLEAR_MAX_WINDOWS];
++    const unsigned n = v3d_plan_color_clear(fb, bo_base, bo_size, windows,
++                                             ARRAY_SIZE(windows));
++    if (!n)
++        return false;
++
++    // Keep every hardware origin aligned. Only the clip moves inside it.
++    const pipe_scissor_state full{0, 0, fb->width, fb->height};
++    const auto &box = scissor ? *scissor : full;
++    v3d_clear_region pending[V3D_CLEAR_MAX_WINDOWS];
++    unsigned used = 0, x = 0, y = 0;
++    for (unsigned i = 0; i < n; ++i) {
++        const auto &w = windows[i];
++        const unsigned left = std::max(x, box.minx);
++        const unsigned bottom = std::max(y, box.miny);
++        const unsigned right = std::min(x + w.width, box.maxx);
++        const unsigned top = std::min(y + w.height, box.maxy);
++        if (left < right && bottom < top) {
++            if (used == capacity)
++                return false;
++            pending[used++] = {w, left - x, bottom - y, right - x, top - y};
++        }
++        x += w.width;
++        if (x == fb->width) {
++            x = 0;
++            y += w.height;
++        }
++    }
++    std::copy_n(pending, used, out);
++    *count = used;
++    return true;
++}
+diff --git a/src/gallium/drivers/v3d/v3d_clear_plan.h b/src/gallium/drivers/v3d/v3d_clear_plan.h
+index b29353d..dfb531e 100644
+--- a/src/gallium/drivers/v3d/v3d_clear_plan.h
++++ b/src/gallium/drivers/v3d/v3d_clear_plan.h
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include <stdint.h>
++#include <stdbool.h>
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -15,6 +16,19 @@ struct pipe_framebuffer_state;
+ unsigned v3d_plan_color_clear(const struct pipe_framebuffer_state *fb,
+                               uint32_t bo_base, uint32_t bo_size,
+                               struct v3d_clear_window *out, unsigned capacity);
++struct pipe_scissor_state;
++struct v3d_clear_region {
++   struct v3d_clear_window window;
++   uint32_t left, bottom, right, top;
++};
++/* Half-open window-local bounds. An empty intersection succeeds with
++ * zero regions. On failure neither output is modified.
++ */
++bool v3d_plan_color_region(const struct pipe_framebuffer_state *fb,
++                           uint32_t bo_base, uint32_t bo_size,
++                           const struct pipe_scissor_state *scissor,
++                           struct v3d_clear_region *out, unsigned capacity,
++                           unsigned *count);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 9932661..e68bded 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -182,6 +182,7 @@ enum v3d_blitter_op {
+ 
+ struct v3d_sampler_view {
+         struct pipe_sampler_view base;
++        uint8_t point_mode;
+         uint32_t p0;
+         uint32_t p1;
+         /* Precomputed swizzles to pass in to the shader key. */
+@@ -256,6 +257,7 @@ struct v3d_uncompiled_shader {
+ };
+ 
+ struct v3d_compiled_shader {
++        uint8_t point_mode;
+         struct pipe_resource *resource;
+         uint32_t offset;
+         uint32_t qpu_size;
+@@ -453,7 +455,7 @@ struct v3d_job {
+          * Width/height of the color framebuffer being rendered to,
+          * for V3D_TILE_RENDERING_MODE_CONFIG.
+          */
+-        /* Zero except for a standalone single-color UIF clear job. */
++        /* Slice-relative offset for an isolated color clear window. */
+         uint32_t clear_window_offset;
+         uint32_t draw_width;
+         uint32_t draw_height;
+@@ -606,6 +608,12 @@ struct v3d_context {
+         struct v3d_job *job;
+         struct v3d_job *pending_tf;
+ 
++        /* Borrowed only for the synchronous blitter draw. Jobs may be
++         * replaced during setup or submitted before the draw returns.
++         */
++        const struct v3d_clear_region *clear_region;
++        bool clear_region_drawn;
++
+         /* Map from struct v3d_job_key to the job for that FBO.
+          */
+         struct hash_table *jobs;
+diff --git a/src/gallium/drivers/v3d/v3d_point.cpp b/src/gallium/drivers/v3d/v3d_point.cpp
+new file mode 100644
+index 0000000..984c386
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_point.cpp
+@@ -0,0 +1,358 @@
++// SPDX-License-Identifier: MIT
++#include "v3d_point.h"
++#include "v3d_resource.h"
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wtype-limits"
++#pragma GCC diagnostic ignored "-Wnarrowing"
++#include "compiler/nir/nir_builder.h"
++#pragma GCC diagnostic pop
++#include "util/mesa-blake3.h"
++#include <cassert>
++#include <cstdint>
++
++// The original view remains logical for TXS and query_levels.
++// The TMU sees tightly stacked UIF layers or the native mip tail. No BO alias or copy.
++extern "C" v3d_point_mode
++v3d_point_layout(const struct v3d_resource *r, const pipe_sampler_view *v,
++                 uint32_t address, uint32_t bytes, v3d_point_shape *shape)
++{
++    const auto &t = r->base;
++    const auto &s = r->slices[0];
++    const auto &u = v->u.tex;
++    if (t.width0 == 16384 && t.height0 == 16384 && t.bind == PIPE_BIND_SAMPLER_VIEW) {
++        const bool cube = t.target == PIPE_TEXTURE_CUBE;
++        if ((!cube && t.target != PIPE_TEXTURE_2D) || v->target != t.target ||
++            v->format != t.format || t.depth0 != 1 || t.nr_samples > 1 || t.nr_storage_samples > 1 ||
++            t.flags || t.next || t.clientptr_heap || t.compression_rate || t.nr_sparse_levels ||
++            !r->tiled || r->scanout || s.ub_pad || s.tiling != V3D_TILING_UIF_XOR ||
++            s.padded_height != 16384 || s.stride != 16384u*r->cpp || s.size != 16384u*s.stride ||
++            u.first_layer || bytes < r->size || !address || address%4096 ||
++            uint64_t(address)+bytes > (1ull<<32))
++            return POINT_DENY;
++        if (cube) {
++            if (r->cpp != 1 || t.format != PIPE_FORMAT_R8_UNORM || t.array_size != 6 ||
++                t.last_level || u.first_level || u.last_level || u.last_layer != 5 ||
++                r->tmu_layer_zero_only || s.offset || r->cube_map_stride != s.size ||
++                r->size != 6*s.size)
++                return POINT_DENY;
++            *shape = {8192,1536,16384};
++            return POINT_CUBE;
++        }
++        if (r->cpp != 4 || t.format != PIPE_FORMAT_R8G8B8A8_UNORM || t.array_size != 1 ||
++            u.last_layer || !r->tmu_layer_zero_only || r->size != r->cube_map_stride ||
++            uint64_t(s.offset)+s.size != r->size || (t.last_level && t.last_level != 14))
++            return POINT_DENY;
++        // Validate all contiguous levels, including the LT and UB-linear tail.
++        unsigned end = r->size;
++        for (unsigned i=0;i<=t.last_level;++i) {
++            const auto &m=r->slices[i];
++            unsigned n=i>12?4:(16384u>>i);
++            auto tiling=i>=12 ? V3D_TILING_LINEARTILE : i==11 ? V3D_TILING_UBLINEAR_1_COLUMN :
++                        i==10 ? V3D_TILING_UBLINEAR_2_COLUMN : i>=7 ? V3D_TILING_UIF_NO_XOR :
++                        V3D_TILING_UIF_XOR;
++            if (m.tiling!=tiling || m.ub_pad || m.stride!=n*4 || m.padded_height!=n ||
++                m.size!=n*n*4 || uint64_t(m.offset)+m.size!=end)
++                return POINT_DENY;
++            end=m.offset;
++        }
++        if (end>=4096 || s.offset%4096)
++            return POINT_DENY;
++        if (t.last_level==14 && u.first_level==1 && u.last_level==14 &&
++            r->slices[1].offset%4096==0)
++            return POINT_TAIL;
++        if (t.last_level==14 && u.first_level==0 && u.last_level==14 &&
++            r->slices[1].offset%4096==0) {
++            *shape={8192,1024,16384};
++            return POINT_CHAIN;
++        }
++        if (u.first_level || u.last_level)
++            return POINT_DENY;
++        *shape={8192,1024,16384};
++        return POINT_SQUARE;
++    }
++    const bool wide = t.width0 == 16384 && t.height0 == 65;
++    const bool tall = t.width0 == 65 && t.height0 == 16384;
++    if (t.target != PIPE_TEXTURE_2D || t.bind != PIPE_BIND_SAMPLER_VIEW)
++        return POINT_NORMAL;
++    if (!wide && !tall)
++        return POINT_DENY;
++    const uint32_t pitch = wide ? 65536 : 384;
++    const uint32_t padded = wide ? 72 : 16384;
++    if (v->target != t.target || v->format != t.format || t.format != PIPE_FORMAT_R8G8B8A8_UNORM ||
++        t.depth0 != 1 || t.array_size != 1 || t.last_level || t.nr_samples > 1 ||
++        t.nr_storage_samples > 1 || u.first_layer || u.last_layer || u.first_level || u.last_level ||
++        t.flags || t.next || t.clientptr_heap || t.compression_rate || t.nr_sparse_levels ||
++        !r->tiled || r->cpp != 4 || r->scanout || r->tmu_layer_zero_only ||
++        s.offset || s.ub_pad || s.stride != pitch || s.padded_height != padded ||
++        s.tiling != (wide ? V3D_TILING_UIF_NO_XOR : V3D_TILING_UIF_XOR) ||
++        s.size != pitch * padded || r->size != s.size || r->cube_map_stride != s.size ||
++        bytes < s.size || !address || address % 4096 || uint64_t(address) + bytes > (1ull << 32))
++        return POINT_DENY;
++    *shape = wide ? v3d_point_shape{72, 512, 144} : v3d_point_shape{8192, 6, 16384};
++    assert(shape->layers * shape->stride64 * 64 == s.size);
++    return wide ? POINT_WIDE : POINT_TALL;
++}
++
++extern "C" v3d_point_mode
++v3d_point_variant(nir_shader *s, v3d_point_mode shape, const pipe_sampler_state *sampler)
++{
++    const bool chain=shape==POINT_CHAIN;
++    const bool cube=shape==POINT_CUBE, tail=shape==POINT_TAIL || chain;
++    if ((!cube && !tail && shape!=POINT_SQUARE && shape!=POINT_WIDE && shape!=POINT_TALL) ||
++        s->info.stage!=MESA_SHADER_COMPUTE)
++        return POINT_DENY;
++    bool found = false, linear = false;
++    nir_foreach_function_impl(fn, s) nir_foreach_block(block, fn) nir_foreach_instr(ins, block) {
++        if (ins->type != nir_instr_type_tex)
++            continue;
++        auto *t = nir_instr_as_tex(ins);
++        if (t->texture_index != 0 || t->is_array || t->is_shadow || t->is_sparse ||
++            t->sampler_dim != (cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D))
++            return POINT_DENY;
++        if (t->op == nir_texop_query_levels && !t->num_srcs)
++            continue;
++        if (chain && t->op == nir_texop_txd) {
++            // Only the normalized, non-array two-dimensional path above.
++            if (t->sampler_index || t->coord_components != 2 || t->num_srcs != 3 ||
++                t->dest_type != nir_type_float32 || t->def.bit_size != 32 ||
++                t->def.num_components != 4)
++                return POINT_DENY;
++            auto vec2 = [t](nir_tex_src_type type) {
++                int i = nir_tex_instr_src_index(t, type);
++                return i >= 0 && t->src[i].src.ssa->bit_size == 32 &&
++                       t->src[i].src.ssa->num_components == 2;
++            };
++            if (!vec2(nir_tex_src_coord) || !vec2(nir_tex_src_ddx) ||
++                !vec2(nir_tex_src_ddy))
++                return POINT_DENY;
++            found = linear = true;
++            continue;
++        }
++        int level = nir_tex_instr_src_index(t, nir_tex_src_lod);
++        if (level < 0 || (!(tail && t->op==nir_texop_txl) &&
++            (!nir_src_is_const(t->src[level].src) || nir_src_as_uint(t->src[level].src) != 0)))
++            return POINT_DENY;
++        // Finalization may append an explicit zero LOD to query_levels.
++        if ((t->op == nir_texop_txs || t->op == nir_texop_query_levels) && t->num_srcs == 1)
++            continue;
++        if (chain && (t->src[level].src.ssa->bit_size != 32 ||
++                      t->src[level].src.ssa->num_components != 1))
++            return POINT_DENY;
++        int c = nir_tex_instr_src_index(t, nir_tex_src_coord);
++        if ((cube || tail) && t->op != nir_texop_txl)
++            return POINT_DENY;
++        if ((t->op != nir_texop_txf && t->op != nir_texop_txl) || c < 0 || t->num_srcs != 2 || t->coord_components != (cube?3:2) ||
++            t->src[c].src.ssa->bit_size != 32 || t->src[c].src.ssa->num_components != (cube?3:2) ||
++            t->def.bit_size != 32 || t->def.num_components != 4 || t->dest_type != nir_type_float32)
++            return POINT_DENY;
++        if (t->op == nir_texop_txl) {
++            if (t->sampler_index)
++                return POINT_DENY;
++            linear = true;
++        }
++        found = true;
++    }
++    if (!found)
++        return POINT_DENY;
++    if (!linear)
++        return shape;
++    auto supported = [](unsigned wrap) {
++        return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE || wrap == PIPE_TEX_WRAP_REPEAT;
++    };
++    if (!sampler || !supported(sampler->wrap_s) || !supported(sampler->wrap_t) ||
++        sampler->min_img_filter != PIPE_TEX_FILTER_LINEAR ||
++        sampler->mag_img_filter != PIPE_TEX_FILTER_LINEAR ||
++        sampler->min_mip_filter != (tail?PIPE_TEX_MIPFILTER_LINEAR:PIPE_TEX_MIPFILTER_NONE) || sampler->max_anisotropy > 1 ||
++        sampler->reduction_mode != PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE ||
++        sampler->compare_mode || sampler->unnormalized_coords ||
++        sampler->lod_bias != 0 || sampler->min_lod != 0 || sampler->max_lod != (chain?14:tail?13:0) ||
++        (cube && (sampler->seamless_cube_map || sampler->wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
++                  sampler->wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE)))
++        return POINT_DENY;
++    return static_cast<v3d_point_mode>(shape | POINT_LINEAR |
++        (sampler->wrap_s == PIPE_TEX_WRAP_REPEAT ? POINT_REPEAT_S : 0) |
++        (sampler->wrap_t == PIPE_TEX_WRAP_REPEAT ? POINT_REPEAT_T : 0));
++}
++
++// Shared by integer and filtered requests. Fold the logical coordinate
++// first, then select the physical column, half-column and XOR row.
++static nir_def *
++physical(nir_builder *b, nir_def *x, nir_def *y, bool tall, nir_def *face=nullptr)
++{
++    if (face) {
++        // One R8 UIF column (64 x 16384) becomes a pair of half columns.
++        // Compensate for both the source and destination odd-column XOR.
++        auto *column=nir_ushr_imm(b,x,6);
++        auto *half=nir_ushr_imm(b,y,13);
++        auto *flip=nir_ishl_imm(b,nir_iand_imm(b,nir_ixor(b,column,half),1),8);
++        auto *u=nir_ior(b,nir_iand_imm(b,x,63),nir_ishl_imm(b,half,6));
++        auto *v=nir_ixor(b,nir_iand_imm(b,y,8191),flip);
++        return nir_vec3(b,u,v,nir_ior(b,column,nir_ishl_imm(b,face,8)));
++    }
++    auto *layer = nir_ushr_imm(b,x,5);
++    if (tall) {
++        // Resetting a view to column zero removes the implicit XOR on
++        // odd source columns. Restore bit 4 of the original 8-pixel row.
++        auto *flip = nir_ishl_imm(b,nir_iand_imm(b,layer,1),7);
++        layer = nir_ior(b,nir_ishl_imm(b,layer,1),nir_ushr_imm(b,y,13));
++        y = nir_ixor(b,nir_iand_imm(b,y,8191),flip);
++    }
++    return nir_vec3(b,nir_iand_imm(b,x,31),y,layer);
++}
++
++struct Axis {
++    nir_def *low, *high, *weight;
++};
++
++static Axis
++axis(nir_builder *b, nir_def *uv, int extent, bool repeat)
++{
++    // Normalize before converting to integers. Even a rounded endpoint
++    // must stay in range after folding the two neighbors separately.
++    auto *u = repeat ? nir_ffract(b,uv) : nir_fsat(b,uv);
++    auto *z = nir_fadd_imm(b,nir_fmul_imm(b,u,float(extent)),-0.5f);
++    auto *base = nir_ffloor(b,z);
++    auto *i = nir_f2i32(b,base);
++    auto *j = nir_iadd_imm(b,i,1);
++    auto *zero = nir_imm_int(b,0);
++    auto *last = nir_imm_int(b,extent-1);
++    auto *lo = nir_bcsel(b,nir_ilt(b,i,zero),repeat?last:zero,i);
++    auto *hi = nir_bcsel(b,nir_ige(b,j,nir_imm_int(b,extent)),repeat?zero:last,j);
++    return {lo,hi,nir_fsub(b,z,base)};
++}
++
++static void
++bilinear(nir_builder *b, nir_tex_instr *t, nir_def *uv, unsigned mode, bool tall)
++{
++    nir_def *face=nullptr;
++    if (mode & POINT_CUBE) {
++        // GL face order +X,-X,+Y,-Y,+Z,-Z. Select in direction space.
++        auto *x=nir_channel(b,uv,0), *y=nir_channel(b,uv,1), *z=nir_channel(b,uv,2);
++        auto *ax=nir_fabs(b,x), *ay=nir_fabs(b,y), *az=nir_fabs(b,z);
++        auto *major=nir_fmax(b,ax,nir_fmax(b,ay,az));
++        auto *mx=nir_fge(b,ax,major), *my=nir_fge(b,ay,az);
++        auto choose=[&](nir_def *a,nir_def *d,nir_def *e){
++            return nir_bcsel(b,mx,a,nir_bcsel(b,my,d,e));
++        };
++        auto *negative=nir_flt(b,choose(x,y,z),nir_imm_float(b,0));
++        auto *base=choose(nir_imm_int(b,0),nir_imm_int(b,2),nir_imm_int(b,4));
++        face=nir_iadd(b,base,nir_b2i32(b,negative));
++        auto *u=choose(nir_bcsel(b,negative,z,nir_fneg(b,z)),x,
++                       nir_bcsel(b,negative,nir_fneg(b,x),x));
++        auto *v=choose(nir_fneg(b,y),nir_bcsel(b,negative,nir_fneg(b,z),z),nir_fneg(b,y));
++        auto *inv=nir_frcp(b,nir_fmax(b,major,nir_imm_float(b,1.17549435e-38f)));
++        auto norm=[&](nir_def *p){
++            return nir_fadd_imm(b,nir_fmul_imm(b,nir_fmul(b,p,inv),0.5f),0.5f);
++        };
++        uv=nir_vec2(b,norm(u),norm(v));
++    }
++    Axis x = axis(b,nir_channel(b,uv,0),(mode&3)==POINT_TALL?65:16384,mode & POINT_REPEAT_S);
++    Axis y = axis(b,nir_channel(b,uv,1),(mode&3)==POINT_WIDE?65:16384,mode & POINT_REPEAT_T);
++    // These are integer array reads. The original hardware sampler
++    // cannot combine taps across two UIF columns or an 8192-row split.
++    auto tap = [&](nir_def *u,nir_def *v) {
++        auto *q = nir_tex_instr_create(b->shader,2);
++        q->op = nir_texop_txf;
++        if ((mode & POINT_CHAIN) == POINT_CHAIN)
++            q->texture_index = 1;
++        q->sampler_dim = GLSL_SAMPLER_DIM_2D;
++        q->is_array = true;
++        q->coord_components = 3;
++        q->dest_type = nir_type_float32;
++        q->src[0].src_type = nir_tex_src_coord;
++        q->src[0].src = nir_src_for_ssa(physical(b,u,v,tall,face));
++        q->src[1].src_type = nir_tex_src_lod;
++        q->src[1].src = nir_src_for_ssa(nir_imm_int(b,0));
++        nir_def_init(&q->instr,&q->def,4,32);
++        nir_builder_instr_insert(b,&q->instr);
++        return &q->def;
++    };
++    auto mix = [&](nir_def *a,nir_def *d,nir_def *f) {
++        return nir_fadd(b,a,nir_fmul(b,nir_fsub(b,d,a),f));
++    };
++    auto *p00 = tap(x.low,y.low);
++    auto *p10 = tap(x.high,y.low);
++    auto *p01 = tap(x.low,y.high);
++    auto *p11 = tap(x.high,y.high);
++    auto *row0 = mix(p00,p10,x.weight);
++    auto *row1 = mix(p01,p11,x.weight);
++    auto *base = mix(row0,row1,y.weight);
++    if ((mode & POINT_CHAIN) == POINT_CHAIN) {
++        // Keep the original normalized TXL on the native 8192 mip tail.
++        // For lod <= 1 the tail returns level 1, then the original LOD
++        // selects the blend. At lod >= 1 use the native result exactly.
++        auto &source = t->src[nir_tex_instr_src_index(t,nir_tex_src_lod)].src;
++        auto *lod = source.ssa;
++        auto *shift = nir_fmax(b,nir_fadd_imm(b,lod,-1.f),nir_imm_float(b,0));
++        nir_src_rewrite(&source,shift);
++        BITSET_SET(b->shader->info.textures_used,1);
++        b->cursor = nir_after_instr(&t->instr);
++        auto *filtered = mix(base,&t->def,nir_fsat(b,lod));
++        auto *answer = nir_bcsel(b,nir_fge(b,lod,nir_imm_float(b,1)),&t->def,filtered);
++        nir_def_rewrite_uses_after(&t->def,answer);
++        return;
++    }
++    nir_def_rewrite_uses(&t->def,base);
++    nir_instr_remove(&t->instr);
++}
++
++static bool
++lower(nir_builder *b, nir_tex_instr *t, void *state)
++{
++    if (t->op != nir_texop_txf && t->op != nir_texop_txl)
++        return false;
++    const auto mode = *static_cast<v3d_point_mode *>(state);
++    if ((mode & POINT_CHAIN) == POINT_TAIL) return false;
++    const bool tall = (mode & 3u) == POINT_TALL || (mode & POINT_SQUARE);
++    b->cursor = nir_before_instr(&t->instr);
++    auto &coord = t->src[nir_tex_instr_src_index(t, nir_tex_src_coord)].src;
++    if (t->op == nir_texop_txl) {
++        assert(mode & POINT_LINEAR);
++        bilinear(b,t,coord.ssa,mode,tall);
++        return true;
++    }
++    auto *x = nir_channel(b, coord.ssa, 0);
++    auto *y = nir_channel(b, coord.ssa, 1);
++    // An unsigned bound check rejects negative coordinates too. Redirect
++    // invalid accesses before the fetch and mask the returned value.
++    auto *ok = nir_iand(b, nir_ult_imm(b,x,(mode&3)==POINT_TALL ? 65 : 16384),
++                          nir_ult_imm(b,y,tall ? 16384 : 65));
++    auto *zero = nir_imm_int(b,0);
++    x = nir_bcsel(b,ok,x,zero);
++    y = nir_bcsel(b,ok,y,zero);
++    nir_src_rewrite(&coord,physical(b,x,y,tall));
++    t->coord_components = 3;
++    t->is_array = true;
++    b->cursor = nir_after_instr(&t->instr);
++    auto *answer = nir_bcsel(b,ok,&t->def,nir_imm_zero(b,4,32));
++    nir_def_rewrite_uses_after(&t->def,answer);
++    return true;
++}
++
++extern "C" void
++v3d_point_lower(nir_shader *s, v3d_point_mode mode)
++{
++    assert(mode != POINT_DENY && mode != POINT_NORMAL);
++    if ((mode & POINT_CHAIN) == POINT_CHAIN) {
++        // Let Mesa compute LOD using the logical size before rebasing the tail.
++        // The accepted sampler excludes anisotropy, bias and custom clamps.
++        nir_lower_tex_options options{};
++        options.lower_txd = true;
++        nir_lower_tex(s, &options);
++        nir_validate_shader(s, "V3D logical gradient to LOD");
++    }
++    nir_shader_tex_pass(s,lower,nir_metadata_control_flow,&mode);
++    nir_validate_shader(s,"V3D single-column point fetch");
++}
++
++extern "C" void
++v3d_point_digest(unsigned char *key, v3d_point_mode mode)
++{
++    blake3_hasher h;
++    _mesa_blake3_init(&h);
++    constexpr char version[] = "v3d-71-point-chain-gradient-v5";
++    _mesa_blake3_update(&h,version,sizeof version);
++    _mesa_blake3_update(&h,key,BLAKE3_KEY_LEN);
++    _mesa_blake3_update(&h,&mode,sizeof mode);
++    _mesa_blake3_final(&h,key);
++}
+diff --git a/src/gallium/drivers/v3d/v3d_point.h b/src/gallium/drivers/v3d/v3d_point.h
+new file mode 100644
+index 0000000..9078077
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_point.h
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdbool.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct nir_shader;
++struct pipe_sampler_view;
++struct v3d_resource;
++enum v3d_point_mode { POINT_NORMAL, POINT_WIDE, POINT_TALL, POINT_DENY,
++                      POINT_LINEAR = 4, POINT_REPEAT_S = 8, POINT_REPEAT_T = 16,
++                      POINT_SQUARE = 32, POINT_CUBE = 64, POINT_TAIL = 128,
++                      POINT_CHAIN = POINT_SQUARE | POINT_TAIL };
++struct v3d_point_shape {
++    unsigned height, layers, stride64;
++};
++enum v3d_point_mode v3d_point_layout(const struct v3d_resource *,
++                                    const struct pipe_sampler_view *,
++                                    uint32_t address, uint32_t bytes,
++                                    struct v3d_point_shape *);
++struct pipe_sampler_state;
++enum v3d_point_mode v3d_point_variant(struct nir_shader *, enum v3d_point_mode,
++                                      const struct pipe_sampler_state *);
++void v3d_point_lower(struct nir_shader *, enum v3d_point_mode);
++void v3d_point_digest(unsigned char *, enum v3d_point_mode);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 2ae6178..60aec8b 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -38,6 +38,7 @@
+ #include "compiler/v3d_compiler.h"
+ #include "v3d_context.h"
+ #include "cube_variant.hpp"
++#include "v3d_point.h"
+ #include "images.h"
+ #include "geometry.h"
+ /* packets here are the same across V3D versions. */
+@@ -548,6 +549,22 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+         struct v3d_cache_key cache_key;
+         cache_key.key = key;
+         memcpy(cache_key.blake3, uncompiled->blake3, sizeof(cache_key.blake3));
++        enum v3d_point_mode point = POINT_NORMAL;
++        if (s->info.stage == MESA_SHADER_COMPUTE) {
++                struct pipe_sampler_view *p = v3d->tex[MESA_SHADER_COMPUTE].textures[0];
++                if (p) {
++                        unsigned mode = v3d_sampler_view(p)->point_mode;
++                        if (mode != POINT_NORMAL && mode != POINT_DENY) {
++                                enum v3d_point_mode candidate =
++                                        v3d_point_variant(s, mode,
++                                                v3d->tex[MESA_SHADER_COMPUTE].samplers[0]);
++                                if (candidate != POINT_DENY) {
++                                        point = candidate;
++                                        v3d_point_digest(cache_key.blake3, point);
++                                }
++                        }
++                }
++        }
+         struct command_images views;
+         if (uncompiled->command_image_mask) {
+                 uint64_t mask = uncompiled->command_image_mask;
+@@ -620,6 +637,11 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                                 variant = nir_shader_clone(NULL, s);
+                         v3d_view_fragment(variant, ((struct v3d_fs_key *)key)->command_views);
+                 }
++                if (point != POINT_NORMAL) {
++                        if (!variant)
++                                variant = nir_shader_clone(NULL, s);
++                        v3d_point_lower(variant, point);
++                }
+                 qpu_insts = v3d_compile(v3d->screen->compiler, key,
+                                         &shader->prog_data.base, variant ? variant : s,
+                                         v3d_shader_debug_output,
+@@ -651,6 +673,7 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                 free(qpu_insts);
+         }
+ 
++        shader->point_mode = point;
+         v3d_set_shader_uniform_dirty_flags(shader);
+ 
+         if (ht) {
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index de982f9..36d7712 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -338,7 +338,11 @@ v3d_resource_transfer_map(struct pipe_context *pctx,
+                 ptrans->stride = ptrans->box.width * rsc->cpp;
+                 ptrans->layer_stride = ptrans->stride * ptrans->box.height;
+ 
+-                trans->map = malloc(ptrans->layer_stride * ptrans->box.depth);
++                trans->map = calloc(ptrans->box.depth, ptrans->layer_stride);
++                if (!trans->map) {
++                        *pptrans = NULL;
++                        goto fail;
++                }
+ 
+                 if (usage & PIPE_MAP_READ) {
+                         for (int z = 0; z < ptrans->box.depth; z++) {
+diff --git a/src/gallium/drivers/v3d/v3d_uniforms.c b/src/gallium/drivers/v3d/v3d_uniforms.c
+index 07544a2..e03b486 100644
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -26,6 +26,7 @@
+ 
+ #include "v3d_context.h"
+ #include "cube_variant.hpp"
++#include "v3d_point.h"
+ #include "compiler/v3d_compiler.h"
+ 
+ /* We don't expect that the packets we use in this file change across across
+@@ -131,6 +132,16 @@ write_tmu_p0(struct v3d_job *job,
+              uint32_t data)
+ {
+         int unit = v3d_unit_data_get_unit(data);
++        /* Only a verified one-view compute variant can request the extra
++         * base descriptor. Real multi-unit bindings are never redirected. */
++        const bool chain_base = unit == 1 &&
++                texstate == &job->v3d->tex[MESA_SHADER_COMPUTE] &&
++                texstate->num_textures == 1 && texstate->textures[0] &&
++                v3d_sampler_view(texstate->textures[0])->point_mode == POINT_CHAIN &&
++                job->v3d->prog.compute &&
++                (job->v3d->prog.compute->point_mode & POINT_CHAIN) == POINT_CHAIN;
++        if (chain_base)
++                unit = 0;
+         struct pipe_sampler_view *psview = texstate->textures[unit];
+         struct v3d_sampler_view *sview = v3d_sampler_view(psview);
+         /* GL_OES_texture_buffer spec:
+@@ -150,7 +161,7 @@ write_tmu_p0(struct v3d_job *job,
+ 
+         struct v3d_resource *rsc = v3d_resource(sview->texture);
+ 
+-        uint32_t offset = sview->tex_state_offset;
++        uint32_t offset = sview->tex_state_offset + (chain_base ? 32 : 0);
+         if (job->v3d->screen->devinfo.ver == 71 &&
+             psview->target == PIPE_TEXTURE_CUBE_ARRAY &&
+             unit < texstate->num_samplers &&
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 538dc44..868fd9d 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -35,6 +35,7 @@
+ #include "v3d_context.h"
+ #include "v3d_resource.h"
+ #include "v3d_clear_plan.h"
++#include "v3d_point.h"
+ #include "geometry.h"
+ #include "v3d_cl.h"
+ #include "broadcom/compiler/v3d_compiler.h"
+@@ -1149,6 +1150,16 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ 
+         struct v3d_context *v3d = v3d_context(pctx);
+ 
++        /* This experimental view has a compute-only coordinate transform. */
++        for (unsigned stage = 0; stage < MESA_SHADER_COMPUTE; ++stage) {
++                struct v3d_texture_stateobj *tex = &v3d->tex[stage];
++                for (unsigned i = 0; i < tex->num_textures; ++i) {
++                        if (tex->textures[i] && v3d_sampler_view(tex->textures[i])->point_mode) {
++                                mesa_loge("V3D point view cannot be used for graphics");
++                                return;
++                        }
++                }
++        }
+         if (!indirect &&
+             !info->primitive_restart &&
+             !u_trim_pipe_prim(info->mode, (unsigned*)&draws[0].count))
+@@ -1326,6 +1337,16 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+          */
+         v3d_emit_wait_for_tf_if_needed(v3d, job);
+ 
++        /* Attach to the final job, after any predraw flushes. The blitter
++         * covers the local viewport. CLIP_WINDOW limits the written pixels.
++         */
++        if (v3d->clear_region) {
++                assert(!job->draw_calls_queued);
++                job->clear_window_offset = v3d->clear_region->window.relative_offset;
++                job->clear_tlb &= ~PIPE_CLEAR_COLOR0;
++                job->invalidated_load &= ~PIPE_CLEAR_COLOR0;
++                v3d->dirty |= V3D_DIRTY_SCISSOR;
++        }
+         v3dX(emit_state)(pctx);
+ 
+         if (record_bytes || (v3d->dirty & (V3D_DIRTY_VTXBUF |
+@@ -1524,6 +1545,9 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         }
+ 
+         v3d_update_job_tlb_load_store(job);
++        if (v3d->clear_region)
++                v3d->clear_region_drawn = job->load == PIPE_CLEAR_COLOR0 &&
++                                          job->store == PIPE_CLEAR_COLOR0;
+ 
+         if (indirect && indirect->buffer)
+                 job->can_use_double_buffer = false;
+@@ -1553,9 +1577,35 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+ 
+         MESA_TRACE_FUNC();
+ 
++        struct v3d_texture_stateobj *bindings = &v3d->tex[MESA_SHADER_COMPUTE];
++        unsigned point = POINT_NORMAL;
++        for (unsigned unit = 0; unit < bindings->num_textures; ++unit) {
++                if (!bindings->textures[unit])
++                        continue;
++                struct v3d_sampler_view *sv = v3d_sampler_view(bindings->textures[unit]);
++                if (!sv->point_mode)
++                        continue;
++                struct v3d_resource *tex = v3d_resource(sv->texture);
++                struct v3d_point_shape shape;
++                point = v3d_point_variant(v3d->prog.bind_compute->base.ir.nir,
++                                          sv->point_mode, bindings->samplers[0]);
++                if (unit || point == POINT_DENY || bindings->num_textures != 1 ||
++                    sv->point_mode == POINT_DENY || !tex->bo->private ||
++                    sv->texture != sv->base.texture || sv->serial_id != tex->serial_id ||
++                    v3d_point_layout(tex, &sv->base, tex->bo->offset, tex->bo->size,
++                                     &shape) != sv->point_mode ||
++                    ((point & POINT_LINEAR) && bindings->num_samplers != 1)) {
++                        mesa_loge("Unsupported V3D point view dispatch");
++                        return;
++                }
++        }
+         v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_compute);
+ 
+         v3d_update_compiled_compute(v3d);
++        if (!v3d->prog.compute || v3d->prog.compute->point_mode != point) {
++                mesa_loge("Incompatible V3D point view variant");
++                return;
++        }
+ 
+         if (!v3d->prog.compute->resource) {
+                 mesa_loge_once("Compute shader failed to compile.  "
+@@ -1788,7 +1838,8 @@ v3d_draw_clear(struct v3d_context *v3d,
+          * before this clear the loads will still happen, since those previous
+          * draw calls would have flagged them.
+          */
+-        job->clear_draw |= buffers;
++        if (!v3d->clear_region)
++                job->clear_draw |= buffers;
+ 
+         v3d_blitter_clear_save(&v3d->base, V3D_CLEAR_COND);
+         util_blitter_clear(v3d->blitter,
+@@ -1945,9 +1996,7 @@ v3d_tlb_clear(struct v3d_job *job, unsigned buffers,
+ }
+ 
+ #if V3D_VERSION == 71
+-/* Restricted to full color clears. This prototype does not expose larger
+- * framebuffer limits. Draws and partial clears require separate lowering.
+- */
++/* Color-only prototype. Keep public limits and scissored_clear unchanged. */
+ static bool
+ v3d_clear_large_color(struct v3d_context *v3d, unsigned buffers, unsigned mask,
+                     const struct pipe_scissor_state *scissor,
+@@ -1959,7 +2008,7 @@ v3d_clear_large_color(struct v3d_context *v3d, unsigned buffers, unsigned mask,
+             (fb->width <= V3D_MAX_FRAMEBUFFER_SIZE(71) &&
+              fb->height <= V3D_MAX_FRAMEBUFFER_SIZE(71)) ||
+             !color || buffers != PIPE_CLEAR_COLOR0 || (mask & 15) != 15 ||
+-            scissor || v3d->cond_query || fb->nr_cbufs != 1 || fb->samples ||
++            v3d->clear_region || v3d->cond_query || fb->nr_cbufs != 1 || fb->samples ||
+             fb->zsbuf.texture || util_framebuffer_get_num_layers(fb) != 1)
+                 return false;
+ 
+@@ -1971,12 +2020,14 @@ v3d_clear_large_color(struct v3d_context *v3d, unsigned buffers, unsigned mask,
+         if (!bo || !bo->private)
+                 return false;
+ 
+-        struct v3d_clear_window pieces[V3D_CLEAR_MAX_WINDOWS];
++        struct v3d_clear_region pieces[V3D_CLEAR_MAX_WINDOWS];
+         const unsigned w = fb->width, h = fb->height;
+-        unsigned count = v3d_plan_color_clear(fb, bo->offset, bo->size, pieces,
+-                                               ARRAY_SIZE(pieces));
+-        if (!count)
++        unsigned count;
++        if (!v3d_plan_color_region(fb, bo->offset, bo->size, scissor,
++                                   pieces, ARRAY_SIZE(pieces), &count))
+                 return false;
++        if (!count)
++                return true;
+ 
+         /* The cache keys identify the surface, not an offset within it.
+          * Finish prior work before giving each window its own job.
+@@ -1985,17 +2036,32 @@ v3d_clear_large_color(struct v3d_context *v3d, unsigned buffers, unsigned mask,
+                 v3d_job_submit(v3d, v3d->job);
+         v3d_flush_jobs_reading_resource(v3d, image, V3D_FLUSH_ALWAYS, false);
+         for (unsigned i = 0; i < count; ++i) {
+-                fb->width = pieces[i].width;
+-                fb->height = pieces[i].height;
++                const struct v3d_clear_region *r = &pieces[i];
++                fb->width = r->window.width;
++                fb->height = r->window.height;
+                 struct v3d_job *job = v3d_get_job_for_fbo(v3d);
+-                job->does_rasterization = true;
+-                job->clear_window_offset = pieces[i].relative_offset;
+-                unsigned cleared = v3d_tlb_clear(job, buffers, color, 0, 0);
+-                assert(cleared == buffers && !job->load);
+-                v3d_job_submit(v3d, job);
++                bool ok;
++                if (!r->left && !r->bottom &&
++                    r->right == fb->width && r->top == fb->height) {
++                        job->does_rasterization = true;
++                        job->clear_window_offset = r->window.relative_offset;
++                        ok = v3d_tlb_clear(job, buffers, color, 0, 0) == buffers;
++                        assert(ok && !job->load);
++                        v3d_job_submit(v3d, job);
++                } else {
++                        v3d->clear_region = r;
++                        v3d->clear_region_drawn = false;
++                        v3d_draw_clear(v3d, job, buffers, color, 0, 0);
++                        v3d->clear_region = NULL;
++                        ok = v3d->clear_region_drawn;
++                        v3d->clear_region_drawn = false;
++                        /* Large BOs can cause immediate submission. */
++                        if (v3d->job)
++                                v3d_job_submit(v3d, v3d->job);
++                }
+                 fb->width = w;
+                 fb->height = h;
+-                if (cleared != buffers)
++                if (!ok)
+                         return false;
+         }
+         return true;
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index 7a07d19..4ba82a2 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -25,6 +25,7 @@
+ #include "util/half_float.h"
+ #include "util/u_viewport.h"
+ #include "v3d_context.h"
++#include "v3d_clear_plan.h"
+ #include "broadcom/common/v3d_macros.h"
+ #include "broadcom/cle/v3dx_pack.h"
+ #include "broadcom/common/v3d_util.h"
+@@ -256,6 +257,14 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                         maxy = MIN2(vp_maxy, v3d->scissor.maxy);
+                 }
+ 
++                if (v3d->clear_region) {
++                        const struct v3d_clear_region *r = v3d->clear_region;
++                        minx = MAX2(minx, r->left);
++                        miny = MAX2(miny, r->bottom);
++                        maxx = MIN2(maxx, r->right);
++                        maxy = MIN2(maxy, r->top);
++                }
++
+                 cl_emit(&job->bcl, CLIP_WINDOW, clip) {
+                         clip.clip_window_left_pixel_coordinate = minx;
+                         clip.clip_window_bottom_pixel_coordinate = miny;
+diff --git a/src/gallium/drivers/v3d/v3dx_rcl.c b/src/gallium/drivers/v3d/v3dx_rcl.c
+index 6541930..64aeb45 100644
+--- a/src/gallium/drivers/v3d/v3dx_rcl.c
++++ b/src/gallium/drivers/v3d/v3dx_rcl.c
+@@ -84,7 +84,12 @@ load_general(struct v3d_cl *cl, struct pipe_surface *psurf, int buffer,
+ 
+         cl_emit(cl, LOAD_TILE_BUFFER_GENERAL, load) {
+                 load.buffer_to_load = buffer;
+-                load.address = cl_address(rsc->bo, layer_offset);
++                /* Preserve untouched texels from the same window we store. */
++                assert(!cl->job->clear_window_offset ||
++                       (buffer == RENDER_TARGET_0 && !layer &&
++                        cl->job->load == PIPE_CLEAR_COLOR0));
++                load.address = cl_address(rsc->bo, layer_offset +
++                                          cl->job->clear_window_offset);
+ 
+                 load.memory_format = v3d_surface_get_tiling(psurf,
+                                                             separate_stencil);
+@@ -135,11 +140,10 @@ store_general(struct v3d_job *job,
+ 
+         cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
+                 store.buffer_to_store = buffer;
+-                /* A split clear has exactly one color target and no loads.
+-                 * Keep the selected slice's layout and original column pitch.
+-                 */
++                /* Keep the selected slice's layout and original column pitch. */
+                 assert(!job->clear_window_offset ||
+-                       (buffer == RENDER_TARGET_0 && !layer && !job->load));
++                       (buffer == RENDER_TARGET_0 && !layer &&
++                        (!job->load || job->load == PIPE_CLEAR_COLOR0)));
+                 store.address = cl_address(rsc->bo, layer_offset +
+                                           job->clear_window_offset);
+ 
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index 79f06e1..d2519c3 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -36,6 +36,7 @@
+ 
+ #include "v3d_context.h"
+ #include "v3d_stride.h"
++#include "v3d_point.h"
+ #include "broadcom/common/v3d_tiling.h"
+ #include "broadcom/common/v3d_util.h"
+ #include "broadcom/compiler/v3d_compiler.h"
+@@ -1046,11 +1047,24 @@ v3dX(create_texture_shader_state_bo)(struct v3d_context *v3d,
+ 
+         assert(so->serial_id != rsc->serial_id);
+ 
++        struct v3d_point_shape shape = {0};
++        const struct v3d_device_info *dev = &screen->devinfo;
++        so->point_mode = POINT_NORMAL;
++        if (V3D_VERSION == 71 && dev->rev == 10 && dev->compat_rev == 2 &&
++            (prsc->target == PIPE_TEXTURE_2D ||
++             (prsc->target == PIPE_TEXTURE_CUBE && prsc->width0 == 16384 &&
++              prsc->height0 == 16384)) && prsc->bind == PIPE_BIND_SAMPLER_VIEW &&
++            (prsc->width0 == 16384 || prsc->height0 == 16384)) {
++                so->point_mode = v3d_point_layout(rsc, cso, rsc->bo->offset,
++                                                  rsc->bo->size, &shape);
++                if (so->point_mode != POINT_NORMAL && !rsc->bo->private)
++                        so->point_mode = POINT_DENY;
++        }
+         const bool face_view = V3D_VERSION == 71 &&
+                                cso->target == PIPE_TEXTURE_CUBE_ARRAY;
+         u_upload_alloc_ref(v3d->state_uploader, 0,
+                            cl_packet_length(TEXTURE_SHADER_STATE) +
+-                           (face_view ? 32 : 0), 32,
++                           ((face_view || so->point_mode == POINT_CHAIN) ? 32 : 0), 32,
+                            &so->tex_state_offset, &so->tex_state, &map);
+ 
+         v3dx_pack(map, TEXTURE_SHADER_STATE, tex) {
+@@ -1085,6 +1099,34 @@ v3dX(create_texture_shader_state_bo)(struct v3d_context *v3d,
+                 tex.texture_type = v3d_get_tex_format(&screen->devinfo,
+                                                       cso->format);
+ #if V3D_VERSION == 71
++                if (so->point_mode == POINT_CHAIN) {
++                        /* The two descriptors point into the same validated
++                         * storage. The second is used only by lowered TXFs. */
++                        struct V3D71_TEXTURE_SHADER_STATE base = tex;
++                        base.image_width = 32;
++                        base.image_height = shape.height;
++                        base.image_depth = shape.layers;
++                        base.array_stride_64_byte_aligned = shape.stride64;
++                        base.base_level = base.max_level = 0;
++                        V3D71_TEXTURE_SHADER_STATE_pack(NULL,
++                                                       (uint8_t *)map + 32, &base);
++                }
++                if (so->point_mode == POINT_TAIL || so->point_mode == POINT_CHAIN) {
++                        /* The power-of-two levels 1..14 are a complete native
++                         * 8192 tree at their own page-aligned origin. */
++                        uint32_t start = rsc->bo->offset + rsc->slices[1].offset;
++                        tex.texture_base_pointer = cl_address(NULL, start);
++                        tex.texture_base_pointer_cb = start >> 6;
++                        tex.texture_base_pointer_cr = start >> 6;
++                        tex.image_width = tex.image_height = 8192;
++                        tex.base_level = 0;
++                        tex.max_level = 13;
++                } else if (so->point_mode != POINT_NORMAL && so->point_mode != POINT_DENY) {
++                        tex.image_width = so->point_mode == POINT_CUBE ? 128 : 32;
++                        tex.image_height = shape.height;
++                        tex.image_depth = shape.layers;
++                        tex.array_stride_64_byte_aligned = shape.stride64;
++                }
+                 /* Keep both descriptors across sampler changes. Rebuild both
+                  * on BO replacement, preserving swizzle, LOD and address.
+                  */

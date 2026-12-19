@@ -1,0 +1,629 @@
+From b5d2a00d2afd85b771ca3bf30d75489349559692 Mon Sep 17 00:00:00 2001
+From: claude <claude@local>
+Date: Sat, 19 Dec 2026 11:46:19 -0500
+Subject: [PATCH] IMG_texture_compression_pvrtc2: GPU compute decode to RGBA8,
+ block-aligned sub-images
+
+PVRTC2 2/4 bpp written from the Khronos Data Format Specification PVRTC chapter: linear words, clamped
+edges, single opacity flag, hard-transition non-interpolated and local-palette modes, transparent-black
+punch-through. Compressed words are kept per level so CompressedTexSubImage2D can update block-aligned
+rectangles and re-decode. Also restructures st_vendor_tc decode into words buffer + run.
+---
+ src/mesa/main/consts_exts.h                   |   1 +
+ src/mesa/main/extensions_table.h              |   1 +
+ src/mesa/main/mtypes.h                        |   2 +
+ src/mesa/state_tracker/st_cb_texture.c        |   1 +
+ src/mesa/state_tracker/st_extensions.c        |   3 +-
+ .../state_tracker/st_texcompress_compute.c    |   6 +-
+ src/mesa/state_tracker/st_vendor_tc.cpp       | 295 ++++++++++++++----
+ src/mesa/state_tracker/st_vendor_tc.h         |   3 +-
+ 8 files changed, 255 insertions(+), 57 deletions(-)
+
+diff --git a/src/mesa/main/consts_exts.h b/src/mesa/main/consts_exts.h
+index 56aa8cb..e792970 100644
+--- a/src/mesa/main/consts_exts.h
++++ b/src/mesa/main/consts_exts.h
+@@ -238,6 +238,7 @@ struct gl_extensions
+    GLboolean AMD_compressed_3DC_texture;
+    GLboolean AMD_compressed_ATC_texture;
+    GLboolean IMG_texture_compression_pvrtc;
++   GLboolean IMG_texture_compression_pvrtc2;
+    GLboolean AMD_framebuffer_multisample_advanced;
+    GLboolean AMD_depth_clamp_separate;
+    GLboolean AMD_gpu_shader_half_float;
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index 3df6065..9f616ff 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -391,6 +391,7 @@ EXT(IBM_rasterpos_clip                      , dummy_true
+ EXT(IBM_texture_mirrored_repeat             , dummy_true                             , GLL,  x ,  x ,  x , 1998)
+ EXT(IMG_read_format                         , dummy_true                             ,  x ,  x , ES1, ES2, 2005)
+ EXT(IMG_texture_compression_pvrtc           , IMG_texture_compression_pvrtc          ,  x ,  x ,  x ,  31, 2008)
++EXT(IMG_texture_compression_pvrtc2          , IMG_texture_compression_pvrtc2         ,  x ,  x ,  x ,  31, 2012)
+ 
+ EXT(INGR_blend_func_separate                , dummy_true                             , GLL,  x ,  x ,  x , 1999)
+ 
+diff --git a/src/mesa/main/mtypes.h b/src/mesa/main/mtypes.h
+index ca3aa80..0c880ec 100644
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -764,6 +764,8 @@ struct gl_texture_image
+    mesa_format TexFormat;         /**< The actual texture memory format */
+    /** PVRTC / 3DC token of a level decoded to RGBA8 on the GPU, or 0. */
+    GLenum16 VendorFormat;
++   /** PVRTC2: the level's compressed words, kept for block-aligned sub-image updates. */
++   struct pipe_resource *VendorWords;
+ 
+    GLuint Border;		/**< 0 or 1 */
+    GLuint Width;
+diff --git a/src/mesa/state_tracker/st_cb_texture.c b/src/mesa/state_tracker/st_cb_texture.c
+index 891a365..e3a4348 100644
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -474,6 +474,7 @@ st_FreeTextureImageBuffer(struct gl_context *ctx,
+    if (stImage->pt) {
+       pipe_resource_reference(&stImage->pt, NULL);
+    }
++   pipe_resource_reference(&stImage->VendorWords, NULL);
+ 
+    free(stImage->transfer);
+    stImage->transfer = NULL;
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index 6092dea..a433c5c 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1398,8 +1398,9 @@ void st_init_extensions(struct pipe_screen *screen,
+       extensions->OES_geometry_shader = GL_TRUE;
+    }
+ 
+-   /* PVRTC1 and 3DC: decoded by compute shaders into RGBA8 (st_vendor_tc.cpp). */
++   /* PVRTC1, PVRTC2 and 3DC: decoded by compute shaders into RGBA8 (st_vendor_tc.cpp). */
+    extensions->IMG_texture_compression_pvrtc =
++   extensions->IMG_texture_compression_pvrtc2 =
+    extensions->AMD_compressed_3DC_texture =
+       screen->caps.compute &&
+       screen->shader_caps[MESA_SHADER_COMPUTE].max_shader_buffers > 0 &&
+diff --git a/src/mesa/state_tracker/st_texcompress_compute.c b/src/mesa/state_tracker/st_texcompress_compute.c
+index 0912fe9..51cc2e2 100644
+--- a/src/mesa/state_tracker/st_texcompress_compute.c
++++ b/src/mesa/state_tracker/st_texcompress_compute.c
+@@ -73,6 +73,8 @@ enum compute_program_id {
+    COMMAND_PROGRAM_PVRTC2,
+    COMMAND_PROGRAM_3DC_X,
+    COMMAND_PROGRAM_3DC_XY,
++   COMMAND_PROGRAM_PVRTCII_4,
++   COMMAND_PROGRAM_PVRTCII_2,
+    COMPUTE_PROGRAM_COUNT
+ };
+ 
+@@ -889,12 +891,12 @@ command_bc_launch(struct st_context *st, struct gl_program *prog,
+    dispatch_compute_state(st, prog, NULL, src, img, groups, 1, 1);
+ }
+ 
+-/* IMG_texture_compression_pvrtc / AMD_compressed_3DC_texture decoders
++/* IMG_texture_compression_pvrtc(2) / AMD_compressed_3DC_texture decoders
+  * (st_vendor_tc.cpp): one 8x8 workgroup per 8x8 texels. */
+ struct gl_program *
+ command_vendor_tc_program(struct st_context *st, unsigned kind, const char *source)
+ {
+-   if (kind >= 4 || !st->shader_has_one_variant[MESA_SHADER_COMPUTE])
++   if (kind >= 6 || !st->shader_has_one_variant[MESA_SHADER_COMPUTE])
+       return NULL;
+    if (!st->texcompress_compute.progs) {
+       st->texcompress_compute.progs =
+diff --git a/src/mesa/state_tracker/st_vendor_tc.cpp b/src/mesa/state_tracker/st_vendor_tc.cpp
+index a6fd2ca..85652e0 100644
+--- a/src/mesa/state_tracker/st_vendor_tc.cpp
++++ b/src/mesa/state_tracker/st_vendor_tc.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Command: GPU decode for the ES vendor formats V3D has no texture unit for (R-0667: decode on the GPU, never the
+-// CPU): IMG_texture_compression_pvrtc (PVRTC1 2/4 bpp) and AMD_compressed_3DC_texture (3DC X/XY).
++// CPU): IMG_texture_compression_pvrtc (PVRTC1 2/4 bpp), IMG_texture_compression_pvrtc2 (PVRTC2 2/4 bpp) and
++// AMD_compressed_3DC_texture (3DC X/XY).
+ //
+ // The texture image is allocated as RGBA8 and a compute shader decodes the compressed words (copied as they are
+ // into a shader buffer, or GPU-copied from a bound unpack buffer) into a temporary RGBA8 image, which is then
+@@ -10,6 +11,12 @@
+ // github.com/powervr-graphics/Native_SDK framework/PVRCore/texture/PVRTDecompress.cpp, sha256 74559c5a4b81...):
+ // colour A/B unpack, the bilinear 2x2-word upscale with its exact integer rounding, the 2/4 bpp modulation modes
+ // (punch-through alpha, H/V/HV interpolated 2 bpp texels) and the Morton word order.
++// PVRTC2: written clean-room from the PVRTC chapter of the Khronos Data Format Specification (KhronosGroup/DataFormat
++// pvrtc.txt, derived from Imagination's PVRTC user guide; sha256 83b6b6ff54d1...): linear word order, edge samples
++// clamped (no tiling), one opacity flag with colour B's 3-bit alpha padded with 1, the hard-transition flag of the
++// top-left word selecting non-interpolated colours (the texel's own word) or, with M set in 4 bpp, the local
++// palette table; punch-through gives transparent black. Cross-checked against RCompress (MIT) and, for the 2 bpp
++// modulation, against the PowerVR SDK PVRTC1 decoder (scripts/shim/pvrtc2_shim.cpp in the Command OS lane).
+ // 3DC: X is a BC4 (ATI1N) block, XY two of them; following AMD Compressonator's ATI2N decoder
+ // (cmp_compressonatorlib/ati/codec_ati2n.cpp, MIT) the first 64 bits hold Y and the second X. The GL returns
+ // (x, 0, 0, 1) and (x, y, 0, 1).
+@@ -44,7 +51,12 @@ layout(rgba8ui, binding = 0) writeonly uniform highp uimage2D dst;
+ 
+ uint W, H, XW, YW;
+ 
+-#if KIND < 2
++/* KIND: 0 PVRTC1 4 bpp, 1 PVRTC1 2 bpp, 2 3DC X, 3 3DC XY, 4 PVRTC2 4 bpp, 5 PVRTC2 2 bpp */
++#define PVR2 (KIND >= 4)
++#define BPP2 (KIND == 1 || KIND == 5)
++
++#if KIND < 2 || KIND >= 4
++#if !PVR2
+ uint twiddle(uint x, uint y)
+ {
+    uint minD = min(XW, YW), t = 0u, bit = 1u, shift = 0u;
+@@ -57,18 +69,29 @@ uint twiddle(uint x, uint y)
+    uint maxv = (YW < XW) ? x : y;
+    return t | ((maxv >> shift) << (2u * shift));
+ }
++#endif
+ 
+ /* .x modulation word, .y colour word */
+ uvec2 word(int bx, int by)
+ {
++#if PVR2
++   /* Not tiled: samples past an edge come from the border word. Linear word order. */
++   uint x = uint(clamp(bx, 0, int(XW) - 1)), y = uint(clamp(by, 0, int(YW) - 1));
++   uint t = 4u + 2u * (y * XW + x);
++#else
+    uint x = uint((bx + int(XW)) % int(XW)), y = uint((by + int(YW)) % int(YW));
+    uint t = 4u + 2u * twiddle(x, y);
++#endif
+    return uvec2(d[t], d[t + 1u]);
+ }
+ 
+ ivec4 colorA(uint c)
+ {
++#if PVR2
++   if ((c & 0x80000000u) != 0u) /* the word's one opacity flag */
++#else
+    if ((c & 0x8000u) != 0u)
++#endif
+       return ivec4((c & 0x7c00u) >> 10, (c & 0x3e0u) >> 5, (c & 0x1eu) | ((c & 0x1eu) >> 4), 15);
+    return ivec4(((c & 0xf00u) >> 7) | ((c & 0xf00u) >> 11), ((c & 0xf0u) >> 3) | ((c & 0xf0u) >> 7),
+                 ((c & 0xeu) << 1) | ((c & 0xeu) >> 2), (c & 0x7000u) >> 11);
+@@ -79,10 +102,28 @@ ivec4 colorB(uint c)
+    if ((c & 0x80000000u) != 0u)
+       return ivec4((c & 0x7c000000u) >> 26, (c & 0x3e00000u) >> 21, (c & 0x1f0000u) >> 16, 15);
+    return ivec4(((c & 0xf000000u) >> 23) | ((c & 0xf000000u) >> 27), ((c & 0xf00000u) >> 19) | ((c & 0xf00000u) >> 23),
++#if PVR2
++                ((c & 0xf0000u) >> 15) | ((c & 0xf0000u) >> 19), ((c & 0x70000000u) >> 27) | 1u);
++#else
+                 ((c & 0xf0000u) >> 15) | ((c & 0xf0000u) >> 19), (c & 0x70000000u) >> 27);
++#endif
+ }
+ 
+-#if KIND == 1
++#if PVR2
++/* Stored 4555 colour to 8888 by bit replication. */
++ivec4 exp8(ivec4 c) { return ivec4((c.rgb << 3) | (c.rgb >> 2), (c.a << 4) | c.a); }
++#endif
++
++#if KIND == 4
++/* Local palette: entry per (row, column of the hard-transition region, 2-bit value). 0-7 pick colour A/B
++ * (bit 0) of word P, Q, R, S (bits 2:1); 8 is (5A + 3B) / 8 and 9 (3A + 5B) / 8 of word P. */
++const int LP[64] = int[64](0, 8, 9, 1,  0, 1, 2, 3,  0, 1, 2, 3,  0, 1, 2, 3,
++                           0, 1, 4, 5,  0, 1, 2, 5,  0, 1, 2, 3,  6, 1, 2, 3,
++                           0, 1, 4, 5,  0, 1, 4, 5,  0, 7, 4, 3,  6, 7, 2, 3,
++                           0, 1, 4, 5,  0, 7, 4, 5,  6, 7, 4, 5,  6, 7, 4, 3);
++#endif
++
++#if BPP2
+ const int WD = 8;
+ #else
+ const int WD = 4;
+@@ -92,7 +133,7 @@ uvec2 Wd[4]; /* P, Q, R, S */
+ 
+ uvec2 gridword(int gx, int gy) { return Wd[(gy / 4) * 2 + gx / WD]; }
+ 
+-#if KIND == 1
++#if BPP2
+ const int rep[4] = int[4](0, 3, 5, 8);
+ 
+ int mode2(uvec2 w)
+@@ -126,13 +167,24 @@ uvec4 pvrtc(uint px, uint py)
+    Wd[1] = word(wx + 1, wy);
+    Wd[2] = word(wx, wy + 1);
+    Wd[3] = word(wx + 1, wy + 1);
++   int gx = lx + WD / 2, gy = ly + HD / 2;
+ 
+    ivec4 a, b;
++#if PVR2
++   uvec2 wm = gridword(gx, gy);
++   bool hard = (Wd[0].y & 0x8000u) != 0u;
++   if (hard) {
++      /* Non-interpolated: the colours of the word holding the texel. */
++      a = exp8(colorA(wm.y));
++      b = exp8(colorB(wm.y));
++   } else
++#endif
++   {
+    {
+       ivec4 P = colorA(Wd[0].y), Q = colorA(Wd[1].y), R = colorA(Wd[2].y), S = colorA(Wd[3].y);
+       ivec4 hP = WD * P + lx * (Q - P), hR = WD * R + lx * (S - R);
+       ivec4 res = 4 * hP + ly * (hR - hP);
+-#if KIND == 1
++#if BPP2
+       a = ivec4((res.rgb >> 7) + (res.rgb >> 2), (res.a >> 5) + (res.a >> 1));
+ #else
+       a = ivec4((res.rgb >> 6) + (res.rgb >> 1), (res.a >> 4) + res.a);
+@@ -142,17 +194,17 @@ uvec4 pvrtc(uint px, uint py)
+       ivec4 P = colorB(Wd[0].y), Q = colorB(Wd[1].y), R = colorB(Wd[2].y), S = colorB(Wd[3].y);
+       ivec4 hP = WD * P + lx * (Q - P), hR = WD * R + lx * (S - R);
+       ivec4 res = 4 * hP + ly * (hR - hP);
+-#if KIND == 1
++#if BPP2
+       b = ivec4((res.rgb >> 7) + (res.rgb >> 2), (res.a >> 5) + (res.a >> 1));
+ #else
+       b = ivec4((res.rgb >> 6) + (res.rgb >> 1), (res.a >> 4) + res.a);
+ #endif
+    }
++   }
+ 
+-   int gx = lx + WD / 2, gy = ly + HD / 2;
+    int mod;
+    bool punch = false;
+-#if KIND == 1
++#if BPP2
+    int md = mode2(gridword(gx, gy));
+    if (md == 0 || ((gx ^ gy) & 1) == 0)
+       mod = val2(gx, gy);
+@@ -162,6 +214,26 @@ uvec4 pvrtc(uint px, uint py)
+       mod = (val2(gx - 1, gy) + val2(gx + 1, gy) + 1) / 2;
+    else
+       mod = (val2(gx, gy - 1) + val2(gx, gy + 1) + 1) / 2;
++#elif KIND == 4
++   {
++      int v = int((wm.x >> (2u * uint((gy % 4) * 4 + gx % 4))) & 3u);
++      if ((wm.y & 1u) != 0u && hard) {
++         int code = LP[(ly * 4 + lx) * 4 + v];
++         if (code >= 8) {
++            ivec4 pa = exp8(colorA(Wd[0].y)), pb = exp8(colorB(Wd[0].y));
++            int m = code == 8 ? 3 : 5;
++            return uvec4(clamp((pa * (8 - m) + pb * m) / 8, 0, 255));
++         }
++         uvec2 w = Wd[code >> 1];
++         return uvec4(exp8((code & 1) != 0 ? colorB(w.y) : colorA(w.y)));
++      }
++      if ((wm.y & 1u) != 0u) {
++         mod = v == 0 ? 0 : v == 3 ? 8 : 4;
++         punch = v == 2;
++      } else {
++         mod = v * 3 - (v >= 2 ? 1 : 0);
++      }
++   }
+ #else
+    {
+       uvec2 w = gridword(gx, gy);
+@@ -177,8 +249,13 @@ uvec4 pvrtc(uint px, uint py)
+    }
+ #endif
+    ivec4 r = (a * (8 - mod) + b * mod) / 8;
++#if PVR2
++   if (punch)
++      r = ivec4(0); /* PVRTC2 punch-through: transparent black */
++#else
+    if (punch)
+       r.a = 0;
++#endif
+    return uvec4(clamp(r, 0, 255));
+ }
+ #else
+@@ -208,7 +285,7 @@ void main()
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= W || p.y >= H)
+       return;
+-#if KIND < 2
++#if KIND < 2 || KIND >= 4
+    uvec4 c = pvrtc(p.x, p.y);
+    if (d[2] != 0u)
+       c.a = 255u;
+@@ -227,7 +304,7 @@ void main()
+ )";
+ 
+ struct Kind {
+-   unsigned id;    /* 0 PVRTC 4 bpp, 1 PVRTC 2 bpp, 2 3DC X, 3 3DC XY */
++   unsigned id;    /* 0 PVRTC 4 bpp, 1 PVRTC 2 bpp, 2 3DC X, 3 3DC XY, 4 PVRTC2 4 bpp, 5 PVRTC2 2 bpp */
+    bool opaque;    /* RGB PVRTC: alpha is 1 */
+ };
+ 
+@@ -245,6 +322,11 @@ lookup(const gl_context *ctx, GLenum f, Kind *k)
+          return false;
+       *k = {f == 0x87F9 ? 2u : 3u, true};
+       return true;
++   case 0x9137: case 0x9138: /* COMPRESSED_RGBA_PVRTC_2BPPV2_IMG, _4BPPV2_IMG */
++      if (!_mesa_has_IMG_texture_compression_pvrtc2(ctx))
++         return false;
++      *k = {f == 0x9138 ? 4u : 5u, false};
++      return true;
+    default:
+       return false;
+    }
+@@ -257,6 +339,8 @@ expected_size(Kind k, uint64_t w, uint64_t h)
+    case 0: return (std::max<uint64_t>(w, 8) * std::max<uint64_t>(h, 8) * 4 + 7) / 8;
+    case 1: return (std::max<uint64_t>(w, 16) * std::max<uint64_t>(h, 8) * 2 + 7) / 8;
+    case 2: return ((w + 3) / 4) * ((h + 3) / 4) * 8;
++   case 4: return ((w + 3) / 4) * ((h + 3) / 4) * 8;
++   case 5: return ((w + 7) / 8) * ((h + 3) / 4) * 8;
+    default: return ((w + 3) / 4) * ((h + 3) / 4) * 16;
+    }
+ }
+@@ -267,53 +351,91 @@ target_ok(GLenum t)
+    return t == GL_TEXTURE_2D || (t >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && t <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z);
+ }
+ 
+-/* Decode one whole level on the GPU into img (RGBA8). */
++/* Words per row and rows of the compressed level, as the decoder addresses them. */
++void
++word_grid(Kind k, unsigned w, unsigned h, unsigned *xw, unsigned *yw)
++{
++   const unsigned wd = k.id == 1 || k.id == 5 ? 8 : 4;
++   if (k.id < 2) {
++      *xw = std::max(w, k.id == 1 ? 16u : 8u) / wd;
++      *yw = std::max(h, 8u) / 4;
++   } else {
++      *xw = (w + wd - 1) / wd;
++      *yw = (h + 3) / 4;
++   }
++}
++
++/* The bound unpack buffer's storage if [data, data + size) lies in it; raises the error otherwise. */
+ bool
+-decode(gl_context *ctx, gl_texture_image *img, Kind k, const void *data, size_t size)
++pbo_range(gl_context *ctx, const void *data, size_t size, const char *fn, pipe_resource **res)
++{
++   gl_buffer_object *pbo = ctx->Unpack.BufferObj;
++   const uintptr_t offset = uintptr_t(data);
++   if (!pbo->buffer || offset > uintptr_t(pbo->Size) || size > size_t(pbo->Size) - offset) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(out of bounds PBO access)", fn);
++      return false;
++   }
++   *res = pbo->buffer;
++   return true;
++}
++
++/* Copy size bytes of client memory or of the bound unpack buffer into buf at dst_offset, on the GPU for a PBO. */
++void
++copy_words(gl_context *ctx, pipe_resource *buf, unsigned dst_offset, pipe_resource *pbo, const void *data,
++           size_t src_offset, size_t size)
++{
++   pipe_context *pipe = st_context(ctx)->pipe;
++   if (pbo) {
++      pipe_box box;
++      u_box_1d(int(uintptr_t(data) + src_offset), int(size), &box);
++      pipe->resource_copy_region(pipe, buf, 0, dst_offset, 0, 0, pbo, 0, &box);
++   } else if (data) {
++      pipe->buffer_subdata(pipe, buf, PIPE_MAP_WRITE, dst_offset, unsigned(size),
++                           static_cast<const uint8_t *>(data) + src_offset);
++   }
++}
++
++/* Header plus compressed words in a shader buffer. NULL on allocation failure; *ok false after a GL error. */
++pipe_resource *
++make_words(gl_context *ctx, gl_texture_image *img, Kind k, const void *data, size_t size, const char *fn,
++           bool *ok, unsigned *bytes)
++{
++   struct st_context *st = st_context(ctx);
++   *ok = true;
++   pipe_resource *pbo = NULL;
++   if (ctx->Unpack.BufferObj && !pbo_range(ctx, data, size, fn, &pbo)) {
++      *ok = false;
++      return NULL;
++   }
++   unsigned xw, yw;
++   word_grid(k, img->Width, img->Height, &xw, &yw);
++   const uint32_t header[4] = {img->Width, img->Height, k.opaque ? 1u : 0u, xw | (yw << 16)};
++   *bytes = 16 + align(uint32_t(size), 4);
++   pipe_resource *buf = pipe_buffer_create(st->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, *bytes);
++   if (!buf)
++      return NULL;
++   st->pipe->buffer_subdata(st->pipe, buf, PIPE_MAP_WRITE, 0, sizeof(header), header);
++   copy_words(ctx, buf, 16, pbo, data, 0, size);
++   return buf;
++}
++
++/* Decode the whole level held in buf into img (RGBA8) on the GPU. */
++bool
++run(gl_context *ctx, gl_texture_image *img, Kind k, pipe_resource *buf, unsigned bytes)
+ {
+    struct st_context *st = st_context(ctx);
+    pipe_context *pipe = st->pipe;
+    pipe_screen *screen = st->screen;
+    const unsigned w = img->Width, h = img->Height;
+-   if (!w || !h)
+-      return true;
+    if (!img->pt)
+       return false;
+ 
+-   static const char *const names[4] = {"0", "1", "2", "3"};
++   static const char *const names[6] = {"0", "1", "2", "3", "4", "5"};
+    std::string src = std::string("#version 310 es\n#define KIND ") + names[k.id] + kDecoder;
+    gl_program *prog = command_vendor_tc_program(st, k.id, src.c_str());
+    if (!prog)
+       return false;
+ 
+-   uint32_t header[4] = {w, h, k.opaque ? 1u : 0u, 0};
+-   if (k.id < 2) {
+-      const unsigned wd = k.id == 1 ? 8 : 4;
+-      const unsigned xt = std::max(w, k.id == 1 ? 16u : 8u), yt = std::max(h, 8u);
+-      header[3] = (xt / wd) | ((yt / 4) << 16);
+-   }
+-
+-   const unsigned bytes = 16 + align(uint32_t(size), 4);
+-   pipe_resource *buf = pipe_buffer_create(screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_STREAM, bytes);
+-   if (!buf)
+-      return false;
+-   pipe->buffer_subdata(pipe, buf, PIPE_MAP_WRITE, 0, sizeof(header), header);
+-   gl_buffer_object *pbo = ctx->Unpack.BufferObj;
+-   if (pbo) {
+-      /* Bytes stay on the GPU: copy them out of the unpack buffer. */
+-      const uintptr_t offset = uintptr_t(data);
+-      if (!pbo->buffer || offset > uintptr_t(pbo->Size) || size > size_t(pbo->Size) - offset) {
+-         pipe_resource_reference(&buf, NULL);
+-         _mesa_error(ctx, GL_INVALID_OPERATION, "glCompressedTexImage2D(out of bounds PBO access)");
+-         return true;
+-      }
+-      pipe_box box;
+-      u_box_1d(int(offset), int(size), &box);
+-      pipe->resource_copy_region(pipe, buf, 0, 16, 0, 0, pbo->buffer, 0, &box);
+-   } else if (data) {
+-      pipe->buffer_subdata(pipe, buf, PIPE_MAP_WRITE, 16, unsigned(size), data);
+-   }
+-
+    pipe_resource templ = {};
+    templ.target = PIPE_TEXTURE_2D;
+    templ.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+@@ -324,10 +446,8 @@ decode(gl_context *ctx, gl_texture_image *img, Kind k, const void *data, size_t
+    templ.usage = PIPE_USAGE_DEFAULT;
+    templ.bind = PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_VIEW;
+    pipe_resource *tmp = screen->resource_create(screen, &templ);
+-   if (!tmp) {
+-      pipe_resource_reference(&buf, NULL);
++   if (!tmp)
+       return false;
+-   }
+ 
+    pipe_shader_buffer ssbo = {};
+    ssbo.buffer = buf;
+@@ -359,10 +479,73 @@ decode(gl_context *ctx, gl_texture_image *img, Kind k, const void *data, size_t
+       pipe->blit(pipe, &blit);
+    }
+    pipe_resource_reference(&tmp, NULL);
+-   pipe_resource_reference(&buf, NULL);
+    return true;
+ }
+ 
++/* Decode a whole level from client memory or the unpack buffer; PVRTC2 keeps its words for sub-images. */
++bool
++decode(gl_context *ctx, gl_texture_image *img, Kind k, const void *data, size_t size, const char *fn)
++{
++   if (!img->Width || !img->Height)
++      return true;
++   bool ok;
++   unsigned bytes;
++   pipe_resource *buf = make_words(ctx, img, k, data, size, fn, &ok, &bytes);
++   if (!buf)
++      return !ok; /* a GL error was raised, or out of memory */
++   const bool done = run(ctx, img, k, buf, bytes);
++   if (done && k.id >= 4)
++      pipe_resource_reference(&img->VendorWords, buf);
++   pipe_resource_reference(&buf, NULL);
++   return done;
++}
++
++/* IMG_texture_compression_pvrtc2 sub-images: block-aligned rectangles (4x4, 2 bpp 8x4) whose size is a block
++ * multiple unless it reaches the right or bottom edge. The new words go into the level's kept words and the whole
++ * level is decoded again, since texels up to two blocks around the rectangle depend on them. */
++void
++subimage2(gl_context *ctx, gl_texture_image *img, Kind k, GLint x, GLint y, GLsizei w, GLsizei h,
++          GLenum format, GLsizei imageSize, const GLvoid *data)
++{
++   static const char *const fn = "glCompressedTexSubImage2D";
++   const int bw = k.id == 5 ? 8 : 4;
++   if (!img || img->VendorFormat != format) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(format)", fn);
++      return;
++   }
++   if (x < 0 || y < 0 || w < 0 || h < 0 || int64_t(x) + w > int64_t(img->Width) ||
++       int64_t(y) + h > int64_t(img->Height) || imageSize < 0) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(region)", fn);
++      return;
++   }
++   if (x % bw || y % 4 || (w % bw && unsigned(x + w) != img->Width) ||
++       (h % 4 && unsigned(y + h) != img->Height)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(block alignment)", fn);
++      return;
++   }
++   const unsigned nbx = unsigned(w + bw - 1) / bw, nby = unsigned(h + 3) / 4;
++   if (uint64_t(imageSize) != uint64_t(nbx) * nby * 8) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(imageSize)", fn);
++      return;
++   }
++   pipe_resource *pbo = NULL;
++   if (ctx->Unpack.BufferObj && !pbo_range(ctx, data, size_t(imageSize), fn, &pbo))
++      return;
++   if (!nbx || !nby)
++      return;
++   if (!img->VendorWords) {
++      _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", fn);
++      return;
++   }
++   unsigned xw, yw;
++   word_grid(k, img->Width, img->Height, &xw, &yw);
++   const unsigned bx = unsigned(x) / bw, by = unsigned(y) / 4;
++   for (unsigned j = 0; j < nby; j++)
++      copy_words(ctx, img->VendorWords, 16 + 8 * ((by + j) * xw + bx), pbo, data, size_t(j) * nbx * 8, nbx * 8);
++   if (!run(ctx, img, k, img->VendorWords, unsigned(img->VendorWords->width0)))
++      _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", fn);
++}
++
+ } // namespace
+ 
+ bool
+@@ -388,7 +571,7 @@ st_vendor_tc_teximage(struct gl_context *ctx, GLenum target, GLint level, GLenum
+       _mesa_error(ctx, GL_INVALID_VALUE, "%s(level, border or size)", fn);
+       return;
+    }
+-   /* IMG_texture_compression_pvrtc: power-of-two dimensions even where NPOT is supported. */
++   /* IMG_texture_compression_pvrtc: power-of-two dimensions even where NPOT is supported (PVRTC2: any size). */
+    if (k.id < 2 && ((width && !util_is_power_of_two_nonzero(width)) ||
+                     (height && !util_is_power_of_two_nonzero(height)))) {
+       _mesa_error(ctx, GL_INVALID_VALUE, "%s(PVRTC dimensions must be powers of two)", fn);
+@@ -411,11 +594,9 @@ st_vendor_tc_teximage(struct gl_context *ctx, GLenum target, GLint level, GLenum
+    gl_texture_image *img = obj ? _mesa_select_tex_image(obj, target, level) : NULL;
+    if (!img || img->Width != unsigned(width) || img->Height != unsigned(height))
+       return; /* TexImage2D raised the error */
+-   if (!decode(ctx, img, k, data, size_t(imageSize))) {
+-      _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", fn);
+-      return;
+-   }
+    img->VendorFormat = GLenum16(internalFormat);
++   if (!decode(ctx, img, k, data, size_t(imageSize), fn))
++      _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", fn);
+ }
+ 
+ void
+@@ -433,6 +614,10 @@ st_vendor_tc_subimage(struct gl_context *ctx, GLenum target, GLint level, GLint
+    gl_texture_object *obj = _mesa_get_current_tex_object(ctx, target);
+    gl_texture_image *img = obj && level >= 0 && level < MAX_TEXTURE_LEVELS ?
+       _mesa_select_tex_image(obj, target, level) : NULL;
++   if (k.id >= 4) {
++      subimage2(ctx, img, k, xoffset, yoffset, width, height, format, imageSize, data);
++      return;
++   }
+    /* 3DC: no sub-image updates. PVRTC: only a whole-image reload of the same format. */
+    if (k.id >= 2 || !img || img->VendorFormat != format || xoffset || yoffset ||
+        unsigned(width) != img->Width || unsigned(height) != img->Height) {
+@@ -443,7 +628,7 @@ st_vendor_tc_subimage(struct gl_context *ctx, GLenum target, GLint level, GLint
+       _mesa_error(ctx, GL_INVALID_VALUE, "%s(imageSize)", fn);
+       return;
+    }
+-   if (!decode(ctx, img, k, data, size_t(imageSize)))
++   if (!decode(ctx, img, k, data, size_t(imageSize), fn))
+       _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", fn);
+ }
+ 
+@@ -458,5 +643,9 @@ st_vendor_tc_formats(const struct gl_context *ctx, GLint *formats)
+       formats[n++] = 0x87F9;
+       formats[n++] = 0x87FA;
+    }
++   if (_mesa_has_IMG_texture_compression_pvrtc2(ctx)) {
++      formats[n++] = 0x9137;
++      formats[n++] = 0x9138;
++   }
+    return n;
+ }
+diff --git a/src/mesa/state_tracker/st_vendor_tc.h b/src/mesa/state_tracker/st_vendor_tc.h
+index 7201e8d..ae63669 100644
+--- a/src/mesa/state_tracker/st_vendor_tc.h
++++ b/src/mesa/state_tracker/st_vendor_tc.h
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+-// Command: GPU decode of IMG_texture_compression_pvrtc and AMD_compressed_3DC_texture (st_vendor_tc.cpp).
++// Command: GPU decode of IMG_texture_compression_pvrtc, IMG_texture_compression_pvrtc2 and AMD_compressed_3DC_texture
++// (st_vendor_tc.cpp).
+ #pragma once
+ #include "util/glheader.h"
+ #ifdef __cplusplus
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,72 @@
+--- a/src/compiler/nir/nir_unlower_io_to_vars.c
++++ b/src/compiler/nir/nir_unlower_io_to_vars.c
+@@ -198,6 +198,55 @@
+    }
+ 
+    return true;
++}
++
++/* Number of floats a compact clip or cull distance array needs, from every
++ * access to it in this shader. The GLSL linker records the array sizes only
++ * for the outputs of VS, TES and GS, and nir_gather_info clears them when a
++ * stage writes no clip or cull output, so TCS outputs and the per-vertex
++ * inputs of TCS, TES and GS can report 0 here.
++ */
++static unsigned
++compact_distance_size_from_io(nir_shader *nir, nir_variable_mode mode,
++                              gl_varying_slot first_slot)
++{
++   unsigned size = 0;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            struct io_desc d;
++            nir_variable *unused;
++
++            if (!parse_intrinsic(nir, intr, &d, &unused) ||
++                d.mode != mode || !d.is_compact ||
++                (d.sem.location != first_slot &&
++                 d.sem.location != first_slot + 1))
++               continue;
++
++            unsigned first = (d.sem.location - first_slot) * 4 + d.component;
++            /* A vector access covers several elements, e.g. a TES load
++             * of all four distances in one vec4.
++             */
++            unsigned count = d.is_store ?
++               util_last_bit(nir_intrinsic_write_mask(intr)) :
++               intr->def.num_components;
++
++            if (d.is_indirect)
++               count = MAX2(count, d.sem.num_slots);
++            else
++               first += nir_src_as_uint(d.location_src) * 4;
++
++            size = MAX2(size, first + count);
++         }
++      }
++   }
++
++   return size;
+ }
+ 
+ /* Variables are created in a separate pass because a single instruction might
+@@ -309,6 +358,13 @@
+             case VARYING_SLOT_CULL_DIST1:
+                decl_size = nir->info.clip_distance_array_size +
+                            nir->info.cull_distance_array_size;
++               if (!decl_size) {
++                  bool cull = desc.sem.location == VARYING_SLOT_CULL_DIST0 ||
++                              desc.sem.location == VARYING_SLOT_CULL_DIST1;
++                  decl_size = compact_distance_size_from_io(
++                     nir, desc.mode,
++                     cull ? VARYING_SLOT_CULL_DIST0 : VARYING_SLOT_CLIP_DIST0);
++               }
+                component = (desc.sem.location == VARYING_SLOT_CLIP_DIST1 ||
+                             desc.sem.location == VARYING_SLOT_CULL_DIST1) * 4 +
+                            desc.component;

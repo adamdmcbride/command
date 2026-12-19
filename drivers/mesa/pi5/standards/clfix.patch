@@ -1,0 +1,94 @@
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 95714da..1e9397d 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -2068,8 +2068,21 @@ v3d_attempt_compile(struct v3d_compile *c)
+                 .lower_quad_vote = true,
+                 .lower_reduce = true,
+                 .lower_rotate_to_shuffle = true,
++                /* OpenCL int64/double subgroup ops: shuffle each half. */
++                .lower_shuffle_to_32bit = true,
+         };
+-        NIR_PASS(_, c->s, nir_lower_subgroups, &subgroup_opts);
++        bool sg_progress = false;
++        NIR_PASS(sg_progress, c->s, nir_lower_subgroups, &subgroup_opts);
++        /* Scan/reduce lowering of 64-bit values emits 64-bit ALU ops and
++         * pack_64_2x32_split after int64 lowering already ran (OpenCL
++         * sub_group_reduce_add(long)). Lower them again to 32-bit pairs.
++         */
++        if (sg_progress && c->s->options->lower_int64_options) {
++                NIR_PASS(_, c->s, nir_lower_int64);
++                NIR_PASS(_, c->s, nir_lower_pack);
++                NIR_PASS(_, c->s, nir_opt_algebraic);
++                NIR_PASS(_, c->s, nir_opt_dce);
++        }
+ 
+         /* nir_lower_subgroups can introduce sub-32-bit ALU ops that escape
+          * the bit_size lowering done in v3d_lower_nir. Re-run bit_size
+diff --git a/src/gallium/drivers/v3d/cl_samplers.c b/src/gallium/drivers/v3d/cl_samplers.c
+index 5c1ff2a..4d8586e 100644
+--- a/src/gallium/drivers/v3d/cl_samplers.c
++++ b/src/gallium/drivers/v3d/cl_samplers.c
+@@ -76,6 +76,9 @@ v3d_pair_cl_samplers(nir_shader *s, struct v3d_uncompiled_shader *so)
+                                                 return false;
+                                         tex->texture_index = k;
+                                         tex->sampler_index = k;
++                                        /* Sampler-less reads (read_image* without a
++                                         * sampler) take their return size from this. */
++                                        tex->backend_flags = k;
+                                 }
+                         }
+                         nir_progress(true, impl, nir_metadata_control_flow);
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index 77704da..702e5c2 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -447,6 +447,7 @@ v3d_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
+         v3d = rzalloc(NULL, struct v3d_context);
+         if (!v3d)
+                 return NULL;
++        v3d->tmu_32bit = flags & PIPE_CONTEXT_COMPUTE_ONLY;
+         struct pipe_context *pctx = &v3d->base;
+ 
+         v3d->screen = screen;
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 00d8013..8e556f9 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -623,6 +623,9 @@ struct v3d_job {
+ 
+ struct v3d_context {
+         struct pipe_context base;
++        /* Created by OpenCL (PIPE_CONTEXT_COMPUTE_ONLY): image reads return
++         * 32 bits per channel, as CL requires full float precision. */
++        bool tmu_32bit;
+         struct patch_state patches;
+ 
+         int fd;
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 32a6f8f..6571aa8 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -840,7 +840,7 @@ v3d_setup_shared_key(struct v3d_context *v3d, struct v3d_key *key,
+                         v3d_get_tex_return_size(devinfo, sampler->format);
+                 assert(return_size == 16 || return_size == 32);
+ 
+-                if (return_size == 32)
++                if (return_size == 32 || v3d->tmu_32bit)
+                         key->sampler_is_32b |= (1 << i);
+ 
+                 if (sampler->target == PIPE_BUFFER &&
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index fe21ad6..b92b315 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -1247,7 +1247,8 @@ v3d_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *prsc,
+                         }
+                 }
+         } else {
+-                if (v3d_get_tex_return_size(&screen->devinfo, sample_format) == 32) {
++                if (v3d_get_tex_return_size(&screen->devinfo, sample_format) == 32 ||
++                    v3d->tmu_32bit) {
+                         if (util_format_is_luminance_alpha(sample_format))
+                                 so->sampler_variant = V3D_SAMPLER_STATE_32_LA;
+                         else if (util_format_is_alpha(sample_format))

@@ -1,0 +1,61 @@
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index a3eb9ff..4fcecaf 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -708,7 +708,7 @@ get_features(const struct v3dv_physical_device *physical_device,
+ 
+       /* VK_EXT_vertex_attribute_divisor */
+       .vertexAttributeInstanceRateDivisor = true,
+-      .vertexAttributeInstanceRateZeroDivisor = false,
++      .vertexAttributeInstanceRateZeroDivisor = true,
+ 
+       /* VK_KHR_performance_query */
+       .performanceCounterQueryPools = v3d_has_feature(physical_device, DRM_V3D_PARAM_SUPPORTS_PERFMON),
+diff --git a/src/broadcom/vulkan/v3dvx_pipeline.c b/src/broadcom/vulkan/v3dvx_pipeline.c
+index f59d115..0778086 100644
+--- a/src/broadcom/vulkan/v3dvx_pipeline.c
++++ b/src/broadcom/vulkan/v3dvx_pipeline.c
+@@ -637,6 +637,21 @@ get_attr_type(const struct util_format_description *desc)
+    return attr_type;
+ }
+ 
++/* Divisor field of an attribute record. 0 is per-vertex. An instance-rate
++ * divisor of 0 (vertexAttributeInstanceRateZeroDivisor: every instance
++ * reads element firstInstance) uses the largest divisor: the hardware adds
++ * the base instance after dividing, so the element is firstInstance for the
++ * first 65535 instances of a draw.
++ */
++static uint32_t
++hw_divisor(bool instance_rate, uint32_t divisor)
++{
++   if (!instance_rate)
++      return 0;
++   return divisor ? MIN2(divisor, V3D_MAX_VERTEX_ATTRIB_DIVISOR) :
++                    V3D_MAX_VERTEX_ATTRIB_DIVISOR;
++}
++
+ static void
+ pack_attribute_record(uint8_t *dst, uint32_t instance_divisor, VkFormat format)
+ {
+@@ -703,7 +718,9 @@ v3dX(pack_dynamic_vertex_input)(const struct v3dv_pipeline *pipeline,
+          va->missing = true;
+       }
+       pack_attribute_record(&out->vertex_attrs[dl * packet_length],
+-                            va->missing ? 0 : out->vb[va->binding].instance_divisor,
++                            va->missing ? 0 :
++                            hw_divisor(out->vb[va->binding].instance_rate,
++                                       out->vb[va->binding].instance_divisor),
+                             va->vk_format);
+       out->va_count++;
+    }
+@@ -732,8 +749,8 @@ pack_shader_state_attribute_record(struct v3dv_pipeline *pipeline,
+       attr.normalized_int_type = desc->channel[0].normalized;
+       attr.read_as_int_uint = desc->channel[0].pure_integer;
+ 
+-      attr.instance_divisor = MIN2(pipeline->vb[binding].instance_divisor,
+-                                   V3D_MAX_VERTEX_ATTRIB_DIVISOR);
++      attr.instance_divisor = hw_divisor(pipeline->vb[binding].instance_rate,
++                                         pipeline->vb[binding].instance_divisor);
+       attr.type = get_attr_type(desc);
+    }
+ }

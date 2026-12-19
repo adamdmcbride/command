@@ -1,0 +1,81 @@
+diff --git a/src/intel/vulkan_hasvk/anv_hsw_rt.h b/src/intel/vulkan_hasvk/anv_hsw_rt.h
+index a641d38..d6f6f40 100644
+--- a/src/intel/vulkan_hasvk/anv_hsw_rt.h
++++ b/src/intel/vulkan_hasvk/anv_hsw_rt.h
+@@ -31,6 +31,7 @@ struct anv_hsw_saved_compute {
+  */
+ bool anv_hsw_lower_ray_queries(nir_shader *shader);
+ bool anv_hsw_keep_ray_query_loops(nir_shader *shader);
++bool anv_hsw_rt_lower_64bit(nir_shader *shader);
+ 
+ /* Early-out for invocations past the dispatch's real width when the
+  * pipeline was built with VK_SHADER_CREATE_UNALIGNED_DISPATCH_BIT_MESA.
+diff --git a/src/intel/vulkan_hasvk/anv_hsw_rt_pipeline.cpp b/src/intel/vulkan_hasvk/anv_hsw_rt_pipeline.cpp
+index b9529b8..02bb7ef 100644
+--- a/src/intel/vulkan_hasvk/anv_hsw_rt_pipeline.cpp
++++ b/src/intel/vulkan_hasvk/anv_hsw_rt_pipeline.cpp
+@@ -985,6 +985,29 @@ is_recursive_stage(mesa_shader_stage st)
+ 
+ } /* namespace */
+ 
++/* Run on the dispatcher kernel after anv_pipeline_lower_nir (descriptor and
++ * SSBO lowering done), before ELK: 64-bit loads become 32-bit loads + packs,
++ * int64 math is lowered (ELK's lower_int64_options), and 64-bit phis are split
++ * until unpack(pack(lo, hi)) folds and no 64-bit value is left in registers.
++ * Measured on shaderRecordExplicitScalarOffset_2 before: 1274 64-bit packs
++ * and 1274 64-bit register loads of ~9500 final NIR instructions. */
++extern "C" bool
++anv_hsw_rt_lower_64bit(nir_shader *nir)
++{
++   bool progress = false;
++   NIR_PASS(progress, nir, nir_shader_intrinsics_pass, split_64bit_load,
++            nir_metadata_control_flow, nullptr);
++   NIR_PASS(progress, nir, nir_lower_int64);
++   for (bool p = true; p;) {
++      p = false;
++      NIR_PASS(p, nir, nir_lower_64bit_phis);
++      NIR_PASS(p, nir, nir_opt_algebraic);
++      NIR_PASS(p, nir, nir_opt_copy_prop);
++      NIR_PASS(p, nir, nir_opt_dce);
++      progress |= p;
++   }
++   return progress;
++}
+ 
+ extern "C" nir_shader *
+ anv_hsw_rt_build_pipeline(const struct anv_hsw_rt_build_info *info, void *mem_ctx,
+@@ -1159,20 +1182,6 @@ anv_hsw_rt_build_pipeline(const struct anv_hsw_rt_build_info *info, void *mem_ct
+     * shaderRecordExplicitScalarOffset_2: 1281 packs and 1294 64-bit reg loads
+     * of 9514 final NIR instructions, no 64-bit arithmetic left).  Split the
+     * phis into 32-bit halves so the pack/unpack pairs fold away. */
+-   NIR_PASS(_, c.nir, nir_lower_64bit_phis);
+-   /* Lower the int64 math here (ELK's own lower_int64_options), then split
+-    * the phis and fold unpack(pack(lo, hi)) until nothing 64-bit is carried:
+-    * later ELK passes then only see 32-bit halves. */
+-   NIR_PASS(_, c.nir, nir_shader_intrinsics_pass, split_64bit_load,
+-            nir_metadata_control_flow, nullptr);
+-   NIR_PASS(_, c.nir, nir_lower_int64);
+-   for (bool p = true; p;) {
+-      p = false;
+-      NIR_PASS(p, c.nir, nir_lower_64bit_phis);
+-      NIR_PASS(p, c.nir, nir_opt_algebraic);
+-      NIR_PASS(p, c.nir, nir_opt_copy_prop);
+-      NIR_PASS(p, c.nir, nir_opt_dce);
+-   }
+    NIR_PASS(_, c.nir, nir_opt_copy_prop);
+    NIR_PASS(_, c.nir, nir_opt_dce);
+    NIR_PASS(_, c.nir, nir_opt_dead_cf);
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index 1c118ea..71a0cab 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -1938,6 +1938,9 @@ anv_pipeline_compile_cs(struct anv_compute_pipeline *pipeline,
+          return result;
+       }
+ 
++      if (rt)
++         NIR_PASS(_, stage.nir, anv_hsw_rt_lower_64bit);
++
+       unsigned local_size = stage.nir->info.workgroup_size[0] *
+                             stage.nir->info.workgroup_size[1] *
+                             stage.nir->info.workgroup_size[2];

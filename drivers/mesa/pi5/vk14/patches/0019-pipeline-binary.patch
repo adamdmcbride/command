@@ -1,0 +1,574 @@
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index 7254ea0..bade629 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -58,6 +58,7 @@ libv3dv_files = files(
+   'v3dv_pipeline.c',
+   'v3dv_pipeline.h',
+   'v3dv_pipeline_cache.c',
++  'v3dv_pipeline_binary.c',
+   'v3dv_query.c',
+   'v3dv_xfb.c',
+   'v3dv_query.h',
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 4f65115..165bd76 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -248,6 +248,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_map_memory2                      = true,
+       .KHR_multiview                        = true,
+       .KHR_pipeline_executable_properties   = true,
++      .KHR_pipeline_binary                  = true,
+       .KHR_push_descriptor                  = true,
+       .KHR_separate_depth_stencil_layouts   = true,
+       .KHR_shader_expect_assume             = true,
+@@ -608,6 +609,9 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* VK_KHR_pipeline_executable_properties */
+       .pipelineExecutableInfo = true,
+ 
++      /* VK_KHR_pipeline_binary */
++      .pipelineBinaries = true,
++
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexLast = true,
+       /* The binner captures primitives in their vertex order. */
+@@ -1597,6 +1601,16 @@ get_device_properties(const struct v3dv_physical_device *device,
+       /* VkPhysicalDevicePushDescriptorPropertiesKHR */
+       .maxPushDescriptors = MAX_PUSH_DESCRIPTORS,
+ 
++      /* VkPhysicalDevicePipelineBinaryPropertiesKHR: the internal cache is
++       * the device's default pipeline cache.
++       */
++      .pipelineBinaryInternalCache =
++         container_of(device->vk.instance, struct v3dv_instance, vk)->default_pipeline_cache_enabled,
++      .pipelineBinaryInternalCacheControl = false,
++      .pipelineBinaryPrefersInternalCache = false,
++      .pipelineBinaryPrecompiledInternalCache = false,
++      .pipelineBinaryCompressedData = false,
++
+       /* VkPhysicalDeviceDynamicRenderingLocalReadPropertiesKHR */
+       /* Depth/stencil can't be read back from the TLB */
+       .dynamicRenderingLocalReadDepthStencilAttachments = false,
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 147ba54..53beba6 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -105,7 +105,7 @@ pipeline_free_stages(struct v3dv_device *device,
+    }
+ }
+ 
+-static void
++void
+ v3dv_destroy_pipeline(struct v3dv_pipeline *pipeline,
+                       struct v3dv_device *device,
+                       const VkAllocationCallbacks *pAllocator)
+@@ -3727,6 +3727,53 @@ pipeline_check_buffer_device_address(struct v3dv_pipeline *pipeline)
+  * objects allocated. We just need to be careful setting to NULL the objects
+  * not allocated.
+  */
++/* VK_KHR_pipeline_binary: VkPipelineBinaryInfoKHR with binaries, or NULL. */
++static const VkPipelineBinaryInfoKHR *
++pipeline_binary_info(const void *next)
++{
++   const VkPipelineBinaryInfoKHR *info =
++      vk_find_struct_const(next, PIPELINE_BINARY_INFO_KHR);
++   return info && info->binaryCount > 0 ? info : NULL;
++}
++
++/* Takes the compiled shaders from a pipeline binary, as a pipeline cache hit
++ * would; the shader stages of the create info are ignored.
++ */
++static void
++pipeline_use_binary(struct v3dv_pipeline *pipeline,
++                    const VkPipelineBinaryInfoKHR *info,
++                    const void *next, int64_t start)
++{
++   V3DV_FROM_HANDLE(v3dv_pipeline_binary, binary, info->pPipelineBinaries[0]);
++
++   v3dv_pipeline_shared_data_ref(binary->data);
++   pipeline->shared_data = binary->data;
++   memcpy(pipeline->blake3, binary->data->blake3_key, sizeof(pipeline->blake3));
++
++   for (int s = 0; s < BROADCOM_SHADER_STAGES; s++) {
++      if (binary->data->variants[s])
++         pipeline->active_stages |=
++            mesa_to_vk_shader_stage(broadcom_shader_stage_to_gl(s));
++   }
++   pipeline->has_gs = binary->data->variants[BROADCOM_SHADER_GEOMETRY] != NULL;
++
++   pipeline_check_buffer_device_address(pipeline);
++
++   const VkPipelineCreationFeedbackCreateInfo *create_feedback =
++      vk_find_struct_const(next, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
++   if (create_feedback) {
++      *create_feedback->pPipelineCreationFeedback = (VkPipelineCreationFeedback) {
++         .flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT,
++         .duration = os_time_get_nano() - start,
++      };
++      for (uint32_t i = 0; i < create_feedback->pipelineStageCreationFeedbackCount; i++)
++         create_feedback->pPipelineStageCreationFeedbacks[i] =
++            (VkPipelineCreationFeedback) { 0 };
++   }
++
++   pipeline_check_spill_size(pipeline);
++}
++
+ static VkResult
+ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+                           struct v3dv_pipeline_cache *cache,
+@@ -3742,6 +3789,15 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+    struct v3dv_device *device = pipeline->device;
+    struct v3dv_physical_device *physical_device = device->pdevice;
+ 
++   const VkPipelineBinaryInfoKHR *binary_info =
++      pipeline_binary_info(pCreateInfo->pNext);
++   if (binary_info) {
++      pipeline_setup_attachment_maps(pipeline, pCreateInfo, state);
++      pipeline_use_binary(pipeline, binary_info, pCreateInfo->pNext,
++                          pipeline_start);
++      return compute_vpm_config(pipeline);
++   }
++
+    /* First pass to get some common info from the shader, and create the
+     * individual pipeline_stage objects
+     */
+@@ -3855,11 +3911,16 @@ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+     */
+    bool needs_executable_info =
+       pipeline->flags & VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+-   if (!needs_executable_info) {
++   /* The key is also the VK_KHR_pipeline_binary key. */
++   {
+       struct v3dv_pipeline_key pipeline_key;
+       pipeline_populate_graphics_key(pipeline, &pipeline_key, pCreateInfo, state);
+       pipeline_hash_graphics(pipeline, &pipeline_key, pipeline->blake3);
++   }
++   if (pipeline->key_only)
++      return VK_SUCCESS;
+ 
++   if (!needs_executable_info) {
+       bool cache_hit = false;
+ 
+       pipeline->shared_data =
+@@ -4390,6 +4451,9 @@ pipeline_init(struct v3dv_pipeline *pipeline,
+       return result;
+    }
+ 
++   if (pipeline->key_only)
++      return VK_SUCCESS;
++
+    const VkPipelineVertexInputStateCreateInfo *vi_info =
+       pCreateInfo->pVertexInputState;
+ 
+@@ -4628,6 +4692,12 @@ pipeline_compile_compute(struct v3dv_pipeline *pipeline,
+    const VkPipelineShaderStageCreateInfo *sinfo = &info->stage;
+    mesa_shader_stage stage = vk_to_mesa_shader_stage(sinfo->stage);
+ 
++   const VkPipelineBinaryInfoKHR *binary_info = pipeline_binary_info(info->pNext);
++   if (binary_info) {
++      pipeline_use_binary(pipeline, binary_info, info->pNext, pipeline_start);
++      return VK_SUCCESS;
++   }
++
+    struct v3dv_pipeline_stage *p_stage =
+       vk_zalloc2(&device->vk.alloc, alloc, sizeof(*p_stage), 8,
+                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+@@ -4665,11 +4735,15 @@ pipeline_compile_compute(struct v3dv_pipeline *pipeline,
+     */
+    bool needs_executable_info =
+       pipeline->flags & VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+-   if (!needs_executable_info) {
++   {
+       struct v3dv_pipeline_key pipeline_key;
+       pipeline_populate_compute_key(pipeline, &pipeline_key, info);
+       pipeline_hash_compute(pipeline, &pipeline_key, pipeline->blake3);
++   }
++   if (pipeline->key_only)
++      return VK_SUCCESS;
+ 
++   if (!needs_executable_info) {
+       bool cache_hit = false;
+       pipeline->shared_data =
+          v3dv_pipeline_cache_search_for_pipeline(cache, pipeline->blake3, &cache_hit);
+@@ -5105,3 +5179,50 @@ v3dv_GetPipelineExecutableStatisticsKHR(
+ 
+    return vk_outarray_status(&out);
+ }
++
++VkResult
++v3dv_pipeline_create_for_binary(struct v3dv_device *device,
++                                const VkPipelineCreateInfoKHR *info,
++                                bool key_only,
++                                struct v3dv_pipeline **out)
++{
++   const VkBaseInStructure *ci = info->pNext;
++   struct v3dv_pipeline_cache *cache =
++      device->instance->default_pipeline_cache_enabled ?
++      &device->default_pipeline_cache : NULL;
++
++   if (!ci || (ci->sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO &&
++               ci->sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO))
++      return VK_ERROR_UNKNOWN;
++
++   struct v3dv_pipeline *pipeline =
++      vk_object_zalloc(&device->vk, NULL, sizeof(*pipeline),
++                       VK_OBJECT_TYPE_PIPELINE);
++   if (!pipeline)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   pipeline->key_only = key_only;
++
++   VkResult result;
++   if (ci->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO) {
++      const VkGraphicsPipelineCreateInfo *g = (const void *) ci;
++      pipeline->flags = pipeline_create_info_get_flags(g->flags, g->pNext);
++      if (!key_only)
++         pipeline->flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
++      result = pipeline_init(pipeline, device, cache, g, NULL);
++   } else {
++      const VkComputePipelineCreateInfo *c = (const void *) ci;
++      pipeline->flags = pipeline_create_info_get_flags(c->flags, c->pNext);
++      if (!key_only)
++         pipeline->flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
++      result = compute_pipeline_init(pipeline, device, cache, c, NULL);
++   }
++
++   if (result != VK_SUCCESS) {
++      v3dv_destroy_pipeline(pipeline, device, NULL);
++      return result;
++   }
++
++   *out = pipeline;
++   return VK_SUCCESS;
++}
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.h b/src/broadcom/vulkan/v3dv_pipeline.h
+index a533368..c079596 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.h
++++ b/src/broadcom/vulkan/v3dv_pipeline.h
+@@ -33,6 +33,8 @@
+ #include "compiler/v3d_compiler.h"
+ #include "util/mesa-blake3.h"
+ #include "util/u_dynarray.h"
++
++struct blob;
+ #include "util/hash_table.h"
+ 
+ struct v3dv_cmd_buffer;
+@@ -466,6 +468,9 @@ struct v3dv_pipeline {
+ 
+    struct v3dv_pipeline_shared_data *shared_data;
+ 
++   /* vkGetPipelineKeyKHR dry run: stop once blake3 is computed. */
++   bool key_only;
++
+    /* It is the combined stages blake3, layout blake3, plus the pipeline key. */
+    unsigned char blake3[BLAKE3_KEY_LEN];
+ 
+@@ -678,11 +683,42 @@ v3dv_compute_ez_state(struct vk_dynamic_graphics_state *dyn,
+ 
+ uint32_t v3dv_pipeline_primitive(VkPrimitiveTopology vk_prim);
+ 
++/* VK_KHR_pipeline_binary: one binary per pipeline, holding the same
++ * compiled shared data the pipeline cache stores (keyed by its blake3).
++ */
++struct v3dv_pipeline_binary {
++   struct vk_object_base base;
++   struct v3dv_pipeline_shared_data *data;
++};
++
++struct v3dv_pipeline_shared_data *
++v3dv_pipeline_shared_data_from_data(struct v3dv_device *device,
++                                    const void *data, size_t size);
++bool
++v3dv_pipeline_shared_data_serialize(const struct v3dv_pipeline_shared_data *data,
++                                    struct blob *blob);
++
++/* Builds a pipeline from a VkPipelineCreateInfoKHR (graphics or compute)
++ * without compiling: with key_only it stops once the pipeline key is known,
++ * otherwise it only succeeds when the internal cache holds the shaders.
++ */
++VkResult
++v3dv_pipeline_create_for_binary(struct v3dv_device *device,
++                                const VkPipelineCreateInfoKHR *info,
++                                bool key_only,
++                                struct v3dv_pipeline **out);
++void
++v3dv_destroy_pipeline(struct v3dv_pipeline *pipeline,
++                      struct v3dv_device *device,
++                      const VkAllocationCallbacks *pAllocator);
++
+ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_pipeline, base, VkPipeline,
+                                VK_OBJECT_TYPE_PIPELINE)
+ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_pipeline_cache, base, VkPipelineCache,
+                                VK_OBJECT_TYPE_PIPELINE_CACHE)
+ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_pipeline_layout, base, VkPipelineLayout,
+                                VK_OBJECT_TYPE_PIPELINE_LAYOUT)
++VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_pipeline_binary, base, VkPipelineBinaryKHR,
++                               VK_OBJECT_TYPE_PIPELINE_BINARY_KHR)
+ 
+ #endif /* V3DV_PIPELINE_H */
+diff --git a/src/broadcom/vulkan/v3dv_pipeline_binary.c b/src/broadcom/vulkan/v3dv_pipeline_binary.c
+new file mode 100644
+index 0000000..3423ead
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_pipeline_binary.c
+@@ -0,0 +1,227 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ *
++ * SPDX-License-Identifier: MIT
++ *
++ * VK_KHR_pipeline_binary for v3dv. Structure follows radv_pipeline_binary.c
++ * (MIT). A v3dv pipeline has one binary: the pipeline cache entry
++ * (v3dv_pipeline_shared_data) under the pipeline's blake3 key.
++ */
++
++#include "v3dv_device.h"
++#include "v3dv_entrypoints.h"
++#include "vk_log.h"
++#include "vk_util.h"
++#include "util/blob.h"
++#include "util/u_dynarray.h"
++
++static VkResult
++binary_create(struct v3dv_device *device, const VkAllocationCallbacks *alloc,
++              struct v3dv_pipeline_shared_data *data,
++              struct util_dynarray *out, uint32_t *count)
++{
++   if (!out) {
++      (*count)++;
++      v3dv_pipeline_shared_data_unref(device, data);
++      return VK_SUCCESS;
++   }
++
++   struct v3dv_pipeline_binary *binary =
++      vk_object_zalloc(&device->vk, alloc, sizeof(*binary),
++                       VK_OBJECT_TYPE_PIPELINE_BINARY_KHR);
++   if (!binary) {
++      v3dv_pipeline_shared_data_unref(device, data);
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   binary->data = data;
++   util_dynarray_append(out, binary);
++   return VK_SUCCESS;
++}
++
++static void
++binary_destroy(struct v3dv_device *device, const VkAllocationCallbacks *alloc,
++               struct v3dv_pipeline_binary *binary)
++{
++   if (!binary)
++      return;
++   v3dv_pipeline_shared_data_unref(device, binary->data);
++   vk_object_free(&device->vk, alloc, binary);
++}
++
++static VkResult
++binaries_create(struct v3dv_device *device,
++                const VkPipelineBinaryCreateInfoKHR *info,
++                const VkAllocationCallbacks *alloc,
++                struct util_dynarray *out, uint32_t *count)
++{
++   if (info->pKeysAndDataInfo) {
++      const VkPipelineBinaryKeysAndDataKHR *kd = info->pKeysAndDataInfo;
++      for (uint32_t i = 0; i < kd->binaryCount; i++) {
++         const VkPipelineBinaryDataKHR *d = &kd->pPipelineBinaryData[i];
++         const VkPipelineBinaryKeyKHR *k = &kd->pPipelineBinaryKeys[i];
++         struct v3dv_pipeline_shared_data *data =
++            v3dv_pipeline_shared_data_from_data(device, d->pData, d->dataSize);
++         if (!data)
++            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++         if (k->keySize != BLAKE3_KEY_LEN ||
++             memcmp(k->key, data->blake3_key, BLAKE3_KEY_LEN)) {
++            v3dv_pipeline_shared_data_unref(device, data);
++            return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
++         }
++         VkResult result = binary_create(device, alloc, data, out, count);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++      return VK_SUCCESS;
++   }
++
++   if (info->pipeline) {
++      V3DV_FROM_HANDLE(v3dv_pipeline, pipeline, info->pipeline);
++      if (!pipeline->shared_data)
++         return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
++      v3dv_pipeline_shared_data_ref(pipeline->shared_data);
++      return binary_create(device, alloc, pipeline->shared_data, out, count);
++   }
++
++   /* From the internal cache: no compile. */
++   struct v3dv_pipeline *pipeline = NULL;
++   VkResult result =
++      v3dv_pipeline_create_for_binary(device, info->pPipelineCreateInfo,
++                                      false, &pipeline);
++   if (result == VK_PIPELINE_COMPILE_REQUIRED)
++      return VK_PIPELINE_BINARY_MISSING_KHR;
++   if (result != VK_SUCCESS)
++      return result;
++
++   v3dv_pipeline_shared_data_ref(pipeline->shared_data);
++   result = binary_create(device, alloc, pipeline->shared_data, out, count);
++   v3dv_destroy_pipeline(pipeline, device, NULL);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_CreatePipelineBinariesKHR(VkDevice _device,
++                               const VkPipelineBinaryCreateInfoKHR *pCreateInfo,
++                               const VkAllocationCallbacks *pAllocator,
++                               VkPipelineBinaryHandlesInfoKHR *pBinaries)
++{
++   V3DV_FROM_HANDLE(v3dv_device, device, _device);
++
++   if (!pBinaries->pPipelineBinaries) {
++      pBinaries->pipelineBinaryCount = 0;
++      return binaries_create(device, pCreateInfo, pAllocator, NULL,
++                             &pBinaries->pipelineBinaryCount);
++   }
++
++   for (uint32_t i = 0; i < pBinaries->pipelineBinaryCount; i++)
++      pBinaries->pPipelineBinaries[i] = VK_NULL_HANDLE;
++
++   struct util_dynarray binaries = UTIL_DYNARRAY_INIT;
++   VkResult result = binaries_create(device, pCreateInfo, pAllocator,
++                                     &binaries, NULL);
++   if (result != VK_SUCCESS) {
++      util_dynarray_foreach(&binaries, struct v3dv_pipeline_binary *, b)
++         binary_destroy(device, pAllocator, *b);
++      util_dynarray_fini(&binaries);
++      return result;
++   }
++
++   const uint32_t n =
++      util_dynarray_num_elements(&binaries, struct v3dv_pipeline_binary *);
++   for (uint32_t i = 0; i < n; i++) {
++      struct v3dv_pipeline_binary *b =
++         *util_dynarray_element(&binaries, struct v3dv_pipeline_binary *, i);
++      if (i < pBinaries->pipelineBinaryCount)
++         pBinaries->pPipelineBinaries[i] = v3dv_pipeline_binary_to_handle(b);
++      else
++         binary_destroy(device, pAllocator, b);
++   }
++
++   result = pBinaries->pipelineBinaryCount < n ? VK_INCOMPLETE : VK_SUCCESS;
++   pBinaries->pipelineBinaryCount = MIN2(n, pBinaries->pipelineBinaryCount);
++   util_dynarray_fini(&binaries);
++   return result;
++}
++
++VKAPI_ATTR void VKAPI_CALL
++v3dv_DestroyPipelineBinaryKHR(VkDevice _device,
++                              VkPipelineBinaryKHR pipelineBinary,
++                              const VkAllocationCallbacks *pAllocator)
++{
++   V3DV_FROM_HANDLE(v3dv_device, device, _device);
++   V3DV_FROM_HANDLE(v3dv_pipeline_binary, binary, pipelineBinary);
++   binary_destroy(device, pAllocator, binary);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_GetPipelineKeyKHR(VkDevice _device,
++                       const VkPipelineCreateInfoKHR *pPipelineCreateInfo,
++                       VkPipelineBinaryKeyKHR *pPipelineKey)
++{
++   V3DV_FROM_HANDLE(v3dv_device, device, _device);
++
++   memset(pPipelineKey->key, 0, sizeof(pPipelineKey->key));
++   pPipelineKey->keySize = BLAKE3_KEY_LEN;
++
++   if (!pPipelineCreateInfo) {
++      /* Global key: changes whenever compiled binaries would. */
++      blake3_hash hash;
++      _mesa_blake3_compute(device->pdevice->pipeline_cache_uuid, VK_UUID_SIZE,
++                           hash);
++      memcpy(pPipelineKey->key, hash, BLAKE3_KEY_LEN);
++      return VK_SUCCESS;
++   }
++
++   struct v3dv_pipeline *pipeline = NULL;
++   VkResult result =
++      v3dv_pipeline_create_for_binary(device, pPipelineCreateInfo, true,
++                                      &pipeline);
++   if (result != VK_SUCCESS)
++      return result;
++
++   memcpy(pPipelineKey->key, pipeline->blake3, BLAKE3_KEY_LEN);
++   v3dv_destroy_pipeline(pipeline, device, NULL);
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_GetPipelineBinaryDataKHR(VkDevice _device,
++                              const VkPipelineBinaryDataInfoKHR *pInfo,
++                              VkPipelineBinaryKeyKHR *pPipelineBinaryKey,
++                              size_t *pPipelineBinaryDataSize,
++                              void *pPipelineBinaryData)
++{
++   V3DV_FROM_HANDLE(v3dv_device, device, _device);
++   V3DV_FROM_HANDLE(v3dv_pipeline_binary, binary, pInfo->pipelineBinary);
++
++   memset(pPipelineBinaryKey->key, 0, sizeof(pPipelineBinaryKey->key));
++   memcpy(pPipelineBinaryKey->key, binary->data->blake3_key, BLAKE3_KEY_LEN);
++   pPipelineBinaryKey->keySize = BLAKE3_KEY_LEN;
++
++   struct blob blob;
++   blob_init(&blob);
++   if (!v3dv_pipeline_shared_data_serialize(binary->data, &blob)) {
++      blob_finish(&blob);
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   VkResult result = VK_SUCCESS;
++   if (pPipelineBinaryData) {
++      if (*pPipelineBinaryDataSize < blob.size)
++         result = VK_ERROR_NOT_ENOUGH_SPACE_KHR;
++      else
++         memcpy(pPipelineBinaryData, blob.data, blob.size);
++   }
++   *pPipelineBinaryDataSize = blob.size;
++   blob_finish(&blob);
++   return result;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++v3dv_ReleaseCapturedPipelineDataKHR(VkDevice _device,
++                                    const VkReleaseCapturedPipelineDataInfoKHR *pInfo,
++                                    const VkAllocationCallbacks *pAllocator)
++{
++   /* Pipelines always keep their compiled data: nothing to release. */
++   return VK_SUCCESS;
++}
+diff --git a/src/broadcom/vulkan/v3dv_pipeline_cache.c b/src/broadcom/vulkan/v3dv_pipeline_cache.c
+index 7edba9d..236ea05 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline_cache.c
++++ b/src/broadcom/vulkan/v3dv_pipeline_cache.c
+@@ -1107,3 +1107,27 @@ v3dv_GetPipelineCacheData(VkDevice _device,
+ 
+    return result;
+ }
++
++/* VK_KHR_pipeline_binary: the binary data is the pipeline cache entry blob. */
++struct v3dv_pipeline_shared_data *
++v3dv_pipeline_shared_data_from_data(struct v3dv_device *device,
++                                    const void *data, size_t size)
++{
++   struct blob_reader blob;
++   blob_reader_init(&blob, data, size);
++   struct v3dv_pipeline_shared_data *shared_data =
++      v3dv_pipeline_shared_data_create_from_blob(&device->default_pipeline_cache,
++                                                 &blob);
++   if (shared_data && (blob.overrun || blob.current != blob.end)) {
++      v3dv_pipeline_shared_data_unref(device, shared_data);
++      return NULL;
++   }
++   return shared_data;
++}
++
++bool
++v3dv_pipeline_shared_data_serialize(const struct v3dv_pipeline_shared_data *data,
++                                    struct blob *blob)
++{
++   return v3dv_pipeline_shared_data_write_to_blob(data, blob);
++}

@@ -1,0 +1,49 @@
+#version 460
+#extension GL_EXT_ray_query : require
+// rtbuild: one ray per invocation, straight down (-z) from z = 10 over a
+// grid; triangles are confirmed in the loop, AABB candidates (boxes x
+// 2p..2p+1, y -1..1, z 0..0.5 in object space) are intersected here.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1, std430) buffer Out { uvec4 o[]; };
+layout(push_constant) uniform P { uint n; uint w; float x0; float y0; float step; } p;
+
+void main()
+{
+   uint i = gl_GlobalInvocationID.x;
+   if (i >= p.n)
+      return;
+   vec3 org = vec3(p.x0 + float(i % p.w) * p.step, p.y0 + float(i / p.w) * p.step, 10.0);
+   rayQueryEXT rq;
+   rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoneEXT, 0xff, org, 0.0, vec3(0, 0, -1), 100.0);
+   float best = 100.0;
+   while (rayQueryProceedEXT(rq)) {
+      if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionAABBEXT) {
+         vec3 o = rayQueryGetIntersectionObjectRayOriginEXT(rq, false);
+         vec3 d = rayQueryGetIntersectionObjectRayDirectionEXT(rq, false);
+         float b = float(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)) * 2.0;
+         if (o.x >= b && o.x <= b + 1.0 && o.y >= -1.0 && o.y <= 1.0) {
+            float t = (0.5 - o.z) / d.z;
+            if (t >= 0.0 && t < best) {
+               best = t;
+               rayQueryGenerateIntersectionEXT(rq, t);
+            }
+         }
+      } else {
+         float t = rayQueryGetIntersectionTEXT(rq, false);
+         if (t < best) {
+            best = t;
+            rayQueryConfirmIntersectionEXT(rq);
+         }
+      }
+   }
+   uint type = rayQueryGetIntersectionTypeEXT(rq, true);
+   if (type == gl_RayQueryCommittedIntersectionNoneEXT) {
+      o[i] = uvec4(0, 0, 0, 0);
+      return;
+   }
+   o[i] = uvec4(type, floatBitsToUint(rayQueryGetIntersectionTEXT(rq, true)),
+                uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true)),
+                uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true)) |
+                uint(rayQueryGetIntersectionGeometryIndexEXT(rq, true)) << 16);
+}

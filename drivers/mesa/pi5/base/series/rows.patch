@@ -1,0 +1,203 @@
+diff --git a/src/gallium/auxiliary/util/u_vbuf.c b/src/gallium/auxiliary/util/u_vbuf.c
+index 4158703..8295a5b 100644
+--- a/src/gallium/auxiliary/util/u_vbuf.c
++++ b/src/gallium/auxiliary/util/u_vbuf.c
+@@ -470,16 +470,18 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+                          unsigned vb_mask, unsigned out_vb,
+                          int start_vertex, unsigned num_vertices,
+                          int min_index, bool unroll_indices,
++                         const unsigned *row_counts,
+                          struct pipe_resource **releasebuf)
+ {
+    struct translate *tr;
++   uint8_t *sources[PIPE_MAX_ATTRIBS] = {0};
+    struct pipe_transfer *vb_transfer[PIPE_MAX_ATTRIBS] = {0};
+    struct pipe_resource *out_buffer = NULL;
+    uint8_t *out_map;
+    unsigned out_offset, mask;
+ 
+    /* Get a translate object. */
+-   tr = translate_cache_find(mgr->translate_cache, key);
++   tr = row_counts ? NULL : translate_cache_find(mgr->translate_cache, key);
+ 
+    /* Map buffers we want to translate. */
+    mask = vb_mask;
+@@ -501,11 +503,27 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+ 
+          if (!vb->buffer.resource) {
+             static uint64_t dummy_buf[4] = { 0 };
+-            tr->set_buffer(tr, i, dummy_buf, 0, 0);
++            if (row_counts)
++               sources[i] = (uint8_t *)dummy_buf;
++            else
++               tr->set_buffer(tr, i, dummy_buf, 0, 0);
+             continue;
+          }
+ 
+-         if (stride) {
++         if (row_counts) {
++            uint64_t end = 0;
++            for (unsigned e = 0; e < key->nr_elements; e++) {
++               const struct translate_element *te = &key->element[e];
++               if (te->input_buffer == i) {
++                  uint64_t last = (uint64_t)(row_counts[e] - 1) * stride +
++                     te->input_offset + util_format_get_blocksize(te->input_format);
++                  end = MAX2(end, last);
++               }
++            }
++            if (!end || end + offset > vb->buffer.resource->width0)
++               goto map_failed;
++            size = (unsigned)end;
++         } else if (stride) {
+             /* the stride cannot be used to calculate the map size of the buffer,
+              * as it only determines the bytes between elements, not the size of elements
+              * themselves, meaning that if stride < element_size, the mapped size will
+@@ -538,6 +556,8 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+ 
+          map = pipe_buffer_map_range(mgr->pipe, vb->buffer.resource, offset, size,
+                                      PIPE_MAP_READ, &vb_transfer[i]);
++         if (!map || !vb_transfer[i])
++            goto map_failed;
+       }
+ 
+       /* Subtract min_index so that indexing with the index buffer works. */
+@@ -545,7 +565,10 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+          map -= (ptrdiff_t)stride * min_index;
+       }
+ 
+-      tr->set_buffer(tr, i, map, stride, info->max_index);
++      if (row_counts)
++         sources[i] = map;
++      else
++         tr->set_buffer(tr, i, map, stride, info->max_index);
+    }
+ 
+    /* Translate. */
+@@ -598,7 +621,26 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+ 
+       out_offset -= key->output_stride * start_vertex;
+ 
+-      tr->run(tr, 0, num_vertices, 0, 0, out_map);
++      if (row_counts) {
++         /* Instance attributes may have different divisors. Translate each
++          * into the same output layout, stopping at its own last input.
++          */
++         memset(out_map, 0, key->output_stride * num_vertices);
++         for (unsigned e = 0; e < key->nr_elements; e++) {
++            struct translate_key part = {0};
++            part.output_stride = key->output_stride;
++            part.nr_elements = 1;
++            part.element[0] = key->element[e];
++            unsigned i = part.element[0].input_buffer;
++            unsigned stride = mgr->vertex_buffer[i].buffer.resource ?
++               mgr->ve->strides[i] : 0;
++            struct translate *one = translate_cache_find(mgr->translate_cache, &part);
++            one->set_buffer(one, i, sources[i], stride, info->max_index);
++            one->run(one, 0, MIN2(row_counts[e], num_vertices), 0, 0, out_map);
++         }
++      } else {
++         tr->run(tr, 0, num_vertices, 0, 0, out_map);
++      }
+    }
+ 
+    /* Unmap all buffers. */
+@@ -619,6 +661,12 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+    mgr->real_vertex_buffer[out_vb].is_user_buffer = false;
+ 
+    return PIPE_OK;
++
++map_failed:
++   for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; i++)
++      if (vb_transfer[i])
++         pipe_buffer_unmap(mgr->pipe, vb_transfer[i]);
++   return PIPE_ERROR_OUT_OF_MEMORY;
+ }
+ 
+ static bool
+@@ -697,7 +745,8 @@ u_vbuf_translate_begin(struct u_vbuf *mgr,
+                        const struct pipe_draw_start_count_bias *draw,
+                        int start_vertex, unsigned num_vertices,
+                        int min_index, bool unroll_indices,
+-                       uint32_t misaligned, struct pipe_resource **releasebuf)
++                       uint32_t misaligned, const unsigned *instance_ends,
++                       struct pipe_resource **releasebuf)
+ {
+    unsigned mask[VB_NUM] = {0};
+    struct translate_key key[VB_NUM];
+@@ -813,10 +862,36 @@ u_vbuf_translate_begin(struct u_vbuf *mgr,
+          enum pipe_error err;
+          if (!mgr->caps.attrib_element_unaligned)
+             key[type].output_stride = align(key[type].output_stride, min_alignment[type]);
++         unsigned counts[PIPE_MAX_ATTRIBS];
++         unsigned rows = num[type];
++         const unsigned *row_counts = NULL;
++         if (type == VB_INSTANCE) {
++            rows = 0;
++            for (unsigned a = 0; a < mgr->ve->count; a++) {
++               unsigned e = elem_index[type][a];
++               if (e >= key[type].nr_elements)
++                  continue;
++               unsigned div = mgr->ve->ve[a].instance_divisor;
++               if (!div || !info->instance_count)
++                  return false;
++               counts[e] = instance_ends && instance_ends[a] ?
++                  instance_ends[a] - info->start_instance :
++                  1 + (info->instance_count - 1) / div;
++               rows = MAX2(rows, counts[e]);
++            }
++            if (!rows || (uint64_t)key[type].output_stride *
++                ((uint64_t)info->start_instance + rows) > UINT32_MAX)
++               return false;
++            for (unsigned e = 0; e < key[type].nr_elements; e++) {
++               if (counts[e] != rows)
++                  row_counts = counts;
++            }
++         }
+          err = u_vbuf_translate_buffers(mgr, &key[type], info, draw,
+                                         mask[type], mgr->fallback_vbs[type],
+-                                        start[type], num[type], min_index,
+-                                        unroll_indices && type == VB_VERTEX, releasebuf);
++                                        start[type], rows, min_index,
++                                        unroll_indices && type == VB_VERTEX,
++                                        row_counts, releasebuf);
+          if (err != PIPE_OK)
+             return false;
+       }
+@@ -1105,7 +1180,7 @@ void u_vbuf_set_vertex_buffers(struct u_vbuf *mgr,
+ 
+ /* A draw's base instance is added AFTER division. Dividing a merged
+  * instance span can therefore omit the last draw's entire input.
+- * Only user arrays with a divisor > 1 require separate endpoints.
++ * Uploaded and translated arrays with a divisor > 1 need separate endpoints.
+  */
+ static bool
+ u_vbuf_instance_ends(const struct u_vbuf *mgr, const unsigned *data,
+@@ -1117,7 +1192,7 @@ u_vbuf_instance_ends(const struct u_vbuf *mgr, const unsigned *data,
+       const struct pipe_vertex_buffer *vb =
+          &mgr->vertex_buffer[elem->vertex_buffer_index];
+       const unsigned div = elem->instance_divisor;
+-      if (!vb->is_user_buffer || div <= 1 || !elem->src_stride)
++      if (div <= 1 || !elem->src_stride)
+          continue;
+ 
+       uint64_t end = 0;
+@@ -1604,7 +1679,8 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
+          memcpy(data, commands, data_size);
+          pipe_buffer_unmap(pipe, cmd_transfer);
+ 
+-         if (user_vb_mask && draw_count > 1) {
++         if ((user_vb_mask || incompatible_vb_mask ||
++              mgr->ve->incompatible_elem_mask) && draw_count > 1) {
+             memset(ends, 0, sizeof(ends));
+             if (!u_vbuf_instance_ends(mgr, data, draw_count, indirect->stride,
+                                       info->index_size != 0, ends)) {
+@@ -1808,7 +1884,8 @@ void u_vbuf_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *inf
+           mgr->ve->incompatible_elem_mask) {
+          if (!u_vbuf_translate_begin(mgr, &new_info, &new_draw,
+                                      start_vertex, num_vertices,
+-                                     min_index, unroll_indices, misaligned, &releasebuf)) {
++                                     min_index, unroll_indices, misaligned,
++                                     instance_ends, &releasebuf)) {
+             debug_warn_once("u_vbuf_translate_begin() failed");
+             goto out;
+          }

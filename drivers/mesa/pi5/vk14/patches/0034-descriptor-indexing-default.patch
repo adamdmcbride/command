@@ -1,0 +1,461 @@
+diff --git a/src/broadcom/common/v3d_limits.h b/src/broadcom/common/v3d_limits.h
+index d8dd7b9..2ec7092 100644
+--- a/src/broadcom/common/v3d_limits.h
++++ b/src/broadcom/common/v3d_limits.h
+@@ -108,4 +108,18 @@
+  */
+ #define V3D_DEFAULT_MAX_BO_CACHE_SIZE 64
+ 
++/* Texel offset word of a texel buffer (QUNIFORM_TEXEL_BUFFER_OFFSET,
++ * V3D_BINDLESS_INFO_TEXEL_OFFSET): the texel offset in the low 16 bits, and
++ * this bit for R32G32B32 views, which are bound as a 32-bit single-channel
++ * texture with 3 texels per element (v3d_nir_lower_texel_buffer_offset).
++ */
++#define V3D_TEXEL_BUFFER_RGB32 (1u << 16)
++
++/* Bindless sampler handles are addresses of sampler state records. This
++ * many bytes after the record the driver keeps the TMU config parameter 1
++ * bits that come from the sampler object rather than from the state record
++ * (unnormalized coordinates); shaders OR them into the handle.
++ */
++#define V3D_BINDLESS_SAMPLER_P1_OFFSET 24
++
+ #endif /* V3D_LIMITS_H */
+diff --git a/src/broadcom/compiler/v3d_nir_lower_texel_buffer_offset.c b/src/broadcom/compiler/v3d_nir_lower_texel_buffer_offset.c
+index 7773228..79cd455 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_texel_buffer_offset.c
++++ b/src/broadcom/compiler/v3d_nir_lower_texel_buffer_offset.c
+@@ -16,6 +16,7 @@
+ 
+ #include "v3d_compiler.h"
+ #include "compiler/nir/nir_builder.h"
++#include "util/u_dynarray.h"
+ 
+ static nir_def *
+ bindless_offset(nir_builder *b, nir_def *handle)
+@@ -35,29 +36,63 @@ shift(nir_builder *b, nir_def *x, nir_def *off)
+         return nir_bcsel(b, nir_ilt_imm(b, x, 0), x, nir_iadd(b, x, off));
+ }
+ 
+-static bool
+-lower_tex(nir_builder *b, nir_tex_instr *tex)
++/* A copy of the fetch at texel coordinate x */
++static nir_def *
++fetch_at(nir_builder *b, nir_tex_instr *tex, int c, nir_def *x)
+ {
+-        if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF || tex->op != nir_texop_txf)
+-                return false;
++        nir_tex_instr *f = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
++        nir_builder_instr_insert(b, &f->instr);
++        nir_def *coord = tex->src[c].src.ssa;
++        nir_src_rewrite(&f->src[c].src,
++                        coord->num_components == 1 ? x :
++                        nir_vector_insert_imm(b, coord, x, 0));
++        return &f->def;
++}
+ 
++/* The offset word (V3D_TEXEL_BUFFER_RGB32) can mark an R32G32B32 view bound
++ * as a 32-bit single-channel texture with 3 texels per element: then the
++ * fetch becomes three scalar fetches at 3 * x + {0, 1, 2}, alpha one.
++ */
++static void
++lower_tex(nir_builder *b, nir_tex_instr *tex)
++{
+         int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+-        if (c < 0)
+-                return false;
+-
+         b->cursor = nir_before_instr(&tex->instr);
+         int h = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+-        if (h < 0 && nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0)
+-                return false;
+-        nir_def *off = h >= 0 ?
++        nir_def *word = h >= 0 ?
+                 bindless_offset(b, tex->src[h].src.ssa) :
+                 nir_load_texel_buffer_offset_v3d(b, 32, .base = tex->texture_index);
+-        nir_def *coord = tex->src[c].src.ssa;
+-        nir_def *x = shift(b, nir_channel(b, coord, 0), off);
+-        nir_src_rewrite(&tex->src[c].src,
+-                        coord->num_components == 1 ? x :
+-                        nir_vector_insert_imm(b, coord, x, 0));
+-        return true;
++        nir_def *off = nir_iand_imm(b, word, 0xffff);
++        nir_def *x = nir_channel(b, tex->src[c].src.ssa, 0);
++
++        nir_push_if(b, nir_i2b(b, nir_iand_imm(b, word, V3D_TEXEL_BUFFER_RGB32)));
++        nir_def *comps[4];
++        nir_def *x3 = nir_imul_imm(b, x, 3);
++        for (unsigned i = 0; i < 3; i++)
++                comps[i] = nir_channel(b, fetch_at(b, tex, c,
++                                                   shift(b, nir_iadd_imm(b, x3, i), off)), 0);
++        const bool is_float =
++                nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
++        comps[3] = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
++        nir_def *rgb = nir_trim_vector(b, nir_vec(b, comps, 4),
++                                       tex->def.num_components);
++        nir_push_else(b, NULL);
++        nir_def *plain = fetch_at(b, tex, c, shift(b, x, off));
++        nir_pop_if(b, NULL);
++
++        nir_def_replace(&tex->def, nir_if_phi(b, rgb, plain));
++}
++
++static bool
++wants_lower_tex(nir_tex_instr *tex)
++{
++        if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF || tex->op != nir_texop_txf)
++                return false;
++        if (nir_tex_instr_src_index(tex, nir_tex_src_coord) < 0)
++                return false;
++        /* Bound arrays indexed at run time went bindless in the driver */
++        return nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
++               nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) < 0;
+ }
+ 
+ static bool
+@@ -85,9 +120,10 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr)
+                 return false;
+ 
+         b->cursor = nir_before_instr(&intr->instr);
+-        nir_def *off = bindless ?
++        nir_def *off = nir_iand_imm(b, bindless ?
+                 bindless_offset(b, intr->src[0].ssa) :
+-                nir_load_texel_buffer_offset_v3d(b, 32, .base = nir_src_as_uint(intr->src[0]));
++                nir_load_texel_buffer_offset_v3d(b, 32, .base = nir_src_as_uint(intr->src[0])),
++                0xffff);
+         nir_def *coord = intr->src[1].ssa;
+         nir_def *x = shift(b, nir_channel(b, coord, 0), off);
+         nir_src_rewrite(&intr->src[1],
+@@ -99,8 +135,6 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr)
+ static bool
+ lower_instr(nir_builder *b, nir_instr *instr, void *data)
+ {
+-        if (instr->type == nir_instr_type_tex)
+-                return lower_tex(b, nir_instr_as_tex(instr));
+         if (instr->type == nir_instr_type_intrinsic)
+                 return lower_image(b, nir_instr_as_intrinsic(instr));
+         return false;
+@@ -109,6 +143,28 @@ lower_instr(nir_builder *b, nir_instr *instr, void *data)
+ bool
+ v3d_nir_lower_texel_buffer_offset(nir_shader *s)
+ {
+-        return nir_shader_instructions_pass(s, lower_instr,
+-                                            nir_metadata_control_flow, NULL);
++        bool progress = nir_shader_instructions_pass(s, lower_instr,
++                                                     nir_metadata_control_flow,
++                                                     NULL);
++
++        /* Texel fetches add control flow: collect them first */
++        nir_foreach_function_impl(impl, s) {
++                struct util_dynarray texs;
++                util_dynarray_init(&texs, NULL);
++                nir_foreach_block(block, impl) {
++                        nir_foreach_instr(instr, block) {
++                                if (instr->type == nir_instr_type_tex &&
++                                    wants_lower_tex(nir_instr_as_tex(instr)))
++                                        util_dynarray_append(&texs,
++                                                             nir_instr_as_tex(instr));
++                        }
++                }
++                nir_builder b = nir_builder_create(impl);
++                util_dynarray_foreach(&texs, nir_tex_instr *, t)
++                        lower_tex(&b, *t);
++                const bool any = texs.size > 0;
++                util_dynarray_fini(&texs);
++                progress |= nir_progress(any, impl, nir_metadata_none);
++        }
++        return progress;
+ }
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.c b/src/broadcom/vulkan/v3dv_descriptor_set.c
+index 57de6b0..8129964 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -33,6 +33,21 @@
+ #include "vk_ycbcr_conversion.h"
+ #include "vk_descriptor_update_template.h"
+ 
++/* Sampler state record plus the P1 bits bindless handles OR in
++ * (V3D_BINDLESS_SAMPLER_P1_OFFSET).
++ */
++static void
++write_sampler_state(struct v3dv_device *device, void *map,
++                    const struct v3dv_sampler *sampler)
++{
++   memcpy(map, sampler->sampler_state, sizeof(sampler->sampler_state));
++   uint32_t p1 = 0;
++   if (sampler->unnormalized_coordinates)
++      v3d_pack_unnormalized_coordinates(&device->devinfo, &p1, true);
++   STATIC_ASSERT(V3D_BINDLESS_SAMPLER_P1_OFFSET >= V3DV_SAMPLER_STATE_LENGTH);
++   memcpy((uint8_t *)map + V3D_BINDLESS_SAMPLER_P1_OFFSET, &p1, sizeof(p1));
++}
++
+ /*
+  * For a given descriptor defined by the descriptor_set it belongs, its
+  * binding layout, array_index, and plane, it returns the map region assigned
+@@ -1031,8 +1046,7 @@ descriptor_set_create(struct v3dv_device *device,
+                descriptor_bo_map(device, set, &layout->binding[b], i);
+             desc_map += combined_offset;
+ 
+-            memcpy(desc_map, samplers[i].sampler_state,
+-                   sizeof(samplers[i].sampler_state));
++            write_sampler_state(device, desc_map, &samplers[i]);
+          }
+       }
+    }
+@@ -1230,7 +1244,7 @@ write_descriptor_info(struct v3dv_device *device, void *desc_map,
+    } else if (bview) {
+       info.width = bview->num_elements;
+       info.format = vk_format_to_pipe_format(bview->vk_format);
+-      info.texel_offset = bview->texel_offset;
++      info.texel_offset = v3dv_buffer_view_offset_word(bview);
+    }
+    memcpy(desc_map + v3d_X((&device->devinfo), descriptor_info_offset)(desc_type),
+           &info, sizeof(info));
+@@ -1316,9 +1330,7 @@ write_image_descriptor(struct v3dv_device *device,
+          /* For immutable samplers this was already done as part of the
+           * descriptor set create, as that info can't change later
+           */
+-         memcpy(plane_desc_map,
+-                sampler->sampler_state,
+-                sizeof(sampler->sampler_state));
++         write_sampler_state(device, plane_desc_map, sampler);
+       }
+    }
+ }
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index a3eb9ff..28c51be 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -160,10 +160,9 @@ static const struct vk_instance_extension_table instance_extensions = {
+ };
+ 
+ /* Descriptor indexing (bindless descriptors, see binding_wants_bindless()
+- * in v3dv_pipeline.c) writes TMU config parameters from registers. Until
+- * that is validated on the GPU it is advertised only with
+- * V3DV_DESCRIPTOR_INDEXING=1; the bindless paths themselves only run for
+- * descriptors that did not fit the descriptor maps before.
++ * in v3dv_pipeline.c), V3D 7.x. On by default since the Pi GPU dEQP runs;
++ * V3DV_DESCRIPTOR_INDEXING=0 turns it off (the bindless paths then only run
++ * for descriptors that do not fit the descriptor maps).
+  */
+ static bool
+ v3dv_descriptor_indexing(const struct v3dv_physical_device *device)
+@@ -171,7 +170,7 @@ v3dv_descriptor_indexing(const struct v3dv_physical_device *device)
+    static int on = -1;
+    if (on < 0) {
+       const char *e = getenv("V3DV_DESCRIPTOR_INDEXING");
+-      on = e && e[0] == '1';
++      on = !(e && e[0] == '0');
+    }
+    return device->devinfo.ver >= 71 && on;
+ }
+diff --git a/src/broadcom/vulkan/v3dv_formats.c b/src/broadcom/vulkan/v3dv_formats.c
+index 98b05a6..862aa94 100644
+--- a/src/broadcom/vulkan/v3dv_formats.c
++++ b/src/broadcom/vulkan/v3dv_formats.c
+@@ -334,7 +334,8 @@ image_format_features(struct v3dv_physical_device *pdevice,
+ }
+ 
+ static VkFormatFeatureFlags2
+-buffer_format_features(VkFormat vk_format, const struct v3dv_format *v3dv_format)
++buffer_format_features(const struct v3d_device_info *devinfo, VkFormat vk_format,
++                       const struct v3dv_format *v3dv_format)
+ {
+    if (!v3dv_format)
+       return 0;
+@@ -368,6 +369,14 @@ buffer_format_features(VkFormat vk_format, const struct v3dv_format *v3dv_format
+                   VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+          if (v3d_format_supports_store_without_format(vk_format_to_pipe_format(vk_format)))
+             flags |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
++      } else if (devinfo->ver >= 71 &&
++                 (vk_format == VK_FORMAT_R32G32B32_SFLOAT ||
++                  vk_format == VK_FORMAT_R32G32B32_UINT ||
++                  vk_format == VK_FORMAT_R32G32B32_SINT)) {
++         /* Read as 3 texels of a 32-bit single-channel view
++          * (v3dv_buffer_view::rgb32, v3d_nir_lower_texel_buffer_offset).
++          */
++         flags |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
+       }
+    } else if (vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+               vk_format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) {
+@@ -398,7 +407,7 @@ v3dv_buffer_format_supports_features(struct v3dv_device *device,
+ {
+    const struct v3dv_format *v3dv_format = v3d_X((&device->devinfo), get_format)(vk_format);
+    const VkFormatFeatureFlags2 supported =
+-      buffer_format_features(vk_format, v3dv_format);
++      buffer_format_features(&device->devinfo, vk_format, v3dv_format);
+    return (supported & features) == features;
+ }
+ 
+@@ -415,7 +424,7 @@ v3dv_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
+                                    VK_IMAGE_TILING_LINEAR);
+    optimal2 = image_format_features(pdevice, format, v3dv_format,
+                                     VK_IMAGE_TILING_OPTIMAL);
+-   buffer2 = buffer_format_features(format, v3dv_format);
++   buffer2 = buffer_format_features(&pdevice->devinfo, format, v3dv_format);
+    pFormatProperties->formatProperties = (VkFormatProperties) {
+       .linearTilingFeatures = vk_format_features2_to_features(linear2),
+       .optimalTilingFeatures = vk_format_features2_to_features(optimal2),
+diff --git a/src/broadcom/vulkan/v3dv_image.c b/src/broadcom/vulkan/v3dv_image.c
+index 342abad..607e9f4 100644
+--- a/src/broadcom/vulkan/v3dv_image.c
++++ b/src/broadcom/vulkan/v3dv_image.c
+@@ -951,6 +951,9 @@ v3dv_CreateBufferView(VkDevice _device,
+    view->num_elements = num_elements;
+    view->vk_format = pCreateInfo->format;
+    view->format = v3d_X((&device->devinfo), get_format)(view->vk_format);
++   view->rgb32 = pipe_format == PIPE_FORMAT_R32G32B32_FLOAT ||
++                 pipe_format == PIPE_FORMAT_R32G32B32_UINT ||
++                 pipe_format == PIPE_FORMAT_R32G32B32_SINT;
+ 
+    /* We don't support multi-plane formats for buffer views */
+    assert(view->format->plane_count == 1);
+diff --git a/src/broadcom/vulkan/v3dv_image.h b/src/broadcom/vulkan/v3dv_image.h
+index 030b99d..1b22f37 100644
+--- a/src/broadcom/vulkan/v3dv_image.h
++++ b/src/broadcom/vulkan/v3dv_image.h
+@@ -316,11 +316,25 @@ struct v3dv_buffer_view {
+     * (QUNIFORM_TEXEL_BUFFER_OFFSET).
+     */
+    uint32_t texel_offset;
++   /* R32G32B32 views: the TMU has no 96-bit format, so the texture state is
++    * a single-channel 32-bit view with 3 texels per element and shaders
++    * fetch the three channels (V3D_TEXEL_BUFFER_RGB32 in the offset word).
++    */
++   bool rgb32;
+ 
+    /* Prepacked TEXTURE_SHADER_STATE. */
+    uint8_t texture_shader_state[V3DV_TEXTURE_SHADER_STATE_LENGTH];
+ };
+ 
++/* Texel offset word of a texel buffer descriptor (QUNIFORM_TEXEL_BUFFER_OFFSET,
++ * V3D_BINDLESS_INFO_TEXEL_OFFSET).
++ */
++static inline uint32_t
++v3dv_buffer_view_offset_word(const struct v3dv_buffer_view *view)
++{
++   return view->texel_offset | (view->rgb32 ? V3D_TEXEL_BUFFER_RGB32 : 0);
++}
++
+ const uint8_t *v3dv_get_format_swizzle(struct v3dv_device *device, VkFormat f,
+                                        uint8_t plane);
+ const struct v3dv_format *
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index 458f7d0..e60d20f 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -1359,8 +1359,12 @@ lower_tex_src(nir_builder *b,
+                                   b->shader->info.stage, is_sampler);
+ 
+    const struct v3dv_device *device = state->pipeline->device;
++   /* Texel buffers indexed at run time also go bindless: the texel offset
++    * and RGB32 word of a bound descriptor is a uniform per map slot.
++    */
+    if (device->devinfo.ver >= 71 &&
+        (binding_wants_bindless(device, binding_layout) ||
++        (index && instr->sampler_dim == GLSL_SAMPLER_DIM_BUF) ||
+         !descriptor_map_has_room(map, state->pipeline, set, binding,
+                                  base_index, plane))) {
+       /* Bindless: pass the address of the state record to the TMU */
+@@ -1377,6 +1381,14 @@ lower_tex_src(nir_builder *b,
+       nir_def *handle = bindless_descriptor_addr(b, device, set, binding,
+                                                  binding_layout, element,
+                                                  offset);
++      if (is_sampler) {
++         /* P1 bits of the sampler object (unnormalized coordinates) */
++         handle = nir_ior(b, handle,
++                          nir_load_global_constant(b, 1, 32,
++                             nir_iadd_imm(b, handle, V3D_BINDLESS_SAMPLER_P1_OFFSET),
++                             .align_mul = 4,
++                             .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE));
++      }
+       if (src_now >= 0) {
+          nir_src_rewrite(&instr->src[src_now].src, handle);
+          instr->src[src_now].src_type = is_sampler ?
+@@ -1495,7 +1507,7 @@ lower_image_deref(nir_builder *b,
+    }
+ 
+    if (index)
+-      nir_umin(b, index, nir_imm_int(b, array_elements - 1));
++      index = nir_umin(b, index, nir_imm_int(b, array_elements - 1));
+ 
+    uint32_t set = deref->var->data.descriptor_set;
+    uint32_t binding = deref->var->data.binding;
+@@ -1513,6 +1525,7 @@ lower_image_deref(nir_builder *b,
+    const struct v3dv_device *device = state->pipeline->device;
+    if (device->devinfo.ver >= 71 &&
+        (binding_wants_bindless(device, binding_layout) ||
++        (index && nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_BUF) ||
+         !descriptor_map_has_room(map, state->pipeline, set, binding,
+                                  base_index, 0))) {
+       nir_def *element = index ? index : nir_imm_int(b, base_index);
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index 667ae20..a16ea29 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -717,7 +717,7 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+                &pipeline->shared_data->maps[variant->stage]->texture_map,
+                pipeline->layout, data, NULL);
+          cl_aligned_u32(&uniforms, d && d->buffer_view ?
+-                        d->buffer_view->texel_offset : 0);
++                        v3dv_buffer_view_offset_word(d->buffer_view) : 0);
+          break;
+       }
+ 
+diff --git a/src/broadcom/vulkan/v3dvx_image.c b/src/broadcom/vulkan/v3dvx_image.c
+index 2baf5eb..0ca64c4 100644
+--- a/src/broadcom/vulkan/v3dvx_image.c
++++ b/src/broadcom/vulkan/v3dvx_image.c
+@@ -208,15 +208,23 @@ v3dX(pack_texture_shader_state_from_buffer_view)(struct v3dv_device *device,
+    assert(buffer_view->buffer);
+    const struct v3dv_buffer *buffer = buffer_view->buffer;
+ 
++   /* RGB32: a 32-bit single-channel view, 3 texels per element */
++   VkFormat tex_vk_format = buffer_view->vk_format;
++   if (buffer_view->rgb32) {
++      tex_vk_format = vk_format_is_sint(tex_vk_format) ? VK_FORMAT_R32_SINT :
++                      vk_format_is_uint(tex_vk_format) ? VK_FORMAT_R32_UINT :
++                                                         VK_FORMAT_R32_SFLOAT;
++   }
++   const struct v3dv_format *format =
++      buffer_view->rgb32 ? v3dX(get_format)(tex_vk_format) : buffer_view->format;
++   const uint32_t elements =
++      buffer_view->num_elements * (buffer_view->rgb32 ? 3 : 1);
++
+    v3dvx_pack(buffer_view->texture_shader_state, TEXTURE_SHADER_STATE, tex) {
+-      tex.swizzle_r =
+-         v3d_translate_pipe_swizzle(buffer_view->format->planes[0].swizzle[0]);
+-      tex.swizzle_g =
+-         v3d_translate_pipe_swizzle(buffer_view->format->planes[0].swizzle[1]);
+-      tex.swizzle_b =
+-         v3d_translate_pipe_swizzle(buffer_view->format->planes[0].swizzle[2]);
+-      tex.swizzle_a =
+-         v3d_translate_pipe_swizzle(buffer_view->format->planes[0].swizzle[3]);
++      tex.swizzle_r = v3d_translate_pipe_swizzle(format->planes[0].swizzle[0]);
++      tex.swizzle_g = v3d_translate_pipe_swizzle(format->planes[0].swizzle[1]);
++      tex.swizzle_b = v3d_translate_pipe_swizzle(format->planes[0].swizzle[2]);
++      tex.swizzle_a = v3d_translate_pipe_swizzle(format->planes[0].swizzle[3]);
+ 
+       tex.image_depth = 1;
+ 
+@@ -232,17 +240,17 @@ v3dX(pack_texture_shader_state_from_buffer_view)(struct v3dv_device *device,
+       const uint32_t view_address =
+          buffer->mem->bo->offset + buffer->mem_offset + buffer_view->offset;
+       const uint32_t cpp =
+-         util_format_get_blocksize(vk_format_to_pipe_format(buffer_view->vk_format));
++         util_format_get_blocksize(vk_format_to_pipe_format(tex_vk_format));
+       assert((view_address % V3D_TMU_TEXEL_ALIGN) % cpp == 0);
+       buffer_view->texel_offset = (view_address % V3D_TMU_TEXEL_ALIGN) / cpp;
+ 
+-      tex.image_width = buffer_view->num_elements + buffer_view->texel_offset;
++      tex.image_width = elements + buffer_view->texel_offset;
+       tex.image_height = tex.image_width >> 14;
+       tex.image_width &= (1 << 14) - 1;
+       tex.image_height &= (1 << 14) - 1;
+ 
+       assert(buffer_view->format->plane_count == 1);
+-      tex.texture_type = buffer_view->format->planes[0].tex_type;
++      tex.texture_type = format->planes[0].tex_type;
+ 
+       bool is_srgb = vk_format_is_srgb(buffer_view->vk_format);
+ #if V3D_VERSION == 42

@@ -1,0 +1,340 @@
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index d9b9367..7825153 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -24,6 +24,8 @@ files_libv3d = files(
+   'v3d_point.h',
+   'v3d_clear_plan.cpp',
+   'v3d_clear_plan.h',
++  'v3d_draw_plan.cpp',
++  'v3d_draw_plan.h',
+   'v3d_context.c',
+   'v3d_context.h',
+   'v3d_disk_cache.c',
+diff --git a/src/gallium/drivers/v3d/v3d_draw_plan.cpp b/src/gallium/drivers/v3d/v3d_draw_plan.cpp
+new file mode 100644
+index 0000000..0184889
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_draw_plan.cpp
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: MIT
++#include "v3d_draw_plan.h"
++#include "pipe/p_state.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace {
++// Convert operands separately. A tiny fractional scale could otherwise
++// disappear when added to a large translation before the integer test.
++bool extent(float scale, float center, unsigned limit, unsigned &lo, unsigned &hi)
++{
++    const double span = 2.0 * std::abs(double(scale));
++    const double twice = 2.0 * double(center);
++    if (!(span >= 1 && span <= 4096 && span == std::trunc(span) &&
++          twice >= span && twice <= 2.0 * limit - span && twice == std::trunc(twice)))
++        return false;
++    const unsigned first = unsigned(twice) - unsigned(span);
++    if (first & 1u)
++        return false;
++    lo = first / 2;
++    hi = lo + unsigned(span);
++    return true;
++}
++
++// V3D 7.1 VIEWPORT_OFFSET uses a signed 10-bit count of 64-pixel blocks
++// and an unsigned 22-bit remainder in 1/256 pixels. Work in half pixels
++// so that even negative half-integral origins are rebased exactly.
++bool translate(unsigned lo, unsigned hi, unsigned origin, float &local)
++{
++    const int twice = int(lo + hi) - 2 * int(origin);
++    const int coarse = twice < 0 ? -((127 - twice) / 128) : 0;
++    const int fine = (twice - 128 * coarse) * 128;
++    if (coarse < -512 || coarse > 511 || fine < 0 || fine >= (1 << 22))
++        return false;
++    local = float(twice) * 0.5f;
++    return local * 256.0f == float(coarse * 16384 + fine);
++}
++}
++
++extern "C" bool
++v3d_plan_color_draw(const pipe_framebuffer_state *fb, uint32_t bo_base,
++                    uint32_t bo_size, const pipe_viewport_state *viewport,
++                    const pipe_scissor_state *scissor, v3d_draw_window *out,
++                    unsigned capacity, unsigned *count)
++{
++    if (!fb || !viewport || !out || !count ||
++        fb->width > 16384 || fb->height > 16384 || !(viewport->scale[0] > 0) ||
++        (scissor && (scissor->minx > scissor->maxx || scissor->miny > scissor->maxy)))
++        return false;
++
++    pipe_scissor_state box{};
++    if (!extent(viewport->scale[0], viewport->translate[0], fb->width, box.minx, box.maxx) ||
++        !extent(viewport->scale[1], viewport->translate[1], fb->height, box.miny, box.maxy))
++        return false;
++    auto clip = box;
++    if (scissor) {
++        clip.minx = std::clamp(scissor->minx, box.minx, box.maxx);
++        clip.maxx = std::clamp(scissor->maxx, box.minx, box.maxx);
++        clip.miny = std::clamp(scissor->miny, box.miny, box.maxy);
++        clip.maxy = std::clamp(scissor->maxy, box.miny, box.maxy);
++    }
++
++    // Also validate the resource and backing store for fully clipped draws.
++    v3d_clear_region regions[V3D_CLEAR_MAX_WINDOWS]{};
++    unsigned n = 0;
++    if (!v3d_plan_color_region(fb, bo_base, bo_size, &clip, regions,
++                               V3D_CLEAR_MAX_WINDOWS, &n) ||
++        n > V3D_CLEAR_MAX_WINDOWS || n > capacity)
++        return false;
++
++    v3d_draw_window pending[V3D_CLEAR_MAX_WINDOWS]{};
++    // Regions cover the clipped rectangle in row-major order, without
++    // holes. Recover each origin from the absolute and local first pixel.
++    // This avoids assuming a byte pitch or duplicating the UIF step size.
++    unsigned x = clip.minx, y = clip.miny, row_end = y;
++    for (unsigned i = 0; i < n; ++i) {
++        const auto &r = regions[i];
++        if (r.left >= r.right || r.bottom >= r.top ||
++            r.right > r.window.width || r.top > r.window.height ||
++            r.window.width > UINT16_MAX || r.window.height > UINT16_MAX ||
++            x < r.left || y < r.bottom || y >= clip.maxy)
++            return false;
++        const unsigned ox = x - r.left, oy = y - r.bottom;
++        const unsigned right = ox + r.right, top = oy + r.top;
++        if (ox + r.window.width > fb->width || oy + r.window.height > fb->height ||
++            right > clip.maxx || top > clip.maxy ||
++            (x != clip.minx && top != row_end))
++            return false;
++        auto &p = pending[i];
++        p.region = r;
++        if (!translate(box.minx, box.maxx, ox, p.tx) ||
++            !translate(box.miny, box.maxy, oy, p.ty))
++            return false;
++        x = right;
++        row_end = top;
++        if (x == clip.maxx) {
++            x = clip.minx;
++            y = row_end;
++        }
++    }
++    const bool empty = clip.minx == clip.maxx || clip.miny == clip.maxy;
++    if (empty ? n != 0 : (x != clip.minx || y != clip.maxy))
++        return false;
++    std::copy_n(pending, n, out);
++    *count = n;
++    return true;
++}
+diff --git a/src/gallium/drivers/v3d/v3d_draw_plan.h b/src/gallium/drivers/v3d/v3d_draw_plan.h
+new file mode 100644
+index 0000000..55943b1
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_draw_plan.h
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include "v3d_clear_plan.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct pipe_viewport_state;
++struct v3d_draw_window {
++   struct v3d_clear_region region;
++   float tx, ty;
++};
++
++/* One XY viewport, at most 4096 pixels per axis, integral endpoints.
++ * The caller retains the original signed scales and Z transform, checks
++ * draw eligibility and uses the local region as the hardware clip.
++ * An empty intersection succeeds with count zero. Refusals leave both
++ * outputs untouched. Storage for V3D_CLEAR_MAX_WINDOWS always suffices.
++ */
++bool v3d_plan_color_draw(const struct pipe_framebuffer_state *fb,
++                         uint32_t bo_base, uint32_t bo_size,
++                         const struct pipe_viewport_state *viewport,
++                         const struct pipe_scissor_state *scissor,
++                         struct v3d_draw_window *out, unsigned capacity,
++                         unsigned *count);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 4b7d73b..735b177 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -35,7 +35,8 @@
+ #include "v3d_context.h"
+ #include "fixed_compute.hpp"
+ #include "v3d_resource.h"
+ #include "v3d_clear_plan.h"
++#include "v3d_draw_plan.h"
+ #include "v3d_point.h"
+ #include "geometry.h"
+ #include "v3d_cl.h"
+@@ -1135,6 +1136,12 @@ v3d_update_job_tlb_load_store(struct v3d_job *job) {
+         }
+ }
+ 
++#if V3D_VERSION == 71
++static bool
++v3d_window_draw(struct v3d_context *, const struct pipe_draw_info *, unsigned,
++                const struct pipe_draw_start_count_bias *);
++#endif
++
+ static void
+ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+              unsigned drawid_offset,
+@@ -1152,6 +1159,15 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ 
+         struct v3d_context *v3d = v3d_context(pctx);
+ 
++#if V3D_VERSION == 71
++        if (v3d->framebuffer.width > V3D_MAX_FRAMEBUFFER_SIZE(71) ||
++            v3d->framebuffer.height > V3D_MAX_FRAMEBUFFER_SIZE(71)) {
++                if (indirect || !v3d_window_draw(v3d, info, drawid_offset, draws))
++                        mesa_loge("Unsupported V3D oversized window draw");
++                return;
++        }
++#endif
++
+         unsigned point = POINT_NORMAL;
+         uint32_t point_extent = 0;
+         for (unsigned stage = 0; stage < MESA_SHADER_COMPUTE; ++stage) {
+@@ -2065,6 +2081,112 @@ v3d_tlb_clear(struct v3d_job *job, unsigned buffers,
+         return buffers;
+ }
+ 
++#if V3D_VERSION == 71
++/* Only duplicate pure geometry. A local viewport can move the origin
++ * seen by gl_FragCoord, so reject such shaders before issuing any work. */
++static bool
++v3d_window_draw(struct v3d_context *v3d, const struct pipe_draw_info *info,
++                unsigned drawid_offset, const struct pipe_draw_start_count_bias *draw)
++{
++        struct pipe_framebuffer_state *fb = &v3d->framebuffer;
++        const struct v3d_device_info *dev = &v3d->screen->devinfo;
++        if (dev->ver != 71 || dev->rev != 10 || dev->compat_rev != 2 ||
++            fb->nr_cbufs != 1 || !fb->cbufs[0].texture ||
++            fb->cbufs[0].format != PIPE_FORMAT_R8G8B8A8_UNORM ||
++            util_framebuffer_get_num_layers(fb) != 1 ||
++            info->mode != MESA_PRIM_TRIANGLES || info->index_size ||
++            info->instance_count != 1 || info->primitive_restart ||
++            draw->count % 3 || v3d->clear_region || v3d->cond_query ||
++            v3d->current_oq || v3d->active_perfmon || v3d->pending_tf ||
++            v3d->streamout.num_targets || v3d->n_primitives_generated_queries_in_flight ||
++            v3d->patches.in_capture || v3d->patches.generated ||
++            v3d->patches.evaluation || v3d->patches.control ||
++            v3d->prog.bind_gs || !v3d->prog.bind_fs || !v3d->prog.bind_vs ||
++            v3d->prog.bind_vs->num_tf_specs || !v3d->rasterizer ||
++            v3d->rasterizer->base.rasterizer_discard ||
++            v3d->rasterizer->base.poly_stipple_enable ||
++            !v3d->blend || v3d->blend->base.rt[0].colormask != PIPE_MASK_RGBA ||
++            v3d->blend->use_software || v3d->framebuffer_soft_blend)
++                return false;
++
++        const struct shader_info *vs = &v3d->prog.bind_vs->base.ir.nir->info;
++        const struct shader_info *fs = &v3d->prog.bind_fs->base.ir.nir->info;
++        if (vs->vs.window_space_position || vs->writes_memory || fs->writes_memory ||
++            vs->num_ssbos || fs->num_ssbos || vs->num_images || fs->num_images ||
++            vs->num_textures || fs->num_textures ||
++            (vs->outputs_written & (VARYING_BIT_VIEWPORT | VARYING_BIT_VIEWPORT_MASK |
++                                    VARYING_BIT_LAYER)) ||
++            (fs->inputs_read & (VARYING_BIT_POS | VARYING_BIT_VIEWPORT)) ||
++            !BITSET_IS_EMPTY(fs->system_values_read) || fs->fs.uses_fbfetch_output ||
++            fs->outputs_written != BITFIELD64_BIT(FRAG_RESULT_DATA0))
++                return false;
++        for (unsigned s = 0; s < MESA_SHADER_COMPUTE; ++s) {
++                if (v3d->tex[s].num_textures || !BITSET_IS_EMPTY(v3d->ssbo[s].enabled_mask) ||
++                    !BITSET_IS_EMPTY(v3d->shaderimg[s].enabled_mask))
++                        return false;
++        }
++
++        struct pipe_resource *image = fb->cbufs[0].texture;
++        struct v3d_bo *bo = v3d_resource(image)->bo;
++        struct v3d_draw_window parts[V3D_CLEAR_MAX_WINDOWS];
++        const struct pipe_viewport_state vp = v3d->views.viewport[0];
++        const struct pipe_scissor_state rect = v3d->views.scissor[0];
++        const struct pipe_viewport_state effective = v3d->viewport;
++        const struct pipe_scissor_state clip = v3d->scissor;
++        const bool clipped = v3d->rasterizer->base.scissor;
++        unsigned n;
++        if (!bo || !bo->private ||
++            !v3d_plan_color_draw(fb, bo->offset, bo->size, &vp, clipped ? &rect : NULL,
++                                 parts, ARRAY_SIZE(parts), &n))
++                return false;
++        if (!n)
++                return true;
++
++        if (v3d->job)
++                v3d_job_submit(v3d, v3d->job);
++        v3d_flush_jobs_reading_resource(v3d, image, V3D_FLUSH_ALWAYS, false);
++
++        const unsigned width = fb->width, height = fb->height;
++        const uint32_t before = v3d->prims_generated;
++        const uint64_t dirty = V3D_DIRTY_VIEWPORT | V3D_DIRTY_SCISSOR | V3D_DIRTY_FRAMEBUFFER;
++        bool ok = true;
++        for (unsigned i = 0; i < n && ok; ++i) {
++                const struct v3d_clear_region *piece = &parts[i].region;
++                fb->width = piece->window.width;
++                fb->height = piece->window.height;
++                /* Shader preparation reloads both canonical slots. */
++                v3d->viewport = vp;
++                v3d->viewport.translate[0] = parts[i].tx;
++                v3d->viewport.translate[1] = parts[i].ty;
++                v3d->views.viewport[0] = v3d->viewport;
++                v3d->scissor = (struct pipe_scissor_state) {
++                        .minx = piece->left, .miny = piece->bottom,
++                        .maxx = piece->right, .maxy = piece->top,
++                };
++                v3d->views.scissor[0] = v3d->scissor;
++                v3d->dirty |= dirty;
++                v3d->clear_region = piece;
++                v3d->clear_region_drawn = false;
++                v3d->prims_generated = before;
++                struct pipe_draw_start_count_bias local = *draw;
++                v3d_draw_vbo(&v3d->base, info, drawid_offset, NULL, &local, 1);
++                ok = v3d->clear_region_drawn;
++                v3d->clear_region = NULL;
++                v3d->clear_region_drawn = false;
++                if (v3d->job)
++                        v3d_job_submit(v3d, v3d->job);
++        }
++        fb->width = width;
++        fb->height = height;
++        v3d->views.viewport[0] = vp;
++        v3d->views.scissor[0] = rect;
++        v3d->viewport = effective;
++        v3d->scissor = clip;
++        v3d->dirty |= dirty;
++        return ok;
++}
++#endif
++
+ #if V3D_VERSION == 71
+ /* Color-only prototype. Keep public limits and scissored_clear unchanged. */
+ static bool
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index 4ba82a2..8dda39c 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -517,14 +517,14 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                          */
+                         if (unlikely(vp_fine_x < 0)) {
+                                 int32_t blocks_64 =
+-                                        DIV_ROUND_UP(fabsf(vp_fine_x), 64);
++                                        ceilf(-vp_fine_x / 64.0f);
+                                 vp_fine_x += 64.0f * blocks_64;
+                                 vp_coarse_x -= blocks_64;
+                         }
+ 
+                         if (unlikely(vp_fine_y < 0)) {
+                                 int32_t blocks_64 =
+-                                        DIV_ROUND_UP(fabsf(vp_fine_y), 64);
++                                        ceilf(-vp_fine_y / 64.0f);
+                                 vp_fine_y += 64.0f * blocks_64;
+                                 vp_coarse_y -= blocks_64;
+                         }

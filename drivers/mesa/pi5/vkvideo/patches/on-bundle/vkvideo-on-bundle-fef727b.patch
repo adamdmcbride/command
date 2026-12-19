@@ -1,0 +1,1144 @@
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index 6bab0336168..95d801030de 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -71,6 +71,8 @@ libv3dv_files = files(
+   'v3dv_xfb.c',
+   'v3dv_query.h',
+   'v3dv_queue.c',
++  'v3dv_timeline.cpp',
++  'v3dv_timeline.h',
+   'v3dv_uniforms.c',
+   'v3dv_video.cpp',
+   'v3dv_video.h',
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index eb2e379f8d2..5b587b38668 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -2961,39 +2961,6 @@ v3dv_SetDeviceMemoryPriorityEXT(VkDevice device, VkDeviceMemory memory,
+    /* VK_EXT_pageable_device_local_memory: no residency control in v3d. */
+ }
+ 
+-static VkResult
+-device_import_bo(struct v3dv_device *device,
+-                 const VkAllocationCallbacks *pAllocator,
+-                 int fd, uint64_t size,
+-                 struct v3dv_bo **bo,
+-                 VkObjectType obj_type,
+-                 uint64_t obj_handle);
+-
+-static VkResult
+-device_alloc_cached(struct v3dv_device *device,
+-                    struct v3dv_device_memory *mem,
+-                    VkDeviceSize size)
+-{
+-   int dmabuf, memfd;
+-   void *map;
+-   VkResult result = v3dv_video_mem_create_cached(&size, &dmabuf, &memfd, &map);
+-   if (result != VK_SUCCESS)
+-      return result;
+-   result = device_import_bo(device, NULL, dmabuf, size, &mem->bo,
+-                             VK_OBJECT_TYPE_DEVICE_MEMORY,
+-                             vk_object_to_u64_handle(&mem->vk.base));
+-   if (result != VK_SUCCESS) {
+-      v3dv_video_mem_destroy_cached(size, dmabuf, memfd, map);
+-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-   }
+-   /* CPU access goes through the cached memfd mapping only. */
+-   mem->bo->map = map;
+-   mem->bo->map_size = size;
+-   mem->cached_dmabuf_fd = dmabuf;
+-   mem->cached_memfd = memfd;
+-   return VK_SUCCESS;
+-}
+-
+ static VkResult
+ device_alloc(struct v3dv_device *device,
+              struct v3dv_device_memory *mem,
+@@ -3341,7 +3308,8 @@ v3dv_AllocateMemory(VkDevice _device,
+       else if (host_only)
+          result = v3dv_video_mem_alloc_host(device, mem, alloc_size);
+       else
+-         result = device_alloc_cached(device, mem, alloc_size);
++         result = v3dv_video_mem_alloc_cached(device, mem, alloc_size,
++                                              device_import_bo);
+    } else if (wsi_info) {
+       result = device_alloc_for_wsi(device, pAllocator, mem, alloc_size);
+    } else if (fd_info && fd_info->handleType) {
+diff --git a/src/broadcom/vulkan/v3dv_image.c b/src/broadcom/vulkan/v3dv_image.c
+index 128f8e34308..5ecddca0fdb 100644
+--- a/src/broadcom/vulkan/v3dv_image.c
++++ b/src/broadcom/vulkan/v3dv_image.c
+@@ -618,6 +618,9 @@ v3dv_CreateImage(VkDevice _device,
+                  VkImage *pImage)
+ {
+    V3DV_FROM_HANDLE(v3dv_device, device, _device);
++   VkResult result = v3dv_video_check_image(device, pCreateInfo);
++   if (result != VK_SUCCESS)
++      return vk_error(device, result);
+    return create_image(device, pCreateInfo, pAllocator, pImage);
+ }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_query.c b/src/broadcom/vulkan/v3dv_query.c
+index 919201fb932..044a3be4b7e 100644
+--- a/src/broadcom/vulkan/v3dv_query.c
++++ b/src/broadcom/vulkan/v3dv_query.c
+@@ -402,10 +402,7 @@ v3dv_CreateQueryPool(VkDevice _device,
+       case VK_QUERY_TYPE_PIPELINE_STATISTICS:
+          break;
+       case VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR:
+-         pool->queries[query_idx].video.status = 0;
+-         result = vk_sync_create(&device->vk,
+-                                 &device->pdevice->drm_syncobj_type, 0, 0,
+-                                 &pool->queries[query_idx].video.sync);
++         result = v3dv_video_query_init(device, &pool->queries[query_idx]);
+          if (result != VK_SUCCESS)
+             goto fail;
+          break;
+@@ -432,7 +429,7 @@ v3dv_CreateQueryPool(VkDevice _device,
+ fail:
+    if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
+       for (uint32_t j = 0; j < query_idx; j++)
+-         vk_sync_destroy(&device->vk, pool->queries[j].video.sync);
++         v3dv_video_query_finish(device, &pool->queries[j]);
+    }
+ 
+    if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+@@ -486,7 +483,7 @@ v3dv_DestroyQueryPool(VkDevice _device,
+ 
+    if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
+       for (uint32_t i = 0; i < pool->query_count; i++)
+-         vk_sync_destroy(&device->vk, pool->queries[i].video.sync);
++         v3dv_video_query_finish(device, &pool->queries[i]);
+    }
+ 
+    if (pool->query_type == VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR) {
+@@ -552,13 +549,8 @@ query_wait_available(struct v3dv_device *device,
+       return VK_SUCCESS;
+    }
+ 
+-   if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
+-      if (vk_sync_wait(&device->vk, q->video.sync,
+-                       0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX) != VK_SUCCESS) {
+-         return vk_device_set_lost(&device->vk, "Query job wait failed");
+-      }
+-      return vk_device_check_status(&device->vk);
+-   }
++   if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR)
++      return v3dv_video_query_wait(device, q, true);
+ 
+    if (pool->query_type == VK_QUERY_TYPE_TIMESTAMP) {
+       if (vk_sync_wait(&device->vk, q->timestamp.sync,
+@@ -641,13 +633,8 @@ query_check_available(struct v3dv_device *device,
+       return VK_SUCCESS;
+    }
+ 
+-   if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
+-      if (vk_sync_wait(&device->vk, q->video.sync,
+-                       0, VK_SYNC_WAIT_COMPLETE, 0) != VK_SUCCESS) {
+-         return VK_NOT_READY;
+-      }
+-      return VK_SUCCESS;
+-   }
++   if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR)
++      return v3dv_video_query_wait(device, q, false);
+ 
+    /* For other queries we need to check if the queue has submitted the query
+     * for execution at all.
+@@ -891,9 +878,8 @@ v3dv_get_query_pool_results_cpu(struct v3dv_device *device,
+ 
+       /* VkQueryResultStatusKHR: NOT_READY (0) while unavailable. */
+       if (flags & VK_QUERY_RESULT_WITH_STATUS_BIT_KHR) {
+-         int64_t status = available && pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR ?
+-                          pool->queries[i].video.status : 0;
+-         write_to_buffer(data, slot++, do_64bit, (uint64_t)status);
++         write_to_buffer(data, slot++, do_64bit,
++                         v3dv_video_query_status(pool, i, available));
+       }
+ 
+       if (!write_result && result != VK_ERROR_DEVICE_LOST)
+@@ -1450,11 +1436,8 @@ v3dv_reset_query_pool_cpu(struct v3dv_device *device,
+    mtx_lock(&device->query_mutex);
+ 
+    if (pool->query_type == VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR) {
+-      for (uint32_t i = first; i < first + count; i++) {
+-         pool->queries[i].video.status = 0;
+-         if (vk_sync_reset(&device->vk, pool->queries[i].video.sync) != VK_SUCCESS)
+-            mesa_loge("Failed to reset sync");
+-      }
++      for (uint32_t i = first; i < first + count; i++)
++         v3dv_video_query_reset(device, &pool->queries[i]);
+       mtx_unlock(&device->query_mutex);
+       return;
+    }
+diff --git a/src/broadcom/vulkan/v3dv_queue.c b/src/broadcom/vulkan/v3dv_queue.c
+index ba83a8ebae5..2cc83b32332 100644
+--- a/src/broadcom/vulkan/v3dv_queue.c
++++ b/src/broadcom/vulkan/v3dv_queue.c
+@@ -26,6 +26,7 @@
+ #include "common/v3d_priority.h"
+ #include "v3dv_cmd_buffer.h"
+ #include "v3dv_image.h"
++#include "v3dv_timeline.h"
+ #include "v3dv_entrypoints.h"
+ #include "v3dv_version_dispatch.h"
+ #include <xf86drm.h>
+@@ -1028,9 +1029,10 @@ handle_video_job(struct v3dv_queue *queue,
+ 
+    /* A decode depends only on its explicit waits: the decode queue runs
+     * nothing but video jobs, whose CPU part is synchronous, and their TFU
+-    * jobs write output images that no later decode reads (DPB and output
+-    * are distinct). Not serialising on the previous TFU job lets the next
+-    * decode overlap it; the decode code protects the capture buffers.
++    * jobs write output images that no later decode reads (the decoder
++    * references its own buffers, never the images). Not serialising on the
++    * previous TFU job lets the next decode overlap it; the decode code
++    * protects the capture buffers.
+     */
+    job->serialize = 0;
+    uint32_t n_in = 0;
+@@ -1043,7 +1045,12 @@ handle_video_job(struct v3dv_queue *queue,
+    struct drm_v3d_submit_tfu tfu[2];
+    uint32_t tfu_count =
+       v3dv_video_run_decode_job(device, job, tfu,
+-                                queue->last_job_syncs.syncs[V3DV_QUEUE_TFU]);
++                                queue->last_job_syncs.syncs[V3DV_QUEUE_TFU],
++                                &result);
++   if (result != VK_SUCCESS)
++      return vk_queue_set_lost(&queue->vk, "video decode failed%s",
++                               result == VK_ERROR_OUT_OF_DEVICE_MEMORY ?
++                               ": out of decoder memory" : "");
+    for (uint32_t i = 0; i < tfu_count && result == VK_SUCCESS; i++) {
+       job->tfu = tfu[i];
+       result = handle_tfu_job(queue, job, sync_info);
+@@ -1159,16 +1166,6 @@ ioctl_error:
+    return VK_ERROR_DEVICE_LOST;
+ }
+ 
+-static VkResult
+-create_temp_syncobj(struct v3dv_device *device, uint32_t *syncobj)
+-{
+-   if (drmSyncobjCreate(device->fd, 0, syncobj)) {
+-      *syncobj = 0;
+-      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+-   }
+-   return VK_SUCCESS;
+-}
+-
+ static VkResult
+ queue_submit_jobs(struct v3dv_queue *queue, struct vk_queue_submit *submit,
+                   uint32_t *wait_handles)
+@@ -1290,22 +1287,20 @@ queue_submit_jobs(struct v3dv_queue *queue, struct vk_queue_submit *submit,
+                                     dst_syncobj);
+          } else {
+             if (!merged) {
+-               result = create_temp_syncobj(queue->device, &merged);
++               result = v3dv_timeline_create_temp(queue->device, &merged);
+                if (result == VK_SUCCESS)
+                   result = merge_syncobjs(queue->device, src_syncobjs,
+                                           src_count, merged);
+             }
+-            if (result == VK_SUCCESS &&
+-                drmSyncobjTransfer(queue->device->fd, dst_syncobj,
+-                                   submit->signals[i].signal_value,
+-                                   merged, 0, 0))
+-               result = VK_ERROR_DEVICE_LOST;
++            if (result == VK_SUCCESS)
++               result = v3dv_timeline_signal(queue->device, dst_syncobj,
++                                             submit->signals[i].signal_value,
++                                             merged);
+          }
+          if (result != VK_SUCCESS)
+             break;
+       }
+-      if (merged)
+-         drmSyncobjDestroy(queue->device->fd, merged);
++      v3dv_timeline_destroy_temp(queue->device, merged);
+    }
+ 
+    if (result == VK_SUCCESS)
+@@ -1320,48 +1315,23 @@ v3dv_queue_driver_submit(struct vk_queue *vk_queue,
+ {
+    MESA_TRACE_FUNC();
+    struct v3dv_queue *queue = container_of(vk_queue, struct v3dv_queue, vk);
+-   int fd = queue->device->fd;
+-   VkResult result = VK_SUCCESS;
+ 
+-   /* The kernel waits on binary syncobjs only: give each timeline wait a
+-    * temporary syncobj with the fence of its point. Assisted timeline mode
+-    * guarantees the point has been submitted. A wait for value 0 is already
+-    * satisfied.
+-    */
++   /* Submissions queued before the device was lost run no work. */
++   if (vk_device_is_lost(&queue->device->vk))
++      return v3dv_queue_finish_lost_submit(queue->device, submit,
++                                           VK_ERROR_DEVICE_LOST);
++
+    STACK_ARRAY(uint32_t, wait_handles, submit->wait_count);
+    STACK_ARRAY(bool, wait_temp, submit->wait_count);
+-   for (uint32_t i = 0; i < submit->wait_count; i++) {
+-      struct vk_sync *sync = submit->waits[i].sync;
+-      uint32_t syncobj = vk_sync_as_drm_syncobj(sync)->syncobj;
+-      wait_temp[i] = false;
+-      wait_handles[i] = syncobj;
+-      if (!(sync->flags & VK_SYNC_IS_TIMELINE))
+-         continue;
+-      if (result == VK_SUCCESS)
+-         result = create_temp_syncobj(queue->device, &wait_handles[i]);
+-      if (result != VK_SUCCESS) {
+-         wait_handles[i] = 0;
+-         continue;
+-      }
+-      wait_temp[i] = true;
+-      if (submit->waits[i].wait_value == 0) {
+-         drmSyncobjSignal(fd, &wait_handles[i], 1);
+-      } else if (drmSyncobjTransfer(fd, wait_handles[i], 0, syncobj,
+-                                    submit->waits[i].wait_value, 0)) {
+-         result = VK_ERROR_DEVICE_LOST;
+-      }
+-   }
+-
++   VkResult result = v3dv_timeline_prepare_waits(queue->device, submit,
++                                                 wait_handles, wait_temp);
+    if (result == VK_SUCCESS)
+       result = queue_submit_jobs(queue, submit, wait_handles);
+-
+-   for (uint32_t i = 0; i < submit->wait_count; i++) {
+-      if (wait_temp[i])
+-         drmSyncobjDestroy(fd, wait_handles[i]);
+-   }
++   v3dv_timeline_finish_waits(queue->device, submit->wait_count,
++                              wait_handles, wait_temp);
+    STACK_ARRAY_FINISH(wait_temp);
+    STACK_ARRAY_FINISH(wait_handles);
+-   return result;
++   return v3dv_queue_finish_lost_submit(queue->device, submit, result);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL
+diff --git a/src/broadcom/vulkan/v3dv_timeline.cpp b/src/broadcom/vulkan/v3dv_timeline.cpp
+new file mode 100644
+index 00000000000..220eb8876b0
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_timeline.cpp
+@@ -0,0 +1,82 @@
++/*
++ * Copyright © 2026 Command contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "v3dv_timeline.h"
++
++#include <xf86drm.h>
++
++#include "v3dv_device.h"
++#include "vk_drm_syncobj.h"
++#include "vk_log.h"
++#include "vk_queue.h"
++#include "vk_sync.h"
++
++VkResult
++v3dv_timeline_create_temp(struct v3dv_device *device, uint32_t *syncobj)
++{
++   if (drmSyncobjCreate(device->fd, 0, syncobj)) {
++      *syncobj = 0;
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   return VK_SUCCESS;
++}
++
++void
++v3dv_timeline_destroy_temp(struct v3dv_device *device, uint32_t syncobj)
++{
++   if (syncobj)
++      drmSyncobjDestroy(device->fd, syncobj);
++}
++
++VkResult
++v3dv_timeline_prepare_waits(struct v3dv_device *device,
++                            const struct vk_queue_submit *submit,
++                            uint32_t *wait_handles, bool *wait_temp)
++{
++   VkResult result = VK_SUCCESS;
++   for (uint32_t i = 0; i < submit->wait_count; i++) {
++      const struct vk_sync *sync = submit->waits[i].sync;
++      const uint32_t syncobj =
++         vk_sync_as_drm_syncobj(const_cast<struct vk_sync *>(sync))->syncobj;
++      wait_temp[i] = false;
++      wait_handles[i] = syncobj;
++      if (!(sync->flags & VK_SYNC_IS_TIMELINE))
++         continue;
++      if (result == VK_SUCCESS)
++         result = v3dv_timeline_create_temp(device, &wait_handles[i]);
++      if (result != VK_SUCCESS) {
++         wait_handles[i] = 0;
++         continue;
++      }
++      wait_temp[i] = true;
++      /* A wait for value 0 is already satisfied. */
++      if (submit->waits[i].wait_value == 0) {
++         drmSyncobjSignal(device->fd, &wait_handles[i], 1);
++      } else if (drmSyncobjTransfer(device->fd, wait_handles[i], 0, syncobj,
++                                    submit->waits[i].wait_value, 0)) {
++         result = VK_ERROR_DEVICE_LOST;
++      }
++   }
++   return result;
++}
++
++void
++v3dv_timeline_finish_waits(struct v3dv_device *device, uint32_t count,
++                           const uint32_t *wait_handles, const bool *wait_temp)
++{
++   for (uint32_t i = 0; i < count; i++) {
++      if (wait_temp[i])
++         v3dv_timeline_destroy_temp(device, wait_handles[i]);
++   }
++}
++
++VkResult
++v3dv_timeline_signal(struct v3dv_device *device, uint32_t dst, uint64_t value,
++                     uint32_t fence_syncobj)
++{
++   if (drmSyncobjTransfer(device->fd, dst, value, fence_syncobj, 0, 0))
++      return VK_ERROR_DEVICE_LOST;
++   return VK_SUCCESS;
++}
+diff --git a/src/broadcom/vulkan/v3dv_timeline.h b/src/broadcom/vulkan/v3dv_timeline.h
+new file mode 100644
+index 00000000000..f5d5b52ea7b
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_timeline.h
+@@ -0,0 +1,50 @@
++/*
++ * Copyright © 2026 Command contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Native DRM timeline syncobjs for V3DV. The v3d submit uAPI takes binary
++ * syncobjs only, so each timeline wait becomes a temporary binary syncobj
++ * holding the fence of its point, and each timeline signal moves the
++ * submission's fence into the point with drmSyncobjTransfer. The runtime's
++ * assisted timeline mode guarantees every waited point has been submitted.
++ */
++
++#ifndef V3DV_TIMELINE_H
++#define V3DV_TIMELINE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "vulkan/vulkan_core.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct v3dv_device;
++struct vk_queue_submit;
++
++/* Fills wait_handles[i] with a binary syncobj for every wait of submit:
++ * the wait's own syncobj, or for a timeline wait a temporary one
++ * (wait_temp[i] set) that v3dv_timeline_finish_waits destroys.
++ */
++VkResult v3dv_timeline_prepare_waits(struct v3dv_device *device,
++                                     const struct vk_queue_submit *submit,
++                                     uint32_t *wait_handles, bool *wait_temp);
++void v3dv_timeline_finish_waits(struct v3dv_device *device, uint32_t count,
++                                const uint32_t *wait_handles,
++                                const bool *wait_temp);
++
++/* A temporary binary syncobj, destroyed with v3dv_timeline_destroy_temp. */
++VkResult v3dv_timeline_create_temp(struct v3dv_device *device,
++                                   uint32_t *syncobj);
++void v3dv_timeline_destroy_temp(struct v3dv_device *device, uint32_t syncobj);
++
++/* Signals point value of timeline syncobj dst with the fence of fence_syncobj. */
++VkResult v3dv_timeline_signal(struct v3dv_device *device, uint32_t dst,
++                              uint64_t value, uint32_t fence_syncobj);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/broadcom/vulkan/v3dv_video.cpp b/src/broadcom/vulkan/v3dv_video.cpp
+index 464160fac34..70ba2bbceb4 100644
+--- a/src/broadcom/vulkan/v3dv_video.cpp
++++ b/src/broadcom/vulkan/v3dv_video.cpp
+@@ -11,7 +11,9 @@
+  *  - The DPB lives in the decoder's own V4L2 CAPTURE buffers (Broadcom
+  *    SAND128 layout, physically contiguous). Each DPB slot maps to one
+  *    buffer; references are found by the decoder through V4L2 timestamps.
+- *    DPB VkImages are placeholders: we report DPB_AND_OUTPUT_DISTINCT.
++ *    The DPB VkImages are never read or written, so a DPB-only image is a
++ *    placeholder, and an image that is both DPB and output (COINCIDE) is
++ *    simply an output image.
+  *  - After each decode, the V3D TFU converts the SAND128 picture into the
+  *    application's output image in hardware. The TMU cannot sample SAND128,
+  *    so a conversion is unavoidable; no CPU touches the pixels.
+@@ -33,6 +35,7 @@
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
++#include <mutex>
+ #include <linux/media.h>
+ #include <xf86drm.h>
+ 
+@@ -357,7 +360,11 @@ v3dv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
+       switch ((unsigned)sType) {
+       case VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR: {
+          VkVideoDecodeCapabilitiesKHR *d = reinterpret_cast<VkVideoDecodeCapabilitiesKHR *>(ext);
+-         d->flags = VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_DISTINCT_BIT_KHR;
++         /* The pictures the decoder references are its own buffers, so
++          * an output image can be a reference picture too.
++          */
++         d->flags = VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_DISTINCT_BIT_KHR |
++                    VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR;
+          break;
+       }
+       case VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR: {
+@@ -401,10 +408,9 @@ v3dv_GetPhysicalDeviceVideoFormatPropertiesKHR(VkPhysicalDevice physicalDevice,
+    const VkImageUsageFlags usage = pVideoFormatInfo->imageUsage;
+    const bool dpb = usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR;
+    const bool dst = usage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR;
+-   if (dpb && dst)
+-      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+-   if (dpb && (usage & ~(VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR |
+-                         VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR)))
++   /* DPB without output: a placeholder, which supports nothing else. */
++   if (dpb && !dst && (usage & ~(VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR |
++                                 VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR)))
+       return VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR;
+    if (!dpb && !dst)
+       return VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR;
+@@ -421,8 +427,9 @@ v3dv_GetPhysicalDeviceVideoFormatPropertiesKHR(VkPhysicalDevice physicalDevice,
+                                    VK_IMAGE_CREATE_DISJOINT_BIT) : 0;
+       p->imageType = VK_IMAGE_TYPE_2D;
+       p->imageTiling = VK_IMAGE_TILING_OPTIMAL;
+-      p->imageUsageFlags = dpb ? VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR :
++      p->imageUsageFlags = !dst ? VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR :
+                            (VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
++                            (dpb ? VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR : 0) |
+                             VK_IMAGE_USAGE_SAMPLED_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+@@ -470,12 +477,19 @@ struct v3dv_video_session {
+     */
+    uint64_t tfu_seq, tfu_done_seq;
+    unsigned warn_count;
+-   unsigned nbufs; /* capture buffers created, for V3DV_VIDEO_TRACE */
++   unsigned nbufs; /* live capture buffers */
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_video_session, vk.base, VkVideoSessionKHR,
+                                VK_OBJECT_TYPE_VIDEO_SESSION_KHR)
+ 
++static int64_t
++video_buf_limit()
++{
++   static const int64_t limit = debug_get_num_option("V3DV_VIDEO_BUF_LIMIT", 0);
++   return limit;
++}
++
+ #define video_warn(s, ...) do {                                \
+    if ((s)->warn_count++ < 8)                                  \
+       mesa_loge("v3dv video: " __VA_ARGS__);                   \
+@@ -484,6 +498,8 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_video_session, vk.base, VkVideoSessionKHR,
+ static void
+ buf_free(struct v3dv_video_session *s, struct v3dv_video_buf *b)
+ {
++   if (b->valid)
++      s->nbufs--;
+    for (unsigned p = 0; p < 2; p++) {
+       if (b->gem[p]) {
+          struct drm_gem_close c = { .handle = b->gem[p] };
+@@ -558,9 +574,9 @@ buf_create(struct v3dv_video_session *s)
+       return -1;
+ 
+    /* Test hook: V3DV_VIDEO_BUF_LIMIT=N makes buffer N+1 fail as if the
+-    * decoder's memory were exhausted (exercises evict_unreferenced_slot).
++    * decoder's memory were exhausted.
+     */
+-   static const int64_t buf_limit = debug_get_num_option("V3DV_VIDEO_BUF_LIMIT", 0);
++   const int64_t buf_limit = video_buf_limit();
+    if (buf_limit > 0 && s->nbufs >= buf_limit) {
+       errno = ENOMEM;
+       video_warn(s, "CREATE_BUFS failed: %s (V3DV_VIDEO_BUF_LIMIT=%d)\n", strerror(errno),
+@@ -583,7 +599,6 @@ buf_create(struct v3dv_video_session *s)
+    b->dmabuf[0] = b->dmabuf[1] = -1;
+    b->slot = -1;
+    b->index = cb.index;
+-   b->valid = true;
+ 
+    struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
+    struct v4l2_buffer qb = {
+@@ -617,6 +632,7 @@ buf_create(struct v3dv_video_session *s)
+       if (b->addr[p] % 1024)
+          goto fail;
+    }
++   b->valid = true;
+    s->nbufs++;
+    return slot;
+ 
+@@ -626,10 +642,15 @@ fail:
+    return -1;
+ }
+ 
++/* Sets *oom when the step that failed was an allocation (the decoder's
++ * CMA memory is exhausted): the picture cannot be decoded then, which is
++ * not a fault of the stream.
++ */
+ static bool
+ stream_configure(struct v3dv_video_session *s,
+-                 const struct v4l2_ctrl_hevc_sps *sps)
++                 const struct v4l2_ctrl_hevc_sps *sps, bool *oom)
+ {
++   *oom = false;
+    const uint32_t w = sps->pic_width_in_luma_samples;
+    const uint32_t h = sps->pic_height_in_luma_samples;
+    const uint32_t depth = sps->bit_depth_luma_minus8 + 8;
+@@ -689,6 +710,7 @@ stream_configure(struct v3dv_video_session *s,
+       .memory = V4L2_MEMORY_MMAP,
+    };
+    if (xioctl(s->vfd, VIDIOC_REQBUFS, &rb) || rb.count < 1) {
++      *oom = errno == ENOMEM || rb.count < 1;
+       video_warn(s, "REQBUFS OUTPUT failed: %s\n", strerror(errno));
+       return false;
+    }
+@@ -707,6 +729,7 @@ stream_configure(struct v3dv_video_session *s,
+                      s->vfd, plane.m.mem_offset);
+    if (s->out_map == MAP_FAILED) {
+       s->out_map = NULL;
++      *oom = true;
+       return false;
+    }
+ 
+@@ -715,16 +738,21 @@ stream_configure(struct v3dv_video_session *s,
+    set_ctrl(s, V4L2_CID_STATELESS_HEVC_START_CODE, NULL, 0,
+             V4L2_STATELESS_HEVC_START_CODE_ANNEX_B);
+ 
+-   if (buf_create(s) < 0)
++   if (buf_create(s) < 0) {
++      *oom = true;
+       return false;
++   }
+ 
+    int type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    if (xioctl(s->vfd, VIDIOC_STREAMON, &type)) {
++      *oom = errno == ENOMEM;
+       video_warn(s, "STREAMON OUTPUT failed: %s\n", strerror(errno));
+       return false;
+    }
+    type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (xioctl(s->vfd, VIDIOC_STREAMON, &type)) {
++      /* The decoder allocates its PU and coefficient buffers here. */
++      *oom = errno == ENOMEM;
+       video_warn(s, "STREAMON CAPTURE failed: %s\n", strerror(errno));
+       type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+       xioctl(s->vfd, VIDIOC_STREAMOFF, &type);
+@@ -747,6 +775,149 @@ slot_release(struct v3dv_video_session *s, unsigned slot)
+    s->slot_buf[slot] = -1;
+ }
+ 
++/* ---------------------------------------------------------------------- */
++/* Decoder memory check at DPB image creation                             */
++/* ---------------------------------------------------------------------- */
++
++/* MaxDpbSize of HEVC level 5.1, the decoder's level, for a picture of
++ * pic_size luma samples (H.265 A.4.2).
++ */
++static unsigned
++level51_max_dpb_size(uint64_t pic_size)
++{
++   const uint64_t max_luma_ps = 8912896;
++   if (pic_size <= max_luma_ps >> 2)
++      return 16;
++   if (pic_size <= max_luma_ps >> 1)
++      return 12;
++   if (pic_size <= (3 * max_luma_ps) >> 2)
++      return 8;
++   return 6;
++}
++
++/* Sets up a throwaway decoder context for w x h pictures of the given depth
++ * with nbufs capture buffers, as a stream would, and frees it again.
++ * Returns false only when an allocation failed.
++ */
++static bool
++decoder_memory_fits(struct v3dv_device *device, uint32_t w, uint32_t h,
++                    uint32_t depth, unsigned nbufs)
++{
++   const struct v3dv_physical_device *pdevice = device->pdevice;
++   struct v3dv_video_session *s = (struct v3dv_video_session *)
++      vk_zalloc(&device->vk.alloc, sizeof(*s), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
++   if (!s)
++      return true;
++   s->device = device;
++   s->mfd = s->req_fd = -1;
++   memset(s->slot_buf, -1, sizeof(s->slot_buf));
++   for (unsigned i = 0; i < V3DV_VIDEO_MAX_BUFS; i++) {
++      s->bufs[i].dmabuf[0] = s->bufs[i].dmabuf[1] = -1;
++      s->bufs[i].slot = -1;
++   }
++   s->vfd = open(pdevice->video.video_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++   if (s->vfd < 0) {
++      vk_free(&device->vk.alloc, s);
++      return true;
++   }
++
++   /* Any valid SPS of this size: 8x8 minimum coding blocks, 64x64 CTBs,
++    * 4x4 to 32x32 transforms.
++    */
++   struct v4l2_ctrl_hevc_sps sps = {};
++   sps.pic_width_in_luma_samples = static_cast<uint16_t>(w);
++   sps.pic_height_in_luma_samples = static_cast<uint16_t>(h);
++   sps.bit_depth_luma_minus8 = static_cast<uint8_t>(depth - 8);
++   sps.bit_depth_chroma_minus8 = static_cast<uint8_t>(depth - 8);
++   sps.log2_max_pic_order_cnt_lsb_minus4 = 4;
++   sps.sps_max_dec_pic_buffering_minus1 = static_cast<uint8_t>(MIN2(nbufs - 1, 15u));
++   sps.log2_diff_max_min_luma_coding_block_size = 3;
++   sps.log2_diff_max_min_luma_transform_block_size = 3;
++   sps.chroma_format_idc = 1;
++
++   bool oom = false;
++   bool ok = stream_configure(s, &sps, &oom);
++   for (unsigned i = 1; ok && i < nbufs; i++)
++      ok = buf_create(s) >= 0;
++   if (!ok && s->streaming)
++      oom = true; /* only buffer creation can fail once streaming */
++
++   stream_stop(s);
++   close(s->vfd);
++   vk_free(&device->vk.alloc, s);
++   return ok || !oom;
++}
++
++static std::mutex check_mutex;
++
++VkResult
++v3dv_video_check_image(struct v3dv_device *device,
++                       const VkImageCreateInfo *info)
++{
++   const struct v3dv_physical_device *pdevice = device->pdevice;
++   if (!(info->usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR) ||
++       !pdevice->video.available || pdevice->video.fake)
++      return VK_SUCCESS;
++   static const bool enabled = debug_get_bool_option("V3DV_VIDEO_PRECHECK", true);
++   if (!enabled)
++      return VK_SUCCESS;
++
++   uint32_t depth;
++   if (info->format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM)
++      depth = 8;
++   else if (info->format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16)
++      depth = 10;
++   else
++      return VK_SUCCESS;
++   const uint32_t w = align(info->extent.width, 8);
++   const uint32_t h = align(info->extent.height, 8);
++   if (w < 16 || h < 16 || w > pdevice->video.max_width ||
++       h > pdevice->video.max_height)
++      return VK_SUCCESS;
++
++   /* A level 5.1 DPB of this picture size, plus the picture the TFU may
++    * still be reading.
++    */
++   const unsigned nbufs = MIN2(level51_max_dpb_size(uint64_t(w) * h) + 1,
++                               unsigned(V3DV_VIDEO_MAX_BUFS));
++
++   std::lock_guard<std::mutex> lock(check_mutex);
++   struct v3dv_video_caps *caps =
++      const_cast<struct v3dv_video_caps *>(&pdevice->video);
++   for (unsigned i = 0; i < caps->dpb_checked_count; i++) {
++      if (caps->dpb_checked[i].width == w && caps->dpb_checked[i].height == h &&
++          caps->dpb_checked[i].depth == depth)
++         return VK_SUCCESS;
++   }
++
++   const int64_t limit = video_buf_limit();
++   bool fits = !(limit > 0 && nbufs > limit);
++   /* A failure can be passing (CMA pages being migrated): try twice. */
++   for (unsigned attempt = 0; fits && attempt < 2; attempt++) {
++      fits = decoder_memory_fits(device, w, h, depth, nbufs);
++      if (fits || attempt)
++         break;
++      fits = true;
++      os_time_sleep(100000);
++   }
++   if (!fits) {
++      mesa_loge("v3dv video: the decoder cannot hold %u %ux%u %u-bit pictures%s; "
++                "failing DPB image creation so the application can decode "
++                "another way\n", nbufs, w, h, depth,
++                limit > 0 && nbufs > limit ? " (V3DV_VIDEO_BUF_LIMIT)" : "");
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   const unsigned n = caps->dpb_checked_count % ARRAY_SIZE(caps->dpb_checked);
++   caps->dpb_checked[n].width = w;
++   caps->dpb_checked[n].height = h;
++   caps->dpb_checked[n].depth = depth;
++   caps->dpb_checked_count = MIN2(caps->dpb_checked_count + 1,
++                                  unsigned(ARRAY_SIZE(caps->dpb_checked)));
++   return VK_SUCCESS;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ v3dv_CreateVideoSessionKHR(VkDevice _device,
+                            const VkVideoSessionCreateInfoKHR *pCreateInfo,
+@@ -877,6 +1048,7 @@ struct v3dv_video_job {
+    struct v3dv_query_pool *query_pool;
+    uint32_t query;
+    bool decoded_ok;
++   VkResult result; /* not VK_SUCCESS: the submission fails */
+ 
+    /* DECODE */
+    struct v4l2_ctrl_hevc_sps sps;
+@@ -1389,7 +1561,7 @@ pick_capture_buffer(struct v3dv_video_session *s, const struct v3dv_video_job *v
+    /* The decoder must not overwrite a picture a TFU job still reads. */
+    if (buf_tfu_busy(s, &s->bufs[bi], tfu_syncobj)) {
+       if (drmSyncobjWait(s->device->fd, &tfu_syncobj, 1, INT64_MAX, 0, NULL))
+-         return -1;
++         return -2;
+       s->tfu_done_seq = s->tfu_seq;
+    }
+    return bi;
+@@ -1426,14 +1598,39 @@ fill_tfu(const struct v3dv_video_session *s, const struct v3dv_video_buf *b,
+    return vj->out_planes;
+ }
+ 
++/* A picture that cannot be decoded for lack of decoder memory. Showing the
++ * old content of its output image, and decoding later pictures from a
++ * reference that was never written, would show wrong frames, so the
++ * submission fails instead: its result status query reads ERROR and the
++ * queue reports VK_ERROR_OUT_OF_DEVICE_MEMORY (the runtime then treats the
++ * device as lost, so the application stops rather than shows garbage).
++ * Players see allocation failures earlier and fall back to software
++ * decoding: v3dv_video_check_image() makes DPB image creation fail when
++ * the decoder cannot hold a level 5.1 DPB of that size.
++ */
++static uint32_t
++undecodable(struct v3dv_video_session *s, struct v3dv_video_job *vj,
++            const char *why)
++{
++   mesa_loge("v3dv video: picture POC %d cannot be decoded: %s (%u buffers, "
++             "%u references)\n", vj->pic.poc, why, s->nbufs,
++             (unsigned)vj->dec.num_active_dpb_entries);
++   vj->result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   return 0;
++}
++
+ static uint32_t
+ run_decode(struct v3dv_device *device, struct v3dv_video_job *vj,
+            struct drm_v3d_submit_tfu *tfu, uint32_t tfu_syncobj)
+ {
+    struct v3dv_video_session *s = vj->session;
+ 
+-   if (!stream_configure(s, &vj->sps))
++   bool oom;
++   if (!stream_configure(s, &vj->sps, &oom)) {
++      if (oom)
++         return undecodable(s, vj, "the decoder could not allocate its buffers");
+       return 0;
++   }
+ 
+    if (vj->src_range == 0 || vj->src_range > s->out_length) {
+       video_warn(s, "bitstream of %" PRIu64 " bytes does not fit (%u)\n",
+@@ -1481,7 +1678,12 @@ run_decode(struct v3dv_device *device, struct v3dv_video_job *vj,
+    double t_pick = ms_now();
+    if (bi < 0) {
+       STACK_ARRAY_FINISH(slices);
+-      return 0;
++      if (bi == -2) {
++         vj->result = VK_ERROR_DEVICE_LOST;
++         return 0;
++      }
++      return undecodable(s, vj, "every decoder buffer holds a reference picture "
++                                "and no new one can be allocated");
+    }
+    struct v3dv_video_buf *b = &s->bufs[bi];
+ 
+@@ -1607,13 +1809,86 @@ run_decode(struct v3dv_device *device, struct v3dv_video_job *vj,
+ static uint32_t run_video_op(struct v3dv_device *device, struct v3dv_video_job *vj,
+                              struct drm_v3d_submit_tfu *tfu, uint32_t tfu_syncobj);
+ 
++/* ---------------------------------------------------------------------- */
++/* VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR                                   */
++/* ---------------------------------------------------------------------- */
++
++/* A result status query is written on the CPU by the decode job that ends
++ * it; its sync is signalled then.
++ */
++VkResult
++v3dv_video_query_init(struct v3dv_device *device, struct v3dv_query *q)
++{
++   q->video.status = 0;
++   return vk_sync_create(&device->vk, &device->pdevice->drm_syncobj_type,
++                         static_cast<enum vk_sync_flags>(0), 0, &q->video.sync);
++}
++
++void
++v3dv_video_query_finish(struct v3dv_device *device, struct v3dv_query *q)
++{
++   vk_sync_destroy(&device->vk, q->video.sync);
++}
++
++void
++v3dv_video_query_reset(struct v3dv_device *device, struct v3dv_query *q)
++{
++   q->video.status = 0;
++   if (vk_sync_reset(&device->vk, q->video.sync) != VK_SUCCESS)
++      mesa_loge("v3dv video: failed to reset a result status query\n");
++}
++
++VkResult
++v3dv_video_query_wait(struct v3dv_device *device, struct v3dv_query *q,
++                      bool block)
++{
++   if (vk_sync_wait(&device->vk, q->video.sync, 0, VK_SYNC_WAIT_COMPLETE,
++                    block ? UINT64_MAX : 0) != VK_SUCCESS) {
++      return block ? vk_device_set_lost(&device->vk, "Query job wait failed")
++                   : VK_NOT_READY;
++   }
++   return vk_device_check_status(&device->vk);
++}
++
++/* VkQueryResultStatusKHR: NOT_READY (0) while unavailable. */
++uint64_t
++v3dv_video_query_status(const struct v3dv_query_pool *pool, uint32_t query,
++                        bool available)
++{
++   if (!available || pool->query_type != VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR)
++      return 0;
++   return static_cast<uint64_t>(static_cast<int64_t>(pool->queries[query].video.status));
++}
++
++VkResult
++v3dv_queue_finish_lost_submit(struct v3dv_device *device,
++                              struct vk_queue_submit *submit, VkResult result)
++{
++   if (result == VK_SUCCESS || !vk_device_is_lost(&device->vk))
++      return result;
++   /* The runtime marks the device lost but never signals a failed
++    * submission: a vkWaitForFences/vkWaitSemaphores with an infinite timeout
++    * on it would never return (GStreamer's vulkanh265dec did, r22). Signal
++    * everything now; the wait then returns and reports the lost device.
++    */
++   for (uint32_t i = 0; i < submit->signal_count; i++) {
++      const struct vk_sync_signal *signal = &submit->signals[i];
++      if (vk_sync_signal(&device->vk, signal->sync, signal->signal_value) != VK_SUCCESS)
++         mesa_loge("v3dv: could not signal a semaphore of a lost submission");
++   }
++   return VK_SUCCESS;
++}
++
+ uint32_t
+ v3dv_video_run_decode_job(struct v3dv_device *device, struct v3dv_job *job,
+-                          struct drm_v3d_submit_tfu *tfu, uint32_t tfu_syncobj)
++                          struct drm_v3d_submit_tfu *tfu, uint32_t tfu_syncobj,
++                          VkResult *result)
+ {
+    struct v3dv_video_job *vj = job->cpu.video;
++   *result = VK_SUCCESS;
+    if (!vj)
+       return 0;
++   vj->result = VK_SUCCESS;
+    uint32_t tfu_count = 0;
+    if (vj->session && vj->session->vfd >= 0)
+       tfu_count = run_video_op(device, vj, tfu, tfu_syncobj);
+@@ -1628,7 +1903,8 @@ v3dv_video_run_decode_job(struct v3dv_device *device, struct v3dv_job *job,
+       if (vk_sync_signal(&device->vk, q->video.sync, 0) != VK_SUCCESS)
+          q->video.status = VK_QUERY_RESULT_STATUS_ERROR_KHR;
+    }
+-   return tfu_count;
++   *result = vj->result;
++   return vj->result == VK_SUCCESS ? tfu_count : 0;
+ }
+ 
+ static uint32_t
+diff --git a/src/broadcom/vulkan/v3dv_video.h b/src/broadcom/vulkan/v3dv_video.h
+index dffe8990c6f..96d0900e315 100644
+--- a/src/broadcom/vulkan/v3dv_video.h
++++ b/src/broadcom/vulkan/v3dv_video.h
+@@ -36,6 +36,11 @@ struct v3dv_video_caps {
+    uint32_t max_height;
+    char video_path[64];
+    char media_path[64];
++   /* DPB sizes v3dv_video_check_image() found decoder memory for. */
++   struct {
++      uint32_t width, height, depth;
++   } dpb_checked[4];
++   uint32_t dpb_checked_count;
+ };
+ 
+ /* Recording state kept in the command buffer between Begin and End. */
+@@ -91,10 +96,17 @@ bool v3dv_video_mem_is_cached_type(uint32_t type_index);
+ VkResult v3dv_video_mem_alloc_host(struct v3dv_device *device,
+                                    struct v3dv_device_memory *mem,
+                                    VkDeviceSize size);
+-VkResult v3dv_video_mem_create_cached(VkDeviceSize *size, int *dmabuf,
+-                                      int *memfd, void **map);
+-void v3dv_video_mem_destroy_cached(VkDeviceSize size, int dmabuf, int memfd,
+-                                   void *map);
++struct v3dv_bo;
++typedef VkResult (*v3dv_video_import_bo_fn)(struct v3dv_device *device,
++                                            const VkAllocationCallbacks *alloc,
++                                            int fd, uint64_t size,
++                                            struct v3dv_bo **bo,
++                                            VkObjectType obj_type,
++                                            uint64_t obj_handle);
++VkResult v3dv_video_mem_alloc_cached(struct v3dv_device *device,
++                                     struct v3dv_device_memory *mem,
++                                     VkDeviceSize size,
++                                     v3dv_video_import_bo_fn import_bo);
+ bool v3dv_video_mem_free(struct v3dv_device *device,
+                          struct v3dv_device_memory *mem);
+ void v3dv_video_mem_close_cached(struct v3dv_device_memory *mem);
+@@ -111,14 +123,46 @@ uint32_t v3dv_video_buffer_memory_types(const struct v3dv_device *device,
+  * still run (tfu_syncobj: the queue's last TFU sync), so a capture buffer
+  * one of them reads is only reused after it. Fills up to two TFU
+  * submissions (luma, chroma) that convert the decoded picture into the
+- * output image; returns how many were filled.
++ * output image; returns how many were filled. *result is not VK_SUCCESS
++ * when the picture cannot be decoded for lack of decoder memory: the
++ * submission must fail then (no TFU job is filled).
+  */
+ uint32_t v3dv_video_run_decode_job(struct v3dv_device *device,
+                                    struct v3dv_job *job,
+                                    struct drm_v3d_submit_tfu *tfu,
+-                                   uint32_t tfu_syncobj);
++                                   uint32_t tfu_syncobj,
++                                   VkResult *result);
++/* vkCreateImage: VK_ERROR_OUT_OF_DEVICE_MEMORY for a DPB image the decoder
++ * has no memory for, so players fall back before decoding.
++ */
++VkResult v3dv_video_check_image(struct v3dv_device *device,
++                                const VkImageCreateInfo *info);
+ void v3dv_video_job_free(struct v3dv_job *job);
+ 
++/* VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR, for v3dv_query.c. */
++struct v3dv_query;
++struct v3dv_query_pool;
++VkResult v3dv_video_query_init(struct v3dv_device *device, struct v3dv_query *q);
++void v3dv_video_query_finish(struct v3dv_device *device, struct v3dv_query *q);
++void v3dv_video_query_reset(struct v3dv_device *device, struct v3dv_query *q);
++/* VK_SUCCESS once written, VK_NOT_READY (block false) or a lost device. */
++VkResult v3dv_video_query_wait(struct v3dv_device *device, struct v3dv_query *q,
++                               bool block);
++uint64_t v3dv_video_query_status(const struct v3dv_query_pool *pool,
++                                 uint32_t query, bool available);
++
++/* Called with driver_submit's result. If the submission failed because the
++ * device is lost (for example a picture the decoder cannot decode), signals
++ * every signal sync of the submission and returns VK_SUCCESS, so that the
++ * runtime installs emulated timeline points and no waiter blocks forever;
++ * waits then report VK_ERROR_DEVICE_LOST through vk_device_check_status().
++ * Any other result is returned unchanged.
++ */
++struct vk_queue_submit;
++VkResult v3dv_queue_finish_lost_submit(struct v3dv_device *device,
++                                       struct vk_queue_submit *submit,
++                                       VkResult result);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/broadcom/vulkan/v3dv_video_mem.cpp b/src/broadcom/vulkan/v3dv_video_mem.cpp
+index 5c49127324e..8e43fee9f84 100644
+--- a/src/broadcom/vulkan/v3dv_video_mem.cpp
++++ b/src/broadcom/vulkan/v3dv_video_mem.cpp
+@@ -101,9 +101,9 @@ v3dv_video_mem_alloc_host(struct v3dv_device *device,
+    return VK_SUCCESS;
+ }
+ 
+-VkResult
+-v3dv_video_mem_create_cached(VkDeviceSize *size, int *dmabuf_out,
+-                             int *memfd_out, void **map_out)
++static VkResult
++create_cached(VkDeviceSize *size, int *dmabuf_out, int *memfd_out,
++              void **map_out)
+ {
+    const VkDeviceSize sz = align64(*size, 4096);
+    int memfd = memfd_create("v3dv-cached", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+@@ -151,9 +151,8 @@ v3dv_video_mem_create_cached(VkDeviceSize *size, int *dmabuf_out,
+    return VK_SUCCESS;
+ }
+ 
+-void
+-v3dv_video_mem_destroy_cached(VkDeviceSize size, int dmabuf, int memfd,
+-                              void *map)
++static void
++destroy_cached(VkDeviceSize size, int dmabuf, int memfd, void *map)
+ {
+    if (map)
+       munmap(map, size);
+@@ -163,6 +162,35 @@ v3dv_video_mem_destroy_cached(VkDeviceSize size, int dmabuf, int memfd,
+       close(memfd);
+ }
+ 
++/* GPU-visible cached memory: udmabuf pages of a memfd, imported as a V3D
++ * BO (import_bo is v3dv_device.c's dma-buf import). The CPU uses the
++ * cached memfd mapping; FlushMappedMemoryRanges/Invalidate do the cache
++ * maintenance through DMA_BUF_IOCTL_SYNC.
++ */
++VkResult
++v3dv_video_mem_alloc_cached(struct v3dv_device *device,
++                            struct v3dv_device_memory *mem, VkDeviceSize size,
++                            v3dv_video_import_bo_fn import_bo)
++{
++   int dmabuf, memfd;
++   void *map;
++   VkResult result = create_cached(&size, &dmabuf, &memfd, &map);
++   if (result != VK_SUCCESS)
++      return result;
++   result = import_bo(device, NULL, dmabuf, size, &mem->bo,
++                      VK_OBJECT_TYPE_DEVICE_MEMORY,
++                      vk_object_to_u64_handle(&mem->vk.base));
++   if (result != VK_SUCCESS) {
++      destroy_cached(size, dmabuf, memfd, map);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   mem->bo->map = map;
++   mem->bo->map_size = size;
++   mem->cached_dmabuf_fd = dmabuf;
++   mem->cached_memfd = memfd;
++   return VK_SUCCESS;
++}
++
+ bool
+ v3dv_video_mem_free(struct v3dv_device *device, struct v3dv_device_memory *mem)
+ {
+@@ -178,8 +206,7 @@ void
+ v3dv_video_mem_close_cached(struct v3dv_device_memory *mem)
+ {
+    /* The BO (and with it the cached mapping) is already gone. */
+-   v3dv_video_mem_destroy_cached(0, mem->cached_dmabuf_fd, mem->cached_memfd,
+-                                 NULL);
++   destroy_cached(0, mem->cached_dmabuf_fd, mem->cached_memfd, NULL);
+    mem->cached_dmabuf_fd = mem->cached_memfd = -1;
+ }
+ 
+diff --git a/src/vulkan/runtime/vk_video.h b/src/vulkan/runtime/vk_video.h
+index f9c58e8c062..80dac7ed4ae 100644
+--- a/src/vulkan/runtime/vk_video.h
++++ b/src/vulkan/runtime/vk_video.h
+@@ -403,10 +403,6 @@ vk_video_encode_av1_frame_hdr(const struct vk_video_session_parameters *params,
+ VkResult
+ vk_video_is_profile_supported(const VkVideoProfileInfoKHR *video_profile);
+ 
+-#ifdef __cplusplus
+-}
+-#endif
+-
+ void
+ vk_video_encode_h264_slice_header(const StdVideoEncodeH264PictureInfo *pic_info,
+                                   const StdVideoH264SequenceParameterSet *sps,
+@@ -447,4 +443,9 @@ vk_video_get_av1_parameters(const struct vk_video_session *session,
+                             const struct vk_video_session_parameters *params,
+                             const VkVideoDecodeInfoKHR *decode_info,
+                             const StdVideoAV1SequenceHeader **seq_hdr_p);
++
++#ifdef __cplusplus
++}
++#endif
++
+ #endif

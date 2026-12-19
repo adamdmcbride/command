@@ -1,0 +1,290 @@
+diff --git a/src/codec_hevc.c b/src/codec_hevc.c
+index 0e36f77..9e31e85 100644
+--- a/src/codec_hevc.c
++++ b/src/codec_hevc.c
+@@ -70,6 +70,7 @@ struct hevc_context {
+ 	struct v4l2_ctrl_hevc_slice_params *slice_params;
+ 	unsigned int alloc_slice_params;
+ 	unsigned int num_slice_params;
++	unsigned int num_bits_adjusted;
+ 
+ 	uint32_t *entry_point_offsets;
+ 	unsigned int alloc_entry_point_offsets;
+@@ -685,6 +686,24 @@ static void hevc_fill_pred_weights(struct v4l2_hevc_pred_weight_table *table,
+ 	}
+ }
+ 
++/*
++ * Mainline rpi-hevc-dec reads bit_size as the size of the slice data that
++ * starts at data_byte_offset when it decodes to the upstream SAND formats
++ * (NV12MT_COL128 / NV12MT_10_COL128); only its downstream NV12_COL128
++ * formats keep the older "whole slice" meaning.
++ */
++static bool hevc_bit_size_after_offset(struct v4l2r_context *ctx)
++{
++#if defined(V4L2_PIX_FMT_NV12MT_COL128) && defined(V4L2_PIX_FMT_NV12MT_10_COL128)
++	uint32_t f = v4l2r_format_pixelformat(&ctx->capture_format);
++
++	return f == V4L2_PIX_FMT_NV12MT_COL128 || f == V4L2_PIX_FMT_NV12MT_10_COL128;
++#else
++	(void)ctx;
++	return false;
++#endif
++}
++
+ static void hevc_fill_slice_params(struct v4l2r_context *ctx,
+ 				   struct v4l2_ctrl_hevc_slice_params *params,
+ 				   const VASliceParameterBufferHEVC *slice,
+@@ -761,6 +780,7 @@ static void hevc_fill_slice_params(struct v4l2r_context *ctx,
+ 	}
+ 
+ 	hevc_fill_pred_weights(&params->pred_weight_table, slice);
++
+ }
+ 
+ /* --- submission --- */
+@@ -858,6 +878,7 @@ static VAStatus hevc_process_slice(struct v4l2r_context *ctx,
+ 			return status;
+ 
+ 		codec->num_slice_params = 0;
++		codec->num_bits_adjusted = 0;
+ 		codec->first_slice = false;
+ 	}
+ 
+@@ -1018,6 +1039,7 @@ static VAStatus hevc_begin_picture(struct v4l2r_context *ctx)
+ 	codec->nb_va_slices = 0;
+ 	codec->slices_consumed = 0;
+ 	codec->num_slice_params = 0;
++	codec->num_bits_adjusted = 0;
+ 	codec->num_slices = 0;
+ 	codec->first_slice = true;
+ 	codec->num_entry_point_offsets = 0;
+@@ -1102,6 +1124,23 @@ static const VAProfile hevc_profiles[] = {
+ 	VAProfileHEVCMain10,
+ };
+ 
++static void hevc_before_queue(struct v4l2r_context *ctx)
++{
++	struct hevc_context *codec = ctx->codec_priv;
++
++	if (!hevc_bit_size_after_offset(ctx)) {
++		codec->num_bits_adjusted = codec->num_slice_params;
++		return;
++	}
++	for (; codec->num_bits_adjusted < codec->num_slice_params; codec->num_bits_adjusted++) {
++		struct v4l2_ctrl_hevc_slice_params *p =
++			&codec->slice_params[codec->num_bits_adjusted];
++
++		if (p->bit_size > 8 * p->data_byte_offset)
++			p->bit_size -= 8 * p->data_byte_offset;
++	}
++}
++
+ const struct v4l2r_codec v4l2r_codec_hevc = {
+ 	.name = "hevc",
+ 	.pixelformat = V4L2_PIX_FMT_HEVC_SLICE,
+@@ -1113,6 +1152,7 @@ const struct v4l2r_codec v4l2r_codec_hevc = {
+ 	.begin_picture = hevc_begin_picture,
+ 	.render_buffer = hevc_render_buffer,
+ 	.end_picture = hevc_end_picture,
++	.before_queue = hevc_before_queue,
+ };
+ 
+ #endif /* HAVE_V4L2_CTRL_HEVC */
+diff --git a/src/context.c b/src/context.c
+index d905a6b..0773e49 100644
+--- a/src/context.c
++++ b/src/context.c
+@@ -23,6 +23,8 @@
+ #include <linux/media.h>
+ #include <linux/videodev2.h>
+ 
++#include <drm_fourcc.h>
++
+ #include "v4l2_request.h"
+ 
+ static int set_format(struct v4l2r_context *ctx, enum v4l2_buf_type type,
+@@ -618,7 +620,11 @@ VAStatus v4l2r_context_bind_surface(struct v4l2r_context *ctx,
+ 				v4l2r_format_by_pixelformat(
+ 					v4l2r_format_pixelformat(&ctx->capture_format));
+ 
+-			if (info && !info->va_fourcc) {
++			/* Broadcom SAND128 surfaces are exported as dma-bufs with
++			 * their modifier (V3D, KMS and GL import them directly)
++			 * and GetImage untiles them on the CPU. */
++			if (info && !info->va_fourcc &&
++			    (info->drm_modifier >> 56) != DRM_FORMAT_MOD_VENDOR_BROADCOM) {
+ 				v4l2r_convert_setup(ctx);
+ 				if (!ctx->conv) {
+ 					v4l2r_log("no usable format converter for %.4s, "
+diff --git a/src/decode.c b/src/decode.c
+index 777750b..6c32a73 100644
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -103,9 +103,15 @@ static int queue_buffer(struct v4l2r_context *ctx, struct v4l2_buffer *buffer)
+ 	struct v4l2_plane planes[VIDEO_MAX_PLANES] = {0};
+ 
+ 	if (V4L2_TYPE_IS_MULTIPLANAR(buffer->type)) {
++		const struct v4l2_format *format = V4L2_TYPE_IS_OUTPUT(buffer->type) ?
++			&ctx->output_format : &ctx->capture_format;
++
+ 		planes[0].bytesused = buffer->bytesused;
+ 		buffer->bytesused = 0;
+-		buffer->length = 1;
++		/* VIDIOC_QBUF needs every plane of the format (rpi-hevc-dec
++		 * produces two-plane SAND128 CAPTURE buffers). */
++		buffer->length = format->fmt.pix_mp.num_planes ?
++			format->fmt.pix_mp.num_planes : 1;
+ 		buffer->m.planes = planes;
+ 	}
+ 
+@@ -171,7 +177,7 @@ static int dequeue_buffer(struct v4l2r_context *ctx, enum v4l2_buf_type type)
+ 	};
+ 
+ 	if (V4L2_TYPE_IS_MULTIPLANAR(type)) {
+-		buffer.length = 1;
++		buffer.length = VIDEO_MAX_PLANES;
+ 		buffer.m.planes = planes;
+ 	}
+ 
+@@ -553,6 +559,9 @@ VAStatus v4l2r_decode(struct v4l2r_context *ctx,
+ 			return status;
+ 	}
+ 
++	if (ctx->codec->before_queue)
++		ctx->codec->before_queue(ctx);
++
+ 	/* Without HOLD_CAPTURE_BUF support every slice must be submitted as
+ 	 * a full frame. */
+ 	if (!(ctx->output_capabilities & V4L2_BUF_CAP_SUPPORTS_M2M_HOLD_CAPTURE_BUF))
+diff --git a/src/image.c b/src/image.c
+index 6d5b0ef..d997f34 100644
+--- a/src/image.c
++++ b/src/image.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <errno.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
+@@ -237,6 +238,56 @@ VAStatus v4l2r_SetImagePalette(VADriverContextP va_ctx, VAImageID image,
+ 	return VA_STATUS_ERROR_UNIMPLEMENTED;
+ }
+ 
++#if defined(V4L2_PIX_FMT_NV12MT_COL128) && defined(V4L2_PIX_FMT_NV12MT_10_COL128)
++/*
++ * Raspberry Pi SAND128 (V4L2_PIX_FMT_NV12MT_COL128 / NV12MT_10_COL128, the
++ * rpi-hevc-dec CAPTURE formats). Each plane is a row of 128-byte wide
++ * columns; a column holds all its rows contiguously, so the byte at (x, y)
++ * of a plane with column height H lives at (x / 128) * 128 * H + y * 128 +
++ * x % 128. 10-bit planes pack
++ * three samples per 32-bit word (bits 0-9, 10-19, 20-29), 96 samples per
++ * column row. Copies one plane into a linear NV12 / P010 plane.
++ */
++static void sand128_plane(uint8_t *dst, unsigned int dst_pitch,
++			  const uint8_t *src, unsigned int col_height,
++			  unsigned int row_bytes, unsigned int rows, bool ten_bit)
++{
++	const size_t col_stride = (size_t)128 * col_height;
++
++	for (unsigned int y = 0; y < rows; y++) {
++		uint8_t *d = dst + (size_t)y * dst_pitch;
++
++		if (!ten_bit) {
++			for (unsigned int x = 0; x < row_bytes; x += 128) {
++				unsigned int n = row_bytes - x < 128 ? row_bytes - x : 128;
++
++				memcpy(d + x, src + (x / 128) * col_stride + (size_t)y * 128, n);
++			}
++			continue;
++		}
++
++		/* row_bytes counts P010 output bytes: two per sample. */
++		uint16_t *o = (uint16_t *)d;
++		unsigned int samples = row_bytes / 2;
++
++		for (unsigned int i = 0; i < samples; i++) {
++			const uint8_t *col = src + (i / 96) * col_stride + (size_t)y * 128;
++			unsigned int k = i % 96;
++			uint32_t w;
++
++			memcpy(&w, col + (k / 3) * 4, 4);
++			o[i] = (uint16_t)(((w >> ((k % 3) * 10)) & 0x3ff) << 6);
++		}
++	}
++}
++
++static bool is_sand128(uint32_t pixelformat)
++{
++	return pixelformat == V4L2_PIX_FMT_NV12MT_COL128 ||
++	       pixelformat == V4L2_PIX_FMT_NV12MT_10_COL128;
++}
++#endif
++
+ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 			int x, int y, unsigned int width, unsigned int height,
+ 			VAImageID image_id)
+@@ -273,6 +324,46 @@ VAStatus v4l2r_GetImage(VADriverContextP va_ctx, VASurfaceID surface_id,
+ 	if (status != VA_STATUS_SUCCESS)
+ 		return status;
+ 
++#if defined(V4L2_PIX_FMT_NV12MT_COL128) && defined(V4L2_PIX_FMT_NV12MT_10_COL128)
++	if (is_sand128(view.pixelformat) && view.nb_planes != 2)
++		v4l2r_log("SAND128 surface with %u planes\n", view.nb_planes);
++	if (is_sand128(view.pixelformat) && view.nb_planes == 2) {
++		bool ten = view.pixelformat == V4L2_PIX_FMT_NV12MT_10_COL128;
++		unsigned int cols, luma_height, chroma_height, row_bytes = width * (ten ? 2 : 1);
++
++		if (image->format.fourcc != (ten ? VA_FOURCC_P010 : VA_FOURCC_NV12) ||
++		    width > view.width || height > view.height ||
++		    width > image->width || height > image->height ||
++		    row_bytes > image->pitches[0] || !view.pitch) {
++			v4l2r_log("SAND128 GetImage refused: image %.4s %ux%u pitch %u, "
++				  "region %ux%u, view %ux%u\n", (const char *)&image->format.fourcc,
++				  image->width, image->height, image->pitches[0], width, height,
++				  view.width, view.height);
++			return VA_STATUS_ERROR_OPERATION_FAILED;
++		}
++		buffer = V4L2R_BUFFER_GET(drv, image->buf);
++		if (!buffer)
++			return VA_STATUS_ERROR_INVALID_BUFFER;
++		/* rpi-hevc-dec reports the line length in bytesperline; the
++		 * column height is whatever the plane size leaves per column. */
++		cols = (view.pitch + 127) / 128;
++		luma_height = view.plane_size[0] / (128u * cols);
++		chroma_height = view.plane_size[1] / (128u * cols);
++		if ((ten ? (width + 95) / 96 : (width + 127) / 128) > cols ||
++		    luma_height < height || chroma_height < (height + 1) / 2) {
++			v4l2r_log("SAND128 layout not understood: %ux%u, column height %u, "
++				  "plane sizes %u %u\n", view.width, view.height, view.pitch,
++				  view.plane_size[0], view.plane_size[1]);
++			return VA_STATUS_ERROR_OPERATION_FAILED;
++		}
++		sand128_plane((uint8_t *)buffer->data + image->offsets[0], image->pitches[0],
++			      view.map[0], luma_height, row_bytes, height, ten);
++		sand128_plane((uint8_t *)buffer->data + image->offsets[1], image->pitches[1],
++			      view.map[1], chroma_height, row_bytes, (height + 1) / 2, ten);
++		return VA_STATUS_SUCCESS;
++	}
++#endif
++
+ 	if (!view.info->linear || !view.info->va_fourcc)
+ 		return VA_STATUS_ERROR_OPERATION_FAILED;
+ 
+diff --git a/src/v4l2_request.h b/src/v4l2_request.h
+index 80ca83e..665e4d7 100644
+--- a/src/v4l2_request.h
++++ b/src/v4l2_request.h
+@@ -364,6 +364,10 @@ struct v4l2r_codec {
+ 	 * frame, flushing it unconditionally. */
+ 	VAStatus (*flush)(struct v4l2r_context *ctx,
+ 			  struct v4l2r_surface *target);
++
++	/* Optional: called once the CAPTURE format is known, right before
++	 * the staged controls are queued with the request. */
++	void (*before_queue)(struct v4l2r_context *ctx);
+ };
+ 
+ /* Submit any decode a codec is holding back for this surface (no-op unless

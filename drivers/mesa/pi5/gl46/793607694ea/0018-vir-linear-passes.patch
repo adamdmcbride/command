@@ -1,0 +1,147 @@
+diff --git a/src/broadcom/compiler/vir_live_variables.c b/src/broadcom/compiler/vir_live_variables.c
+index 20ae642f66a..517a0e9bab6 100644
+--- a/src/broadcom/compiler/vir_live_variables.c
++++ b/src/broadcom/compiler/vir_live_variables.c
+@@ -263,11 +263,25 @@ vir_setup_def_use(struct v3d_compile *c)
+ 
+         int ip = 0;
+ 
++        /* partial_update entries are only written for temps the block
++         * defines (defout), so clear those of the previous block instead of
++         * every temp for every block.
++         */
++        struct qblock *prev = NULL;
++        const unsigned words = BITSET_WORDS(c->num_temps);
+         vir_for_each_block(block, c) {
+                 block->start_ip = ip;
+ 
+-                memset(partial_update, 0,
+-                       sizeof(struct partial_update_state) * c->num_temps);
++                if (prev) {
++                        for (unsigned w = 0; w < words; w++) {
++                                BITSET_WORD bits = prev->defout[w];
++                                while (bits) {
++                                        const unsigned i = w * BITSET_WORDBITS + u_bit_scan(&bits);
++                                        memset(&partial_update[i], 0, sizeof(*partial_update));
++                                }
++                        }
++                }
++                prev = block;
+ 
+                 struct qinst *flags_inst = NULL;
+ 
+diff --git a/src/broadcom/compiler/vir_opt_copy_propagate.c b/src/broadcom/compiler/vir_opt_copy_propagate.c
+index 4e1e2cc12f5..6412eb54e54 100644
+--- a/src/broadcom/compiler/vir_opt_copy_propagate.c
++++ b/src/broadcom/compiler/vir_opt_copy_propagate.c
+@@ -33,6 +33,7 @@
+  */
+ 
+ #include "v3d_compiler.h"
++#include "util/u_dynarray.h"
+ 
+ static bool
+ is_copy_mov(const struct v3d_device_info *devinfo, struct qinst *inst)
+@@ -232,51 +233,84 @@ try_copy_prop(struct v3d_compile *c, struct qinst *inst, struct qinst **movs)
+         return progress;
+ }
+ 
++/* Available movs of one block. movs[t] is the mov that defines temp t;
++ * readers[s] lists the temps whose available mov reads temp s, so a write
++ * of s kills them without scanning every temp (software fp64 shaders have
++ * tens of thousands of temps).
++ */
++struct copy_state {
++        struct qinst **movs;
++        struct util_dynarray *readers;
++        struct util_dynarray touched;
++};
++
+ static void
+-apply_kills(struct v3d_compile *c, struct qinst **movs, struct qinst *inst)
++apply_kills(struct v3d_compile *c, struct copy_state *st, struct qinst *inst)
+ {
+         if (inst->dst.file != QFILE_TEMP)
+                 return;
+ 
+-        for (int i = 0; i < c->num_temps; i++) {
+-                if (movs[i] &&
+-                    (movs[i]->dst.index == inst->dst.index ||
+-                     (movs[i]->src[0].file == QFILE_TEMP &&
+-                      movs[i]->src[0].index == inst->dst.index))) {
+-                        movs[i] = NULL;
+-                }
++        const uint32_t t = inst->dst.index;
++        st->movs[t] = NULL;
++        util_dynarray_foreach(&st->readers[t], uint32_t, d) {
++                struct qinst *mov = st->movs[*d];
++                if (mov && mov->src[0].file == QFILE_TEMP &&
++                    mov->src[0].index == t)
++                        st->movs[*d] = NULL;
+         }
++        util_dynarray_clear(&st->readers[t]);
+ }
+ 
+ bool
+ vir_opt_copy_propagate(struct v3d_compile *c)
+ {
+         bool progress = false;
+-        struct qinst **movs;
++        struct copy_state st;
+ 
+-        movs = ralloc_array(c, struct qinst *, c->num_temps);
+-        if (!movs)
++        st.movs = rzalloc_array(c, struct qinst *, c->num_temps);
++        st.readers = rzalloc_array(c, struct util_dynarray, c->num_temps);
++        if (!st.movs || !st.readers) {
++                ralloc_free(st.movs);
++                ralloc_free(st.readers);
+                 return false;
++        }
++        util_dynarray_init(&st.touched, c);
+ 
+         vir_for_each_block(block, c) {
+                 /* The MOVs array tracks only available movs within the
+-                 * block.
++                 * block. Reset what the previous block set.
+                  */
+-                memset(movs, 0, sizeof(struct qinst *) * c->num_temps);
++                util_dynarray_foreach(&st.touched, uint32_t, t) {
++                        st.movs[*t] = NULL;
++                        util_dynarray_clear(&st.readers[*t]);
++                }
++                util_dynarray_clear(&st.touched);
+ 
+                 c->cur_block = block;
+                 vir_for_each_inst(inst, block) {
+ 
+-                        progress = try_copy_prop(c, inst, movs) || progress;
++                        progress = try_copy_prop(c, inst, st.movs) || progress;
+ 
+-                        apply_kills(c, movs, inst);
++                        apply_kills(c, &st, inst);
+ 
+-                        if (is_copy_mov(c->devinfo, inst))
+-                                movs[inst->dst.index] = inst;
++                        if (is_copy_mov(c->devinfo, inst)) {
++                                const uint32_t d = inst->dst.index;
++                                st.movs[d] = inst;
++                                util_dynarray_append_typed(&st.touched, uint32_t, d);
++                                if (inst->src[0].file == QFILE_TEMP) {
++                                        const uint32_t s = inst->src[0].index;
++                                        if (!st.readers[s].mem_ctx)
++                                                util_dynarray_init(&st.readers[s], st.readers);
++                                        util_dynarray_append_typed(&st.readers[s], uint32_t, d);
++                                        util_dynarray_append_typed(&st.touched, uint32_t, s);
++                                }
++                        }
+                 }
+         }
+ 
+-        ralloc_free(movs);
++        ralloc_free(st.readers);
++        ralloc_free(st.movs);
++        util_dynarray_fini(&st.touched);
+ 
+         return progress;
+ }

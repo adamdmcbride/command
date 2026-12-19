@@ -117,6 +117,23 @@ const GRAPH: Driver = Driver {
     ],
 };
 
+// Private queue trial. Keep graph-only builds on the original submission path.
+const SUBMIT: Driver = Driver {
+    patch: include_bytes!("mesa-submit.patch"),
+    digest: "93144a4faab464a72f4690eaa965c7434364f0264e4006ec3b592613e3e3a01c",
+    files: &[
+        ("src/kosmickrisp/vulkan/kk_queue.c",
+         "b0ec1611cf2cd2ed5f6b381c2bc302a2a30e0f17555096245abd437a504baa89",
+         "1e987a401a8509b3a15eadf070f011fdc7e880e1e794e0261d9436882b8b7931"),
+        ("src/kosmickrisp/vulkan/kk_queue.h",
+         "77f3d6297e0f7cbb4ca7c2184defe10df9544ce52eb6598b4e8df74006c06778",
+         "6f690f8bb85b9da594223829ea9da734b8117d5dd7fd0efdd9d03b6f158bccb7"),
+        ("src/kosmickrisp/vulkan/kk_cmd_buffer.c",
+         "9abb9d2e1b93993c9d67ecce07f32cdcc38b0ad19e0b1dcbb4bbe10b23f40184",
+         "c52334ff644ad23d4b69e078088723b505971190d7c01724848aaa71de561669"),
+    ],
+};
+
 const D3D12: Driver = Driver {
     patch: include_bytes!("shadow-d3d12.patch"),
     digest: "6b67ce061c3d24336b73c72a23d452086f753e8b48c94bc300e82cf83bbfe6c8",
@@ -149,12 +166,13 @@ fn verify(root: &Path, driver: &Driver, applied: bool) -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let usage = "shadow_driver metal|present|graph|d3d12 apply|verify|restore <Mesa export>";
+    let usage = "shadow_driver metal|present|graph|submit|d3d12 apply|verify|restore <Mesa export>";
     let [target, action, directory] = &args[..] else { return Err(Error::other(usage)) };
     let driver = match target.as_str() {
         "metal" => &METAL,
         "present" => &PRESENT,
         "graph" => &GRAPH,
+        "submit" => &SUBMIT,
         "d3d12" => &D3D12,
         _ => return Err(Error::other(usage)),
     };
@@ -163,6 +181,12 @@ fn main() -> io::Result<()> {
         return Err(Error::other("use an isolated source export"));
     }
     check_bytes(driver.patch, driver.digest, "driver patch")?;
+    if target == "submit" && action != "restore" {
+        verify(&root, &GRAPH, true)?;
+    }
+    if target == "graph" && action == "restore" {
+        verify(&root, &SUBMIT, false)?;
+    }
     match action.as_str() {
         "verify" => verify(&root, driver, true)?,
         "apply" | "restore" => {

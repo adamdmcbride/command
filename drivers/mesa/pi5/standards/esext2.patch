@@ -1,0 +1,62 @@
+diff --git a/src/broadcom/compiler/v3d_nir_lower_txf_ms.c b/src/broadcom/compiler/v3d_nir_lower_txf_ms.c
+index e78c3cb..d834403 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_txf_ms.c
++++ b/src/broadcom/compiler/v3d_nir_lower_txf_ms.c
+@@ -39,6 +39,12 @@ v3d_nir_lower_txf_ms_instr(nir_builder *b, nir_instr *in_instr, void *data)
+ 
+         b->cursor = nir_before_instr(&instr->instr);
+ 
++        /* EXT_shader_samples_identical: V3D keeps no per-pixel sample state,
++         * and the extension allows false whenever identity is not known.
++         */
++        if (instr->op == nir_texop_samples_identical)
++                return nir_imm_false(b);
++
+         nir_def *coord = nir_steal_tex_src(instr, nir_tex_src_coord);
+         nir_def *sample = nir_steal_tex_src(instr, nir_tex_src_ms_index);
+ 
+@@ -65,7 +71,8 @@ static bool
+ v3d_nir_lower_txf_ms_filter(const nir_instr *instr, const void *data)
+ {
+         return (instr->type == nir_instr_type_tex &&
+-                nir_instr_as_tex(instr)->op == nir_texop_txf_ms);
++                (nir_instr_as_tex(instr)->op == nir_texop_txf_ms ||
++                 nir_instr_as_tex(instr)->op == nir_texop_samples_identical));
+ }
+ 
+ bool
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 193354d..3361fe4 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -257,6 +257,7 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->npot_textures = true;
+         caps->blend_equation_separate = true;
+         caps->texture_multisample = true;
++        caps->shader_samples_identical = true;
+         caps->texture_swizzle = true;
+         caps->vertex_element_instance_divisor = true;
+         caps->start_instance = true;
+diff --git a/src/gallium/drivers/v3d/v3dx_format_table.c b/src/gallium/drivers/v3d/v3dx_format_table.c
+index 7ac929d..92438aa 100644
+--- a/src/gallium/drivers/v3d/v3dx_format_table.c
++++ b/src/gallium/drivers/v3d/v3dx_format_table.c
+@@ -82,6 +82,9 @@ static const struct v3d_format format_table[] = {
+         FORMAT(B5G6R5_UNORM,      BGR565,       RGB565,      SWIZ_XYZ1, 16, 0, true),
+ 
+         FORMAT(R8_UNORM,          R8,           R8,          SWIZ_X001, 16, 0, true),
++        /* EXT_texture_sRGB_R8/RG8: sampled only, decoded by the TMU's sRGB bit (as in v3dv). */
++        FORMAT(R8_SRGB,           NO,           R8,          SWIZ_X001, 16, 0, true),
++        FORMAT(R8G8_SRGB,         NO,           RG8,         SWIZ_XY01, 16, 0, true),
+         FORMAT(R8_SNORM,          R8I,          R8_SNORM,    SWIZ_X001, 16, 0, true),
+         FORMAT(R8G8_UNORM,        RG8,          RG8,         SWIZ_XY01, 16, 0, true),
+         FORMAT(R8G8_SNORM,        RG8I,         RG8_SNORM,   SWIZ_XY01, 16, 0, true),
+@@ -99,6 +102,8 @@ static const struct v3d_format format_table[] = {
+         FORMAT(R16G16B16A16_UNORM, RGBA16UI,    RGBA16,      SWIZ_XYZW, 32, 4, true),
+         FORMAT(R16G16B16A16_SNORM, RGBA16I,     RGBA16_SNORM, SWIZ_XYZW, 32, 4, true),
+         FORMAT(R16G16B16A16_FLOAT, RGBA16F,     RGBA16F,     SWIZ_XYZW, 16, 0, true),
++        /* Sampled only: the state tracker's BPTC float fallback decodes into it. */
++        FORMAT(R16G16B16X16_FLOAT, NO,          RGBA16F,     SWIZ_XYZ1, 16, 0, true),
+         FORMAT(R32G32B32A32_FLOAT, RGBA32F,     RGBA32F,     SWIZ_XYZW, 32, 4, false),
+ 
+         /* If we don't have L/A/LA16, mesa/st will fall back to RGBA16. */

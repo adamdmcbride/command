@@ -1,0 +1,152 @@
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 7efccc4d..f02f59de 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -38,6 +38,7 @@
+ #include "v3d_feedback_query.h"
+ #include "v3d_pending.h"
+ #include "pipe/p_state.h"
++#include "util/format/u_format.h"
+ #include "view_array.h"
+ #include "util/bitset.h"
+ #include "util/slab.h"
+@@ -1171,6 +1172,20 @@ float v3d_get_real_line_width(struct v3d_context *v3d);
+ 
+ void v3d_ensure_prim_counts_allocated(struct v3d_context *ctx);
+ 
++static inline bool
++v3d_format_is_astc(enum pipe_format format)
++{
++        return util_format_description(format)->layout == UTIL_FORMAT_LAYOUT_ASTC;
++}
++
++static inline bool
++v3d_astc_unorm8_view(const struct v3d_sampler_view *so)
++{
++        return so->texture && so->texture != so->base.texture &&
++               v3d_format_is_astc(so->base.texture->format) &&
++               so->texture->format == PIPE_FORMAT_R8G8B8A8_UNORM;
++}
++
+ uint16_t v3d_wrap_emulation(const struct pipe_sampler_state *ss,
+                             enum pipe_texture_target target);
+ void v3d_flag_dirty_sampler_state(struct v3d_context *v3d,
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index b3e06e95..72b8190f 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -22,6 +22,7 @@
+  * IN THE SOFTWARE.
+  */
+ 
++#include "util/texcompress_astc.h"
+ #include "pipe/p_defines.h"
+ #include "util/u_memory.h"
+ #include "util/format/u_format.h"
+@@ -1201,6 +1202,38 @@ v3d_update_shadow_texture(struct pipe_context *pctx,
+         if (shadow->writes == orig->writes && orig->bo->private)
+                 return;
+ 
++        if (v3d_astc_unorm8_view(view)) {
++                /* Decode every level and layer on the CPU. */
++                for (unsigned l = 0; l <= shadow->base.last_level; l++) {
++                        unsigned w = u_minify(orig->base.width0, l);
++                        unsigned h = u_minify(orig->base.height0, l);
++                        for (unsigned z = 0; z < orig->base.array_size; z++) {
++                                struct pipe_box box;
++                                u_box_3d(0, 0, z, w, h, 1, &box);
++                                struct pipe_transfer *st, *dt;
++                                const uint8_t *src =
++                                        pctx->texture_map(pctx, &orig->base, l,
++                                                          PIPE_MAP_READ, &box, &st);
++                                uint8_t *dst =
++                                        pctx->texture_map(pctx, &shadow->base, l,
++                                                          PIPE_MAP_WRITE |
++                                                          PIPE_MAP_DISCARD_RANGE,
++                                                          &box, &dt);
++                                if (src && dst) {
++                                        _mesa_unpack_astc_2d_ldr(dst, dt->stride, src,
++                                                                 st->stride, w, h,
++                                                                 orig->base.format);
++                                }
++                                if (dst)
++                                        pctx->texture_unmap(pctx, dt);
++                                if (src)
++                                        pctx->texture_unmap(pctx, st);
++                        }
++                }
++                shadow->writes = orig->writes;
++                return;
++        }
++
+         perf_debug("Updating %dx%d@%d shadow for linear texture\n",
+                    orig->base.width0, orig->base.height0,
+                    pview->u.tex.first_level);
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 15fc9257..3772fedb 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -309,6 +309,10 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+          * v3d_wrap_emulation.
+          */
+         caps->texture_mirror_clamp = true;
++        /* EXT_texture_compression_astc_decode_mode: unorm8 views read a
++         * CPU-decoded RGBA8 shadow (v3d_astc_unorm8_view).
++         */
++        caps->astc_decode_mode = true;
+         /* INTEL_blackhole_render, GREMEDY_string_marker, ATI_meminfo and
+          * NVX_gpu_memory_info (v3d_context.c, v3d_query_memory_info).
+          */
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index 6c951b85..768f2148 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -1139,8 +1139,10 @@ v3dX(create_texture_shader_state_bo)(struct v3d_context *v3d,
+                 tex.swizzle_b = v3d_translate_pipe_swizzle(so->swizzle[2]);
+                 tex.swizzle_a = v3d_translate_pipe_swizzle(so->swizzle[3]);
+ 
++                /* An ASTC view decoded to unorm8 reads its RGBA8 shadow. */
+                 tex.texture_type = v3d_get_tex_format(&screen->devinfo,
+-                                                      cso->format);
++                                                      v3d_astc_unorm8_view(so) ?
++                                                      prsc->format : cso->format);
+ #if V3D_VERSION == 71
+                 if (so->point_mode == POINT_CHAIN) {
+                         /* The two descriptors point into the same validated
+@@ -1354,6 +1356,36 @@ v3d_create_sampler_view(struct pipe_context *pctx, struct pipe_resource *prsc,
+                 rsc->writes = shadow_parent->writes - 1;
+                 assert(rsc->tiled);
+ 
++                so->texture = prsc;
++        } else if (cso->astc_decode_format == PIPE_ASTC_DECODE_FORMAT_UNORM8 &&
++                   v3d_format_is_astc(prsc->format) &&
++                   !util_format_is_srgb(prsc->format) &&
++                   prsc->target != PIPE_TEXTURE_3D) {
++                /* EXT_texture_compression_astc_decode_mode: the TMU decodes
++                 * ASTC at 16-bit float precision only, so a view that asks
++                 * for unorm8 decoding reads an RGBA8 copy made by Mesa's
++                 * ASTC decoder (which decodes to unorm8 as the ASTC spec
++                 * defines it), refreshed when the texture changes.
++                 */
++                struct v3d_resource *shadow_parent = rsc;
++                struct pipe_resource tmpl = {
++                        .target = prsc->target,
++                        .format = PIPE_FORMAT_R8G8B8A8_UNORM,
++                        .width0 = prsc->width0,
++                        .height0 = prsc->height0,
++                        .depth0 = 1,
++                        .array_size = prsc->array_size,
++                        .bind = PIPE_BIND_SAMPLER_VIEW,
++                        .last_level = prsc->last_level,
++                };
++                prsc = v3d_resource_create(pctx->screen, &tmpl);
++                if (!prsc) {
++                        pipe_resource_reference(&so->base.texture, NULL);
++                        free(so);
++                        return NULL;
++                }
++                rsc = v3d_resource(prsc);
++                rsc->writes = shadow_parent->writes - 1;
+                 so->texture = prsc;
+         } else {
+                 pipe_resource_reference(&so->texture, prsc);

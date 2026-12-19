@@ -1,0 +1,332 @@
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index cd192a3..1f10a48 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -58,6 +58,8 @@ libv3dv_files = files(
+   'v3dv_query.c',
+   'v3dv_query.h',
+   'v3dv_queue.c',
++  'v3dv_timeline.cpp',
++  'v3dv_timeline.h',
+   'v3dv_uniforms.c',
+   'v3dv_video.cpp',
+   'v3dv_video.h',
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 1594276..01ed054 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -122,6 +122,11 @@ struct v3dv_submit_sync_info {
+    /* List of syncs to wait before running a job */
+    uint32_t wait_count;
+    struct vk_sync_wait *waits;
++   /* Binary syncobj for each wait: the wait's own syncobj, or for a timeline
++    * wait a temporary syncobj holding the fence of the waited point (the
++    * kernel takes binary syncobjs only).
++    */
++   uint32_t *wait_handles;
+ 
+    /* List of syncs to signal when all jobs complete */
+    uint32_t signal_count;
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index b0123cc..dabbe93 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -1690,18 +1690,25 @@ create_physical_device(struct v3dv_instance *instance,
+ 
+    device->drm_syncobj_type = vk_drm_syncobj_get_type(device->render_fd);
+ 
+-   /* We don't support timelines in the uAPI yet and we don't want it getting
+-    * suddenly turned on by vk_drm_syncobj_get_type() without us adding v3dv
+-    * code for it first.
++   /* The v3d submit uAPI takes binary syncobjs only, but DRM timeline
++    * syncobjs work without driver support: v3dv_queue_driver_submit turns
++    * each timeline wait into a binary syncobj holding the point's fence and
++    * signals timeline points with drmSyncobjTransfer. Timeline syncobjs have
++    * no WAIT_BEFORE_SIGNAL, so the runtime uses assisted mode and waits for
++    * every point to be submitted before calling the driver. Native timelines
++    * can be exported as opaque fds, which FFmpeg's Vulkan frames require.
++    * Without DRM timeline support, emulate them as before.
+     */
+-   device->drm_syncobj_type.features &= ~VK_SYNC_FEATURE_TIMELINE;
+-
+-   device->sync_timeline_type =
+-      vk_sync_timeline_get_type(&device->drm_syncobj_type);
+-
+-   device->sync_types[0] = &device->drm_syncobj_type;
+-   device->sync_types[1] = &device->sync_timeline_type.sync;
+-   device->sync_types[2] = NULL;
++   if (device->drm_syncobj_type.features & VK_SYNC_FEATURE_TIMELINE) {
++      device->sync_types[0] = &device->drm_syncobj_type;
++      device->sync_types[1] = NULL;
++   } else {
++      device->sync_timeline_type =
++         vk_sync_timeline_get_type(&device->drm_syncobj_type);
++      device->sync_types[0] = &device->drm_syncobj_type;
++      device->sync_types[1] = &device->sync_timeline_type.sync;
++      device->sync_types[2] = NULL;
++   }
+    device->vk.supported_sync_types = device->sync_types;
+ 
+    v3dv_video_probe(device);
+diff --git a/src/broadcom/vulkan/v3dv_queue.c b/src/broadcom/vulkan/v3dv_queue.c
+index 7c80c76..36c9b27 100644
+--- a/src/broadcom/vulkan/v3dv_queue.c
++++ b/src/broadcom/vulkan/v3dv_queue.c
+@@ -25,6 +25,7 @@
+ #include "v3dv_device.h"
+ #include "v3dv_cmd_buffer.h"
+ #include "v3dv_image.h"
++#include "v3dv_timeline.h"
+ #include "v3dv_entrypoints.h"
+ #include "v3dv_version_dispatch.h"
+ #include <xf86drm.h>
+@@ -111,7 +112,7 @@ gather_in_syncs(struct v3dv_queue *queue,
+ 
+    /* first job waits */
+    for (uint32_t i = 0; i < n_syncs; i++)
+-      handles[idx++] = vk_sync_as_drm_syncobj(sync_info->waits[i].sync)->syncobj;
++      handles[idx++] = sync_info->wait_handles[i];
+ 
+    /* explicit call-site waits */
+    for (unsigned i = 0; i < wait_count; i++)
+@@ -1146,15 +1147,16 @@ ioctl_error:
+ }
+ 
+ static VkResult
+-queue_driver_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
++queue_submit_jobs(struct v3dv_queue *queue, struct vk_queue_submit *submit,
++                  uint32_t *wait_handles)
+ {
+    MESA_TRACE_FUNC();
+-   struct v3dv_queue *queue = container_of(vk_queue, struct v3dv_queue, vk);
+-   VkResult result;
++   VkResult result = VK_SUCCESS;
+ 
+    struct v3dv_submit_sync_info sync_info = {
+       .wait_count = submit->wait_count,
+       .waits = submit->waits,
++      .wait_handles = wait_handles,
+       .signal_count = submit->signal_count,
+       .signals = submit->signals,
+    };
+@@ -1241,32 +1243,67 @@ queue_driver_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+       /* If we didn't submit any jobs, we need to merge wait dependencies */
+       if (!has_jobs && submit->wait_count > 0) {
+          for (uint32_t i = 0; i < submit->wait_count; i++)
+-            src_syncobjs[src_count++] = vk_sync_as_drm_syncobj(submit->waits[i].sync)->syncobj;
++            src_syncobjs[src_count++] = wait_handles[i];
+       }
+ 
+-      /* Merge the accumulated syncobjs into each Vulkan signal semaphore */
++      /* Merge the accumulated syncobjs into each Vulkan signal semaphore.
++       * Binary semaphores take the merged fence directly; timeline points get
++       * it through a temporary binary syncobj and drmSyncobjTransfer.
++       */
++      uint32_t merged = 0;
+       for (uint32_t i = 0; i < submit->signal_count; i++) {
+-         uint32_t dst_syncobj = vk_sync_as_drm_syncobj(submit->signals[i].sync)->syncobj;
++         struct vk_sync *sync = submit->signals[i].sync;
++         uint32_t dst_syncobj = vk_sync_as_drm_syncobj(sync)->syncobj;
+ 
+-         result = merge_syncobjs(queue->device, src_syncobjs, src_count, dst_syncobj);
++         if (!(sync->flags & VK_SYNC_IS_TIMELINE)) {
++            result = merge_syncobjs(queue->device, src_syncobjs, src_count,
++                                    dst_syncobj);
++         } else {
++            if (!merged) {
++               result = v3dv_timeline_create_temp(queue->device, &merged);
++               if (result == VK_SUCCESS)
++                  result = merge_syncobjs(queue->device, src_syncobjs,
++                                          src_count, merged);
++            }
++            if (result == VK_SUCCESS)
++               result = v3dv_timeline_signal(queue->device, dst_syncobj,
++                                             submit->signals[i].signal_value,
++                                             merged);
++         }
+          if (result != VK_SUCCESS)
+-            return result;
++            break;
+       }
++      v3dv_timeline_destroy_temp(queue->device, merged);
+    }
+ 
+-   queue->pending_barrier = pending_barrier;
++   if (result == VK_SUCCESS)
++      queue->pending_barrier = pending_barrier;
+ 
+-   return VK_SUCCESS;
++   return result;
+ }
+ 
+ VkResult
+ v3dv_queue_driver_submit(struct vk_queue *vk_queue,
+                          struct vk_queue_submit *submit)
+ {
++   MESA_TRACE_FUNC();
+    struct v3dv_queue *queue = container_of(vk_queue, struct v3dv_queue, vk);
++
+    /* Submissions queued before the device was lost run no work. */
+-   VkResult result = vk_device_is_lost(&queue->device->vk) ?
+-                     VK_ERROR_DEVICE_LOST : queue_driver_submit(vk_queue, submit);
++   if (vk_device_is_lost(&queue->device->vk))
++      return v3dv_queue_finish_lost_submit(queue->device, submit,
++                                           VK_ERROR_DEVICE_LOST);
++
++   STACK_ARRAY(uint32_t, wait_handles, submit->wait_count);
++   STACK_ARRAY(bool, wait_temp, submit->wait_count);
++   VkResult result = v3dv_timeline_prepare_waits(queue->device, submit,
++                                                 wait_handles, wait_temp);
++   if (result == VK_SUCCESS)
++      result = queue_submit_jobs(queue, submit, wait_handles);
++   v3dv_timeline_finish_waits(queue->device, submit->wait_count,
++                              wait_handles, wait_temp);
++   STACK_ARRAY_FINISH(wait_temp);
++   STACK_ARRAY_FINISH(wait_handles);
+    return v3dv_queue_finish_lost_submit(queue->device, submit, result);
+ }
+ 
+diff --git a/src/broadcom/vulkan/v3dv_timeline.cpp b/src/broadcom/vulkan/v3dv_timeline.cpp
+new file mode 100644
+index 0000000..220eb88
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_timeline.cpp
+@@ -0,0 +1,82 @@
++/*
++ * Copyright © 2026 Command contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "v3dv_timeline.h"
++
++#include <xf86drm.h>
++
++#include "v3dv_device.h"
++#include "vk_drm_syncobj.h"
++#include "vk_log.h"
++#include "vk_queue.h"
++#include "vk_sync.h"
++
++VkResult
++v3dv_timeline_create_temp(struct v3dv_device *device, uint32_t *syncobj)
++{
++   if (drmSyncobjCreate(device->fd, 0, syncobj)) {
++      *syncobj = 0;
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   return VK_SUCCESS;
++}
++
++void
++v3dv_timeline_destroy_temp(struct v3dv_device *device, uint32_t syncobj)
++{
++   if (syncobj)
++      drmSyncobjDestroy(device->fd, syncobj);
++}
++
++VkResult
++v3dv_timeline_prepare_waits(struct v3dv_device *device,
++                            const struct vk_queue_submit *submit,
++                            uint32_t *wait_handles, bool *wait_temp)
++{
++   VkResult result = VK_SUCCESS;
++   for (uint32_t i = 0; i < submit->wait_count; i++) {
++      const struct vk_sync *sync = submit->waits[i].sync;
++      const uint32_t syncobj =
++         vk_sync_as_drm_syncobj(const_cast<struct vk_sync *>(sync))->syncobj;
++      wait_temp[i] = false;
++      wait_handles[i] = syncobj;
++      if (!(sync->flags & VK_SYNC_IS_TIMELINE))
++         continue;
++      if (result == VK_SUCCESS)
++         result = v3dv_timeline_create_temp(device, &wait_handles[i]);
++      if (result != VK_SUCCESS) {
++         wait_handles[i] = 0;
++         continue;
++      }
++      wait_temp[i] = true;
++      /* A wait for value 0 is already satisfied. */
++      if (submit->waits[i].wait_value == 0) {
++         drmSyncobjSignal(device->fd, &wait_handles[i], 1);
++      } else if (drmSyncobjTransfer(device->fd, wait_handles[i], 0, syncobj,
++                                    submit->waits[i].wait_value, 0)) {
++         result = VK_ERROR_DEVICE_LOST;
++      }
++   }
++   return result;
++}
++
++void
++v3dv_timeline_finish_waits(struct v3dv_device *device, uint32_t count,
++                           const uint32_t *wait_handles, const bool *wait_temp)
++{
++   for (uint32_t i = 0; i < count; i++) {
++      if (wait_temp[i])
++         v3dv_timeline_destroy_temp(device, wait_handles[i]);
++   }
++}
++
++VkResult
++v3dv_timeline_signal(struct v3dv_device *device, uint32_t dst, uint64_t value,
++                     uint32_t fence_syncobj)
++{
++   if (drmSyncobjTransfer(device->fd, dst, value, fence_syncobj, 0, 0))
++      return VK_ERROR_DEVICE_LOST;
++   return VK_SUCCESS;
++}
+diff --git a/src/broadcom/vulkan/v3dv_timeline.h b/src/broadcom/vulkan/v3dv_timeline.h
+new file mode 100644
+index 0000000..f5d5b52
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_timeline.h
+@@ -0,0 +1,50 @@
++/*
++ * Copyright © 2026 Command contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Native DRM timeline syncobjs for V3DV. The v3d submit uAPI takes binary
++ * syncobjs only, so each timeline wait becomes a temporary binary syncobj
++ * holding the fence of its point, and each timeline signal moves the
++ * submission's fence into the point with drmSyncobjTransfer. The runtime's
++ * assisted timeline mode guarantees every waited point has been submitted.
++ */
++
++#ifndef V3DV_TIMELINE_H
++#define V3DV_TIMELINE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "vulkan/vulkan_core.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct v3dv_device;
++struct vk_queue_submit;
++
++/* Fills wait_handles[i] with a binary syncobj for every wait of submit:
++ * the wait's own syncobj, or for a timeline wait a temporary one
++ * (wait_temp[i] set) that v3dv_timeline_finish_waits destroys.
++ */
++VkResult v3dv_timeline_prepare_waits(struct v3dv_device *device,
++                                     const struct vk_queue_submit *submit,
++                                     uint32_t *wait_handles, bool *wait_temp);
++void v3dv_timeline_finish_waits(struct v3dv_device *device, uint32_t count,
++                                const uint32_t *wait_handles,
++                                const bool *wait_temp);
++
++/* A temporary binary syncobj, destroyed with v3dv_timeline_destroy_temp. */
++VkResult v3dv_timeline_create_temp(struct v3dv_device *device,
++                                   uint32_t *syncobj);
++void v3dv_timeline_destroy_temp(struct v3dv_device *device, uint32_t syncobj);
++
++/* Signals point value of timeline syncobj dst with the fence of fence_syncobj. */
++VkResult v3dv_timeline_signal(struct v3dv_device *device, uint32_t dst,
++                              uint64_t value, uint32_t fence_syncobj);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif

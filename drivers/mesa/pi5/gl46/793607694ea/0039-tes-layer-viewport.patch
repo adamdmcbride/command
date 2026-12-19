@@ -1,0 +1,46 @@
+diff --git a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+index 99143a67e71..f009994a702 100644
+--- a/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
++++ b/src/gallium/drivers/v3d/patches/evaluation/evaluation.hpp
+@@ -15,7 +15,11 @@ static_assert(pitch==8192);
+ // compact outputs of the vertex-stage program, which the V3D vertex shader
+ // lowers as it does for an application VS (clip planes, 0003's culling).
+ static constexpr uint64_t distance_slots=VARYING_BIT_CLIP_DIST0|VARYING_BIT_CLIP_DIST1|
+-                                         VARYING_BIT_CULL_DIST0|VARYING_BIT_CULL_DIST1;
++                                         VARYING_BIT_CULL_DIST0|VARYING_BIT_CULL_DIST1|
++// gl_Layer and gl_ViewportIndex (ARB_shader_viewport_layer_array) stay
++// outputs the same way; the vertex-stage program then draws through the
++// layer passthrough GS (v3d_vs_layer.c) like an application VS.
++                                         VARYING_BIT_LAYER|VARYING_BIT_VIEWPORT;
+ static bool valid_output(nir_intrinsic_instr *o,bool intermediate=false){
+     auto sem=nir_intrinsic_io_semantics(o);
+     const unsigned slot=sem.location;
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 7f6a5600802..dbd8f988b6d 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -331,6 +331,8 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->image_atomic_inc_wrap = true;
+         /* AMD_vertex_shader_layer/viewport_index: v3d_vs_layer.c. */
+         caps->vs_layer_viewport = true;
++        /* TES gl_Layer/gl_ViewportIndex: see patches/evaluation. */
++        caps->tes_layer_viewport = true;
+         /* INTEL_shader_integer_functions2: every op it adds (absoluteDifference,
+          * addSaturate, average, multiply32x16, countLeadingZeros...) is lowered
+          * by nir_opt_algebraic under the screen options (lower_hadd,
+diff --git a/src/gallium/drivers/v3d/v3d_vs_layer.c b/src/gallium/drivers/v3d/v3d_vs_layer.c
+index ac46d9c9015..03aba40ba83 100644
+--- a/src/gallium/drivers/v3d/v3d_vs_layer.c
++++ b/src/gallium/drivers/v3d/v3d_vs_layer.c
+@@ -92,7 +92,10 @@ bool
+ v3d_vs_layer_needed(struct v3d_context *v3d, const struct pipe_draw_info *info)
+ {
+         struct v3d_uncompiled_shader *vs = v3d->prog.bind_vs;
+-        return vs && !v3d->prog.bind_gs && !v3d->patches.evaluation &&
++        /* An emulated tessellation draw reaches here again with the
++         * generated vertex-stage program bound, which keeps a TES's
++         * gl_Layer and gl_ViewportIndex. */
++        return vs && !v3d->prog.bind_gs &&
+                info->mode != MESA_PRIM_PATCHES &&
+                (vs->base.ir.nir->info.outputs_written &
+                 (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT));

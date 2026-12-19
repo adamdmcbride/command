@@ -1,0 +1,321 @@
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -194,8 +194,8 @@
+       };
+       NIR_PASS(_, nir, nir_lower_subgroups, &quad_vote);
+       if (!compiler->scalar_stage[nir->info.stage])
+-         NIR_PASS(_, nir, anv_hsw_widen_16bit_temps);
+-      NIR_PASS(_, nir, anv_hsw_lower_fp16);
++         NIR_PASS(_, nir, elk_nir_widen_16bit_temps_gfx7);
++      NIR_PASS(_, nir, elk_nir_lower_fp16_gfx7);
+       NIR_PASS(_, nir, anv_command_lower_texel_offsets);
+       NIR_PASS(_, nir, anv_hsw_keep_ray_query_loops);
+    }
+--- a/src/intel/vulkan_hasvk/anv_nir.h
++++ b/src/intel/vulkan_hasvk/anv_nir.h
+@@ -33,8 +33,6 @@
+ 
+ bool anv_nir_lower_multiview(nir_shader *shader, uint32_t view_mask);
+ 
+-bool anv_hsw_lower_fp16(nir_shader *nir);
+-bool anv_hsw_widen_16bit_temps(nir_shader *nir);
+ 
+ bool anv_nir_lower_ycbcr_textures(nir_shader *shader,
+                                   const struct anv_pipeline_layout *layout);
+--- a/src/intel/vulkan_hasvk/meson.build
++++ b/src/intel/vulkan_hasvk/meson.build
+@@ -155,7 +155,6 @@
+   'anv_command_atomics.cpp',
+   'anv_command_cmat.cpp',
+   'anv_hsw_shader.cpp',
+-  'anv_hsw_fp16.cpp',
+   'anv_hsw_rt_as.cpp',
+   'anv_hsw_rt_query.cpp',
+   'anv_hsw_rt_pipeline.cpp',
+--- a/src/intel/vulkan_hasvk/anv_hsw_fp16.cpp
++++ /dev/null
+@@ -1,284 +0,0 @@
+-/*
+- * Copyright © 2026 Command OS contributors
+- * SPDX-License-Identifier: MIT
+- *
+- * shaderFloat16 on Haswell.  Gen7.5 EUs have no HF execution type (it arrives
+- * with Gen8), but they convert in hardware (F32TO16 / F16TO32).  Every 16-bit
+- * float operation is computed in fp32 and rounded back to fp16 (round to
+- * nearest even).  For + - * / and sqrt this is exact: an fp32 result rounded
+- * to fp16 equals the correctly rounded fp16 result because 24 >= 2 * 11 + 2
+- * (Figueroa, "When is double rounding innocuous?", 1995).  ffma16 is computed
+- * unfused (fp16-rounded product, then fp16-rounded sum), which Vulkan allows
+- * for OpFma's precision.  16-bit float values stay 16-bit in registers and
+- * memory; only their arithmetic moves to fp32.  Runs in HasVK before ELK so
+- * the shared compiler is unchanged.  C++ (owner rule R-0663: new driver code
+- * is C++ or Rust); the entry point keeps C linkage for anv_pipeline.c.
+- */
+-
+-#include "nir_builder.h"
+-
+-/* Declared in anv_nir.h (which pulls in C-only HasVK headers). */
+-extern "C" bool anv_hsw_lower_fp16(nir_shader *nir);
+-extern "C" bool anv_hsw_widen_16bit_temps(nir_shader *nir);
+-
+-namespace {
+-
+-bool
+-is_f16(nir_alu_type t, unsigned actual)
+-{
+-   return nir_alu_type_get_base_type(t) == nir_type_float &&
+-          (nir_alu_type_get_type_size(t) == 16 ||
+-           (nir_alu_type_get_type_size(t) == 0 && actual == 16));
+-}
+-
+-bool
+-alu_uses_f16(const nir_alu_instr *alu)
+-{
+-   const nir_op_info *info = &nir_op_infos[alu->op];
+-   if (is_f16(info->output_type, alu->def.bit_size))
+-      return true;
+-   for (unsigned i = 0; i < info->num_inputs; i++)
+-      if (is_f16(info->input_types[i], alu->src[i].src.ssa->bit_size))
+-         return true;
+-   return false;
+-}
+-
+-unsigned
+-bit_size_cb(const nir_instr *instr, void *data)
+-{
+-   switch (instr->type) {
+-   case nir_instr_type_alu: {
+-      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+-      if (nir_op_infos[alu->op].is_conversion)
+-         return 0;
+-      return alu_uses_f16(alu) ? 32 : 0;
+-   }
+-   case nir_instr_type_intrinsic: {
+-      const nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+-      switch (in->intrinsic) {
+-      case nir_intrinsic_reduce:
+-      case nir_intrinsic_inclusive_scan:
+-      case nir_intrinsic_exclusive_scan: {
+-         const nir_op op = (nir_op)nir_intrinsic_reduction_op(in);
+-         return in->def.bit_size == 16 &&
+-                nir_alu_type_get_base_type(nir_op_infos[op].input_types[0]) ==
+-                   nir_type_float ? 32u : 0u;
+-      }
+-      case nir_intrinsic_vote_feq:
+-         return in->src[0].ssa->bit_size == 16 ? 32 : 0;
+-      default:
+-         return 0;
+-      }
+-   }
+-   default:
+-      return 0;
+-   }
+-}
+-
+-/* Conversions and fused ops the generic bit-size pass cannot express. */
+-bool
+-lower_special(nir_builder *b, nir_instr *instr, void *data)
+-{
+-   if (instr->type == nir_instr_type_intrinsic) {
+-      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+-      switch (in->intrinsic) {
+-      case nir_intrinsic_ddx:
+-      case nir_intrinsic_ddx_fine:
+-      case nir_intrinsic_ddx_coarse:
+-      case nir_intrinsic_ddy:
+-      case nir_intrinsic_ddy_fine:
+-      case nir_intrinsic_ddy_coarse:
+-         break;
+-      default:
+-         return false;
+-      }
+-      if (in->def.bit_size != 16)
+-         return false;
+-      b->cursor = nir_before_instr(instr);
+-      b->fp_math_ctrl = nir_fp_exact;
+-      nir_def *src = nir_f2f32(b, in->src[0].ssa);
+-      nir_intrinsic_instr *n =
+-         nir_instr_as_intrinsic(nir_instr_clone(b->shader, instr));
+-      n->src[0] = nir_src_for_ssa(src);
+-      n->def.bit_size = 32;
+-      nir_builder_instr_insert(b, &n->instr);
+-      nir_def_replace(&in->def, nir_f2f16_rtne(b, &n->def));
+-      return true;
+-   }
+-
+-   if (instr->type != nir_instr_type_alu)
+-      return false;
+-   nir_alu_instr *alu = nir_instr_as_alu(instr);
+-   const unsigned dst = alu->def.bit_size;
+-   const unsigned src = alu->src[0].src.ssa->bit_size;
+-   b->cursor = nir_before_instr(instr);
+-   b->fp_math_ctrl = alu->fp_math_ctrl | nir_fp_exact;
+-   nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+-   nir_def *r = nullptr;
+-
+-   switch (alu->op) {
+-   case nir_op_ffma:
+-   case nir_op_ffma_weak:
+-      if (dst != 16)
+-         return false;
+-      r = nir_fadd(b, nir_fmul(b, x, nir_ssa_for_alu_src(b, alu, 1)),
+-                   nir_ssa_for_alu_src(b, alu, 2));
+-      break;
+-   case nir_op_fdot2:
+-   case nir_op_fdot3:
+-   case nir_op_fdot4:
+-   case nir_op_fdot5:
+-   case nir_op_fdot8:
+-   case nir_op_fdot16: {
+-      /* Native fp16 rounds every product and sum (CTS float16 distance and
+-       * length check it near the denormal range): split the dot product so
+-       * each step is rounded by the bit-size lowering. */
+-      if (dst != 16)
+-         return false;
+-      nir_def *y = nir_ssa_for_alu_src(b, alu, 1);
+-      r = nir_fmul(b, nir_channel(b, x, 0), nir_channel(b, y, 0));
+-      for (unsigned c = 1; c < x->num_components; c++)
+-         r = nir_fadd(b, r, nir_fmul(b, nir_channel(b, x, c), nir_channel(b, y, c)));
+-      break;
+-   }
+-   case nir_op_i2f16:
+-   case nir_op_u2f16:
+-   case nir_op_b2f16:
+-      /* |int| <= 65504 is exact in fp32; larger values overflow fp16 to
+-       * infinity either way, so one rounding step decides the result. */
+-      r = nir_f2f16_rtne(b, nir_type_convert(b, x,
+-             nir_op_infos[alu->op].input_types[0], nir_type_float32,
+-             nir_rounding_mode_undef));
+-      break;
+-   default:
+-      if (!nir_op_infos[alu->op].is_conversion || src != 16 ||
+-          !is_f16(nir_op_infos[alu->op].input_types[0], src))
+-         return false;
+-      if (alu->op == nir_op_f2f32 || alu->op == nir_op_f2f64)
+-         return false; /* F16TO32 in hardware (f2f64 goes through f2f32) */
+-      /* f2i*, f2u*, f2b*: exact widening first */
+-      r = nir_build_alu1(b, alu->op, nir_f2f32(b, x));
+-      break;
+-   }
+-   nir_def_replace(&alu->def, r);
+-   return true;
+-}
+-
+-/* The fp32 results must be rounded to fp16 at every step: mark every fp16
+- * operation exact, so the conversions nir_lower_bit_size inserts inherit it
+- * and the inexact conversion-chain rules (~f2f32(f2f16(a)) -> a,
+- * ~f2i(f2f16(a)) -> f2i(a)) cannot drop a rounding step. */
+-bool
+-mark_exact(nir_builder *b, nir_instr *instr, void *data)
+-{
+-   if (instr->type != nir_instr_type_alu)
+-      return false;
+-   nir_alu_instr *alu = nir_instr_as_alu(instr);
+-   const bool conv_to_f16 = nir_op_infos[alu->op].is_conversion &&
+-                            alu->def.bit_size == 16 &&
+-                            nir_alu_type_get_base_type(nir_op_infos[alu->op].output_type) == nir_type_float;
+-   if (!alu_uses_f16(alu) && !conv_to_f16)
+-      return false;
+-   alu->fp_math_ctrl |= nir_op_valid_fp_math_ctrl(alu->op, nir_fp_exact);
+-   return true;
+-}
+-
+-/* vec4 stages keep 16-bit values only as 32-bit lanes: an f16/i16 local
+- * variable (and so every phi vars_to_ssa makes of it, including SPIR-V
+- * OpPhi, which vtn turns into locals) is stored as 32-bit with the 16 bits
+- * in the low half.  Loads narrow with u2u16 and stores widen with u2u32,
+- * both bit-preserving, so float values pass through unchanged.
+- */
+-const glsl_type *
+-widen_type(const glsl_type *t)
+-{
+-   if (glsl_type_is_array(t)) {
+-      const glsl_type *e = widen_type(glsl_get_array_element(t));
+-      return e ? glsl_array_type(e, glsl_get_length(t), 0) : nullptr;
+-   }
+-   if (!glsl_type_is_vector_or_scalar(t) || glsl_get_bit_size(t) != 16)
+-      return nullptr;
+-   glsl_base_type base;
+-   switch (glsl_get_base_type(t)) {
+-   case GLSL_TYPE_FLOAT16: base = GLSL_TYPE_FLOAT; break;
+-   case GLSL_TYPE_INT16:   base = GLSL_TYPE_INT; break;
+-   case GLSL_TYPE_UINT16:  base = GLSL_TYPE_UINT; break;
+-   default: return nullptr;
+-   }
+-   return glsl_vector_type(base, glsl_get_vector_elements(t));
+-}
+-
+-bool
+-widen_temp_access(nir_builder *b, nir_intrinsic_instr *in, void *data)
+-{
+-   if (in->intrinsic != nir_intrinsic_load_deref &&
+-       in->intrinsic != nir_intrinsic_store_deref)
+-      return false;
+-   nir_deref_instr *d = nir_src_as_deref(in->src[0]);
+-   if (!nir_deref_mode_is(d, nir_var_function_temp) ||
+-       glsl_get_bit_size(d->type) != 32)
+-      return false;
+-   if (in->intrinsic == nir_intrinsic_load_deref) {
+-      if (in->def.bit_size != 16)
+-         return false;
+-      b->cursor = nir_after_instr(&in->instr);
+-      in->def.bit_size = 32;
+-      nir_def *narrow = nir_u2u16(b, &in->def);
+-      nir_def_rewrite_uses_after(&in->def, narrow);
+-      return true;
+-   }
+-   if (in->src[1].ssa->bit_size != 16)
+-      return false;
+-   b->cursor = nir_before_instr(&in->instr);
+-   nir_src_rewrite(&in->src[1], nir_u2u32(b, in->src[1].ssa));
+-   return true;
+-}
+-
+-} /* namespace */
+-
+-extern "C" bool
+-anv_hsw_widen_16bit_temps(nir_shader *nir)
+-{
+-   bool changed = false;
+-   nir_foreach_function_impl(impl, nir) {
+-      nir_foreach_function_temp_variable(var, impl) {
+-         if (const glsl_type *w = widen_type(var->type)) {
+-            var->type = w;
+-            changed = true;
+-         }
+-      }
+-   }
+-   if (!changed)
+-      return false;
+-   /* re-derive the deref types from the widened variables */
+-   nir_foreach_function_impl(impl, nir) {
+-      nir_foreach_block(block, impl) {
+-         nir_foreach_instr(instr, block) {
+-            if (instr->type != nir_instr_type_deref)
+-               continue;
+-            nir_deref_instr *d = nir_instr_as_deref(instr);
+-            if (!nir_deref_mode_is(d, nir_var_function_temp))
+-               continue;
+-            if (d->deref_type == nir_deref_type_var)
+-               d->type = d->var->type;
+-            else if (d->deref_type == nir_deref_type_array ||
+-                     d->deref_type == nir_deref_type_array_wildcard)
+-               d->type = glsl_get_array_element(nir_deref_instr_parent(d)->type);
+-         }
+-      }
+-   }
+-   nir_shader_intrinsics_pass(nir, widen_temp_access, nir_metadata_control_flow,
+-                              nullptr);
+-   return true;
+-}
+-
+-extern "C" bool
+-anv_hsw_lower_fp16(nir_shader *nir)
+-{
+-   nir_shader_instructions_pass(nir, mark_exact, nir_metadata_all, nullptr);
+-   bool progress = nir_shader_instructions_pass(nir, lower_special,
+-                                                nir_metadata_control_flow,
+-                                                nullptr);
+-   progress |= nir_lower_bit_size(nir, bit_size_cb, nullptr);
+-   return progress;
+-}

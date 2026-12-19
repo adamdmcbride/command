@@ -1,0 +1,194 @@
+diff --git a/src/broadcom/compiler/v3d_nir_lower_atomic_wrap.c b/src/broadcom/compiler/v3d_nir_lower_atomic_wrap.c
+index 2e6fbbb..eac3eb4 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_atomic_wrap.c
++++ b/src/broadcom/compiler/v3d_nir_lower_atomic_wrap.c
+@@ -4,42 +4,66 @@
+  */
+ 
+ /**
+- * imageAtomicIncWrap / imageAtomicDecWrap (EXT_shader_image_load_store).
++ * Atomics the TMU has no operation for, as compare-and-swap loops on the
++ * 32-bit word (the TMU has integer add/min/max/and/or/xor, exchange and
++ * compare-exchange):
+  *
+- * The TMU has no wrapping increment, so each one becomes a compare-and-swap
+- * loop on the 32-bit texel:
++ *  - imageAtomicIncWrap / imageAtomicDecWrap (EXT_shader_image_load_store):
++ *       inc_wrap: new = old >= data ? 0 : old + 1
++ *       dec_wrap: new = (old == 0 || old > data) ? data : old - 1
++ *  - float add, min and max on SSBOs, shared memory and images
++ *    (NV_shader_atomic_float, INTEL_shader_atomic_float_minmax):
++ *       new = old + data, fmin(old, data), fmax(old, data)
++ *  - float compare-exchange (INTEL_shader_atomic_float_minmax): the compare
++ *    is a float compare (-0 equals +0, NaN equals nothing), so the loop
++ *    stops without writing when old != compare and otherwise swaps in data
++ *    if the word still holds old.
+  *
+- *    inc_wrap: new = old >= data ? 0 : old + 1
+- *    dec_wrap: new = (old == 0 || old > data) ? data : old - 1
+- *
+- * and returns the old value, as the extension requires.
++ * Each returns the old value, as the extensions require. The loop follows
++ * Mesa's nir_lower_atomics.c (Igalia), which covers neither images through
++ * indices nor float compare-exchange. Float exchange is a plain 32-bit
++ * exchange and stays native.
+  */
+ 
+ #include "v3d_compiler.h"
+ #include "compiler/nir/nir_builder.h"
+ 
+-static nir_intrinsic_op
+-swap_op(nir_intrinsic_op op)
++/* The number of address sources before the data, and the swap form. */
++static unsigned
++address_srcs(nir_intrinsic_op op, nir_intrinsic_op *swap)
+ {
+         switch (op) {
+-        case nir_intrinsic_image_atomic: return nir_intrinsic_image_atomic_swap;
+-        case nir_intrinsic_image_deref_atomic: return nir_intrinsic_image_deref_atomic_swap;
+-        case nir_intrinsic_bindless_image_atomic: return nir_intrinsic_bindless_image_atomic_swap;
+-        default: return nir_num_intrinsics;
++        case nir_intrinsic_image_atomic:
++        case nir_intrinsic_image_atomic_swap:
++                *swap = nir_intrinsic_image_atomic_swap; return 3;
++        case nir_intrinsic_image_deref_atomic:
++        case nir_intrinsic_image_deref_atomic_swap:
++                *swap = nir_intrinsic_image_deref_atomic_swap; return 3;
++        case nir_intrinsic_bindless_image_atomic:
++        case nir_intrinsic_bindless_image_atomic_swap:
++                *swap = nir_intrinsic_bindless_image_atomic_swap; return 3;
++        case nir_intrinsic_ssbo_atomic:
++        case nir_intrinsic_ssbo_atomic_swap:
++                *swap = nir_intrinsic_ssbo_atomic_swap; return 2;
++        case nir_intrinsic_shared_atomic:
++        case nir_intrinsic_shared_atomic_swap:
++                *swap = nir_intrinsic_shared_atomic_swap; return 1;
++        default:
++                return 0;
+         }
+ }
+ 
+-/* A copy of the image access with another operation and data. */
++/* A copy of the access with another operation and data. */
+ static nir_def *
+-image_access(nir_builder *b, nir_intrinsic_instr *intr, nir_intrinsic_op op,
++atomic_access(nir_builder *b, nir_intrinsic_instr *intr, unsigned addr, nir_intrinsic_op op,
+        nir_atomic_op atomic, nir_def *data, nir_def *data2)
+ {
+         nir_intrinsic_instr *n = nir_intrinsic_instr_create(b->shader, op);
+-        for (unsigned i = 0; i < 3; i++)
++        for (unsigned i = 0; i < addr; i++)
+                 n->src[i] = nir_src_for_ssa(intr->src[i].ssa);
+-        n->src[3] = nir_src_for_ssa(data);
++        n->src[addr] = nir_src_for_ssa(data);
+         if (data2)
+-                n->src[4] = nir_src_for_ssa(data2);
++                n->src[addr + 1] = nir_src_for_ssa(data2);
+         n->num_components = 1;
+         nir_intrinsic_copy_const_indices(n, intr);
+         nir_intrinsic_set_atomic_op(n, atomic);
+@@ -51,33 +75,72 @@ image_access(nir_builder *b, nir_intrinsic_instr *intr, nir_intrinsic_op op,
+ static bool
+ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+-        const nir_intrinsic_op swap = swap_op(intr->intrinsic);
+-        if (swap == nir_num_intrinsics)
++        nir_intrinsic_op swap;
++        const unsigned addr = address_srcs(intr->intrinsic, &swap);
++        if (!addr)
+                 return false;
+         const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+-        if (op != nir_atomic_op_inc_wrap && op != nir_atomic_op_dec_wrap)
++        const bool image = addr == 3;
++        switch (op) {
++        case nir_atomic_op_inc_wrap:
++        case nir_atomic_op_dec_wrap:
++                if (!image)
++                        return false;
++                break;
++        case nir_atomic_op_fadd:
++        case nir_atomic_op_fmin:
++        case nir_atomic_op_fmax:
++        case nir_atomic_op_fcmpxchg:
++                break;
++        default:
++                return false;
++        }
++        if (intr->def.bit_size != 32)
+                 return false;
+ 
+         b->cursor = nir_before_instr(&intr->instr);
+-        const unsigned bits = intr->def.bit_size;
+-        nir_def *limit = intr->src[3].ssa;
+-        nir_variable *var = nir_local_variable_create(b->impl, glsl_uint_type(), "wrap_old");
++        nir_def *arg = intr->src[addr].ssa;
++        nir_variable *var = nir_local_variable_create(b->impl, glsl_uint_type(), "atomic_old");
+ 
+-        /* Atomic read of the current value. */
+-        nir_store_var(b, var, image_access(b, intr, intr->intrinsic, nir_atomic_op_iadd,
+-                                     nir_imm_intN_t(b, 0, bits), NULL), 1);
++        /* Atomic read of the current value (an atomic add of 0). */
++        nir_def *init = intr->intrinsic == swap ?
++                atomic_access(b, intr, addr, swap, nir_atomic_op_cmpxchg, nir_imm_int(b, 0), nir_imm_int(b, 0)) :
++                atomic_access(b, intr, addr, intr->intrinsic, nir_atomic_op_iadd, nir_imm_int(b, 0), NULL);
++        nir_store_var(b, var, init, 1);
+         nir_loop *loop = nir_push_loop(b);
+         {
+                 nir_def *old = nir_load_var(b, var);
+                 nir_def *next;
+-                if (op == nir_atomic_op_inc_wrap) {
+-                        next = nir_bcsel(b, nir_uge(b, old, limit), nir_imm_intN_t(b, 0, bits),
++                switch (op) {
++                case nir_atomic_op_inc_wrap:
++                        next = nir_bcsel(b, nir_uge(b, old, arg), nir_imm_int(b, 0),
+                                          nir_iadd_imm(b, old, 1));
+-                } else {
+-                        nir_def *reset = nir_ior(b, nir_ieq_imm(b, old, 0), nir_ult(b, limit, old));
+-                        next = nir_bcsel(b, reset, limit, nir_iadd_imm(b, old, -1));
++                        break;
++                case nir_atomic_op_dec_wrap: {
++                        nir_def *reset = nir_ior(b, nir_ieq_imm(b, old, 0), nir_ult(b, arg, old));
++                        next = nir_bcsel(b, reset, arg, nir_iadd_imm(b, old, -1));
++                        break;
++                }
++                case nir_atomic_op_fadd:
++                        next = nir_fadd(b, old, arg);
++                        break;
++                case nir_atomic_op_fmin:
++                        next = nir_fmin(b, old, arg);
++                        break;
++                case nir_atomic_op_fmax:
++                        next = nir_fmax(b, old, arg);
++                        break;
++                default: /* fcmpxchg: arg is the compare value */
++                        nir_break_if(b, nir_fneu(b, old, arg));
++                        next = intr->src[addr + 1].ssa;
++                        break;
++                }
++                if (op == nir_atomic_op_fadd || op == nir_atomic_op_fmin || op == nir_atomic_op_fmax) {
++                        /* Exact IEEE results, as nir_lower_atomics.c does. */
++                        nir_alu_instr *alu = nir_def_as_alu(next);
++                        alu->fp_math_ctrl = nir_op_valid_fp_math_ctrl(alu->op, nir_fp_no_fast_math);
+                 }
+-                nir_def *seen = image_access(b, intr, swap, nir_atomic_op_cmpxchg, old, next);
++                nir_def *seen = atomic_access(b, intr, addr, swap, nir_atomic_op_cmpxchg, old, next);
+                 nir_break_if(b, nir_ieq(b, seen, old));
+                 nir_store_var(b, var, seen, 1);
+         }
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index fad0273..0e76537 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -325,6 +325,12 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+          */
+         caps->opencl_integer_functions = true;
+         caps->integer_multiply_32x16 = true;
++        /* NV_shader_atomic_float and INTEL_shader_atomic_float_minmax: float
++         * add/min/max/compare-exchange become compare-and-swap loops
++         * (v3d_nir_lower_atomic_wrap.c); float exchange is a 32-bit exchange.
++         */
++        caps->image_atomic_float_add = true;
++        caps->atomic_float_minmax = true;
+         /* EXT_window_rectangles: fragment shader test (v3d_program.c). */
+         caps->max_window_rectangles = PIPE_MAX_WINDOW_RECTANGLES;
+         caps->query_pipeline_statistics = true;

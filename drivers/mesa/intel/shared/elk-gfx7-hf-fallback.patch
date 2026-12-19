@@ -1,0 +1,69 @@
+diff --git a/src/intel/compiler/elk/elk_fs_nir.cpp b/src/intel/compiler/elk/elk_fs_nir.cpp
+index 8a32803..8c2f610 100644
+--- a/src/intel/compiler/elk/elk_fs_nir.cpp
++++ b/src/intel/compiler/elk/elk_fs_nir.cpp
+@@ -902,6 +902,39 @@ fs_nir_emit_alu(nir_to_elk_state &ntb, nir_alu_instr *instr,
+    elk_fs_reg op[NIR_MAX_VEC_COMPONENTS];
+    elk_fs_reg result = prepare_alu_destination_and_sources(ntb, bld, instr, op, need_dest);
+ 
++   /* Gfx7 has no HF execution type.  Float16 arithmetic is normally lowered to
++    * fp32 before the backend (HasVK's anv_hsw_lower_fp16), but exact NIR
++    * rules can narrow a few operations back to 16-bit sources (for example
++    * flt(f2f32(a@16), f2f32(b@16)) or f2i32(f2f32(a@16))).  Evaluate those in
++    * fp32: widen HF sources with F16TO32 and round an HF result with
++    * F32TO16 (round to nearest even), which gives the same value.
++    */
++   elk_fs_reg hf_result;
++   if (devinfo->ver < 8 && instr->op != nir_op_f2f32 &&
++       instr->op != nir_op_f2f16 && instr->op != nir_op_f2f16_rtne &&
++       instr->op != nir_op_f2f16_rtz && !nir_op_is_vec_or_mov(instr->op) &&
++       instr->op != nir_op_b32csel) {
++      for (unsigned i = 0; i < nir_op_infos[instr->op].num_inputs; i++) {
++         if (op[i].type != ELK_REGISTER_TYPE_HF)
++            continue;
++         const unsigned n = nir_src_num_components(instr->src[i].src);
++         /* Source modifiers apply to the float value, not the raw bits. */
++         elk_fs_reg raw = op[i];
++         raw.negate = false;
++         raw.abs = false;
++         elk_fs_reg wide = bld.vgrf(ELK_REGISTER_TYPE_F, n);
++         for (unsigned c = 0; c < n; c++)
++            bld.F16TO32(offset(wide, bld, c), offset(raw, bld, c));
++         wide.negate = op[i].negate;
++         wide.abs = op[i].abs;
++         op[i] = wide;
++      }
++      if (result.file != BAD_FILE && result.type == ELK_REGISTER_TYPE_HF) {
++         hf_result = result;
++         result = bld.vgrf(ELK_REGISTER_TYPE_F, instr->def.num_components);
++      }
++   }
++
+ #ifndef NDEBUG
+    /* Everything except raw moves, some type conversions, iabs, and ineg
+     * should have 8-bit sources lowered by nir_lower_bit_size in
+@@ -1339,7 +1372,10 @@ fs_nir_emit_alu(nir_to_elk_state &ntb, nir_alu_instr *instr,
+    case nir_op_fneu32: {
+       elk_fs_reg dest = result;
+ 
+-      const uint32_t bit_size =  nir_src_bit_size(instr->src[0].src);
++      /* From the operand, not the NIR source: the gfx7 HF fallback above
++       * widens 16-bit float sources to F.
++       */
++      const uint32_t bit_size = type_sz(op[0].type) * 8;
+       if (bit_size != 32) {
+          dest = bld.vgrf(op[0].type, 1);
+          bld.UNDEF(dest);
+@@ -1785,6 +1821,12 @@ fs_nir_emit_alu(nir_to_elk_state &ntb, nir_alu_instr *instr,
+       UNREACHABLE("unhandled instruction");
+    }
+ 
++   if (hf_result.file != BAD_FILE) {
++      for (unsigned c = 0; c < instr->def.num_components; c++)
++         bld.F32TO16(offset(hf_result, bld, c), offset(result, bld, c));
++      result = hf_result;
++   }
++
+    /* If we need to do a boolean resolve, replace the result with -(x & 1)
+     * to sign extend the low bit to 0/~0
+     */

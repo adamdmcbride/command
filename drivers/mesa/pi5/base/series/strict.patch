@@ -1,0 +1,101 @@
+diff --git a/src/gallium/auxiliary/util/u_vbuf.c b/src/gallium/auxiliary/util/u_vbuf.c
+index 8295a5b..7167aac 100644
+--- a/src/gallium/auxiliary/util/u_vbuf.c
++++ b/src/gallium/auxiliary/util/u_vbuf.c
+@@ -493,6 +493,9 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+       unsigned stride = mgr->ve->strides[i];
+ 
+       vb = &mgr->vertex_buffer[i];
++      if (row_counts && (uint64_t)vb->buffer_offset +
++          (uint64_t)stride * (unsigned)start_vertex > UINT32_MAX)
++         goto map_failed;
+       offset = vb->buffer_offset + stride * start_vertex;
+ 
+       if (vb->is_user_buffer) {
+@@ -536,12 +539,14 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+             size = MAX2(size, last_offset + sizeof(double)*4);
+          }
+ 
+-         if (offset + size > vb->buffer.resource->width0) {
++         if (!row_counts && (uint64_t)offset + size > vb->buffer.resource->width0) {
+             /* Don't try to map past end of buffer.  This often happens when
+              * we're translating an attribute that's at offset > 0 from the
+              * start of the vertex.  If we'd subtract attrib's offset from
+              * the size, this probably wouldn't happen.
+              */
++            if (offset >= vb->buffer.resource->width0)
++               goto map_failed;
+             size = vb->buffer.resource->width0 - offset;
+ 
+             /* Also adjust num_vertices.  A common user error is to call
+@@ -551,7 +556,8 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+              * crashing (by reading past the end of a hardware buffer mapping)
+              * when people do that.
+              */
+-            num_vertices = (size + stride - 1) / stride;
++            if (stride)
++               num_vertices = MIN2(num_vertices, 1 + (size - 1) / stride);
+          }
+ 
+          map = pipe_buffer_map_range(mgr->pipe, vb->buffer.resource, offset, size,
+@@ -583,7 +589,7 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+                      &out_offset, &out_buffer, releasebuf,
+                      (void**)&out_map);
+       if (!out_buffer)
+-         return PIPE_ERROR_OUT_OF_MEMORY;
++         goto map_failed;
+ 
+       if (info->has_user_indices) {
+          map = (uint8_t*)info->index.user + offset;
+@@ -591,6 +597,11 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+          map = pipe_buffer_map_range(mgr->pipe, info->index.resource, offset,
+                                      draw->count * info->index_size,
+                                      PIPE_MAP_READ, &transfer);
++         if (!map || !transfer) {
++            if (transfer)
++               pipe_buffer_unmap(mgr->pipe, transfer);
++            goto map_failed;
++         }
+       }
+ 
+       switch (info->index_size) {
+@@ -617,7 +628,7 @@ u_vbuf_translate_buffers(struct u_vbuf *mgr, struct translate_key *key,
+                      &out_offset, &out_buffer, releasebuf,
+                      (void**)&out_map);
+       if (!out_buffer)
+-         return PIPE_ERROR_OUT_OF_MEMORY;
++         goto map_failed;
+ 
+       out_offset -= key->output_stride * start_vertex;
+ 
+@@ -803,6 +814,10 @@ u_vbuf_translate_begin(struct u_vbuf *mgr,
+    if (!u_vbuf_translate_find_free_vb_slots(mgr, mask)) {
+       return false;
+    }
++   /* The caller must also restore the allocated fallback slots if a
++    * source mapping or upload fails before the new elements are bound.
++    */
++   mgr->using_translate = true;
+ 
+    unsigned min_alignment[VB_NUM] = {0};
+    /* Initialize the translate keys. */
+@@ -882,10 +897,7 @@ u_vbuf_translate_begin(struct u_vbuf *mgr,
+             if (!rows || (uint64_t)key[type].output_stride *
+                 ((uint64_t)info->start_instance + rows) > UINT32_MAX)
+                return false;
+-            for (unsigned e = 0; e < key[type].nr_elements; e++) {
+-               if (counts[e] != rows)
+-                  row_counts = counts;
+-            }
++            row_counts = counts;
+          }
+          err = u_vbuf_translate_buffers(mgr, &key[type], info, draw,
+                                         mask[type], mgr->fallback_vbs[type],
+@@ -929,7 +941,6 @@ u_vbuf_translate_begin(struct u_vbuf *mgr,
+    mgr->fallback_velems.count = mgr->ve->count;
+ 
+    u_vbuf_set_vertex_elements_internal(mgr, &mgr->fallback_velems);
+-   mgr->using_translate = true;
+    return true;
+ }
+ 

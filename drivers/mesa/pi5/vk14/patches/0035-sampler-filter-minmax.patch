@@ -1,0 +1,758 @@
+diff --git a/src/broadcom/common/v3d_limits.h b/src/broadcom/common/v3d_limits.h
+index 2ec7092..aa62de3 100644
+--- a/src/broadcom/common/v3d_limits.h
++++ b/src/broadcom/common/v3d_limits.h
+@@ -122,4 +122,21 @@
+  */
+ #define V3D_BINDLESS_SAMPLER_P1_OFFSET 24
+ 
++/* samplerFilterMinmax (v3d_nir_lower_sampler_reduction): a sampler slot is
++ * 64 bytes. After the state record and the P1 word the driver keeps the
++ * reduction word, a copy of the state with nearest filters and no LOD bias
++ * or clamp (32-byte aligned, used to fetch single texels), the LOD bias
++ * (float) and minLod / maxLod (two unsigned 8.8 fixed-point halves).
++ */
++#define V3D_SAMPLER_SLOT_SIZE 64
++#define V3D_SAMPLER_REDUCTION_OFFSET 28
++#define V3D_SAMPLER_NEAREST_OFFSET 32
++#define V3D_SAMPLER_LOD_BIAS_OFFSET 56
++#define V3D_SAMPLER_LOD_CLAMP_OFFSET 60
++#define V3D_SAMPLER_REDUCE_MIN 1u       /* reduction mode, bits 0-1 */
++#define V3D_SAMPLER_REDUCE_MAX 2u
++#define V3D_SAMPLER_MAG_LINEAR (1u << 2)
++#define V3D_SAMPLER_MIN_LINEAR (1u << 3)
++#define V3D_SAMPLER_MIPMAP_LINEAR (1u << 4)
++
+ #endif /* V3D_LIMITS_H */
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index 23b4616..8ced6b0 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -32,6 +32,7 @@ libbroadcom_compiler_files = files(
+   'v3d_nir_lower_scratch.c',
+   'v3d_nir_lower_txf_buffer_rgb32.c',
+   'v3d_nir_lower_texel_buffer_offset.c',
++  'v3d_nir_lower_sampler_reduction.c',
+   'v3d_nir_lower_txf_ms.c',
+   'v3d_nir_lower_load_output.c',
+   'v3d_packing.c',
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 534b0c7..e735bec 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -4136,6 +4136,12 @@ ntq_emit_intrinsic(struct v3d_compile *c, nir_intrinsic_instr *instr)
+                               vir_uniform(c, QUNIFORM_VA_SWAP_RB_MASK, 0));
+                 break;
+ 
++        case nir_intrinsic_load_sampler_state_addr_v3d:
++                ntq_store_def(c, &instr->def, 0,
++                              vir_uniform(c, QUNIFORM_SAMPLER_STATE_ADDR,
++                                          nir_intrinsic_base(instr)));
++                break;
++
+         case nir_intrinsic_load_texel_buffer_offset_v3d:
+                 ntq_store_def(c, &instr->def, 0,
+                               vir_uniform(c, QUNIFORM_TEXEL_BUFFER_OFFSET,
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 85b5a09..d25f403 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -359,6 +359,11 @@ enum quniform_contents {
+          * (load_texel_buffer_offset_v3d).
+          */
+         QUNIFORM_TEXEL_BUFFER_OFFSET,
++
++        /* GPU address of the descriptor slot of sampler "data" (a sampler
++         * map index): load_sampler_state_addr_v3d.
++         */
++        QUNIFORM_SAMPLER_STATE_ADDR,
+ };
+ 
+ /* Bindless texture and image handles (nir_tex_src_texture_handle,
+@@ -438,6 +443,10 @@ struct v3d_key {
+          * offset to their coordinates (v3d_nir_lower_texel_buffer_offset.c).
+          */
+         bool texel_buffer_offset;
++        /* samplerFilterMinmax: samplers may reduce with min or max
++         * (v3d_nir_lower_sampler_reduction.c).
++         */
++        bool sampler_reduction;
+         uint32_t command_cube_mask;
+ 
+         bool is_last_geometry_stage;
+@@ -1324,6 +1333,7 @@ bool v3d_nir_lower_scratch(nir_shader *s);
+ bool v3d_nir_lower_txf_ms(nir_shader *s);
+ bool v3d_nir_lower_txf_buffer_rgb32(nir_shader *s, uint32_t sampler_mask);
+ bool v3d_nir_lower_texel_buffer_offset(nir_shader *s);
++bool v3d_nir_lower_sampler_reduction(nir_shader *s);
+ bool v3d_nir_lower_image_load_store(nir_shader *s, struct v3d_compile *c);
+ bool v3d_nir_lower_null_descriptors(nir_shader *s);
+ bool v3d_nir_lower_global_2x32(nir_shader *s);
+diff --git a/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.c b/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.c
+new file mode 100644
+index 0000000..a233099
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_nir_lower_sampler_reduction.c
+@@ -0,0 +1,404 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * samplerFilterMinmax (VK_SAMPLER_REDUCTION_MODE_MIN / MAX). The TMU only
++ * blends texels with weights, so a filtered lookup through a sampler that
++ * reduces with min or max is done here: the sampler's descriptor slot holds
++ * a reduction word, a copy of the sampler state with nearest filters and no
++ * LOD bias or clamp, and the LOD bias and clamp (V3D_SAMPLER_* in
++ * common/v3d_limits.h). At run time the lookup reads the word; when it asks
++ * for min or max, the shader works out the level(s) the filter would use
++ * and fetches each texel of the footprint with the nearest-filter state
++ * (at its texel centre, so the sampler's address modes and border apply),
++ * and keeps the per-component min or max of the texels of non-zero weight
++ * (mipmap linear: of both levels when the level fraction is non-zero).
++ * Otherwise the original lookup runs. Cube maps pick the face per corner
++ * from the direction of its texel centre, as seamless filtering does.
++ *
++ * Runs before nir_lower_tex packs results, with txd and projectors already
++ * lowered, and before bindless size queries are lowered.
++ */
++
++#include "v3d_compiler.h"
++#include "compiler/nir/nir_builder.h"
++#include "util/u_dynarray.h"
++
++static nir_def *
++load_slot(nir_builder *b, nir_def *slot, unsigned offset)
++{
++        return nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, slot, offset),
++                                        .align_mul = 4,
++                                        .access = ACCESS_CAN_REORDER |
++                                                  ACCESS_NON_WRITEABLE);
++}
++
++struct red {
++        nir_tex_instr *tex;
++        nir_def *near;       /* sampler handle of the nearest-filter state */
++        bool cube;
++        unsigned n;          /* filtered axes (2 for cubes: the face) */
++        unsigned reduce_max; /* nir_op: min or max chosen at run time */
++        nir_def *is_max;
++        nir_def *unnorm;
++        nir_def *offset;     /* texel offset or NULL */
++};
++
++static nir_def *
++reduce2(nir_builder *b, struct red *r, nir_def *a, nir_def *c)
++{
++        return nir_bcsel(b, r->is_max, nir_fmax(b, a, c), nir_fmin(b, a, c));
++}
++
++/* A single texel through the nearest-filter state at coordinate c, level l */
++static nir_def *
++fetch(nir_builder *b, struct red *r, nir_def *c, nir_def *l)
++{
++        nir_tex_instr *t = r->tex;
++        int th = nir_tex_instr_src_index(t, nir_tex_src_texture_handle);
++        int to = nir_tex_instr_src_index(t, nir_tex_src_texture_offset);
++        unsigned ns = 3 + (th >= 0) + (to >= 0);
++        nir_tex_instr *f = nir_tex_instr_create(b->shader, ns);
++        f->op = nir_texop_txl;
++        f->sampler_dim = t->sampler_dim;
++        f->is_array = t->is_array;
++        f->coord_components = t->coord_components;
++        f->dest_type = t->dest_type;
++        f->texture_index = t->texture_index;
++        f->sampler_index = t->sampler_index;
++        f->texture_non_uniform = t->texture_non_uniform;
++        f->sampler_non_uniform = t->sampler_non_uniform;
++        f->can_speculate = t->can_speculate;
++        unsigned s = 0;
++        f->src[s++] = nir_tex_src_for_ssa(nir_tex_src_coord, c);
++        f->src[s++] = nir_tex_src_for_ssa(nir_tex_src_lod, l);
++        f->src[s++] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, r->near);
++        if (th >= 0)
++                f->src[s++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
++                                                  t->src[th].src.ssa);
++        if (to >= 0)
++                f->src[s++] = nir_tex_src_for_ssa(nir_tex_src_texture_offset,
++                                                  t->src[to].src.ssa);
++        nir_def_init(&f->instr, &f->def, t->def.num_components, t->def.bit_size);
++        nir_builder_instr_insert(b, &f->instr);
++        return &f->def;
++}
++
++/* Size of level l (texture_handle / texture_offset as the lookup) */
++static nir_def *
++level_query(nir_builder *b, struct red *r, nir_texop op, nir_def *l)
++{
++        nir_tex_instr *t = r->tex;
++        int th = nir_tex_instr_src_index(t, nir_tex_src_texture_handle);
++        int to = nir_tex_instr_src_index(t, nir_tex_src_texture_offset);
++        unsigned ns = (l != NULL) + (th >= 0) + (to >= 0);
++        nir_tex_instr *q = nir_tex_instr_create(b->shader, ns);
++        q->op = op;
++        q->sampler_dim = t->sampler_dim;
++        q->is_array = t->is_array;
++        q->dest_type = nir_type_int32;
++        q->texture_index = t->texture_index;
++        q->sampler_index = t->sampler_index;
++        q->texture_non_uniform = t->texture_non_uniform;
++        unsigned s = 0;
++        if (l)
++                q->src[s++] = nir_tex_src_for_ssa(nir_tex_src_lod, l);
++        if (th >= 0)
++                q->src[s++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle,
++                                                  t->src[th].src.ssa);
++        if (to >= 0)
++                q->src[s++] = nir_tex_src_for_ssa(nir_tex_src_texture_offset,
++                                                  t->src[to].src.ssa);
++        unsigned comps = op == nir_texop_query_levels ? 1 :
++                         nir_tex_instr_dest_size(q);
++        nir_def_init(&q->instr, &q->def, comps, 32);
++        nir_builder_instr_insert(b, &q->instr);
++        return &q->def;
++}
++
++/* Cube face of a direction, its (s, t) in [0, 1], and back */
++struct cube {
++        nir_def *x, *y, *pos, *s, *t;
++};
++
++static struct cube
++cube_face(nir_builder *b, nir_def *coord)
++{
++        nir_def *rx = nir_channel(b, coord, 0), *ry = nir_channel(b, coord, 1),
++                *rz = nir_channel(b, coord, 2);
++        nir_def *ax = nir_fabs(b, rx), *ay = nir_fabs(b, ry), *az = nir_fabs(b, rz);
++        struct cube f;
++        f.x = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
++        f.y = nir_iand(b, nir_inot(b, f.x), nir_fge(b, ay, az));
++        nir_def *ma = nir_bcsel(b, f.x, rx, nir_bcsel(b, f.y, ry, rz));
++        f.pos = nir_fge_imm(b, ma, 0.0);
++        /* +X: (-z, -y)  -X: (z, -y)  +Y: (x, z)  -Y: (x, -z)  +Z: (x, -y)  -Z: (-x, -y) */
++        nir_def *sc = nir_bcsel(b, f.x, nir_bcsel(b, f.pos, nir_fneg(b, rz), rz),
++                                nir_bcsel(b, f.y, rx,
++                                          nir_bcsel(b, f.pos, rx, nir_fneg(b, rx))));
++        nir_def *tc = nir_bcsel(b, f.y, nir_bcsel(b, f.pos, rz, nir_fneg(b, rz)),
++                                nir_fneg(b, ry));
++        nir_def *inv = nir_frcp(b, nir_fabs(b, ma));
++        f.s = nir_fmul_imm(b, nir_fadd_imm(b, nir_fmul(b, sc, inv), 1.0), 0.5);
++        f.t = nir_fmul_imm(b, nir_fadd_imm(b, nir_fmul(b, tc, inv), 1.0), 0.5);
++        return f;
++}
++
++static nir_def *
++cube_dir(nir_builder *b, const struct cube *f, nir_def *s, nir_def *t)
++{
++        nir_def *sc = nir_fadd_imm(b, nir_fmul_imm(b, s, 2.0), -1.0);
++        nir_def *tc = nir_fadd_imm(b, nir_fmul_imm(b, t, 2.0), -1.0);
++        nir_def *one = nir_bcsel(b, f->pos, nir_imm_float(b, 1.0), nir_imm_float(b, -1.0));
++        nir_def *x = nir_bcsel(b, f->x, one,
++                               nir_bcsel(b, f->y, sc, nir_bcsel(b, f->pos, sc, nir_fneg(b, sc))));
++        nir_def *y = nir_bcsel(b, f->y, one, nir_fneg(b, tc));
++        nir_def *z = nir_bcsel(b, f->x, nir_bcsel(b, f->pos, nir_fneg(b, sc), sc),
++                               nir_bcsel(b, f->y, nir_bcsel(b, f->pos, tc, nir_fneg(b, tc)), one));
++        return nir_vec3(b, x, y, z);
++}
++
++/* Reduced footprint of one level: linear is a run-time boolean */
++static nir_def *
++level(nir_builder *b, struct red *r, nir_def *coord, nir_def *l, nir_def *linear)
++{
++        nir_tex_instr *t = r->tex;
++        nir_def *res;
++        nir_push_if(b, linear);
++        {
++                nir_def *size = nir_i2f32(b, level_query(b, r, nir_texop_txs, nir_f2i32(b, l)));
++                nir_def *u[3], *f[3], *i0[3], *inv[3];
++                struct cube face;
++                if (r->cube) {
++                        face = cube_face(b, coord);
++                        nir_def *sz = nir_channel(b, size, 0);
++                        u[0] = nir_fadd_imm(b, nir_fmul(b, face.s, sz), -0.5);
++                        u[1] = nir_fadd_imm(b, nir_fmul(b, face.t, sz), -0.5);
++                        inv[0] = inv[1] = nir_frcp(b, sz);
++                } else {
++                        for (unsigned j = 0; j < r->n; j++) {
++                                nir_def *sz = nir_bcsel(b, r->unnorm, nir_imm_float(b, 1.0),
++                                                        nir_channel(b, size, j));
++                                u[j] = nir_fadd_imm(b, nir_fmul(b, nir_channel(b, coord, j), sz), -0.5);
++                                if (r->offset)
++                                        u[j] = nir_fadd(b, u[j], nir_i2f32(b, nir_channel(b, r->offset, j)));
++                                inv[j] = nir_frcp(b, sz);
++                        }
++                }
++                for (unsigned j = 0; j < r->n; j++) {
++                        i0[j] = nir_ffloor(b, u[j]);
++                        f[j] = nir_fsub(b, u[j], i0[j]);
++                }
++                nir_def *acc = NULL;
++                for (unsigned k = 0; k < (1u << r->n); k++) {
++                        nir_def *pc[3];
++                        for (unsigned j = 0; j < r->n; j++)
++                                pc[j] = nir_fmul(b, nir_fadd_imm(b, i0[j], ((k >> j) & 1) ? 1.5 : 0.5),
++                                                 inv[j]);
++                        nir_def *c;
++                        if (r->cube) {
++                                nir_def *d = cube_dir(b, &face, pc[0], pc[1]);
++                                c = t->is_array ?
++                                        nir_vec4(b, nir_channel(b, d, 0), nir_channel(b, d, 1),
++                                                 nir_channel(b, d, 2), nir_channel(b, coord, 3)) : d;
++                        } else {
++                                nir_def *comp[4];
++                                for (unsigned j = 0; j < t->coord_components; j++)
++                                        comp[j] = j < r->n ? pc[j] : nir_channel(b, coord, j);
++                                c = nir_vec(b, comp, t->coord_components);
++                        }
++                        nir_def *v = fetch(b, r, c, l);
++                        if (!acc) {
++                                acc = v;
++                                continue;
++                        }
++                        /* A corner one texel up on axis j weighs f[j] */
++                        nir_def *used = nir_imm_true(b);
++                        for (unsigned j = 0; j < r->n; j++) {
++                                if ((k >> j) & 1)
++                                        used = nir_iand(b, used, nir_fgt_imm(b, f[j], 0.0));
++                        }
++                        acc = nir_bcsel(b, used, reduce2(b, r, acc, v), acc);
++                }
++                res = acc;
++        }
++        nir_push_else(b, NULL);
++        nir_def *c = coord;
++        if (r->offset && !r->cube) {
++                /* Nearest with an offset: shift by whole texels */
++                nir_def *size = nir_i2f32(b, level_query(b, r, nir_texop_txs, nir_f2i32(b, l)));
++                nir_def *comp[4];
++                for (unsigned j = 0; j < t->coord_components; j++) {
++                        comp[j] = nir_channel(b, coord, j);
++                        if (j < r->n) {
++                                nir_def *sz = nir_bcsel(b, r->unnorm, nir_imm_float(b, 1.0),
++                                                        nir_channel(b, size, j));
++                                comp[j] = nir_fadd(b, comp[j],
++                                                   nir_fdiv(b, nir_i2f32(b, nir_channel(b, r->offset, j)), sz));
++                        }
++                }
++                c = nir_vec(b, comp, t->coord_components);
++        }
++        nir_def *near = fetch(b, r, c, l);
++        nir_pop_if(b, NULL);
++        return nir_if_phi(b, res, near);
++}
++
++static bool
++wants(const nir_tex_instr *t)
++{
++        switch (t->op) {
++        case nir_texop_tex:
++        case nir_texop_txb:
++        case nir_texop_txl:
++                break;
++        default:
++                return false;
++        }
++        if (t->is_shadow || t->is_sparse ||
++            nir_alu_type_get_base_type(t->dest_type) != nir_type_float ||
++            t->sampler_dim == GLSL_SAMPLER_DIM_BUF ||
++            t->sampler_dim == GLSL_SAMPLER_DIM_MS ||
++            t->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS ||
++            t->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS ||
++            t->sampler_dim == GLSL_SAMPLER_DIM_EXTERNAL ||
++            nir_tex_instr_src_index(t, nir_tex_src_sampler_offset) >= 0 ||
++            nir_tex_instr_src_index(t, nir_tex_src_projector) >= 0 ||
++            nir_tex_instr_src_index(t, nir_tex_src_ddx) >= 0 ||
++            nir_tex_instr_src_index(t, nir_tex_src_comparator) >= 0)
++                return false;
++        int o = nir_tex_instr_src_index(t, nir_tex_src_offset);
++        if (o >= 0 && t->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
++                return false;
++        return true;
++}
++
++static void
++lower(nir_builder *b, nir_tex_instr *t)
++{
++        b->cursor = nir_before_instr(&t->instr);
++        int sh = nir_tex_instr_src_index(t, nir_tex_src_sampler_handle);
++        nir_def *slot = sh >= 0 ?
++                nir_iand_imm(b, t->src[sh].src.ssa, ~31u) :
++                nir_load_sampler_state_addr_v3d(b, 32, .base = t->sampler_index);
++        nir_def *word = load_slot(b, slot, V3D_SAMPLER_REDUCTION_OFFSET);
++
++        nir_push_if(b, nir_i2b(b, nir_iand_imm(b, word, 3)));
++        nir_def *red_res;
++        {
++                struct red r = { .tex = t };
++                nir_def *p1 = load_slot(b, slot, V3D_BINDLESS_SAMPLER_P1_OFFSET);
++                r.near = nir_ior(b, nir_iadd_imm(b, slot, V3D_SAMPLER_NEAREST_OFFSET), p1);
++                r.unnorm = nir_i2b(b, nir_iand_imm(b, p1, 2));
++                r.is_max = nir_i2b(b, nir_iand_imm(b, word, V3D_SAMPLER_REDUCE_MAX));
++                r.cube = t->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
++                r.n = r.cube ? 2 : t->coord_components - (t->is_array ? 1 : 0);
++                int oi = nir_tex_instr_src_index(t, nir_tex_src_offset);
++                r.offset = oi >= 0 ? t->src[oi].src.ssa : NULL;
++                nir_def *coord = t->src[nir_tex_instr_src_index(t, nir_tex_src_coord)].src.ssa;
++
++                /* LOD as the sampler sees it: base + biases, clamped */
++                nir_def *bias = load_slot(b, slot, V3D_SAMPLER_LOD_BIAS_OFFSET); /* float bits */
++                nir_def *clampw = load_slot(b, slot, V3D_SAMPLER_LOD_CLAMP_OFFSET);
++                nir_def *min_lod = nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, clampw, 0xffff)),
++                                                1.0 / 256.0);
++                nir_def *max_lod = nir_fmul_imm(b, nir_u2f32(b, nir_ushr_imm(b, clampw, 16)),
++                                                1.0 / 256.0);
++                nir_def *lod;
++                if (t->op == nir_texop_txl) {
++                        lod = t->src[nir_tex_instr_src_index(t, nir_tex_src_lod)].src.ssa;
++                } else if (b->shader->info.stage == MESA_SHADER_FRAGMENT ||
++                           b->shader->info.derivative_group != DERIVATIVE_GROUP_NONE) {
++                        /* the base LOD the hardware computes */
++                        nir_tex_instr *q = nir_instr_as_tex(nir_instr_clone(b->shader, &t->instr));
++                        q->op = nir_texop_lod;
++                        q->dest_type = nir_type_float32;
++                        int bi = nir_tex_instr_src_index(q, nir_tex_src_bias);
++                        if (bi >= 0)
++                                nir_tex_instr_remove_src(q, bi);
++                        int qo = nir_tex_instr_src_index(q, nir_tex_src_offset);
++                        if (qo >= 0)
++                                nir_tex_instr_remove_src(q, qo);
++                        int ml = nir_tex_instr_src_index(q, nir_tex_src_min_lod);
++                        if (ml >= 0)
++                                nir_tex_instr_remove_src(q, ml);
++                        q->def.num_components = 2;
++                        q->def.bit_size = 32;
++                        nir_builder_instr_insert(b, &q->instr);
++                        lod = nir_channel(b, &q->def, 1);
++                } else {
++                        lod = nir_imm_float(b, 0.0);
++                }
++                lod = nir_f2f32(b, lod);
++                int bi = nir_tex_instr_src_index(t, nir_tex_src_bias);
++                if (bi >= 0)
++                        lod = nir_fadd(b, lod, nir_f2f32(b, t->src[bi].src.ssa));
++                lod = nir_fadd(b, lod, bias);
++                lod = nir_fmin(b, nir_fmax(b, lod, min_lod), max_lod);
++                int ml = nir_tex_instr_src_index(t, nir_tex_src_min_lod);
++                if (ml >= 0)
++                        lod = nir_fmax(b, lod, nir_f2f32(b, t->src[ml].src.ssa));
++
++                nir_def *top = nir_i2f32(b, nir_iadd_imm(b, level_query(b, &r, nir_texop_query_levels, NULL), -1));
++                nir_def *zero = nir_imm_float(b, 0.0);
++                nir_def *mag_lin = nir_i2b(b, nir_iand_imm(b, word, V3D_SAMPLER_MAG_LINEAR));
++                nir_def *min_lin = nir_i2b(b, nir_iand_imm(b, word, V3D_SAMPLER_MIN_LINEAR));
++                nir_def *mip_lin = nir_i2b(b, nir_iand_imm(b, word, V3D_SAMPLER_MIPMAP_LINEAR));
++
++                nir_push_if(b, nir_fle_imm(b, lod, 0.0));
++                nir_def *mag = level(b, &r, coord, zero, mag_lin);
++                nir_push_else(b, NULL);
++                nir_def *d = nir_fmin(b, lod, top);
++                nir_def *min;
++                nir_push_if(b, mip_lin);
++                {
++                        nir_def *l0 = nir_ffloor(b, d);
++                        nir_def *l1 = nir_fmin(b, nir_fadd_imm(b, l0, 1.0), top);
++                        nir_def *fr = nir_fsub(b, d, l0);
++                        nir_def *r0 = level(b, &r, coord, l0, min_lin);
++                        nir_def *r1 = level(b, &r, coord, l1, min_lin);
++                        nir_def *lin = nir_bcsel(b, nir_fgt_imm(b, fr, 0.0),
++                                                 reduce2(b, &r, r0, r1), r0);
++                        nir_push_else(b, NULL);
++                        /* nearest level: ceil(d + 0.5) - 1 */
++                        nir_def *l = nir_fmax(b, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, d, 0.5)),
++                                                              -1.0), zero);
++                        nir_def *nr = level(b, &r, coord, l, min_lin);
++                        nir_pop_if(b, NULL);
++                        min = nir_if_phi(b, lin, nr);
++                }
++                nir_pop_if(b, NULL);
++                red_res = nir_if_phi(b, mag, min);
++        }
++        nir_push_else(b, NULL);
++        nir_tex_instr *orig = nir_instr_as_tex(nir_instr_clone(b->shader, &t->instr));
++        nir_builder_instr_insert(b, &orig->instr);
++        nir_pop_if(b, NULL);
++        nir_def_replace(&t->def, nir_if_phi(b, red_res, &orig->def));
++}
++
++bool
++v3d_nir_lower_sampler_reduction(nir_shader *s)
++{
++        bool progress = false;
++        nir_foreach_function_impl(impl, s) {
++                struct util_dynarray texs;
++                util_dynarray_init(&texs, NULL);
++                nir_foreach_block(block, impl) {
++                        nir_foreach_instr(instr, block) {
++                                if (instr->type == nir_instr_type_tex &&
++                                    wants(nir_instr_as_tex(instr)))
++                                        util_dynarray_append(&texs, nir_instr_as_tex(instr));
++                        }
++                }
++                nir_builder b = nir_builder_create(impl);
++                util_dynarray_foreach(&texs, nir_tex_instr *, t)
++                        lower(&b, *t);
++                const bool any = texs.size > 0;
++                util_dynarray_fini(&texs);
++                progress |= nir_progress(any, impl, nir_metadata_none);
++        }
++        return progress;
++}
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index b44d92e..d4afa2f 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -812,6 +812,18 @@ v3d_lower_nir(struct v3d_compile *c)
+         tex_options.lower_tex_packing_cb = lower_tex_packing_cb;
+         tex_options.lower_tex_packing_data = c;
+ 
++        if (c->key->sampler_reduction) {
++                /* Min/max reduction works on unpacked results, with txd
++                 * and projectors lowered first.
++                 */
++                const struct nir_lower_tex_options pre = {
++                        .lower_txd = true,
++                        .lower_txp = ~0,
++                };
++                NIR_PASS(_, c->s, nir_lower_tex, &pre);
++                NIR_PASS(_, c->s, v3d_nir_lower_sampler_reduction);
++        }
++
+         NIR_PASS(_, c->s, nir_lower_tex, &tex_options);
+         NIR_PASS(_, c->s, nir_lower_system_values);
+ 
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.c b/src/broadcom/vulkan/v3dv_descriptor_set.c
+index 8129964..0845632 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -46,6 +46,11 @@ write_sampler_state(struct v3dv_device *device, void *map,
+       v3d_pack_unnormalized_coordinates(&device->devinfo, &p1, true);
+    STATIC_ASSERT(V3D_BINDLESS_SAMPLER_P1_OFFSET >= V3DV_SAMPLER_STATE_LENGTH);
+    memcpy((uint8_t *)map + V3D_BINDLESS_SAMPLER_P1_OFFSET, &p1, sizeof(p1));
++   memcpy((uint8_t *)map + V3D_SAMPLER_REDUCTION_OFFSET, &sampler->reduction, 4);
++   memcpy((uint8_t *)map + V3D_SAMPLER_NEAREST_OFFSET, sampler->nearest_state,
++          sizeof(sampler->nearest_state));
++   memcpy((uint8_t *)map + V3D_SAMPLER_LOD_BIAS_OFFSET, &sampler->lod_bias, 4);
++   memcpy((uint8_t *)map + V3D_SAMPLER_LOD_CLAMP_OFFSET, &sampler->lod_clamp, 4);
+ }
+ 
+ /*
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.h b/src/broadcom/vulkan/v3dv_descriptor_set.h
+index 207d605..ef3d35d 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.h
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.h
+@@ -272,6 +272,15 @@ struct v3dv_sampler {
+     */
+    uint8_t plane_count;
+    uint8_t sampler_state[V3DV_SAMPLER_STATE_LENGTH];
++
++   /* samplerFilterMinmax: the rest of the descriptor slot (see
++    * V3D_SAMPLER_SLOT_SIZE): reduction word, the state with nearest
++    * filters, LOD bias and clamp.
++    */
++   uint32_t reduction;
++   uint8_t nearest_state[V3DV_SAMPLER_STATE_LENGTH];
++   float lod_bias;
++   uint32_t lod_clamp;
+ };
+ 
+ /* We keep two special values for the sampler idx that represents exactly when a
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 28c51be..94c1d13 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -344,6 +344,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .EXT_private_data                     = true,
+       .EXT_provoking_vertex                 = true,
+       .EXT_queue_family_foreign             = true,
++      .EXT_sampler_filter_minmax            = device->devinfo.ver >= 71,
+       .EXT_scalar_block_layout              = device->devinfo.ver >= 71,
+       .EXT_separate_stencil_usage           = true,
+       .EXT_shader_demote_to_helper_invocation = true,
+@@ -444,6 +445,8 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* Emulated with a varying and a fragment demote (v3dv_pipeline.c) */
+       .shaderCullDistance = true,
+       .shaderFloat16 = physical_device->devinfo.ver >= 71,
++      /* v3d_nir_lower_sampler_reduction */
++      .samplerFilterMinmax = physical_device->devinfo.ver >= 71,
+       .shaderFloat64 = true,
+       .shaderInt64 = true,
+       .shaderInt16 = physical_device->devinfo.ver >= 71,
+@@ -1581,8 +1584,11 @@ get_device_properties(const struct v3dv_physical_device *device,
+       .maxDescriptorSetUpdateAfterBindInputAttachments = bindless ? bl : MAX_INPUT_ATTACHMENTS,
+ 
+       /* V3D doesn't support min/max filtering */
+-      .filterMinmaxSingleComponentFormats = false,
+-      .filterMinmaxImageComponentMapping = false,
++      /* Reduced in the shader from single-texel fetches
++       * (v3d_nir_lower_sampler_reduction), after the view swizzle.
++       */
++      .filterMinmaxSingleComponentFormats = device->devinfo.ver >= 71,
++      .filterMinmaxImageComponentMapping = device->devinfo.ver >= 71,
+ 
+       .framebufferIntegerColorSampleCounts =
+          VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT,
+diff --git a/src/broadcom/vulkan/v3dv_formats.c b/src/broadcom/vulkan/v3dv_formats.c
+index 862aa94..3e551dd 100644
+--- a/src/broadcom/vulkan/v3dv_formats.c
++++ b/src/broadcom/vulkan/v3dv_formats.c
+@@ -321,6 +321,15 @@ image_format_features(struct v3dv_physical_device *pdevice,
+       flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    }
+ 
++   /* samplerFilterMinmax: min/max over single-texel fetches in the shader
++    * (v3d_nir_lower_sampler_reduction), any sampled non-integer format.
++    */
++   if (pdevice->devinfo.ver >= 71 && !ycbcr_info &&
++       (flags & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) &&
++       !vk_format_is_int(vk_format)) {
++      flags |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
++   }
++
+    if (flags & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT &&
+        v3d_X((&pdevice->devinfo), format_supports_blending)(v3dv_format)) {
+       flags |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT;
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index e60d20f..7b71d1b 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -1365,6 +1365,9 @@ lower_tex_src(nir_builder *b,
+    if (device->devinfo.ver >= 71 &&
+        (binding_wants_bindless(device, binding_layout) ||
+         (index && instr->sampler_dim == GLSL_SAMPLER_DIM_BUF) ||
++        /* min/max reduction reads the sampler's slot at run time */
++        (index && nir_tex_instr_need_sampler(instr) &&
++         device->vk.enabled_features.samplerFilterMinmax) ||
+         !descriptor_map_has_room(map, state->pipeline, set, binding,
+                                  base_index, plane))) {
+       /* Bindless: pass the address of the state record to the TMU */
+@@ -2308,6 +2311,8 @@ pipeline_populate_v3d_key(struct v3d_key *key,
+    key->robust_image_access =
+       p_stage->robustness.images == robust_image_enabled;
+    key->texel_buffer_offset = true;
++   key->sampler_reduction = p_stage->pipeline->device->devinfo.ver >= 71 &&
++      p_stage->pipeline->device->vk.enabled_features.samplerFilterMinmax;
+    key->robust_image_access_2 =
+       p_stage->robustness.images == robust_image2_enabled;
+    key->null_descriptor =
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index a16ea29..76e5924 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -709,6 +709,19 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+          cl_aligned_u32(&uniforms, job->cmd_buffer->state.first_vertex);
+          break;
+ 
++      case QUNIFORM_SAMPLER_STATE_ADDR: {
++         struct v3dv_descriptor_state *ds =
++            v3dv_cmd_buffer_get_descriptor_state(cmd_buffer, pipeline);
++         struct v3dv_cl_reloc r =
++            v3dv_descriptor_map_get_sampler_state(cmd_buffer->device, ds,
++               &pipeline->shared_data->maps[variant->stage]->sampler_map,
++               pipeline->layout, data);
++         if (r.bo)
++            v3dv_job_add_bo(job, r.bo);
++         cl_aligned_u32(&uniforms, r.bo ? r.bo->offset + r.offset : 0);
++         break;
++      }
++
+       case QUNIFORM_TEXEL_BUFFER_OFFSET: {
+          struct v3dv_descriptor_state *ds =
+             v3dv_cmd_buffer_get_descriptor_state(cmd_buffer, pipeline);
+diff --git a/src/broadcom/vulkan/v3dvx_descriptor_set.c b/src/broadcom/vulkan/v3dvx_descriptor_set.c
+index 2a5d544..01ee5d5 100644
+--- a/src/broadcom/vulkan/v3dvx_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dvx_descriptor_set.c
+@@ -45,9 +45,11 @@ v3dX(descriptor_bo_size)(VkDescriptorType type)
+ {
+    switch(type) {
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+-      return cl_aligned_packet_length(SAMPLER_STATE, 32);
++      STATIC_ASSERT(V3D_SAMPLER_SLOT_SIZE >= cl_aligned_packet_length(SAMPLER_STATE, 32) +
++                                             cl_aligned_packet_length(SAMPLER_STATE, 32));
++      return V3D_SAMPLER_SLOT_SIZE;
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+-      return cl_aligned_packet_length(SAMPLER_STATE, 32) +
++      return V3D_SAMPLER_SLOT_SIZE +
+          cl_aligned_packet_length(TEXTURE_SHADER_STATE, 32) +
+          V3DV_DESCRIPTOR_INFO_SIZE;
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+diff --git a/src/broadcom/vulkan/v3dvx_device.c b/src/broadcom/vulkan/v3dvx_device.c
+index ec5e0e5..2f43629 100644
+--- a/src/broadcom/vulkan/v3dvx_device.c
++++ b/src/broadcom/vulkan/v3dvx_device.c
+@@ -229,8 +229,13 @@ v3dX(pack_sampler_state)(const struct v3dv_device *device,
+       break;
+    }
+ 
+-   v3dvx_pack(sampler->sampler_state, SAMPLER_STATE, s) {
+-      if (pCreateInfo->anisotropyEnable) {
++   /* The state, and for samplerFilterMinmax a copy that fetches single
++    * texels (nearest filters, no LOD bias or clamp, no anisotropy).
++    */
++   for (int nearest = 0; nearest < 2; nearest++) {
++   uint8_t *state = nearest ? sampler->nearest_state : sampler->sampler_state;
++   v3dvx_pack(state, SAMPLER_STATE, s) {
++      if (pCreateInfo->anisotropyEnable && !nearest) {
+          s.anisotropy_enable = true;
+          if (pCreateInfo->maxAnisotropy > 8)
+             s.maximum_anisotropy = 3;
+@@ -255,17 +260,36 @@ v3dX(pack_sampler_state)(const struct v3dv_device *device,
+       s.wrap_s = vk_to_v3d_wrap_mode[pCreateInfo->addressModeU];
+       s.wrap_t = vk_to_v3d_wrap_mode[pCreateInfo->addressModeV];
+       s.wrap_r = vk_to_v3d_wrap_mode[pCreateInfo->addressModeW];
+-      s.fixed_bias = pCreateInfo->mipLodBias;
+-      s.max_level_of_detail = MIN2(MAX2(0, pCreateInfo->maxLod), 15);
+-      s.min_level_of_detail = MIN2(MAX2(0, pCreateInfo->minLod), 15);
++      s.fixed_bias = nearest ? 0 : pCreateInfo->mipLodBias;
++      s.max_level_of_detail = nearest ? 15 : MIN2(MAX2(0, pCreateInfo->maxLod), 15);
++      s.min_level_of_detail = nearest ? 0 : MIN2(MAX2(0, pCreateInfo->minLod), 15);
+       s.srgb_disable = 0; /* Not even set by v3d */
+       s.depth_compare_function =
+          vk_to_v3d_compare_func[pCreateInfo->compareEnable ?
+                                 pCreateInfo->compareOp : VK_COMPARE_OP_NEVER];
+-      s.mip_filter_nearest = pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST;
+-      s.min_filter_nearest = pCreateInfo->minFilter == VK_FILTER_NEAREST;
+-      s.mag_filter_nearest = pCreateInfo->magFilter == VK_FILTER_NEAREST;
++      s.mip_filter_nearest = nearest || pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST;
++      s.min_filter_nearest = nearest || pCreateInfo->minFilter == VK_FILTER_NEAREST;
++      s.mag_filter_nearest = nearest || pCreateInfo->magFilter == VK_FILTER_NEAREST;
++   }
+    }
++
++   const VkSamplerReductionModeCreateInfo *red =
++      vk_find_struct_const(pCreateInfo->pNext, SAMPLER_REDUCTION_MODE_CREATE_INFO);
++   sampler->reduction = 0;
++   if (red && red->reductionMode == VK_SAMPLER_REDUCTION_MODE_MIN)
++      sampler->reduction = V3D_SAMPLER_REDUCE_MIN;
++   else if (red && red->reductionMode == VK_SAMPLER_REDUCTION_MODE_MAX)
++      sampler->reduction = V3D_SAMPLER_REDUCE_MAX;
++   if (pCreateInfo->magFilter == VK_FILTER_LINEAR)
++      sampler->reduction |= V3D_SAMPLER_MAG_LINEAR;
++   if (pCreateInfo->minFilter == VK_FILTER_LINEAR)
++      sampler->reduction |= V3D_SAMPLER_MIN_LINEAR;
++   if (pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR)
++      sampler->reduction |= V3D_SAMPLER_MIPMAP_LINEAR;
++   sampler->lod_bias = pCreateInfo->mipLodBias;
++   const uint32_t min_lod = CLAMP(pCreateInfo->minLod, 0.0f, 255.0f) * 256.0f;
++   const uint32_t max_lod = CLAMP(pCreateInfo->maxLod, 0.0f, 255.0f) * 256.0f;
++   sampler->lod_clamp = min_lod | max_lod << 16;
+ }
+ 
+ uint32_t
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 131dbf3..f68a779 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -2577,6 +2577,11 @@ intrinsic("load_fep_w_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
+ intrinsic("load_texel_buffer_offset_v3d", dest_comp=1, indices=[BASE],
+           flags=[CAN_ELIMINATE, CAN_REORDER])
+ 
++# V3D samplerFilterMinmax: GPU address of the descriptor slot of sampler unit
++# BASE (v3d_nir_lower_sampler_reduction.c).
++intrinsic("load_sampler_state_addr_v3d", dest_comp=1, indices=[BASE],
++          flags=[CAN_ELIMINATE, CAN_REORDER])
++
+ # Active invocation index within the subgroup.
+ # Equivalent to popcount(ballot(true) & ((1 << subgroup_invocation) - 1))
+ intrinsic("load_active_subgroup_invocation_agx", dest_comp=1, flags=[CAN_ELIMINATE])

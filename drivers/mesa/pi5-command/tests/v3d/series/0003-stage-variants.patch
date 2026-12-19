@@ -1,0 +1,91 @@
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index e0b186e..aca2881 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -366,6 +366,7 @@ struct v3d_key {
+          * their fetches.
+          */
+         uint32_t sampler_buffer_rgb32;
++        uint32_t command_cube_mask;
+ 
+         bool is_last_geometry_stage;
+         bool robust_uniform_access;
+@@ -436,7 +437,6 @@ struct v3d_fs_key {
+          *   fragment shader.
+          */
+         bool has_gs;
+-        uint32_t command_cube_mask;
+ };
+ 
+ struct v3d_gs_key {
+diff --git a/src/gallium/drivers/v3d/cube_nir.cpp b/src/gallium/drivers/v3d/cube_nir.cpp
+index 413023d..189ad39 100644
+--- a/src/gallium/drivers/v3d/cube_nir.cpp
++++ b/src/gallium/drivers/v3d/cube_nir.cpp
+@@ -83,7 +83,16 @@ uint32_t command_cube_mask(const pipe_sampler_view *view,
+ }
+ 
+ nir_shader *command_cube_variant(nir_shader *base,uint32_t mask) {
+-    if(!mask || base->info.stage!=MESA_SHADER_FRAGMENT)return nullptr;
++    if(!mask)return nullptr;
++    switch(base->info.stage){
++    case MESA_SHADER_FRAGMENT:
++    case MESA_SHADER_VERTEX:
++    case MESA_SHADER_GEOMETRY:
++    case MESA_SHADER_COMPUTE:
++        break;
++    default:
++        return nullptr;
++    }
+     auto shader=nir_shader_clone(nullptr,base);
+     if(!command_v3d_lower_cube_lod(shader,mask)){
+         ralloc_free(shader);return nullptr;
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 81bb4a9..5fac0da 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -373,7 +373,7 @@ v3d_uncompiled_shader_create(struct pipe_context *pctx,
+                          type_size, (nir_lower_io_options)0);
+         }
+ 
+-        if (v3d->screen->devinfo.ver == 71 && s->info.stage == MESA_SHADER_FRAGMENT)
++        if (v3d->screen->devinfo.ver == 71)
+                 command_cube_gradients(s);
+ 
+         NIR_PASS(_, s, nir_normalize_cubemap_coords);
+@@ -512,11 +512,7 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                 int program_id = uncompiled->program_id;
+                 uint64_t *qpu_insts;
+ 
+-                nir_shader *variant = NULL;
+-                if (s->info.stage == MESA_SHADER_FRAGMENT) {
+-                        const struct v3d_fs_key *fs = (const struct v3d_fs_key *)key;
+-                        variant = command_cube_variant(s, fs->command_cube_mask);
+-                }
++                nir_shader *variant = command_cube_variant(s, key->command_cube_mask);
+                 qpu_insts = v3d_compile(v3d->screen->compiler, key,
+                                         &shader->prog_data.base, variant ? variant : s,
+                                         v3d_shader_debug_output,
+@@ -598,6 +594,9 @@ v3d_setup_shared_key(struct v3d_context *v3d, struct v3d_key *key,
+                 if (!sampler)
+                         continue;
+ 
++                if (devinfo->ver == 71 && i < texstate->num_samplers)
++                        key->command_cube_mask |= command_cube_mask(sampler, texstate->samplers[i], i);
++
+                 uint8_t return_size =
+                         v3d_get_tex_return_size(devinfo, sampler->format);
+                 assert(return_size == 16 || return_size == 32);
+@@ -670,12 +669,6 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+ 
+         memset(key, 0, sizeof(*key));
+         v3d_setup_shared_key(v3d, &key->base, &v3d->tex[MESA_SHADER_FRAGMENT]);
+-        if (v3d->screen->devinfo.ver == 71) {
+-                const struct v3d_texture_stateobj *tex = &v3d->tex[MESA_SHADER_FRAGMENT];
+-                for (unsigned i = 0; i < MIN2(tex->num_textures, tex->num_samplers); i++)
+-                        key->command_cube_mask |= command_cube_mask(tex->textures[i],
+-                                                                  tex->samplers[i], i);
+-        }
+         key->ucp_enables = v3d->rasterizer->base.clip_plane_enable;
+         key->is_points = v3d_rasterizes_points(v3d, prim_mode);
+         key->is_lines = v3d_rasterizes_lines(v3d, prim_mode);

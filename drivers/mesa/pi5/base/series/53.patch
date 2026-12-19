@@ -1,0 +1,210 @@
+diff --git a/src/gallium/drivers/v3d/patch_caps.cpp b/src/gallium/drivers/v3d/patch_caps.cpp
+index 703347b..bbbf826 100644
+--- a/src/gallium/drivers/v3d/patch_caps.cpp
++++ b/src/gallium/drivers/v3d/patch_caps.cpp
+@@ -79,7 +79,16 @@ v3d_init_patch_caps(const pipe_screen *dev, pipe_shader_caps *out, pipe_caps *ba
+     base->supported_prim_modes |= BITFIELD_BIT(MESA_PRIM_PATCHES);
+     base->supported_prim_modes_with_restart |= BITFIELD_BIT(MESA_PRIM_PATCHES);
+     base->patch_restart_on_gpu = true;
+-    if (shader5_ready(dev, *base, out))
++    if (shader5_ready(dev, *base, out)) {
+         base->glsl_feature_level = 400;
++        // Gallium lowers LPointer and current double attributes to pairs
++        // of unsigned 32-bit words before calling the V3D state builder.
++        const auto fetchable = [&](pipe_format f) {
++            return dev->is_format_supported(const_cast<pipe_screen *>(dev), f, PIPE_BUFFER,
++                                            0, 0, PIPE_BIND_VERTEX_BUFFER);
++        };
++        base->doubles = vertex.max_inputs >= 16 && fetchable(PIPE_FORMAT_R32G32_UINT) &&
++                        fetchable(PIPE_FORMAT_R32G32B32A32_UINT);
++    }
+     return true;
+ }
+diff --git a/src/gallium/drivers/v3d/patches/dispatch.cpp b/src/gallium/drivers/v3d/patches/dispatch.cpp
+index 52fc12c..7a2a4ed 100644
+--- a/src/gallium/drivers/v3d/patches/dispatch.cpp
++++ b/src/gallium/drivers/v3d/patches/dispatch.cpp
+@@ -2,6 +2,8 @@
+ #include "route.hpp"
+ #include "indexed.hpp"
+ #include "fused_nir.hpp"
++#include "vertex64.hpp"
++#include "word_pairs.hpp"
+ #include "scatter.hpp"
+ #include "primitive_ids.hpp"
+ #include "vertex.hpp"
+@@ -18,6 +20,7 @@
+ #include <limits>
+ 
+ extern "C" bool v3d_prepare_shader5(nir_shader *s,unsigned limit) {
++    if (!vertex64::split(s)) return false;
+     shader5::lower_fma(s);
+     return mesh::indexed::lower(s,limit);
+ }
+@@ -475,8 +478,13 @@ patch_result execute(pipe_context *ctx,patch_state &state,patch_bindings &b,
+     Fetch f{first,!cmd&&info.index_size?uint32_t(r.index_bias):0u,info.index_size,base};
+     f.dynamic=cmd!=nullptr;
+     f.slots=info.index_size?3:2;
++    if (!vertex64::valid_pairs(b.input, b.elements, PIPE_FORMAT_R32G32_UINT,
++                              PIPE_FORMAT_R32G32B32A32_UINT))
++        return PATCH_BAD_BINDING;
+     for(unsigned i=0;i<b.elements;i++){
+-        const auto &a=b.input[i];
++        auto a=b.input[i];
++        // The two fetches have been validated as independent word records.
++        a.dual_slot=false;
+         if(a.vertex_buffer_index>=b.vb_count)return PATCH_BAD_BINDING;
+         const auto &vb=b.vb[a.vertex_buffer_index];
+         if(vb.is_user_buffer||!valid(vb.buffer.resource,PIPE_BIND_VERTEX_BUFFER)||
+diff --git a/src/gallium/drivers/v3d/patches/vertex64.hpp b/src/gallium/drivers/v3d/patches/vertex64.hpp
+new file mode 100644
+index 0000000..10c7088
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/vertex64.hpp
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "compiler/nir/nir_builder.h"
++#include "broadcom/common/v3d_limits.h"
++
++namespace vertex64 {
++// GL interface locations are already resolved by the state tracker. Gallium
++// splits a dual-slot element into two adjacent records. The NIR IO unlowering
++// pass reconstructs dvec4 even for a dvec3. Undo just that reconstruction,
++// keeping dense driver locations and the state tracker's memory order.
++struct Pair {
++    nir_variable *original;
++    nir_variable *words[2];
++};
++inline bool replace(nir_builder *b, nir_intrinsic_instr *op, void *data)
++{
++    if (op->intrinsic != nir_intrinsic_load_deref || op->def.bit_size != 64)
++        return false;
++    auto &pair = *static_cast<Pair *>(data);
++    auto *ref = nir_src_as_deref(op->src[0]);
++    if (ref->deref_type != nir_deref_type_var || ref->var != pair.original)
++        return false;
++    b->cursor = nir_before_instr(&op->instr);
++    nir_def *p[] = {nir_load_var(b, pair.words[0]), nir_load_var(b, pair.words[1])};
++    auto *replacement = nir_extract_bits(b, p, 2, 0, 4, 64);
++    nir_def_rewrite_uses(&op->def, replacement);
++    nir_instr_remove(&op->instr);
++    return true;
++}
++inline bool split(nir_shader *s)
++{
++    if (s->info.stage != MESA_SHADER_VERTEX ||
++        !(s->options->lower_doubles_options & nir_lower_fp64_full_software))
++        return true;
++    bool changed = false;
++    nir_foreach_shader_in_variable_safe(var, s) {
++        if (var->type != glsl_dvec4_type()) continue;
++        if (var->data.driver_location >= V3D_MAX_VS_INPUTS / 4 - 1 ||
++            var->data.location < 0 || var->data.location >= 63 ||
++            var->data.location_frac) return false;
++        Pair pair{var, {}};
++        for (unsigned i = 0; i != 2; ++i) {
++            auto *v = nir_variable_create(s, nir_var_shader_in, glsl_uvec4_type(),
++                                          i ? "high_vertex_words" : "low_vertex_words");
++            v->data = var->data;
++            v->data.location += i;
++            v->data.driver_location += i;
++            pair.words[i] = v;
++        }
++        nir_shader_intrinsics_pass(s, replace, nir_metadata_control_flow, &pair);
++        changed = true;
++    }
++    if (!changed) return true;
++    nir_opt_dce(s);
++    nir_remove_dead_variables(s, nir_var_shader_in, nullptr);
++    // A sparse API location plus all preceding high halves can exceed
++    // the 32-bit component-swap mask. At this point only driver-facing
++    // fetch slots remain. Use their dense order for every VS input,
++    // including any ordinary BGRA attribute after a wide one.
++    static_assert(VERT_ATTRIB_GENERIC0 + V3D_MAX_VS_INPUTS / 4 <= 31);
++    uint32_t used = 0;
++    nir_foreach_shader_in_variable(var, s) {
++        const unsigned slot = var->data.driver_location;
++        if (var->type == glsl_dvec4_type() || slot >= V3D_MAX_VS_INPUTS / 4 ||
++            (used & (1u << slot))) return false;
++        used |= 1u << slot;
++        var->data.location = VERT_ATTRIB_GENERIC0 + slot;
++    }
++    nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
++    nir_validate_shader(s, "V3D packed vertex inputs");
++    return true;
++}
++} // namespace vertex64
+diff --git a/src/gallium/drivers/v3d/patches/word_pairs.hpp b/src/gallium/drivers/v3d/patches/word_pairs.hpp
+new file mode 100644
+index 0000000..e14af92
+--- /dev/null
++++ b/src/gallium/drivers/v3d/patches/word_pairs.hpp
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <cstdint>
++namespace vertex64 {
++// util_lower_uint64_vertex_elements retains dual_slot on BOTH records.
++// A valid pair requires matching fetch state, with a 16-byte displacement.
++// Verify the entire sequence before passing either record to the SSBO reader.
++template<class Element, class Format>
++inline bool valid_pairs(const Element *input, unsigned count, Format two, Format four)
++{
++    for (unsigned i = 0; i < count; ++i) {
++        const auto &a = input[i];
++        if (!a.dual_slot) continue;
++        if (++i == count || a.src_format != four || a.src_offset > UINT16_MAX - 16)
++            return false;
++        const auto &b = input[i];
++        if (!b.dual_slot || (b.src_format != two && b.src_format != four) ||
++            b.vertex_buffer_index != a.vertex_buffer_index ||
++            b.src_stride != a.src_stride || b.instance_divisor != a.instance_divisor ||
++            b.src_offset != a.src_offset + 16)
++            return false;
++    }
++    return true;
++}
++} // namespace vertex64
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 11f403c..8737c9d 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -425,6 +425,8 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+    }
+ }
+ 
++static bool v3d_supports_tessellation_and_fp64(const struct v3d_screen *screen);
++
+ static bool
+ v3d_screen_is_format_supported(struct pipe_screen *pscreen,
+                                enum pipe_format format,
+@@ -447,6 +449,15 @@ v3d_screen_is_format_supported(struct pipe_screen *pscreen,
+ 
+         if (usage & PIPE_BIND_VERTEX_BUFFER) {
+                 switch (format) {
++                case PIPE_FORMAT_R32G32_UINT:
++                case PIPE_FORMAT_R32G32B32A32_UINT:
++                        /* Gallium splits a double attribute into 2 or 4
++                         * integer words per VPM record. The state packet
++                         * uses ATTRIBUTE_INT with read_as_int_uint.
++                         */
++                        if (!v3d_supports_tessellation_and_fp64(screen))
++                                return false;
++                        break;
+                 case PIPE_FORMAT_R32G32B32A32_FLOAT:
+                 case PIPE_FORMAT_R32G32B32_FLOAT:
+                 case PIPE_FORMAT_R32G32_FLOAT:
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index 22afb39..6936288 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -368,6 +368,8 @@ v3d_vertex_state_create(struct pipe_context *pctx, unsigned num_elements,
+                         const struct pipe_vertex_element *elements)
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
++        if (num_elements > V3D_MAX_VS_INPUTS / 4)
++                return NULL;
+         struct v3d_vertex_stateobj *so = CALLOC_STRUCT(v3d_vertex_stateobj);
+ 
+         if (!so)

@@ -1,0 +1,67 @@
+From 3d341e1b9545f597e317987cb4536e49ed062b67 Mon Sep 17 00:00:00 2001
+From: claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 08:05:23 -0500
+Subject: [PATCH] v3d: keep the GS position in a variable until emit_vertex
+ (dominance)
+
+---
+ src/broadcom/compiler/v3d_nir_lower_io.c | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/src/broadcom/compiler/v3d_nir_lower_io.c b/src/broadcom/compiler/v3d_nir_lower_io.c
+index 62320ed..b8bf2ea 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_io.c
++++ b/src/broadcom/compiler/v3d_nir_lower_io.c
+@@ -81,6 +81,11 @@ struct v3d_nir_lower_io_state {
+ 
+         nir_variable *viewport;
+         nir_def *pos[4];
++        /* GS: the position goes through a variable, because store_output and
++         * emit_vertex can be in different blocks (a value kept from an
++         * earlier block need not dominate the emit).
++         */
++        nir_variable *gs_pos;
+ };
+ 
+ 
+@@ -283,7 +288,15 @@ v3d_nir_lower_vpm_output(struct v3d_compile *c, nir_builder *b,
+         /* Save off the components of the position for the setup of VPM inputs
+          * read by fixed function HW.
+          */
+-        if (location == VARYING_SLOT_POS) {
++        if (location == VARYING_SLOT_POS && state->gs_pos) {
++                nir_def *v[4];
++                for (int i = 0; i < 4; i++)
++                        v[i] = nir_undef(b, 1, 32);
++                for (int i = 0; i < intr->num_components; i++)
++                        v[start_comp + i] = nir_channel(b, src, i);
++                nir_store_var(b, state->gs_pos, nir_vec(b, v, 4),
++                              ((1u << intr->num_components) - 1) << start_comp);
++        } else if (location == VARYING_SLOT_POS) {
+                 for (int i = 0; i < intr->num_components; i++) {
+                         state->pos[start_comp + i] = nir_channel(b, src, i);
+                 }
+@@ -799,6 +812,11 @@ v3d_nir_emit_ff_vpm_outputs(struct v3d_compile *c, nir_builder *b,
+                 c->s->info.stage == MESA_SHADER_GEOMETRY ?
+                         nir_load_var(b, state->gs.output_offset_var) : NULL;
+ 
++        if (state->gs_pos) {
++                nir_def *p = nir_load_var(b, state->gs_pos);
++                for (int i = 0; i < 4; i++)
++                        state->pos[i] = nir_channel(b, p, i);
++        }
+         for (int i = 0; i < 4; i++) {
+                 if (!state->pos[i])
+                         state->pos[i] = nir_undef(b, 1, 32);
+@@ -1002,6 +1020,8 @@ v3d_nir_lower_io(nir_shader *s, struct v3d_compile *c)
+ 
+                 if (c->s->info.stage == MESA_SHADER_GEOMETRY) {
+                         emit_gs_prolog(c, &b, impl, &state);
++                        state.gs_pos = nir_local_variable_create(impl, glsl_vec4_type(),
++                                                                 "gs_pos");
+                 }
+                 if (s->info.stage == MESA_SHADER_GEOMETRY && c->gs_key->command_view_unit)
+                         state.viewport = nir_local_variable_create(impl, glsl_int_type(),
+-- 
+2.54.0 (Apple Git-157)
+

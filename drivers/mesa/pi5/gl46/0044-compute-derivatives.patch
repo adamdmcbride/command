@@ -1,0 +1,75 @@
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index a0bdeae..542b3c5 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -809,6 +809,32 @@ lower_samples_identical(nir_builder *b, nir_tex_instr *tex, void *data)
+         return true;
+ }
+ 
++/* NV_compute_shader_derivatives: an implicit-LOD lookup in a compute
++ * shader with a derivative group takes its gradients from the quad's
++ * lanes (FDX/FDY, as for the derivative built-ins; the local IDs were
++ * arranged so a quad is 4 consecutive lanes) and then goes through
++ * lower_txd like any explicit-gradient lookup.
++ */
++static bool
++lower_compute_implicit_lod(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++        if (tex->op != nir_texop_tex)
++                return false;
++        int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++        if (coord < 0)
++                return false;
++        b->cursor = nir_before_instr(&tex->instr);
++        nir_def *c = tex->src[coord].src.ssa;
++        unsigned n = tex->coord_components - (tex->is_array ? 1 : 0);
++        if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
++                n = 3;
++        nir_def *p = nir_trim_vector(b, c, n);
++        nir_tex_instr_add_src(tex, nir_tex_src_ddx, nir_ddx(b, p));
++        nir_tex_instr_add_src(tex, nir_tex_src_ddy, nir_ddy(b, p));
++        tex->op = nir_texop_txd;
++        return true;
++}
++
+ static void
+ v3d_lower_nir(struct v3d_compile *c)
+ {
+@@ -827,6 +853,10 @@ v3d_lower_nir(struct v3d_compile *c)
+ 
+         NIR_PASS(_, c->s, nir_shader_tex_pass, lower_samples_identical,
+                  nir_metadata_control_flow, NULL);
++        if (c->s->info.stage == MESA_SHADER_COMPUTE &&
++            c->s->info.derivative_group != DERIVATIVE_GROUP_NONE)
++                NIR_PASS(_, c->s, nir_shader_tex_pass, lower_compute_implicit_lod,
++                         nir_metadata_control_flow, NULL);
+         NIR_PASS(_, c->s, v3d_nir_lower_atomic_wrap);
+         NIR_PASS(_, c->s, nir_lower_tex, &tex_options);
+         NIR_PASS(_, c->s, nir_lower_system_values);
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index cac82de..03251a1 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -495,6 +495,9 @@ command_uncompiled(struct pipe_context *pctx,
+                 struct nir_lower_compute_system_values_options cs_options = {
+                         .has_base_global_invocation_id = false,
+                         .has_base_workgroup_id = false,
++                        /* NV_compute_shader_derivatives: 2x2 quads of
++                         * local IDs become 4 consecutive lanes. */
++                        .shuffle_local_ids_for_quad_derivatives = true,
+                 };
+                 NIR_PASS(_, s, nir_lower_compute_system_values, &cs_options);
+         }
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index a805de7..34c3484 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -345,6 +345,8 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->surface_sample_count = true;
+         /* NV_viewport_swizzle in the last pre-raster stage (v3d_nir_lower_io.c). */
+         caps->viewport_swizzle = true;
++        /* NV_compute_shader_derivatives: FDX/FDY across quads of lanes. */
++        caps->compute_shader_derivatives = true;
+         /* EXT_window_rectangles: fragment shader test (v3d_program.c). */
+         caps->max_window_rectangles = PIPE_MAX_WINDOW_RECTANGLES;
+         caps->query_pipeline_statistics = true;

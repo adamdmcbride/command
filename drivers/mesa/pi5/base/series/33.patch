@@ -1,0 +1,265 @@
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -12,6 +12,8 @@
+   'v3d_bufmgr.h',
+   'v3d_cl.c',
+   'v3d_cl.h',
++  'v3d_stride.cpp',
++  'v3d_stride.h',
+   'v3d_clear_plan.cpp',
+   'v3d_clear_plan.h',
+   'v3d_context.c',
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -39,6 +39,7 @@
+ #include "v3d_screen.h"
+ #include "v3d_context.h"
+ #include "v3d_resource.h"
++#include "v3d_stride.h"
+ /* The packets used here the same across V3D versions. */
+ #include "broadcom/cle/v3d_packet_v42_pack.h"
+ 
+@@ -457,6 +458,10 @@
+         struct v3d_screen *screen = v3d_screen(pscreen);
+         struct v3d_resource *rsc = v3d_resource(prsc);
+         struct v3d_bo *bo = rsc->bo;
++
++        /* This private layout has no shareable array stride. */
++        if (rsc->tmu_layer_zero_only)
++                return false;
+ 
+         whandle->stride = rsc->slices[0].stride;
+         whandle->offset = 0;
+@@ -797,14 +802,14 @@
+                 rsc->cube_map_stride = rsc->slices[0].size;
+         }
+ 
+-        /* On V3D 7.1 the texture descriptor stores only 24 bits
+-         * of 64-byte array stride. Never truncate a stride to zero.
++        /* V3D 7.1 allocates 24 bits to the array step in units of 64
++         * bytes. A single-layer image may never take that step.
+          */
+-        if (screen->devinfo.ver == 71 && prsc->target != PIPE_BUFFER &&
+-            rsc->cube_map_stride >= (1u << 30))
+-                return false;
+-
+-        return true;
++        rsc->tmu_layer_zero_only = screen->devinfo.ver == 71 &&
++                                   prsc->target != PIPE_BUFFER &&
++                                   rsc->cube_map_stride >= (1u << 30);
++        return !rsc->tmu_layer_zero_only ||
++               v3d_allow_layer_zero(&screen->devinfo, rsc);
+ }
+ 
+ uint32_t
+@@ -1186,6 +1191,7 @@
+                 /* Copy the affected fields */
+                 rsc->slices[0] = new_rsc->slices[0];
+                 rsc->cube_map_stride = new_rsc->cube_map_stride;
++                rsc->tmu_layer_zero_only = new_rsc->tmu_layer_zero_only;
+                 rsc->sand_col128_stride = new_rsc->sand_col128_stride;
+                 rsc->size = new_rsc->size;
+                 rsc->tiled = new_rsc->tiled;
+--- a/src/gallium/drivers/v3d/v3d_resource.h
++++ b/src/gallium/drivers/v3d/v3d_resource.h
+@@ -61,6 +61,8 @@
+         uint32_t size;
+         int cpp;
+         bool tiled;
++        /* Only layer zero is addressable. Keep the full byte pitch above. */
++        bool tmu_layer_zero_only;
+ 
+         /**
+          * Indicates if the CS has written the resource
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -35,6 +35,7 @@
+ #include "util/u_upload_mgr.h"
+ 
+ #include "v3d_context.h"
++#include "v3d_stride.h"
+ #include "broadcom/common/v3d_tiling.h"
+ #include "broadcom/common/v3d_util.h"
+ #include "broadcom/compiler/v3d_compiler.h"
+@@ -992,7 +993,11 @@
+                 v3d_layer_offset(prsc, 0, first_layer);
+ 
+         tex->texture_base_pointer = cl_address(NULL, base_offset);
+-        tex->array_stride_64_byte_aligned = rsc->cube_map_stride / 64;
++        /* The only legal layer coordinate is zero for this layout.
++         * Use one nonzero stride unit, never a truncated mip-tree size.
++         */
++        tex->array_stride_64_byte_aligned = rsc->tmu_layer_zero_only ?
++                                           1 : rsc->cube_map_stride / 64;
+ 
+ #if V3D_VERSION >= 71
+         tex->chroma_offset_x = 1;
+@@ -1095,8 +1100,10 @@
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
+         struct v3d_screen *screen = v3d->screen;
+-        struct v3d_sampler_view *so = CALLOC_STRUCT(v3d_sampler_view);
+         struct v3d_resource *rsc = v3d_resource(prsc);
++        if (rsc->tmu_layer_zero_only && !v3d_layer_zero_sampler(rsc, cso))
++                return NULL;
++        struct v3d_sampler_view *so = CALLOC_STRUCT(v3d_sampler_view);
+ 
+         if (!so)
+                 return NULL;
+@@ -1482,6 +1489,18 @@
+                         unsigned n = i + start;
+                         struct v3d_image_view *iview = &so->si[n];
+ 
++                        if (images[i].resource) {
++                                struct v3d_resource *r = v3d_resource(images[i].resource);
++                                if (r->tmu_layer_zero_only &&
++                                    !v3d_layer_zero_image(r, &images[i])) {
++                                        /* Drop any stale binding as for an unbound unit. */
++                                        BITSET_CLEAR(so->enabled_mask, n);
++                                        pipe_resource_reference(&iview->base.resource, NULL);
++                                        pipe_resource_reference(&iview->tex_state, NULL);
++                                        changed = true;
++                                        continue;
++                                }
++                        }
+                         if ((iview->base.resource == images[i].resource) &&
+                             (iview->base.format == images[i].format) &&
+                             (iview->base.access == images[i].access) &&
+--- a/src/gallium/drivers/v3d/v3d_clear_plan.cpp
++++ b/src/gallium/drivers/v3d/v3d_clear_plan.cpp
+@@ -5,6 +5,7 @@
+ #include "broadcom/common/v3d_tiling.h"
+ }
+ #include "v3d_resource.h"
++#include "v3d_stride.h"
+ #include "broadcom/common/v3d_limits.h"
+ #include <algorithm>
+ #include <cstdint>
+@@ -74,7 +75,8 @@
+     if (!image || surf.nr_samples || surf.first_layer != surf.last_layer ||
+         surf.first_layer >= image->array_size || image->depth0 != 1 ||
+         image->nr_samples > 1 || image->nr_storage_samples > 1 ||
+-        (image->target != PIPE_TEXTURE_2D && image->target != PIPE_TEXTURE_CUBE) ||
++        (image->target != PIPE_TEXTURE_2D && image->target != PIPE_TEXTURE_2D_ARRAY &&
++         image->target != PIPE_TEXTURE_CUBE) ||
+         (image->target == PIPE_TEXTURE_CUBE ?
+              (image->array_size != 6 || image->width0 != image->height0) :
+              image->array_size != 1) ||
+@@ -95,7 +97,9 @@
+         return 0;
+     const auto &s = r->slices[surf.level];
+     const auto pitch = r->cube_map_stride;
+-    if (pitch >= (1u << 30) || pitch % 64 ||
++    if ((pitch >= (1u << 30)) != r->tmu_layer_zero_only ||
++        (r->tmu_layer_zero_only && !v3d_layer_zero_layout(r)) ||
++        pitch % 64 ||
+         uint64_t(pitch) * image->array_size != r->size ||
+         uint64_t(s.offset) + s.size > pitch ||
+         (surf.level && uint64_t(s.offset) + s.size > r->slices[0].offset) ||
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_stride.h
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <stdbool.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct v3d_resource;
++struct v3d_device_info;
++struct pipe_sampler_view;
++struct pipe_image_view;
++
++bool v3d_allow_layer_zero(const struct v3d_device_info *, const struct v3d_resource *);
++bool v3d_layer_zero_layout(const struct v3d_resource *);
++bool v3d_layer_zero_sampler(const struct v3d_resource *, const struct pipe_sampler_view *);
++bool v3d_layer_zero_image(const struct v3d_resource *, const struct pipe_image_view *);
++#ifdef __cplusplus
++}
++#endif
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_stride.cpp
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: MIT
++// One mip tree is stored in its entirety. A layer step is never taken.
++#include "v3d_stride.h"
++#include "v3d_resource.h"
++#include "broadcom/common/v3d_device_info.h"
++#include "util/format/u_format.h"
++#include <cstdint>
++
++namespace {
++bool flat_target(pipe_texture_target target)
++{
++    return target == PIPE_TEXTURE_2D || target == PIPE_TEXTURE_2D_ARRAY;
++}
++
++bool texel32(pipe_format format)
++{
++    return format != PIPE_FORMAT_NONE &&
++           util_format_get_blockwidth(format) == 1 &&
++           util_format_get_blockheight(format) == 1 &&
++           util_format_get_blocksize(format) == 4 &&
++           !util_format_is_depth_or_stencil(format);
++}
++}
++
++extern "C" bool
++v3d_layer_zero_layout(const struct v3d_resource *r)
++{
++    const auto &t = r->base;
++    constexpr unsigned uses = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SHADER_IMAGE |
++                              PIPE_BIND_RENDER_TARGET;
++    constexpr unsigned flags = PIPE_RESOURCE_FLAG_TEXTURING_MORE_LIKELY |
++                               PIPE_RESOURCE_FLAG_MAP_UNSYNCHRONIZED;
++    if (!flat_target(t.target) || t.array_size != 1 || t.depth0 != 1 ||
++        t.nr_samples > 1 || t.nr_storage_samples > 1 || !r->tiled ||
++        !t.width0 || !t.height0 || t.width0 > 16384 || t.height0 > 16384 ||
++        t.last_level >= ARRAY_SIZE(r->slices) || t.nr_sparse_levels ||
++        t.compression_rate || t.next || t.clientptr_heap || t.flags & ~flags ||
++        !(t.bind & uses) || t.bind & ~(uses | PIPE_BIND_BLENDABLE) ||
++        r->cpp != 4 || !texel32(t.format))
++        return false;
++
++    const auto &top = r->slices[0];
++    if (r->cube_map_stride < (1u << 30) || r->cube_map_stride % 64 ||
++        r->size != r->cube_map_stride || top.offset % 4096 ||
++        uint64_t(top.offset) + top.size != r->size ||
++        (top.tiling != V3D_TILING_UIF_XOR && top.tiling != V3D_TILING_UIF_NO_XOR))
++        return false;
++
++    for (unsigned i = 0; i <= t.last_level; ++i) {
++        const auto &s = r->slices[i];
++        if (s.stride < 4u * u_minify(t.width0, i) ||
++            s.padded_height < u_minify(t.height0, i) ||
++            s.size != uint64_t(s.stride) * s.padded_height ||
++            (i && uint64_t(s.offset) + s.size > r->slices[i-1].offset))
++            return false;
++    }
++    return true;
++}
++
++extern "C" bool
++v3d_allow_layer_zero(const v3d_device_info *dev, const struct v3d_resource *r)
++{
++    // Imports already have a BO when the slices are computed.
++    return dev->ver == 71 && dev->rev == 10 && dev->compat_rev == 2 &&
++           !r->bo && !r->scanout && v3d_layer_zero_layout(r);
++}
++
++extern "C" bool
++v3d_layer_zero_sampler(const struct v3d_resource *r, const pipe_sampler_view *view)
++{
++    const auto &tex = view->u.tex;
++    return flat_target(view->target) && texel32(view->format) &&
++           tex.first_layer == 0 && tex.last_layer == 0 &&
++           tex.first_level <= tex.last_level && tex.last_level <= r->base.last_level;
++}
++
++extern "C" bool
++v3d_layer_zero_image(const struct v3d_resource *r, const pipe_image_view *view)
++{
++    const auto &tex = view->u.tex;
++    return texel32(view->format) && tex.first_layer == 0 && tex.last_layer == 0 &&
++           tex.level <= r->base.last_level && !tex.is_2d_view_of_3d;
++}

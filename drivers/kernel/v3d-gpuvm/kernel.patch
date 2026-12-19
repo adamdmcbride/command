@@ -1,0 +1,815 @@
+--- a/include/uapi/drm/v3d_drm.h
++++ b/include/uapi/drm/v3d_drm.h
+@@ -44,6 +44,10 @@
+ #define DRM_V3D_SUBMIT_CPU                        0x0b
+ #define DRM_V3D_PERFMON_GET_COUNTER               0x0c
+ #define DRM_V3D_PERFMON_SET_GLOBAL                0x0d
++
++/* Command OS experimental ABI. Probe the private capability before use. */
++#define DRM_V3D_VM_BIND                           0x0e
++#define DRM_IOCTL_V3D_VM_BIND DRM_IOWR(DRM_COMMAND_BASE + DRM_V3D_VM_BIND, struct drm_v3d_vm_bind)
+ 
+ #define DRM_IOCTL_V3D_SUBMIT_CL           DRM_IOWR(DRM_COMMAND_BASE + DRM_V3D_SUBMIT_CL, struct drm_v3d_submit_cl)
+ #define DRM_IOCTL_V3D_WAIT_BO             DRM_IOWR(DRM_COMMAND_BASE + DRM_V3D_WAIT_BO, struct drm_v3d_wait_bo)
+@@ -240,10 +244,11 @@
+ /**
+  * struct drm_v3d_create_bo - ioctl argument for creating V3D BOs.
+  *
+- * There are currently no values for the flags argument, but it may be
+- * used in a future extension.
++ * Zero flags retain immediate binding. The optional DEFER_BIND flag requires
++ * DRM_V3D_PARAM_SUPPORTS_VM_BIND == 1 and returns an unbound GEM handle.
+  */
+ struct drm_v3d_create_bo {
++#define DRM_V3D_CREATE_BO_DEFER_BIND (1u << 0)
+ 	__u32 size;
+ 	__u32 flags;
+ 	/** Returned GEM handle for the BO. */
+@@ -253,10 +258,27 @@
+ 	 * is private to the DRM fd and is valid for the lifetime of the GEM
+ 	 * handle.
+ 	 *
+-	 * This offset value will always be nonzero, since various HW
++	 * DEFER_BIND returns zero instead. Such objects support CPU mapping
++	 * but not PRIME export. Bind before submitting or querying a GPU VA.
++	 * For normal allocations the offset is nonzero, since various HW
+ 	 * units treat 0 specially.
+ 	 */
+ 	__u32 offset;
++};
++
++/**
++ * struct drm_v3d_vm_bind - synchronous first binding of a deferred object
++ *
++ * Maps the entire object at a kernel-chosen address in the device MMU.
++ * No address selection, alias, replacement or explicit unbind. The mapping
++ * lives to final object release, including references held by jobs. A
++ * concurrent second bind returns -EALREADY. GET_BO_OFFSET recovers the
++ * result if copyout failed. This does not create a private address space.
++ */
++struct drm_v3d_vm_bind {
++	__u32 handle;
++	__u32 flags;  /* must be zero */
++	__u64 offset; /* zero on input, byte address on output */
+ };
+ 
+ /**
+@@ -296,6 +318,7 @@
+ 	DRM_V3D_PARAM_SUPPORTS_SUPER_PAGES,
+ 	DRM_V3D_PARAM_GLOBAL_RESET_COUNTER,
+ 	DRM_V3D_PARAM_CONTEXT_RESET_COUNTER,
++	DRM_V3D_PARAM_SUPPORTS_VM_BIND = 0x434d0001, /* Command OS version 1 */
+ };
+ 
+ struct drm_v3d_get_param {
+--- a/drivers/gpu/drm/v3d/Kconfig
++++ b/drivers/gpu/drm/v3d/Kconfig
+@@ -12,3 +12,13 @@
+ 	  Choose this option if you have a system that has a Broadcom
+ 	  V3D 3.x or newer GPUs. SoCs supported include the BCM2711,
+ 	  BCM7268 and BCM7278.
++
++config DRM_V3D_GPUVM
++	bool "Command OS experimental V3D synchronous GPUVM binding"
++	depends on DRM_V3D=y
++	select DRM_GPUVM
++	help
++	  Track the global V3D GPU address space using DRM GPUVM and enable
++	  a private full-buffer, kernel-addressed deferred binding ioctl.
++	  No per-client isolation, remap, sparse residency or eviction.
++	  For isolated Command OS development builds only. If unsure, say N.
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -10,6 +10,9 @@
+ #include <drm/drm_device.h>
+ #include <drm/drm_exec.h>
+ #include <drm/drm_gem.h>
++#ifdef CONFIG_DRM_V3D_GPUVM
++#include <drm/drm_gpuvm.h>
++#endif
+ #include <drm/drm_gem_shmem_helper.h>
+ #include <drm/gpu_scheduler.h>
+ 
+@@ -167,6 +170,16 @@
+ 	 */
+ 	struct drm_mm mm;
+ 	spinlock_t mm_lock;
++#ifdef CONFIG_DRM_V3D_GPUVM
++	/* Same global address space as mm, in bytes. Protected by mm_lock. */
++	struct drm_gpuvm gpuvm;
++	/* Deferred final releases awaiting a completed, powered TLB clear. */
++	struct mutex retire_lock;
++	struct list_head retired;
++	/* Unplugged before PTE removal. Never eligible for a retry. */
++	struct list_head stranded;
++	struct mutex flush_lock;
++#endif
+ 
+ 	struct work_struct overflow_mem_work;
+ 
+@@ -272,6 +285,13 @@
+ 	struct drm_gem_shmem_object base;
+ 
+ 	struct drm_mm_node node;
++#ifdef CONFIG_DRM_V3D_GPUVM
++	struct drm_gpuva va;
++	struct mutex bind_lock;
++	bool deferred;
++	bool bound;
++	struct list_head retired_link;
++#endif
+ 
+ 	/* List entry for the BO's position in
+ 	 * v3d_render_job->unref_list
+@@ -285,6 +305,16 @@
+ to_v3d_bo(struct drm_gem_object *bo)
+ {
+ 	return (struct v3d_bo *)bo;
++}
++
++/* A bound BO never returns to the unbound state while anyone holds it. */
++static inline bool v3d_bo_bound(struct drm_gem_object *obj)
++{
++#ifdef CONFIG_DRM_V3D_GPUVM
++	return smp_load_acquire(&to_v3d_bo(obj)->bound);
++#else
++	return true;
++#endif
+ }
+ 
+ struct v3d_fence {
+@@ -589,6 +619,11 @@
+ #define wait_for(COND, MS)		_wait_for((COND), (MS) * 1000, 10, 1000)
+ 
+ /* v3d_bo.c */
++#ifdef CONFIG_DRM_V3D_GPUVM
++int v3d_vm_bind_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv);
++int v3d_gpuvm_init(struct v3d_dev *v3d);
++void v3d_gpuvm_fini(struct v3d_dev *v3d);
++#endif
+ struct drm_gem_object *v3d_create_object(struct drm_device *dev, size_t size);
+ void v3d_free_object(struct drm_gem_object *gem_obj);
+ struct v3d_bo *v3d_bo_create(struct drm_device *dev, struct drm_file *file_priv,
+@@ -651,8 +686,12 @@
+ /* v3d_mmu.c */
+ int v3d_mmu_flush_all(struct v3d_dev *v3d);
+ int v3d_mmu_set_page_table(struct v3d_dev *v3d);
+-void v3d_mmu_insert_ptes(struct v3d_bo *bo);
++int v3d_mmu_insert_ptes(struct v3d_bo *bo);
+ void v3d_mmu_remove_ptes(struct v3d_bo *bo);
++void v3d_mmu_clear_ptes(struct v3d_bo *bo);
++#ifdef CONFIG_DRM_V3D_GPUVM
++int v3d_mmu_flush_active(struct v3d_dev *v3d);
++#endif
+ 
+ /* v3d_power.c */
+ int v3d_power_suspend(struct device *dev);
+--- a/drivers/gpu/drm/v3d/v3d_mmu.c
++++ b/drivers/gpu/drm/v3d/v3d_mmu.c
+@@ -46,6 +46,14 @@
+ {
+ 	int ret;
+ 
++#ifdef CONFIG_DRM_V3D_GPUVM
++	/* Serialize MMUC/TLB requests, including ordinary allocations. PM
++	 * acquisition and release must remain outside this critical section.
++	 */
++	guard(mutex)(&v3d->flush_lock);
++	wmb();
++#endif
++
+ 	V3D_WRITE(V3D_MMUC_CONTROL, V3D_MMUC_CONTROL_FLUSH |
+ 		  V3D_MMUC_CONTROL_ENABLE);
+ 
+@@ -66,6 +74,18 @@
+ 
+ 	return ret;
+ }
++
++#ifdef CONFIG_DRM_V3D_GPUVM
++/* Caller holds a runtime PM reference. A skipped flush is never proof
++ * that it is safe to reuse backing memory or a virtual address.
++ */
++int v3d_mmu_flush_active(struct v3d_dev *v3d)
++{
++	if (!pm_runtime_active(v3d->drm.dev))
++		return -EIO;
++	return v3d_mmu_flush_all_locked(v3d);
++}
++#endif
+ 
+ int v3d_mmu_flush_all(struct v3d_dev *v3d)
+ {
+@@ -101,7 +121,7 @@
+ 	return v3d_mmu_flush_all_locked(v3d);
+ }
+ 
+-void v3d_mmu_insert_ptes(struct v3d_bo *bo)
++int v3d_mmu_insert_ptes(struct v3d_bo *bo)
+ {
+ 	struct drm_gem_shmem_object *shmem_obj = &bo->base;
+ 	struct v3d_dev *v3d = to_v3d_dev(shmem_obj->base.dev);
+@@ -145,11 +165,14 @@
+ 	WARN_ON_ONCE(page - bo->node.start !=
+ 		     shmem_obj->base.size >> V3D_MMU_PAGE_SHIFT);
+ 
+-	if (v3d_mmu_flush_all(v3d))
+-		drm_err(&v3d->drm, "MMU flush timeout\n");
++#ifdef CONFIG_DRM_V3D_GPUVM
++	if (bo->deferred)
++		return v3d_mmu_flush_active(v3d);
++#endif
++	return v3d_mmu_flush_all(v3d);
+ }
+ 
+-void v3d_mmu_remove_ptes(struct v3d_bo *bo)
++void v3d_mmu_clear_ptes(struct v3d_bo *bo)
+ {
+ 	struct v3d_dev *v3d = to_v3d_dev(bo->base.base.dev);
+ 	u32 npages = bo->base.base.size >> V3D_MMU_PAGE_SHIFT;
+@@ -157,7 +180,13 @@
+ 
+ 	for (page = bo->node.start; page < bo->node.start + npages; page++)
+ 		v3d->pt[page] = 0;
++}
+ 
++void v3d_mmu_remove_ptes(struct v3d_bo *bo)
++{
++	struct v3d_dev *v3d = to_v3d_dev(bo->base.base.dev);
++
++	v3d_mmu_clear_ptes(bo);
+ 	if (v3d_mmu_flush_all(v3d))
+ 		drm_err(&v3d->drm, "MMU flush timeout\n");
+ }
+--- a/drivers/gpu/drm/v3d/v3d_gem.c
++++ b/drivers/gpu/drm/v3d/v3d_gem.c
+@@ -346,6 +346,11 @@
+ 		goto err_dma_alloc;
+ 	}
+ 
++#ifdef CONFIG_DRM_V3D_GPUVM
++	ret = v3d_gpuvm_init(v3d);
++	if (ret)
++		goto err_vm;
++#endif
+ 	v3d_huge_mnt_init(v3d);
+ 
+ 	ret = v3d_sched_init(v3d);
+@@ -355,6 +360,10 @@
+ 	return 0;
+ 
+ err_sched:
++#ifdef CONFIG_DRM_V3D_GPUVM
++	v3d_gpuvm_fini(v3d);
++err_vm:
++#endif
+ 	dma_free_coherent(v3d->drm.dev, pt_size, (void *)v3d->pt, v3d->pt_paddr);
+ err_dma_alloc:
+ 	drm_mm_takedown(&v3d->mm);
+@@ -384,6 +393,17 @@
+ 
+ 	dma_fence_put(v3d->perfmon_state.fence);
+ 
++#ifdef CONFIG_DRM_V3D_GPUVM
++	/* Never dismantle a nonempty allocator or return its PT to DMA
++	 * after an unconfirmed teardown. This lab driver has no hotplug.
++	 */
++	if (!drm_mm_clean(&v3d->mm)) {
++		drm_err(dev, "GPUVM removal with outstanding mappings, retaining page table\n");
++		v3d_gpuvm_fini(v3d);
++		return;
++	}
++	v3d_gpuvm_fini(v3d);
++#endif
+ 	drm_mm_takedown(&v3d->mm);
+ 
+ 	dma_free_coherent(v3d->drm.dev, 4096 * 1024, (void *)v3d->pt,
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -121,6 +121,11 @@
+ 	case DRM_V3D_PARAM_SUPPORTS_SUPER_PAGES:
+ 		args->value = !!drm_gem_get_huge_mnt(dev);
+ 		return 0;
++#ifdef CONFIG_DRM_V3D_GPUVM
++	case DRM_V3D_PARAM_SUPPORTS_VM_BIND:
++		args->value = 1;
++		return 0;
++#endif
+ 	case DRM_V3D_PARAM_GLOBAL_RESET_COUNTER:
+ 		args->value = atomic_read(&v3d->reset_counter);
+ 		return 0;
+@@ -264,6 +269,9 @@
+ 	DRM_IOCTL_DEF_DRV(V3D_SUBMIT_CPU, v3d_submit_cpu_ioctl, DRM_RENDER_ALLOW | DRM_AUTH),
+ 	DRM_IOCTL_DEF_DRV(V3D_PERFMON_GET_COUNTER, v3d_perfmon_get_counter_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(V3D_PERFMON_SET_GLOBAL, v3d_perfmon_set_global_ioctl, DRM_RENDER_ALLOW),
++#ifdef CONFIG_DRM_V3D_GPUVM
++	DRM_IOCTL_DEF_DRV(V3D_VM_BIND, v3d_vm_bind_ioctl, DRM_RENDER_ALLOW),
++#endif
+ };
+ 
+ static const struct drm_driver v3d_drm_driver = {
+@@ -439,21 +447,39 @@
+ 	pm_runtime_set_autosuspend_delay(dev, 50);
+ 	pm_runtime_use_autosuspend(dev);
+ 
++#ifdef CONFIG_DRM_V3D_GPUVM
++	/* gpu_stats uses the platform device and initialized queues. Set it
++	 * up before publishing the render node so a sysfs error cannot tear
++	 * down the page table underneath a newly opened GEM handle.
++	 */
++	ret = v3d_sysfs_init(dev);
++	if (ret)
++		goto runtime_pm_put;
++
+ 	ret = drm_dev_register(drm, 0);
+-	if (ret)
++	if (ret) {
++		v3d_sysfs_destroy(dev);
+ 		goto runtime_pm_put;
++	}
++#else
++	ret = drm_dev_register(drm, 0);
++	if (ret)
++		goto runtime_pm_put;
+ 
+ 	ret = v3d_sysfs_init(dev);
+ 	if (ret)
+ 		goto drm_unregister;
++#endif
+ 
+ 	pm_runtime_mark_last_busy(dev);
+ 	pm_runtime_put_autosuspend(dev);
+ 
+ 	return 0;
+ 
++#ifndef CONFIG_DRM_V3D_GPUVM
+ drm_unregister:
+ 	drm_dev_unregister(drm);
++#endif
+ runtime_pm_put:
+ 	pm_runtime_put_sync_suspend(dev);
+ gem_destroy:
+@@ -471,7 +497,11 @@
+ 
+ 	v3d_sysfs_destroy(dev);
+ 
++#ifdef CONFIG_DRM_V3D_GPUVM
++	drm_dev_unplug(drm);
++#else
+ 	drm_dev_unregister(drm);
++#endif
+ 
+ 	pm_runtime_suspend(dev);
+ 
+@@ -492,6 +522,10 @@
+ 	.remove		= v3d_platform_drm_remove,
+ 	.driver		= {
+ 		.name	= "v3d",
++#ifdef CONFIG_DRM_V3D_GPUVM
++		/* This built-in experiment does not support hot removal. */
++		.suppress_bind_attrs = true,
++#endif
+ 		.of_match_table = v3d_of_match,
+ 		.pm = pm_ptr(&v3d_pm_ops),
+ 	},
+--- a/drivers/gpu/drm/v3d/v3d_bo.c
++++ b/drivers/gpu/drm/v3d/v3d_bo.c
+@@ -18,12 +18,60 @@
+ #include <linux/dma-buf.h>
+ #include <linux/vmalloc.h>
+ 
++#include <drm/drm_drv.h>
++#include <drm/drm_prime.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_timeout.h>
+ 
+ #include "v3d_drv.h"
+ #include "uapi/drm/v3d_drm.h"
+ 
++#ifdef CONFIG_DRM_V3D_GPUVM
++/* GPUVM has a reference on the containing drm_device until after vm_free.
++ * drm_mm selects addresses. GPUVM independently checks the live mappings.
++ * Job fencing stays on the existing GEM reservation objects.
++ */
++static void v3d_gpuvm_free(struct drm_gpuvm *vm)
++{
++	/* Embedded in struct v3d_dev. */
++}
++
++static const struct drm_gpuvm_ops v3d_gpuvm_ops = {
++	.vm_free = v3d_gpuvm_free,
++};
++
++int v3d_gpuvm_init(struct v3d_dev *v3d)
++{
++	struct drm_gem_object *resv;
++
++	mutex_init(&v3d->retire_lock);
++	mutex_init(&v3d->flush_lock);
++	INIT_LIST_HEAD(&v3d->retired);
++	INIT_LIST_HEAD(&v3d->stranded);
++	resv = drm_gpuvm_resv_object_alloc(&v3d->drm);
++	if (!resv)
++		return -ENOMEM;
++
++	drm_gpuvm_init(&v3d->gpuvm, "v3d", 0, &v3d->drm, resv,
++		       SZ_4K, BIT_ULL(32) - SZ_4K, 0, 0, &v3d_gpuvm_ops);
++	drm_gem_object_put(resv);
++	return 0;
++}
++
++void v3d_gpuvm_fini(struct v3d_dev *v3d)
++{
++	drm_gpuvm_put(&v3d->gpuvm);
++}
++
++static struct dma_buf *v3d_gpuvm_export(struct drm_gem_object *obj, int flags)
++{
++	if (to_v3d_bo(obj)->deferred)
++		return ERR_PTR(-EOPNOTSUPP);
++
++	return drm_gem_prime_export(obj, flags);
++}
++#endif
++
+ static enum drm_gem_object_status v3d_gem_status(struct drm_gem_object *obj)
+ {
+ 	struct v3d_bo *bo = to_v3d_bo(obj);
+@@ -35,18 +83,10 @@
+ 	return res;
+ }
+ 
+-/* Called DRM core on the last userspace/kernel unreference of the
+- * BO.
+- */
+-void v3d_free_object(struct drm_gem_object *obj)
+-{
++static void v3d_finish_release(struct v3d_bo *bo)
++{
++	struct drm_gem_object *obj = &bo->base.base;
+ 	struct v3d_dev *v3d = to_v3d_dev(obj->dev);
+-	struct v3d_bo *bo = to_v3d_bo(obj);
+-
+-	if (bo->vaddr)
+-		v3d_put_bo_vaddr(bo);
+-
+-	v3d_mmu_remove_ptes(bo);
+ 
+ 	mutex_lock(&v3d->bo_lock);
+ 	v3d->bo_stats.num_allocated--;
+@@ -54,6 +94,9 @@
+ 	mutex_unlock(&v3d->bo_lock);
+ 
+ 	spin_lock(&v3d->mm_lock);
++#ifdef CONFIG_DRM_V3D_GPUVM
++	drm_gpuva_remove(&bo->va);
++#endif
+ 	drm_mm_remove_node(&bo->node);
+ 	spin_unlock(&v3d->mm_lock);
+ 
+@@ -63,8 +106,104 @@
+ 	drm_gem_shmem_free(&bo->base);
+ }
+ 
++#ifdef CONFIG_DRM_V3D_GPUVM
++/* A deferred BO is never an internal overflow allocation. No background
++ * work and no extra GEM get: .free owns this allocation at kref zero.
++ * The caller retains exclusive destructor ownership until a successful
++ * flush, or transfers it to the device list while keeping both intervals,
++ * stats and the DMA scatterlist. No inaccessible address is republished.
++ */
++static bool v3d_retire_deferred(struct v3d_dev *v3d, struct v3d_bo *bo)
++{
++	int ret;
++	bool powered;
++
++	ret = v3d_pm_runtime_get(v3d);
++	powered = !ret;
++	mutex_lock(&v3d->retire_lock);
++	v3d_mmu_clear_ptes(bo);
++	if (powered)
++		ret = v3d_mmu_flush_active(v3d);
++	if (ret)
++		list_add_tail(&bo->retired_link, &v3d->retired);
++	mutex_unlock(&v3d->retire_lock);
++	if (powered)
++		v3d_pm_runtime_put(v3d);
++	return !ret;
++}
++
++/* One attempt per new bind under its existing PM reference. Only
++ * detach the set covered by this clear. Destruction may sleep and
++ * must not run under the list or MMU lock.
++ */
++static int v3d_drain_retired(struct v3d_dev *v3d)
++{
++	struct v3d_bo *bo, *next;
++	LIST_HEAD(done);
++	int ret = 0;
++
++	mutex_lock(&v3d->retire_lock);
++	if (!list_empty(&v3d->retired)) {
++		ret = v3d_mmu_flush_active(v3d);
++		if (!ret)
++			list_splice_init(&v3d->retired, &done);
++	}
++	mutex_unlock(&v3d->retire_lock);
++
++	list_for_each_entry_safe(bo, next, &done, retired_link) {
++		list_del(&bo->retired_link);
++		v3d_finish_release(bo);
++	}
++	return ret;
++}
++#endif
++
++void v3d_free_object(struct drm_gem_object *obj)
++{
++	struct v3d_bo *bo = to_v3d_bo(obj);
++#ifdef CONFIG_DRM_V3D_GPUVM
++	struct v3d_dev *v3d = to_v3d_dev(obj->dev);
++	int idx;
++#endif
++
++	if (bo->vaddr)
++		v3d_put_bo_vaddr(bo);
++
++#ifdef CONFIG_DRM_V3D_GPUVM
++	if (!drm_mm_node_allocated(&bo->node)) {
++		bo->base.pages_mark_dirty_on_put = true;
++		drm_gem_shmem_free(&bo->base);
++		return;
++	}
++	if (!drm_dev_enter(obj->dev, &idx)) {
++		/* An earlier bind can still be draining retired while unplug
++		 * waits for it. These PTEs were never cleared. Keep them
++		 * separate and never touch MMIO or the page table here.
++		 */
++		mutex_lock(&v3d->retire_lock);
++		list_add_tail(&bo->retired_link, &v3d->stranded);
++		mutex_unlock(&v3d->retire_lock);
++		return;
++	}
++	if (bo->deferred) {
++		if (v3d_retire_deferred(v3d, bo))
++			v3d_finish_release(bo);
++	} else {
++		v3d_mmu_remove_ptes(bo);
++		v3d_finish_release(bo);
++	}
++	drm_dev_exit(idx);
++#else
++	v3d_mmu_remove_ptes(bo);
++	v3d_finish_release(bo);
++#endif
++}
++
+ static const struct drm_gem_object_funcs v3d_gem_funcs = {
+ 	.free = v3d_free_object,
++#ifdef CONFIG_DRM_V3D_GPUVM
++	.export = v3d_gpuvm_export,
++#endif
+ 	.print_info = drm_gem_shmem_object_print_info,
+ 	.pin = drm_gem_shmem_object_pin,
+ 	.unpin = drm_gem_shmem_object_unpin,
+@@ -108,12 +247,17 @@
+ 	u64 align;
+ 	int ret;
+ 
+-	/* So far we pin the BO in the MMU for its lifetime, so use
+-	 * shmem's helper for getting a lifetime sgt.
++	/* A deferred handle survives VA exhaustion. Reserve first so a
++	 * failed bind cannot accumulate DMA mappings on unbound handles.
+ 	 */
+-	sgt = drm_gem_shmem_get_pages_sgt(&bo->base);
+-	if (IS_ERR(sgt))
+-		return PTR_ERR(sgt);
++#ifdef CONFIG_DRM_V3D_GPUVM
++	if (!bo->deferred)
++#endif
++	{
++		sgt = drm_gem_shmem_get_pages_sgt(&bo->base);
++		if (IS_ERR(sgt))
++			return PTR_ERR(sgt);
++	}
+ 
+ 	if (!drm_gem_get_huge_mnt(obj->dev))
+ 		align = SZ_4K;
+@@ -132,9 +276,33 @@
+ 	ret = drm_mm_insert_node_generic(&v3d->mm, &bo->node,
+ 					 obj->size >> V3D_MMU_PAGE_SHIFT,
+ 					 align >> V3D_MMU_PAGE_SHIFT, 0, 0);
++#ifdef CONFIG_DRM_V3D_GPUVM
++	if (!ret) {
++		bo->va.va.addr = bo->node.start << V3D_MMU_PAGE_SHIFT;
++		bo->va.va.range = obj->size;
++		bo->va.gem.obj = obj;
++		ret = drm_gpuva_insert(&v3d->gpuvm, &bo->va);
++		if (ret)
++			drm_mm_remove_node(&bo->node);
++	}
++#endif
+ 	spin_unlock(&v3d->mm_lock);
+ 	if (ret)
+ 		return ret;
++
++#ifdef CONFIG_DRM_V3D_GPUVM
++	if (bo->deferred) {
++		/* The shmem helper takes the reservation lock and can sleep. */
++		sgt = drm_gem_shmem_get_pages_sgt(&bo->base);
++		if (IS_ERR(sgt)) {
++			spin_lock(&v3d->mm_lock);
++			drm_gpuva_remove(&bo->va);
++			drm_mm_remove_node(&bo->node);
++			spin_unlock(&v3d->mm_lock);
++			return PTR_ERR(sgt);
++		}
++	}
++#endif
+ 
+ 	/* Track stats for /debug/dri/n/bo_stats. */
+ 	mutex_lock(&v3d->bo_lock);
+@@ -142,8 +310,20 @@
+ 	v3d->bo_stats.pages_allocated += obj->size >> V3D_MMU_PAGE_SHIFT;
+ 	mutex_unlock(&v3d->bo_lock);
+ 
+-	v3d_mmu_insert_ptes(bo);
+-
++	ret = v3d_mmu_insert_ptes(bo);
++	if (ret) {
++		drm_err(&v3d->drm, "MMU flush timeout\n");
++#ifdef CONFIG_DRM_V3D_GPUVM
++		/* Do not publish or recycle a failed explicit mapping. Retain
++		 * the interval and backing until the last reference is gone.
++		 */
++		if (bo->deferred)
++			return ret;
++#endif
++	}
++#ifdef CONFIG_DRM_V3D_GPUVM
++	smp_store_release(&bo->bound, true);
++#endif
+ 	return 0;
+ }
+ 
+@@ -206,6 +386,84 @@
+ 	bo->vaddr = NULL;
+ }
+ 
++#ifdef CONFIG_DRM_V3D_GPUVM
++static int v3d_create_deferred(struct drm_device *dev,
++			       struct drm_file *file_priv,
++			       struct drm_v3d_create_bo *args)
++{
++	struct drm_gem_shmem_object *shmem;
++	struct v3d_bo *bo;
++	int ret;
++
++	if (!args->size || args->size > BIT_ULL(32) - PAGE_SIZE)
++		return -EINVAL;
++
++	shmem = drm_gem_shmem_create(dev, args->size);
++	if (IS_ERR(shmem))
++		return PTR_ERR(shmem);
++
++	bo = to_v3d_bo(&shmem->base);
++	mutex_init(&bo->bind_lock);
++	bo->deferred = true;
++	args->offset = 0;
++	ret = drm_gem_handle_create(file_priv, &shmem->base, &args->handle);
++	drm_gem_object_put(&shmem->base);
++	return ret;
++}
++
++int v3d_vm_bind_ioctl(struct drm_device *dev, void *data,
++		      struct drm_file *file_priv)
++{
++	struct drm_v3d_vm_bind *args = data;
++	struct drm_gem_object *obj;
++	struct v3d_bo *bo;
++	int idx, ret;
++
++	if (args->flags || args->offset)
++		return -EINVAL;
++	if (!drm_dev_enter(dev, &idx))
++		return -ENODEV;
++	obj = drm_gem_object_lookup(file_priv, args->handle);
++	if (!obj) {
++		ret = -ENOENT;
++		goto exit;
++	}
++
++	bo = to_v3d_bo(obj);
++	if (!bo->deferred) {
++		ret = -EALREADY;
++		goto put;
++	}
++
++	ret = mutex_lock_interruptible(&bo->bind_lock);
++	if (ret)
++		goto put;
++	if (v3d_bo_bound(obj)) {
++		ret = -EALREADY;
++	} else if (drm_mm_node_allocated(&bo->node)) {
++		/* A prior flush failed after inserting PTEs. */
++		ret = -EIO;
++	} else {
++		/* Keep runtime PM active through the synchronous TLB flush. */
++		ret = v3d_pm_runtime_get(to_v3d_dev(dev));
++		if (!ret) {
++			ret = v3d_drain_retired(to_v3d_dev(dev));
++			if (!ret)
++				ret = v3d_bo_create_finish(obj);
++			if (!ret)
++				args->offset = bo->va.va.addr;
++			v3d_pm_runtime_put(to_v3d_dev(dev));
++		}
++	}
++	mutex_unlock(&bo->bind_lock);
++put:
++	drm_gem_object_put(obj);
++exit:
++	drm_dev_exit(idx);
++	return ret;
++}
++#endif
++
+ int v3d_create_bo_ioctl(struct drm_device *dev, void *data,
+ 			struct drm_file *file_priv)
+ {
+@@ -213,6 +471,10 @@
+ 	struct v3d_bo *bo = NULL;
+ 	int ret;
+ 
++#ifdef CONFIG_DRM_V3D_GPUVM
++	if (args->flags == DRM_V3D_CREATE_BO_DEFER_BIND)
++		return v3d_create_deferred(dev, file_priv, args);
++#endif
+ 	if (args->flags != 0) {
+ 		drm_dbg(dev, "unknown create_bo flags: %d\n", args->flags);
+ 		return -EINVAL;
+@@ -264,6 +526,10 @@
+ 	if (!gem_obj) {
+ 		drm_dbg(dev, "Failed to look up GEM BO %d\n", args->handle);
+ 		return -ENOENT;
++	}
++	if (!v3d_bo_bound(gem_obj)) {
++		drm_gem_object_put(gem_obj);
++		return -ENXIO;
+ 	}
+ 	bo = to_v3d_bo(gem_obj);
+ 
+--- a/drivers/gpu/drm/v3d/v3d_submit.c
++++ b/drivers/gpu/drm/v3d/v3d_submit.c
+@@ -90,6 +90,9 @@
+ v3d_lookup_bos(struct drm_file *file_priv, struct v3d_job *job,
+ 	       u64 bo_handles, u32 bo_count)
+ {
++	int ret;
++	u32 i;
++
+ 	if (!bo_count) {
+ 		drm_warn(&job->v3d->drm, "Rendering requires BOs\n");
+ 		return -EINVAL;
+@@ -97,9 +100,17 @@
+ 
+ 	job->bo_count = bo_count;
+ 
+-	return drm_gem_objects_lookup(file_priv,
+-				      (void __user *)(uintptr_t)bo_handles,
+-				      job->bo_count, &job->bo);
++	ret = drm_gem_objects_lookup(file_priv,
++				     (void __user *)(uintptr_t)bo_handles,
++				     job->bo_count, &job->bo);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < job->bo_count; i++)
++		if (!v3d_bo_bound(job->bo[i]))
++			return -ENXIO;
++
++	return 0;
+ }
+ 
+ /**
+@@ -718,6 +729,8 @@
+ 	info->indirect = drm_gem_object_lookup(file_priv, indirect_csd.indirect);
+ 	if (!info->indirect)
+ 		return -ENOENT;
++	if (!v3d_bo_bound(info->indirect))
++		return -ENXIO;
+ 
+ 	return 0;
+ }
+@@ -1273,6 +1286,11 @@
+ 			ret = -ENOENT;
+ 			goto fail;
+ 		}
++		if (!v3d_bo_bound(bo)) {
++			drm_gem_object_put(bo);
++			ret = -ENXIO;
++			goto fail;
++		}
+ 		job->base.bo[job->base.bo_count] = bo;
+ 	}
+ 

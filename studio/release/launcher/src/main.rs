@@ -613,9 +613,8 @@ fn setup(chosen: Option<PathBuf>, shortcuts: bool) -> Result<(PathBuf, String), 
     let _ = install_id();
     if shortcuts {
         let target = launcher.display().to_string();
-        let menu = std::env::var("APPDATA").map(|a| format!(r"{a}\Microsoft\Windows\Start Menu\Programs\{NAME}.lnk")).unwrap_or_default();
-        let desktop = std::env::var("USERPROFILE").map(|u| format!(r"{u}\Desktop\{NAME}.lnk")).unwrap_or_default();
-        for link in [menu, desktop].iter().filter(|l| !l.is_empty()) {
+        let (links, key) = (links(), key());
+        for link in &links {
             let script = format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Save()",
                 link.replace('\'', "''"), target.replace('\'', "''"), root.display().to_string().replace('\'', "''"));
             let _ = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]);
@@ -626,11 +625,31 @@ fn setup(chosen: Option<PathBuf>, shortcuts: bool) -> Result<(PathBuf, String), 
             ("InstallLocation", "REG_SZ", root.display().to_string()), ("DisplayIcon", "REG_SZ", target.clone()), ("UninstallString", "REG_SZ", uninstall),
             ("NoModify", "REG_DWORD", "1".to_string()), ("NoRepair", "REG_DWORD", "1".to_string()),
         ] {
-            let _ = run("reg.exe", &["add", KEY, "/v", name, "/t", kind, "/d", &value, "/f"]);
+            let _ = run("reg.exe", &["add", &key, "/v", name, "/t", kind, "/d", &value, "/f"]);
         }
+        // what this install made, so that removing it takes away those and nothing of another install
+        let made = json!({ "links": links, "key": key });
+        fs::write(root.join("made.json"), made.to_string()).map_err(|e| e.to_string())?;
     }
     event("installed", json!({ "version": version, "shortcuts": shortcuts }));
     Ok((root, version))
+}
+
+/// The Apps list entry: COMMAND_STUDIO_REG_KEY (under HKCU\Software\) for a test install.
+fn key() -> String {
+    std::env::var("COMMAND_STUDIO_REG_KEY").ok().filter(|key| key.starts_with(r"HKCU\Software\")).unwrap_or_else(|| KEY.to_string())
+}
+
+/// The Start menu and desktop shortcuts: where Windows keeps them (a desktop may be in OneDrive), or in COMMAND_STUDIO_LINKS for a test.
+fn links() -> Vec<String> {
+    if let Ok(folder) = std::env::var("COMMAND_STUDIO_LINKS") {
+        return vec![format!(r"{folder}\menu-{NAME}.lnk"), format!(r"{folder}\desktop-{NAME}.lnk")];
+    }
+    let folder = |which: &str| {
+        let out = run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &format!("[Environment]::GetFolderPath('{which}')")]);
+        out.ok().map(|text| text.trim().to_string()).filter(|text| !text.is_empty())
+    };
+    [folder("Programs"), folder("DesktopDirectory")].into_iter().flatten().map(|dir| format!(r"{dir}\{NAME}.lnk")).collect()
 }
 
 fn uninstall(purge: bool) -> i32 {
@@ -640,12 +659,13 @@ fn uninstall(purge: bool) -> i32 {
         return 1;
     }
     event("uninstalled", json!({ "purge": purge }));
-    let _ = run("reg.exe", &["delete", KEY, "/f"]);
-    for link in [
-        std::env::var("APPDATA").map(|a| format!(r"{a}\Microsoft\Windows\Start Menu\Programs\{NAME}.lnk")),
-        std::env::var("USERPROFILE").map(|u| format!(r"{u}\Desktop\{NAME}.lnk")),
-    ].into_iter().flatten() {
-        let _ = fs::remove_file(link);
+    if let Some(made) = fs::read_to_string(root.join("made.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+        if let Some(key) = made["key"].as_str().filter(|key| key.starts_with(r"HKCU\Software\")) {
+            let _ = run("reg.exe", &["delete", key, "/f"]);
+        }
+        for link in made["links"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|link| link.ends_with(&format!("{NAME}.lnk"))) {
+            let _ = fs::remove_file(link);
+        }
     }
     // this program is in the folder: a second one removes it once this has ended
     let mut what = format!("ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", root.display());

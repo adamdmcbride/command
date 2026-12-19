@@ -1,0 +1,309 @@
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index 6bab033..8cca0f2 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -77,6 +77,7 @@ libv3dv_files = files(
+   'v3dv_video_h265.cpp',
+   'v3dv_video_mem.cpp',
+   'v3dv_userptr.cpp',
++  'v3dv_query_stats_secondary.cpp',
+   'v3dv_video_priv.h',
+   'v3dv_version_dispatch.h',
+   'v3dv_wsi.c',
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 0df521d..964b162 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -637,7 +637,10 @@ cmd_buffer_add_pending_jobs(struct v3dv_cmd_buffer *cmd_buffer)
+    for (uint32_t i = 0; i < count; i++) {
+       assert(i < state->query.end.used_count);
+       struct v3dv_end_query_info *info = &state->query.end.states[i];
+-       if (info->pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
++      if (info->stats_src) {
++         v3dv_cmd_buffer_stats_add(cmd_buffer, info->pool, info->query,
++                                   info->stats_src);
++      } else if (info->pool->query_type == VK_QUERY_TYPE_OCCLUSION) {
+          v3dv_cmd_buffer_emit_set_query_availability(cmd_buffer, info->pool,
+                                                      info->query, info->count, 1);
+       } else if (info->pool->query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+@@ -1152,6 +1155,9 @@ v3dv_BeginCommandBuffer(VkCommandBuffer commandBuffer,
+       }
+    }
+ 
++   if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
++      v3dv_stats_secondary_begin(cmd_buffer, pBeginInfo->pInheritanceInfo);
++
+    cmd_buffer->status = V3DV_CMD_BUFFER_STATUS_RECORDING;
+ 
+    return VK_SUCCESS;
+@@ -2047,6 +2053,10 @@ cmd_buffer_execute_outside_pass(struct v3dv_cmd_buffer *primary,
+              (!secondary->state.barrier.bcl_buffer_access &&
+               !secondary->state.barrier.bcl_image_access));
+       v3dv_merge_barrier_state(&pending_barrier, &secondary->state.barrier);
++
++      primary->state.barrier = pending_barrier;
++      v3dv_stats_secondary_execute(primary, secondary);
++      pending_barrier = primary->state.barrier;
+    }
+ 
+    primary->state.barrier = pending_barrier;
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 0de7609..abaf93d 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -124,6 +124,11 @@ struct v3dv_end_query_info {
+ 
+    /* Pipeline statistics queries ending inside a render pass */
+    struct v3dv_stats_state stats;
++
++   /* Set: a secondary's statistics pool, added to pool/query (or reset if
++    * pool is NULL) when the job ends (v3dv_query_stats_secondary.cpp).
++    */
++   struct v3dv_query_pool *stats_src;
+ };
+ 
+ struct v3dv_copy_query_results_cpu_job_info {
+@@ -637,6 +642,10 @@ struct v3dv_cmd_buffer_state {
+    /* Secondary command buffer state */
+    struct {
+       bool occlusion_query_enable;
++      /* Pipeline statistics inherited by a secondary: its shaders and draw
++       * counts go to this one-query pool (v3dv_query_stats_secondary.cpp).
++       */
++      struct v3dv_query_pool *stats_pool;
+    } inheritance;
+ 
+    /* Command buffer state saved during a meta operation */
+@@ -748,9 +757,11 @@ void v3dv_cond_pre_draw(struct v3dv_cmd_buffer *cmd_buffer);
+ #define V3DV_DRIVER_OP_STATS_RESET (1u << 7)
+ #define V3DV_DRIVER_OP_STATS_END   (1u << 8)
+ #define V3DV_DRIVER_OP_STATS_COPY  (1u << 9)
++#define V3DV_DRIVER_OP_STATS_ADD   (1u << 10)
+ #define V3DV_DRIVER_OP_STATS (V3DV_DRIVER_OP_STATS_RESET | \
+                               V3DV_DRIVER_OP_STATS_END | \
+-                              V3DV_DRIVER_OP_STATS_COPY)
++                              V3DV_DRIVER_OP_STATS_COPY | \
++                              V3DV_DRIVER_OP_STATS_ADD)
+ struct v3dv_xfb_op;
+ 
+ /* v3dv_query_stats.c */
+@@ -782,6 +793,14 @@ void v3dv_cmd_buffer_stats_end(struct v3dv_cmd_buffer *cmd_buffer,
+ void v3dv_cmd_buffer_stats_flush(struct v3dv_cmd_buffer *cmd_buffer,
+                                  struct v3dv_query_pool *pool, uint32_t query,
+                                  uint32_t count, struct v3dv_stats_state *s);
++void v3dv_cmd_buffer_stats_add(struct v3dv_cmd_buffer *cmd_buffer,
++                               struct v3dv_query_pool *pool, uint32_t query,
++                               struct v3dv_query_pool *src);
++/* v3dv_query_stats_secondary.cpp */
++void v3dv_stats_secondary_begin(struct v3dv_cmd_buffer *cmd_buffer,
++                                const VkCommandBufferInheritanceInfo *info);
++void v3dv_stats_secondary_execute(struct v3dv_cmd_buffer *primary,
++                                  struct v3dv_cmd_buffer *secondary);
+ uint32_t v3dv_driver_alloc(struct v3dv_cmd_buffer *cmd_buffer, uint32_t size,
+                            uint32_t alignment, struct v3dv_bo **bo, void **map);
+ struct v3dv_job *
+diff --git a/src/broadcom/vulkan/v3dv_query_stats.c b/src/broadcom/vulkan/v3dv_query_stats.c
+index 237c775..65d3bbb 100644
+--- a/src/broadcom/vulkan/v3dv_query_stats.c
++++ b/src/broadcom/vulkan/v3dv_query_stats.c
+@@ -30,7 +30,9 @@
+  * - with primitive restart, input assembly primitives count the indices as
+  *   one strip or list;
+  * - no tessellation (the counters stay 0);
+- * - draws in secondary command buffers are not counted.
++ * - secondaries that inherit statistics count into a pool of their own,
++ *   added to the primary's active query where they are executed
++ *   (v3dv_query_stats_secondary.cpp).
+  */
+ 
+ #include "v3dv_cmd_buffer.h"
+@@ -189,6 +191,28 @@ v3dv_cmd_buffer_stats_copy(struct v3dv_cmd_buffer *cmd_buffer,
+    stats_run(cmd_buffer, &op, pool, dst->mem->bo, NULL);
+ }
+ 
++/* Adds the counters of src's only record to query of pool and zeroes them;
++ * with no pool, only zeroes them. Outside a render pass.
++ */
++void
++v3dv_cmd_buffer_stats_add(struct v3dv_cmd_buffer *cmd_buffer,
++                          struct v3dv_query_pool *pool, uint32_t query,
++                          struct v3dv_query_pool *src)
++{
++   struct v3dv_xfb_op op = { 0 };
++   op.sub_addr = v3dv_stats_record_address(src, 0);
++   if (pool) {
++      op.flags = V3DV_DRIVER_OP_STATS_ADD;
++      op.rec_addr = v3dv_stats_record_address(pool, query);
++      stats_run(cmd_buffer, &op, pool, src->stats.bo, NULL);
++   } else {
++      op.flags = V3DV_DRIVER_OP_STATS_RESET;
++      op.rec_addr = op.sub_addr;
++      op.mask = 1;
++      stats_run(cmd_buffer, &op, src, NULL, NULL);
++   }
++}
++
+ void
+ v3dv_cmd_buffer_stats_begin(struct v3dv_cmd_buffer *cmd_buffer,
+                             struct v3dv_query_pool *pool, uint32_t query)
+diff --git a/src/broadcom/vulkan/v3dv_query_stats_secondary.cpp b/src/broadcom/vulkan/v3dv_query_stats_secondary.cpp
+new file mode 100644
+index 0000000..8ada2f8
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_query_stats_secondary.cpp
+@@ -0,0 +1,108 @@
++/*
++ * Copyright © 2026 Command contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Pipeline statistics in secondary command buffers.
++ *
++ * A secondary that inherits statistics (pipelineStatistics in its
++ * inheritance info) gets a pool of one query with those statistics, active
++ * for the whole recording: its shaders count into that record (the counter
++ * addresses are uniforms resolved at recording time) and its draws add their
++ * input assembly counts and indirect draws to its stats state, as in a
++ * primary (v3dv_query_stats.c).
++ *
++ * Where the primary executes it:
++ *  - the input assembly counts and indirect draws join the primary's active
++ *    statistics query, if any;
++ *  - after the secondary's jobs, a driver op adds the secondary's record to
++ *    that query and zeroes it, or only zeroes it when no query is active.
++ *    Inside a render pass the op runs when the job ends, before any query
++ *    end recorded later in the pass.
++ * Every execution is followed by its add or reset in queue order, so the
++ * record is zero whenever the secondary starts, also with simultaneous use.
++ */
++
++/* v3dv_cmd_buffer.h declares its functions with C linkage itself */
++#include "v3dv_cmd_buffer.h"
++#include "v3dv_device.h"
++#include "v3dv_query.h"
++#include "v3dv_entrypoints.h"
++
++static void
++destroy_pool(VkDevice device, uint64_t pool, VkAllocationCallbacks *alloc)
++{
++   v3dv_DestroyQueryPool(device, (VkQueryPool)(uintptr_t)pool, alloc);
++}
++
++extern "C" void
++v3dv_stats_secondary_begin(struct v3dv_cmd_buffer *cmd_buffer,
++                           const VkCommandBufferInheritanceInfo *info)
++{
++   struct v3dv_device *device = cmd_buffer->device;
++   if (!info || !info->pipelineStatistics ||
++       !device->vk.enabled_features.pipelineStatisticsQuery)
++      return;
++
++   VkQueryPoolCreateInfo ci = {};
++   ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++   ci.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
++   ci.queryCount = 1;
++   ci.pipelineStatistics = info->pipelineStatistics;
++   VkQueryPool handle;
++   if (v3dv_CreateQueryPool(v3dv_device_to_handle(device), &ci,
++                            &device->vk.alloc, &handle) != VK_SUCCESS) {
++      v3dv_flag_oom(cmd_buffer, NULL);
++      return;
++   }
++   v3dv_cmd_buffer_add_private_obj(cmd_buffer, (uint64_t)(uintptr_t)handle,
++                                   destroy_pool);
++   if (cmd_buffer->state.oom)
++      return;
++
++   struct v3dv_query_pool *pool = v3dv_query_pool_from_handle(handle);
++   cmd_buffer->state.inheritance.stats_pool = pool;
++   v3dv_cmd_buffer_stats_begin(cmd_buffer, pool, 0);
++}
++
++extern "C" void
++v3dv_stats_secondary_execute(struct v3dv_cmd_buffer *primary,
++                             struct v3dv_cmd_buffer *secondary)
++{
++   struct v3dv_query_pool *src = secondary->state.inheritance.stats_pool;
++   if (!src)
++      return;
++
++   struct v3dv_cmd_buffer_state *state = &primary->state;
++   struct v3dv_query_pool *pool = state->query.active_query.stats_pool;
++   const uint32_t query = state->query.active_query.stats_query;
++   if (pool) {
++      struct v3dv_stats_state *d = &state->query.active_query.stats;
++      const struct v3dv_stats_state *s =
++         &secondary->state.query.active_query.stats;
++      d->verts += s->verts;
++      d->prims += s->prims;
++      d->clip += s->clip;
++      util_dynarray_foreach(&s->indirect, struct v3dv_stats_indirect, r) {
++         struct v3dv_stats_indirect c = *r;
++         util_dynarray_append(&d->indirect, c);
++      }
++   }
++
++   if (!state->pass) {
++      v3dv_cmd_buffer_stats_add(primary, pool, query, src);
++      return;
++   }
++
++   v3dv_cmd_buffer_ensure_array_state(primary,
++                                      sizeof(struct v3dv_end_query_info),
++                                      state->query.end.used_count,
++                                      &state->query.end.alloc_count,
++                                      (void **) &state->query.end.states);
++   v3dv_return_if_oom(primary, NULL);
++   struct v3dv_end_query_info *info =
++      &state->query.end.states[state->query.end.used_count++];
++   memset(info, 0, sizeof(*info));
++   info->pool = pool;
++   info->query = query;
++   info->stats_src = src;
++}
+diff --git a/src/broadcom/vulkan/v3dv_xfb.c b/src/broadcom/vulkan/v3dv_xfb.c
+index 7571be8..3473332 100644
+--- a/src/broadcom/vulkan/v3dv_xfb.c
++++ b/src/broadcom/vulkan/v3dv_xfb.c
+@@ -104,6 +104,20 @@ build_stats(nir_builder *b, nir_def *flags)
+    nir_def *mask = push_word(b, offsetof(struct v3dv_xfb_op, mask));
+    nir_variable *j = nir_local_variable_create(b->impl, glsl_uint_type(), "sj");
+ 
++   nir_push_if(b, flag(b, flags, V3DV_DRIVER_OP_STATS_ADD));
++   {
++      /* rec's counter words += those of the record at sub_addr, which
++       * become zero (a secondary's statistics, v3dv_cmd_buffer_stats_add).
++       */
++      nir_def *src = push_word(b, offsetof(struct v3dv_xfb_op, sub_addr));
++      for (unsigned w = 0; w < V3DV_STATS_AVAIL_WORD; w++) {
++         nir_def *sa = nir_iadd_imm(b, src, 4 * w);
++         nir_def *da = nir_iadd_imm(b, rec, 4 * w);
++         store_word(b, da, nir_iadd(b, load_word(b, da), load_word(b, sa)));
++         store_word(b, sa, nir_imm_int(b, 0));
++      }
++   }
++   nir_push_else(b, NULL);
+    nir_push_if(b, flag(b, flags, V3DV_DRIVER_OP_STATS_RESET));
+    {
+       /* mask records from rec, all zero */
+@@ -251,6 +265,7 @@ build_stats(nir_builder *b, nir_def *flags)
+    }
+    nir_pop_if(b, NULL);
+    nir_pop_if(b, NULL);
++   nir_pop_if(b, NULL);
+ }
+ 
+ static nir_shader *
+diff --git a/src/broadcom/vulkan/v3dvx_cmd_buffer.c b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+index be14945..bdd9099 100644
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -2533,6 +2533,9 @@ v3dX(cmd_buffer_execute_inside_pass)(struct v3dv_cmd_buffer *primary,
+               !secondary->state.barrier.bcl_image_access));
+ 
+       pending_barrier = secondary->state.barrier;
++
++      /* Pipeline statistics the secondary inherited: added when the job ends */
++      v3dv_stats_secondary_execute(primary, secondary);
+    }
+ 
+    if (pending_barrier.dst_mask)

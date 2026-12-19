@@ -1,0 +1,435 @@
+diff --git a/src/gallium/drivers/v3d/images.cpp b/src/gallium/drivers/v3d/images.cpp
+new file mode 100644
+index 0000000..1d8e90f
+--- /dev/null
++++ b/src/gallium/drivers/v3d/images.cpp
+@@ -0,0 +1,180 @@
++// SPDX-License-Identifier: MIT
++// Specialize GL image stores on the bound image view before V3D packing.
++// The SPIR-V/Vulkan compiler and the shared driver key are unchanged.
++#include "images.h"
++#include "compiler/nir/nir_builder.h"
++#include "util/format/u_format.h"
++#include "util/mesa-blake3.h"
++#include <algorithm>
++
++static_assert(PIPE_MAX_SHADER_IMAGES <= 64 && PIPE_FORMAT_COUNT <= UINT16_MAX);
++
++namespace {
++constexpr uint64_t bit(unsigned i) {
++    return uint64_t{1} << i;
++}
++unsigned slots(const nir_shader *shader) {
++    return std::min<unsigned>(shader->info.num_images, PIPE_MAX_SHADER_IMAGES);
++}
++bool handled(nir_intrinsic_instr *op) {
++    switch (op->intrinsic) {
++    case nir_intrinsic_image_store:
++    case nir_intrinsic_image_size:
++    case nir_intrinsic_image_load:
++    case nir_intrinsic_image_atomic:
++    case nir_intrinsic_image_atomic_swap:
++        return true;
++    default:
++        return false;
++    }
++}
++// The 7.1 store packer consumes plain 8/16/32-bit GL image formats and
++// three packed formats. Do not send unsupported layouts to its assertions.
++bool accepted(pipe_format f, nir_intrinsic_instr *op) {
++    if (f == PIPE_FORMAT_NONE || f >= PIPE_FORMAT_COUNT)
++        return false;
++    if (f != PIPE_FORMAT_R10G10B10A2_UNORM && f != PIPE_FORMAT_R10G10B10A2_UINT &&
++        f != PIPE_FORMAT_R11G11B10_FLOAT) {
++        const auto &desc = *util_format_description(f);
++        if (desc.layout != UTIL_FORMAT_LAYOUT_PLAIN ||
++            desc.colorspace != UTIL_FORMAT_COLORSPACE_RGB ||
++            (desc.nr_channels != 1 && desc.nr_channels != 2 && desc.nr_channels != 4))
++            return false;
++        const auto width = desc.channel[0].size;
++        if (width != 8 && width != 16 && width != 32)
++            return false;
++        for (unsigned i = 0; i < desc.nr_channels; i++) {
++            const auto &c = desc.channel[i];
++            if (c.size != width || c.type == UTIL_FORMAT_TYPE_VOID || desc.swizzle[i] != i)
++                return false;
++        }
++    }
++    auto kind = nir_alu_type_get_base_type(nir_intrinsic_src_type(op));
++    if (util_format_is_pure_uint(f))
++        return kind == nir_type_uint;
++    if (util_format_is_pure_sint(f))
++        return kind == nir_type_int;
++    return kind == nir_type_float;
++}
++bool active(const command_images &views, nir_intrinsic_instr *op, unsigned slot) {
++    if (slot >= PIPE_MAX_SHADER_IMAGES || !views.format[slot])
++        return false;
++    if (op->intrinsic == nir_intrinsic_image_size)
++        return true;
++    if (op->intrinsic == nir_intrinsic_image_load)
++        return views.readable & bit(slot);
++    if (!(views.writable & bit(slot)))
++        return false;
++    if (op->intrinsic != nir_intrinsic_image_store)
++        return views.readable & bit(slot);
++    if (nir_intrinsic_format(op) != PIPE_FORMAT_NONE)
++        return true;
++    return accepted(pipe_format(views.format[slot]), op);
++}
++// Use the same UIF sample ordering as v3d_nir_lower_txf_ms. Keep
++// imageSize in logical pixels and do not change an array layer.
++void specialize(nir_builder *b, nir_intrinsic_instr *op, const command_images &views,
++                unsigned slot) {
++    if (op->intrinsic == nir_intrinsic_image_store && nir_intrinsic_format(op) == PIPE_FORMAT_NONE)
++        nir_intrinsic_set_format(op, pipe_format(views.format[slot]));
++    if (nir_intrinsic_image_dim(op) != GLSL_SAMPLER_DIM_MS)
++        return;
++    nir_intrinsic_set_image_dim(op, GLSL_SAMPLER_DIM_2D);
++    if (op->intrinsic == nir_intrinsic_image_size || !(views.four_samples & bit(slot)))
++        return;
++    auto coord = op->src[1].ssa;
++    auto sample = op->src[2].ssa;
++    auto x = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, coord, 0), 1), nir_iand_imm(b, sample, 1));
++    auto y = nir_iadd(b, nir_ishl_imm(b, nir_channel(b, coord, 1), 1),
++                      nir_iand_imm(b, nir_ushr_imm(b, sample, 1), 1));
++    nir_src_rewrite(&op->src[1],
++                    nir_vec4(b, x, y, nir_channel(b, coord, 2), nir_channel(b, coord, 3)));
++}
++void lower(nir_builder *b, nir_intrinsic_instr *op, const command_images &views) {
++    const bool direct = nir_src_is_const(op->src[0]);
++    const bool value = op->intrinsic != nir_intrinsic_image_store;
++    const unsigned n = slots(b->shader);
++    b->cursor = nir_before_instr(&op->instr);
++    if (direct) {
++        auto slot = nir_src_as_uint(op->src[0]);
++        if (slot < n && active(views, op, slot)) {
++            specialize(b, op, views, slot);
++            return;
++        }
++    }
++    // Only the selected bound image may issue a memory operation. Feed
++    // zero to consumers when the index has no matching image.
++    nir_def *result = value ? nir_imm_zero(b, op->def.num_components, op->def.bit_size) : nullptr;
++    if (!direct) {
++        for (unsigned i = 0; i < n; ++i) {
++            if (!active(views, op, i))
++                continue;
++            auto unit = nir_imm_int(b, i);
++            auto test = nir_ieq(b, op->src[0].ssa, unit);
++            auto copy = nir_instr_as_intrinsic(nir_instr_clone(b->shader, &op->instr));
++            copy->src[0] = nir_src_for_ssa(unit);
++            nir_push_if(b, test);
++            nir_builder_instr_insert(b, &copy->instr);
++            b->cursor = nir_before_instr(&copy->instr);
++            specialize(b, copy, views, i);
++            b->cursor = nir_after_instr(&copy->instr);
++            nir_pop_if(b, nullptr);
++            if (value)
++                result = nir_if_phi(b, &copy->def, result);
++        }
++    }
++    if (value)
++        nir_def_rewrite_uses(&op->def, result);
++    nir_instr_remove(&op->instr);
++}
++} // namespace
++
++extern "C" uint64_t command_image_mask(nir_shader *shader) {
++    uint64_t mask = 0;
++    auto n = slots(shader);
++    nir_foreach_function_impl(fn, shader) nir_foreach_block(block, fn)
++        nir_foreach_instr(ins, block) {
++        if (ins->type != nir_instr_type_intrinsic)
++            continue;
++        auto op = nir_instr_as_intrinsic(ins);
++        if (!handled(op))
++            continue;
++        if (!nir_src_is_const(op->src[0]))
++            return n == 64 ? UINT64_MAX : bit(n) - 1;
++        auto i = nir_src_as_uint(op->src[0]);
++        if (i < n)
++            mask |= bit(i);
++    }
++    return mask;
++}
++
++extern "C" void command_image_digest(const command_images *views, unsigned char *id) {
++    // Same byte stream for the in-memory and disk caches. Zeroed unused
++    // slots cannot accidentally import a format from a different stage.
++    static constexpr char version[] = "v3d71-gl-image-store-v2";
++    blake3_hasher h;
++    _mesa_blake3_init(&h);
++    _mesa_blake3_update(&h, version, sizeof version);
++    _mesa_blake3_update(&h, id, BLAKE3_KEY_LEN);
++    _mesa_blake3_update(&h, &views->four_samples, sizeof views->four_samples);
++    _mesa_blake3_update(&h, &views->readable, sizeof views->readable);
++    _mesa_blake3_update(&h, &views->writable, sizeof views->writable);
++    _mesa_blake3_update(&h, views->format, sizeof views->format);
++    _mesa_blake3_final(&h, id);
++}
++extern "C" void command_image_lower(nir_shader *shader, const command_images *views) {
++    // Walk backwards. A dynamic access splits its block at the instruction.
++    nir_foreach_function_impl(fn, shader) {
++        auto b = nir_builder_create(fn);
++        nir_foreach_block_reverse_safe(block, fn) nir_foreach_instr_reverse_safe(ins, block) {
++            if (ins->type != nir_instr_type_intrinsic)
++                continue;
++            auto op = nir_instr_as_intrinsic(ins);
++            if (handled(op))
++                lower(&b, op, *views);
++        }
++        nir_progress(true, fn, nir_metadata_none);
++    }
++    nir_opt_dce(shader);
++    nir_shader_gather_info(shader, nir_shader_get_entrypoint(shader));
++}
+diff --git a/src/gallium/drivers/v3d/images.h b/src/gallium/drivers/v3d/images.h
+new file mode 100644
+index 0000000..b1d6984
+--- /dev/null
++++ b/src/gallium/drivers/v3d/images.h
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "compiler/nir/nir.h"
++#include "pipe/p_state.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct command_images {
++    uint64_t readable, writable, four_samples;
++    uint16_t format[PIPE_MAX_SHADER_IMAGES];
++};
++uint64_t command_image_mask(nir_shader *);
++void command_image_digest(const struct command_images *, unsigned char *);
++void command_image_lower(nir_shader *, const struct command_images *);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 36d09da..8a79c2e 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -5,6 +5,7 @@ files_libv3d = files(
+   'patches/patch_program.cpp',
+   'patches/dispatch.cpp',
+   'cube_nir.cpp',
++  'images.cpp',
+   'v3d_blit.c',
+   'v3d_bufmgr.c',
+   'v3d_bufmgr.h',
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 3233d00..18f3a42 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -245,6 +245,7 @@ struct v3d_uncompiled_shader {
+         uint16_t tf_specs_psiz[16];
+         uint32_t num_tf_specs;
+ 
++        uint64_t command_image_mask;
+         /* For caching */
+         unsigned char blake3[BLAKE3_KEY_LEN];
+ };
+@@ -944,10 +945,12 @@ bool v3d_render_condition_check(struct v3d_context *v3d);
+ #ifdef ENABLE_SHADER_CACHE
+ struct v3d_compiled_shader *v3d_disk_cache_retrieve(struct v3d_context *v3d,
+                                                     const struct v3d_key *key,
++                                                    const unsigned char *shader_id,
+                                                     const struct v3d_uncompiled_shader *uncompiled);
+ 
+ void v3d_disk_cache_store(struct v3d_context *v3d,
+                           const struct v3d_key *key,
++                          const unsigned char *shader_id,
+                           const struct v3d_uncompiled_shader *uncompiled,
+                           const struct v3d_compiled_shader *shader,
+                           uint64_t *qpu_insts,
+diff --git a/src/gallium/drivers/v3d/v3d_disk_cache.c b/src/gallium/drivers/v3d/v3d_disk_cache.c
+index 83a29ce..025fdf6 100644
+--- a/src/gallium/drivers/v3d/v3d_disk_cache.c
++++ b/src/gallium/drivers/v3d/v3d_disk_cache.c
+@@ -71,6 +71,7 @@ static void
+ v3d_disk_cache_compute_key(struct disk_cache *cache,
+                            const struct v3d_key *key,
+                            cache_key cache_key,
++                           const unsigned char *shader_id,
+                            const struct v3d_uncompiled_shader *uncompiled)
+ {
+         assert(cache);
+@@ -85,7 +86,7 @@ v3d_disk_cache_compute_key(struct disk_cache *cache,
+         struct blob blob;
+         blob_init(&blob);
+         blob_write_bytes(&blob, ckey, ckey_size);
+-        blob_write_bytes(&blob, uncompiled->blake3, BLAKE3_KEY_LEN);
++        blob_write_bytes(&blob, shader_id, BLAKE3_KEY_LEN);
+ 
+         disk_cache_compute_key(cache, blob.data, blob.size, cache_key);
+ 
+@@ -96,6 +97,7 @@ v3d_disk_cache_compute_key(struct disk_cache *cache,
+ struct v3d_compiled_shader *
+ v3d_disk_cache_retrieve(struct v3d_context *v3d,
+                         const struct v3d_key *key,
++                        const unsigned char *shader_id,
+                         const struct v3d_uncompiled_shader *uncompiled)
+ {
+         struct v3d_screen *screen = v3d->screen;
+@@ -108,7 +110,7 @@ v3d_disk_cache_retrieve(struct v3d_context *v3d,
+         nir_shader *nir = uncompiled->base.ir.nir;
+ 
+         cache_key cache_key;
+-        v3d_disk_cache_compute_key(cache, key, cache_key, uncompiled);
++        v3d_disk_cache_compute_key(cache, key, cache_key, shader_id, uncompiled);
+ 
+         size_t buffer_size;
+         void *buffer = disk_cache_get(cache, cache_key, &buffer_size);
+@@ -182,6 +184,7 @@ fail:
+ void
+ v3d_disk_cache_store(struct v3d_context *v3d,
+                      const struct v3d_key *key,
++                     const unsigned char *shader_id,
+                      const struct v3d_uncompiled_shader *uncompiled,
+                      const struct v3d_compiled_shader *shader,
+                      uint64_t *qpu_insts,
+@@ -197,7 +200,7 @@ v3d_disk_cache_store(struct v3d_context *v3d,
+         nir_shader *nir = uncompiled->base.ir.nir;
+ 
+         cache_key cache_key;
+-        v3d_disk_cache_compute_key(cache, key, cache_key, uncompiled);
++        v3d_disk_cache_compute_key(cache, key, cache_key, shader_id, uncompiled);
+ 
+         if (V3D_DBG(CACHE)) {
+                 char blake3[BLAKE3_HEX_LEN];
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index 5fac0da..9e427d9 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -38,6 +38,7 @@
+ #include "compiler/v3d_compiler.h"
+ #include "v3d_context.h"
+ #include "cube_variant.hpp"
++#include "images.h"
+ /* packets here are the same across V3D versions. */
+ #include "broadcom/cle/v3d_packet_v42_pack.h"
+ 
+@@ -411,6 +412,8 @@ v3d_uncompiled_shader_create(struct pipe_context *pctx,
+ 
+         so->base.type = PIPE_SHADER_IR_NIR;
+         so->base.ir.nir = s;
++        so->command_image_mask = v3d->screen->base.caps.image_store_formatted ?
++                                 command_image_mask(s) : 0;
+ 
+         /* Generate blake3 from NIR for caching */
+         struct blob blob;
+@@ -491,6 +494,26 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+         struct v3d_cache_key cache_key;
+         cache_key.key = key;
+         memcpy(cache_key.blake3, uncompiled->blake3, sizeof(cache_key.blake3));
++        struct command_images views;
++        if (uncompiled->command_image_mask) {
++                uint64_t mask = uncompiled->command_image_mask;
++                const struct v3d_shaderimg_stateobj *state = &v3d->shaderimg[s->info.stage];
++                memset(&views, 0, sizeof(views));
++                while (mask) {
++                        const unsigned i = u_bit_scan64(&mask);
++                        const struct pipe_image_view *v = &state->si[i].base;
++                        if (!v->resource || !BITSET_TEST(state->enabled_mask, i))
++                                continue;
++                        views.format[i] = v->format;
++                        if (v->resource->nr_samples == 4)
++                                views.four_samples |= BITFIELD64_BIT(i);
++                        if (v->access & PIPE_IMAGE_ACCESS_READ)
++                                views.readable |= BITFIELD64_BIT(i);
++                        if (v->access & PIPE_IMAGE_ACCESS_WRITE)
++                                views.writable |= BITFIELD64_BIT(i);
++                }
++                command_image_digest(&views, cache_key.blake3);
++        }
+         struct hash_entry *entry = _mesa_hash_table_search(ht, &cache_key);
+         if (entry)
+                 return entry->data;
+@@ -504,7 +527,7 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+         struct v3d_compiled_shader *shader = NULL;
+ 
+ #ifdef ENABLE_SHADER_CACHE
+-        shader = v3d_disk_cache_retrieve(v3d, key, uncompiled);
++        shader = v3d_disk_cache_retrieve(v3d, key, cache_key.blake3, uncompiled);
+ #endif
+         if (!shader) {
+                 shader = rzalloc(NULL, struct v3d_compiled_shader);
+@@ -513,6 +536,11 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                 uint64_t *qpu_insts;
+ 
+                 nir_shader *variant = command_cube_variant(s, key->command_cube_mask);
++                if (uncompiled->command_image_mask) {
++                        if (!variant)
++                                variant = nir_shader_clone(NULL, s);
++                        command_image_lower(variant, &views);
++                }
+                 qpu_insts = v3d_compile(v3d->screen->compiler, key,
+                                         &shader->prog_data.base, variant ? variant : s,
+                                         v3d_shader_debug_output,
+@@ -537,7 +565,7 @@ v3d_get_compiled_shader(struct v3d_context *v3d,
+                 }
+ 
+ #ifdef ENABLE_SHADER_CACHE
+-                v3d_disk_cache_store(v3d, key, uncompiled,
++                v3d_disk_cache_store(v3d, key, cache_key.blake3, uncompiled,
+                                      shader, qpu_insts, shader->qpu_size);
+ #endif
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index e6e1c51..29f5702 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -373,7 +373,9 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+ 
+         caps->texture_buffer_offset_alignment = V3D_TMU_TEXEL_ALIGN;
+ 
+-        caps->image_store_formatted = false;
++        caps->image_store_formatted =
++                screen->devinfo.ver == 71 && screen->devinfo.rev == 10 &&
++                screen->devinfo.compat_rev == 2 && screen->has_cache_flush && screen->has_csd;
+ 
+         caps->native_fence_fd = true;
+ 
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index 727eb2d..abc344a 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -1475,6 +1475,7 @@ v3d_set_shader_images(struct pipe_context *pctx,
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
+         struct v3d_shaderimg_stateobj *so = &v3d->shaderimg[shader];
++        bool changed = false;
+ 
+         if (images) {
+                 for (unsigned i = 0; i < count; i++) {
+@@ -1488,6 +1489,7 @@ v3d_set_shader_images(struct pipe_context *pctx,
+                                     sizeof(iview->base.u)))
+                                 continue;
+ 
++                        changed = true;
+                         util_copy_image_view(&iview->base, &images[i]);
+ 
+                         if (iview->base.resource) {
+@@ -1505,6 +1507,7 @@ v3d_set_shader_images(struct pipe_context *pctx,
+                         unsigned n = i + start;
+                         struct v3d_image_view *iview = &so->si[n];
+ 
++                        changed |= iview->base.resource != NULL;
+                         pipe_resource_reference(&iview->base.resource, NULL);
+                         pipe_resource_reference(&iview->tex_state, NULL);
+                 }
+@@ -1513,6 +1516,12 @@ v3d_set_shader_images(struct pipe_context *pctx,
+         }
+ 
+         v3d->dirty |= V3D_DIRTY_SHADER_IMAGE;
++        /* Image formats can change the program. A compute binding must
++         * survive an intervening draw and vice versa. */
++        if (changed && v3d->screen->base.caps.image_store_formatted &&
++            (shader == MESA_SHADER_VERTEX || shader == MESA_SHADER_GEOMETRY ||
++             shader == MESA_SHADER_FRAGMENT || shader == MESA_SHADER_COMPUTE))
++                v3d_flag_dirty_sampler_state(v3d, shader);
+ 
+         if (unbind_num_trailing_slots) {
+                 v3d_set_shader_images(pctx, shader, start + count,

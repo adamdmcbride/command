@@ -1,0 +1,226 @@
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.c b/src/broadcom/vulkan/v3dv_descriptor_set.c
+index ba98b77..5050a7f 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -1219,7 +1219,9 @@ write_descriptor_info(struct v3dv_device *device, void *desc_map,
+    if (iview) {
+       info.width = iview->vk.extent.width;
+       info.height = iview->vk.extent.height;
+-      info.depth = iview->vk.extent.depth;
++      info.depth = desc_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
++                   iview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D ?
++                   iview->vk.storage.z_slice_count : iview->vk.extent.depth;
+       info.array_size = iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ?
+          iview->vk.layer_count / 6 : iview->vk.layer_count;
+       info.levels = iview->vk.level_count;
+@@ -1298,8 +1300,8 @@ write_image_descriptor(struct v3dv_device *device,
+          void *plane_desc_map = desc_map + offset;
+ 
+          const uint32_t tex_state_index =
+-            iview->vk.view_type != VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ||
+-            desc_type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? 0 : 1;
++            desc_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
++            v3dv_image_view_has_storage_state(iview) ? 1 : 0;
+          memcpy(plane_desc_map,
+                 iview->planes[plane].texture_shader_state[tex_state_index],
+                 sizeof(iview->planes[plane].texture_shader_state[0]));
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index e0845c4..28470d0 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -251,6 +251,8 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .KHR_pipeline_binary                  = true,
+       .KHR_cooperative_matrix               = true,
+       .EXT_dynamic_rendering_unused_attachments = true,
++      .EXT_image_2d_view_of_3d              = true,
++      .EXT_image_sliced_view_of_3d          = true,
+       .KHR_push_descriptor                  = true,
+       .KHR_separate_depth_stencil_layouts   = true,
+       .KHR_shader_expect_assume             = true,
+@@ -624,6 +626,15 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* VK_EXT_dynamic_rendering_unused_attachments */
+       .dynamicRenderingUnusedAttachments = true,
+ 
++      /* VK_EXT_image_2d_view_of_3d: one level of a 3D image as a 2D texture
++       * (v3dvx_image.c). Sparse is not supported.
++       */
++      .image2DViewOf3D = true,
++      .sampler2DViewOf3D = true,
++
++      /* VK_EXT_image_sliced_view_of_3d */
++      .imageSlicedViewOf3D = true,
++
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexLast = true,
+       /* The binner captures primitives in their vertex order. */
+diff --git a/src/broadcom/vulkan/v3dv_image.h b/src/broadcom/vulkan/v3dv_image.h
+index 220c03e..be3a673 100644
+--- a/src/broadcom/vulkan/v3dv_image.h
++++ b/src/broadcom/vulkan/v3dv_image.h
+@@ -210,6 +210,20 @@ struct v3dv_image_view {
+    struct v3dv_image_view *shadow;
+ };
+ 
++/* Views with a separate texture shader state (index 1) for storage
++ * descriptors: cube arrays (the depth counts faces, not cubes) and 3D views
++ * with a slice range (VK_EXT_image_sliced_view_of_3d).
++ */
++static inline bool
++v3dv_image_view_has_storage_state(const struct v3dv_image_view *iview)
++{
++   return iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ||
++          (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D &&
++           (iview->vk.storage.z_slice_offset != 0 ||
++            iview->vk.storage.z_slice_count != iview->vk.extent.depth));
++}
++
++
+ VkResult v3dv_create_image_view(struct v3dv_device *device,
+                                 const VkImageViewCreateInfo *pCreateInfo,
+                                 VkImageView *pView);
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index 7a6e118..d6bebf4 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -415,6 +415,10 @@ get_texture_size_from_image_view(struct v3dv_image_view *image_view,
+    case QUNIFORM_TEXTURE_HEIGHT:
+       return image_view->vk.extent.height;
+    case QUNIFORM_IMAGE_DEPTH:
++      /* Storage access sees the slice range (image_sliced_view_of_3d) */
++      if (image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D)
++         return image_view->vk.storage.z_slice_count;
++      return image_view->vk.extent.depth;
+    case QUNIFORM_TEXTURE_DEPTH:
+       return image_view->vk.extent.depth;
+    case QUNIFORM_IMAGE_ARRAY_SIZE:
+diff --git a/src/broadcom/vulkan/v3dvx_image.c b/src/broadcom/vulkan/v3dvx_image.c
+index 6107670..8e4b9cb 100644
+--- a/src/broadcom/vulkan/v3dvx_image.c
++++ b/src/broadcom/vulkan/v3dvx_image.c
+@@ -34,15 +34,30 @@
+ static void
+ pack_texture_shader_state_helper(struct v3dv_device *device,
+                                  struct v3dv_image_view *image_view,
+-                                 bool for_cube_map_array_storage)
++                                 bool for_storage)
+ {
+-   assert(!for_cube_map_array_storage ||
+-          image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
+-   const uint32_t index = for_cube_map_array_storage ? 1 : 0;
++   assert(!for_storage || v3dv_image_view_has_storage_state(image_view));
++   const uint32_t index = for_storage ? 1 : 0;
++   const bool for_cube_map_array_storage =
++      for_storage && image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+ 
+    assert(image_view->vk.image);
+    const struct v3dv_image *image = (struct v3dv_image *) image_view->vk.image;
+ 
++   /* VK_EXT_image_2d_view_of_3d / VK_EXT_image_sliced_view_of_3d: a 2D
++    * (array) view of a 3D image, or the storage state of a sliced 3D view,
++    * sees one mip level and a range of its depth slices. Describe that
++    * level as level 0 of a texture starting at the first slice.
++    */
++   const bool view_2d_of_3d = image->vk.image_type == VK_IMAGE_TYPE_3D &&
++                              image_view->vk.view_type != VK_IMAGE_VIEW_TYPE_3D;
++   const bool sliced = for_storage && !for_cube_map_array_storage;
++   const bool one_level = view_2d_of_3d || sliced;
++   assert(!one_level || image_view->vk.level_count == 1);
++   const uint32_t level0 = one_level ? image_view->vk.base_mip_level : 0;
++   const uint32_t first_layer = sliced ? image_view->vk.storage.z_slice_offset :
++                                         image_view->vk.base_array_layer;
++
+    assert(image->vk.samples == VK_SAMPLE_COUNT_1_BIT ||
+           image->vk.samples == VK_SAMPLE_COUNT_4_BIT);
+    const uint32_t msaa_scale = image->vk.samples == VK_SAMPLE_COUNT_1_BIT ? 1 : 2;
+@@ -51,23 +66,25 @@ pack_texture_shader_state_helper(struct v3dv_device *device,
+       uint8_t iplane = image_view->planes[plane].image_plane;
+       v3dvx_pack(image_view->planes[plane].texture_shader_state[index], TEXTURE_SHADER_STATE, tex) {
+ 
++         const struct v3d_resource_slice *slice0 =
++            &image->planes[iplane].slices[level0];
+          tex.level_0_is_strictly_uif =
+-            (image->planes[iplane].slices[0].tiling == V3D_TILING_UIF_XOR ||
+-             image->planes[iplane].slices[0].tiling == V3D_TILING_UIF_NO_XOR);
++            (slice0->tiling == V3D_TILING_UIF_XOR ||
++             slice0->tiling == V3D_TILING_UIF_NO_XOR);
+ 
+-         tex.level_0_xor_enable = (image->planes[iplane].slices[0].tiling == V3D_TILING_UIF_XOR);
++         tex.level_0_xor_enable = (slice0->tiling == V3D_TILING_UIF_XOR);
+ 
+          /* If we ever set tex.uif_xor_disable we also need to flag
+           * tex.extended here.
+           */
+          if (tex.level_0_is_strictly_uif) {
+-             tex.level_0_ub_pad = image->planes[iplane].slices[0].ub_pad;
++             tex.level_0_ub_pad = slice0->ub_pad;
+              tex.extended = true;
+          }
+ 
+-         tex.base_level = image_view->vk.base_mip_level;
+-         tex.max_level = image_view->vk.base_mip_level +
+-                         image_view->vk.level_count - 1;
++         tex.base_level = one_level ? 0 : image_view->vk.base_mip_level;
++         tex.max_level = one_level ? 0 : image_view->vk.base_mip_level +
++                                         image_view->vk.level_count - 1;
+ 
+          tex.swizzle_r = v3d_translate_pipe_swizzle(image_view->planes[plane].swizzle[0]);
+          tex.swizzle_g = v3d_translate_pipe_swizzle(image_view->planes[plane].swizzle[1]);
+@@ -76,7 +93,9 @@ pack_texture_shader_state_helper(struct v3dv_device *device,
+ 
+          tex.texture_type = image_view->format->planes[plane].tex_type;
+ 
+-         if (image->vk.image_type == VK_IMAGE_TYPE_3D) {
++         if (sliced) {
++            tex.image_depth = image_view->vk.storage.z_slice_count;
++         } else if (image->vk.image_type == VK_IMAGE_TYPE_3D && !view_2d_of_3d) {
+             tex.image_depth = image->vk.extent.depth;
+          } else {
+             tex.image_depth = image_view->vk.layer_count;
+@@ -92,8 +111,10 @@ pack_texture_shader_state_helper(struct v3dv_device *device,
+             tex.image_depth /= 6;
+          }
+ 
+-         tex.image_height = image->planes[iplane].height * msaa_scale;
+-         tex.image_width = image->planes[iplane].width * msaa_scale;
++         tex.image_height =
++            u_minify(image->planes[iplane].height, level0) * msaa_scale;
++         tex.image_width =
++            u_minify(image->planes[iplane].width, level0) * msaa_scale;
+ 
+          /* On 4.x, the height of a 1D texture is redefined to be the
+           * upper 14 bits of the width (which is only usable with txf).
+@@ -104,7 +125,14 @@ pack_texture_shader_state_helper(struct v3dv_device *device,
+          tex.image_width &= (1 << 14) - 1;
+          tex.image_height &= (1 << 14) - 1;
+ 
+-         tex.array_stride_64_byte_aligned = image->planes[iplane].cube_map_stride / 64;
++         if (view_2d_of_3d) {
++            /* The depth slices of the level are the array layers */
++            assert(slice0->size % 64 == 0);
++            tex.array_stride_64_byte_aligned = slice0->size / 64;
++         } else {
++            tex.array_stride_64_byte_aligned =
++               image->planes[iplane].cube_map_stride / 64;
++         }
+ 
+          /* At this point we don't have the job. That's the reason the first
+           * parameter is NULL, to avoid a crash when cl_pack_emit_reloc tries to
+@@ -113,8 +141,7 @@ pack_texture_shader_state_helper(struct v3dv_device *device,
+           */
+          const uint32_t base_offset =
+             image->planes[iplane].mem->bo->offset +
+-            v3dv_layer_offset(image, 0, image_view->vk.base_array_layer,
+-                              iplane);
++            v3dv_layer_offset(image, level0, first_layer, iplane);
+          tex.texture_base_pointer = v3dv_cl_address(NULL, base_offset);
+ 
+          bool is_srgb = vk_format_is_srgb(image_view->vk.format);
+@@ -170,7 +197,7 @@ v3dX(pack_texture_shader_state)(struct v3dv_device *device,
+                                 struct v3dv_image_view *iview)
+ {
+    pack_texture_shader_state_helper(device, iview, false);
+-   if (iview->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
++   if (v3dv_image_view_has_storage_state(iview))
+       pack_texture_shader_state_helper(device, iview, true);
+ }
+ 

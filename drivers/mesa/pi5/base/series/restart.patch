@@ -1,0 +1,165 @@
+--- a/src/gallium/drivers/v3d/v3d_count.cpp
++++ b/src/gallium/drivers/v3d/v3d_count.cpp
+@@ -6,6 +6,9 @@
+ #include <cstring>
+ #include <memory>
+ #include <new>
++#include "util/u_draw.h"
++#include "util/u_prim.h"
++#include <cstdlib>
+ 
+ // Private GL path. Keep the original hardware fetch and gl_VertexID.
+ // In an indexed indirect command the fourth word is the signed bias.
+@@ -106,3 +109,111 @@
+    out->indirect_draw_count_offset = 0;
+    return true;
+ }
++
++namespace {
++struct RestartPlan {
++   std::unique_ptr<pipe_draw_start_count_bias[]> draws;
++   unsigned count = 0;
++};
++
++// Count and materialize while the same mapping is live. Empty spans and
++// incomplete primitives produce no work. A failed allocation is distinct.
++static bool plan_spans(const u_indirect_params &row, const uint8_t *data,
++                       RestartPlan &plan)
++{
++   const auto &info = row.info;
++   const auto &draw = row.draw;
++   for (unsigned pass = 0; pass < 2; ++pass) {
++      unsigned begin = 0, n = 0;
++      for (unsigned i = 0; i <= draw.count; ++i) {
++         if (i != draw.count) {
++            uint32_t value = 0;
++            std::memcpy(&value, data + i * info.index_size, info.index_size);
++            if (value != info.restart_index)
++               continue;
++         }
++         unsigned length = i - begin;
++         if (length && u_trim_pipe_prim(info.mode, &length)) {
++            if (pass) {
++               if (n >= plan.count)
++                  return false;
++               plan.draws[n] = { draw.start + begin, length, draw.index_bias };
++            }
++            ++n;
++         }
++         begin = i + 1;
++      }
++      if (pass)
++         return n == plan.count;
++      if (!n)
++         return true;
++      plan.count = n;
++      plan.draws.reset(new (std::nothrow) pipe_draw_start_count_bias[n]);
++      if (!plan.draws)
++         return false;
++   }
++   return false;
++}
++}
++// A custom restart marker must be split in software. Read every command
++// before splitting, otherwise the restart helper ignores both base fields.
++// Only source records advance the draw ID. Their constituent spans share it.
++bool v3d_restart_commands(pipe_context *ctx, const pipe_draw_info *info, unsigned first,
++                          const pipe_draw_indirect_info *in)
++{
++   const unsigned size = info->index_size;
++   if ((size != 1 && size != 2 && size != 4) || !info->primitive_restart ||
++       info->has_user_indices || !info->index.resource)
++      return false;
++   pipe_draw_indirect_info resolved;
++   if (!v3d_resolve_count(ctx, info, in, &resolved))
++      return false;
++   const unsigned count = resolved.draw_count;
++   if (!count)
++      return true;
++   if (count - 1 > UINT32_MAX - first ||
++       uint64_t(resolved.offset) + uint64_t(count - 1) * resolved.stride + 20 > INT32_MAX)
++      return false;
++
++   // Gallium stride zero reuses the same command. Read that record once.
++   if (!resolved.stride)
++      resolved.draw_count = 1;
++   unsigned n = 0;
++   std::unique_ptr<u_indirect_params, decltype(&std::free)> rows(
++      util_draw_indirect_read(ctx, info, &resolved, &n), &std::free);
++   if (!rows || n != resolved.draw_count)
++      return false;
++   std::unique_ptr<RestartPlan[]> plans(new (std::nothrow) RestartPlan[n]);
++   if (!plans)
++      return false;
++   // No command is submitted until every index mapping and split succeeds.
++   for (unsigned i = 0; i < n; ++i) {
++      const auto &row = rows.get()[i];
++      if (!row.draw.count || !row.info.instance_count)
++         continue;
++      const uint64_t end = (uint64_t(row.draw.start) + row.draw.count) * size;
++      if (end > info->index.resource->width0 || end > INT32_MAX)
++         return false;
++      pipe_transfer *transfer = nullptr;
++      const void *p = pipe_buffer_map_range(ctx, info->index.resource,
++                                             row.draw.start * size, row.draw.count * size,
++                                             PIPE_MAP_READ, &transfer);
++      if (!p || !transfer)
++         return false;
++      const bool ok = plan_spans(row, static_cast<const uint8_t *>(p), plans[i]);
++      pipe_buffer_unmap(ctx, transfer);
++      if (!ok)
++         return false;
++   }
++   for (unsigned i = 0; i < count; ++i) {
++      const unsigned k = resolved.stride ? i : 0;
++      if (!plans[k].count)
++         continue;
++      auto span = rows.get()[k].info;
++      span.primitive_restart = false;
++      span.increment_draw_id = false;
++      span.index_bounds_valid = false;
++      ctx->draw_vbo(ctx, &span, first + i, nullptr, plans[k].draws.get(), plans[k].count);
++   }
++   return true;
++}
+--- a/src/gallium/drivers/v3d/v3d_count.h
++++ b/src/gallium/drivers/v3d/v3d_count.h
+@@ -14,6 +14,8 @@
+ bool v3d_submit_bias_batch(struct pipe_context *, const struct pipe_draw_info *, unsigned,
+                            const struct pipe_draw_indirect_info *,
+                            const struct pipe_draw_start_count_bias *, v3d_bias_submit_fn);
++bool v3d_restart_commands(struct pipe_context *, const struct pipe_draw_info *, unsigned,
++                          const struct pipe_draw_indirect_info *);
+ bool v3d_split_draw_id(bool reads_id, unsigned records, unsigned stride);
+ bool v3d_update_draw_id(unsigned *current, unsigned next);
+ bool v3d_resolve_count(struct pipe_context *, const struct pipe_draw_info *,
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1192,6 +1192,13 @@
+ #endif
+ 
+ #if V3D_VERSION == 71
++        if (indirect && indirect->buffer && info->index_size && info->primitive_restart &&
++            info->restart_index != util_prim_restart_index_from_size(info->index_size)) {
++                if (!v3d_restart_commands(pctx, info, drawid_offset, indirect))
++                        mesa_loge("Failed to prepare V3D indirect restart commands");
++                return;
++        }
++
+         const bool reads_bias = info->index_size && v3d->prog.bind_vs &&
+                 BITSET_TEST(v3d->prog.bind_vs->base.ir.nir->info.system_values_read,
+                             SYSTEM_VALUE_BASE_VERTEX);
+@@ -1310,7 +1317,13 @@
+             info->index_size) {
+                 uint32_t mask = util_prim_restart_index_from_size(info->index_size);
+                 if (info->restart_index != mask) {
++#if V3D_VERSION == 71
++                        struct pipe_draw_info span = *info;
++                        span.increment_draw_id = false;
++                        util_draw_vbo_without_prim_restart(pctx, &span, drawid_offset, indirect, &draws[0]);
++#else
+                         util_draw_vbo_without_prim_restart(pctx, info, drawid_offset, indirect, &draws[0]);
++#endif
+                         return;
+                 }
+         }

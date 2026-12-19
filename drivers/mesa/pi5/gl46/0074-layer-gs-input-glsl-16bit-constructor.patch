@@ -1,0 +1,58 @@
+From 4b037010ffed9c2a46d23ba1753c430f3d8bef02 Mon Sep 17 00:00:00 2001
+From: claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 08:11:54 -0500
+Subject: [PATCH] v3d layer GS input created directly; GLSL 16-bit constants in
+ inline vector constructors
+
+---
+ src/compiler/glsl/ast_function.cpp     |  9 +++++++++
+ src/gallium/drivers/v3d/v3d_vs_layer.c | 13 ++++++++++---
+ 2 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/src/compiler/glsl/ast_function.cpp b/src/compiler/glsl/ast_function.cpp
+index cf28676..8e9780a 100644
+--- a/src/compiler/glsl/ast_function.cpp
++++ b/src/compiler/glsl/ast_function.cpp
+@@ -1569,6 +1569,15 @@ emit_inline_vector_constructor(const glsl_type *type,
+                case GLSL_TYPE_INT64:
+                   data.i64[i + base_component] = c->get_int64_component(i);
+                   break;
++               case GLSL_TYPE_FLOAT16:
++                  data.f16[i + base_component] = c->get_float16_component(i);
++                  break;
++               case GLSL_TYPE_UINT16:
++                  data.u16[i + base_component] = c->get_uint16_component(i);
++                  break;
++               case GLSL_TYPE_INT16:
++                  data.i16[i + base_component] = c->get_int16_component(i);
++                  break;
+                default:
+                   assert(!"Should not get here.");
+                   break;
+diff --git a/src/gallium/drivers/v3d/v3d_vs_layer.c b/src/gallium/drivers/v3d/v3d_vs_layer.c
+index c473bd6..1dc70da 100644
+--- a/src/gallium/drivers/v3d/v3d_vs_layer.c
++++ b/src/gallium/drivers/v3d/v3d_vs_layer.c
+@@ -35,9 +35,16 @@ forward_layer(nir_shader *gs, enum mesa_prim prim, bool view)
+ {
+         nir_variable *in = NULL;
+         if (!view) {
+-                in = nir_create_variable_with_location(
+-                        gs, nir_var_shader_in, VARYING_SLOT_LAYER,
+-                        glsl_array_type(glsl_int_type(), mesa_vertices_per_prim(prim), 0));
++                /* A sized per-vertex array: nir_create_variable_with_location()
++                 * only takes scalars, vectors and unsized arrays (it asserts),
++                 * so create it directly; one input slot, as that helper does.
++                 */
++                in = nir_variable_create(
++                        gs, nir_var_shader_in,
++                        glsl_array_type(glsl_int_type(), mesa_vertices_per_prim(prim), 0),
++                        "gl_in_Layer");
++                in->data.location = VARYING_SLOT_LAYER;
++                in->data.driver_location = gs->num_inputs++;
+                 in->data.interpolation = INTERP_MODE_FLAT;
+         }
+         nir_variable *out = nir_create_variable_with_location(
+-- 
+2.54.0 (Apple Git-157)
+

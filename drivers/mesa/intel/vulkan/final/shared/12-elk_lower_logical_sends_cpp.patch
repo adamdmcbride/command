@@ -1,0 +1,34 @@
+diff --git a/src/intel/compiler/elk/elk_lower_logical_sends.cpp b/src/intel/compiler/elk/elk_lower_logical_sends.cpp
+index 368c234..5ebaa42 100644
+--- a/src/intel/compiler/elk/elk_lower_logical_sends.cpp
++++ b/src/intel/compiler/elk/elk_lower_logical_sends.cpp
+@@ -693,8 +693,14 @@ lower_sampler_logical_send_gfx7(const fs_builder &bld, elk_fs_inst *inst, elk_op
+    assert((surface.file == BAD_FILE) != (surface_handle.file == BAD_FILE));
+    assert((sampler.file == BAD_FILE) != (sampler_handle.file == BAD_FILE));
+ 
++   /* For opcodes other than TG4_OFFSET, tg4_offset is a packed runtime
++    * texel offset for header DWord 2.
++    */
++   const bool runtime_offset = op != ELK_SHADER_OPCODE_TG4_OFFSET &&
++                               tg4_offset.file != BAD_FILE;
++
+    if (op == ELK_SHADER_OPCODE_TG4 || op == ELK_SHADER_OPCODE_TG4_OFFSET ||
+-       inst->offset != 0 || inst->eot ||
++       inst->offset != 0 || inst->eot || runtime_offset ||
+        op == ELK_SHADER_OPCODE_SAMPLEINFO ||
+        sampler_handle.file != BAD_FILE ||
+        is_high_sampler(devinfo, sampler) ||
+@@ -729,7 +735,12 @@ lower_sampler_logical_send_gfx7(const fs_builder &bld, elk_fs_inst *inst, elk_op
+       const fs_builder ubld = bld.exec_all().group(8 * reg_unit(devinfo), 0);
+       const fs_builder ubld1 = ubld.group(1, 0);
+       ubld.MOV(header, retype(elk_vec8_grf(0, 0), ELK_REGISTER_TYPE_UD));
+-      if (inst->offset) {
++      if (runtime_offset && tg4_offset.file == IMM) {
++         /* Copy propagation may have folded the packed offset. */
++         ubld1.MOV(component(header, 2), elk_imm_ud(inst->offset | tg4_offset.ud));
++      } else if (runtime_offset) {
++         ubld1.OR(component(header, 2), tg4_offset, elk_imm_ud(inst->offset));
++      } else if (inst->offset) {
+          ubld1.MOV(component(header, 2), elk_imm_ud(inst->offset));
+       } else if (bld.shader->stage != MESA_SHADER_VERTEX &&
+                  bld.shader->stage != MESA_SHADER_FRAGMENT) {
