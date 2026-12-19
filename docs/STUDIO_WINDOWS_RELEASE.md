@@ -176,3 +176,12 @@ Not a fault: `ces.exe` "disappearing" was the first install failing on a folder 
 - The world-export test no longer fails when run in parallel: 0 of 8 runs, down from about 1 in 4.
 - Not on Windows yet: AI sign-in, local AI model making, a sandbox for games being checked, building other platforms from Windows,
   and a native Windows build of the studio (it is cross-built on a Mac). The Cloudflare log receiver is not deployed. The release is not code-signed.
+
+## 2026-12-19: v0.3.1 published (R-0709)
+
+- Built from main `d842f824c` with the freshness check passed (`test_build: false`), reusing the Windows kit, which is unchanged since 0.3.0. Launcher version 0.3.1.
+  https://github.com/adamdmcbride/command/releases/tag/v0.3.1 is now GitHub's latest release.
+- PC, fresh 0.3.1 install: install, launcher version, real release settings (GitHub, no test address), new game, headless play,
+  check, tool events and uninstall all passed.
+- PC, after publishing: a real 0.3.0 install downloaded from GitHub found 0.3.1, downloaded and verified it, switched on restart
+  (the launcher too), reported no further update, played a game and uninstalled. The 0.3.1 Setup from GitHub matched `SHA256SUMS`.
