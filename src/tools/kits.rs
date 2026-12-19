@@ -1,4 +1,5 @@
 //! Games for iPhone, iPad, Apple TV, Windows and a Raspberry Pi 5 (pi.rs). Each has its engine in a kit, which the engine's build.sh makes once.
+use super::own::Real;
 use super::own::{self, Bench};
 use super::{build, game};
 use serde_json::{json, Value};
@@ -26,7 +27,7 @@ fn kit_root() -> PathBuf {
 /// The game program of a platform's kit, if this Mac has it.
 fn kit(platform: &str, program: &str) -> Option<PathBuf> {
     let place = kit_root();
-    place.join(platform).join(program).canonicalize().ok().filter(|path| path.is_file())
+    place.join(platform).join(program).real().ok().filter(|path| path.is_file())
 }
 
 fn none(platform: &str) -> String {
@@ -205,7 +206,7 @@ fn linux_program(root: &Path, kind: &str) -> Result<Option<PathBuf>, String> {
 }
 
 fn desktop_program(root: &Path, kind: &str, leaf: &str) -> Result<Option<PathBuf>, String> {
-    let root = match root.canonicalize() {
+    let root = match root.real() {
         Ok(path) => path,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.to_string()),

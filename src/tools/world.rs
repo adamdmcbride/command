@@ -1,5 +1,6 @@
 //! A sentence to a CommandMap. Terrain is complete before the first frame so the
 //! camera and all later additions share the same surface.
+use super::own::Real;
 use super::{make::Asked, own, stood::stood};
 use crate::{
     land::Land,
@@ -718,7 +719,7 @@ pub(super) fn generate(
         "points":land.wide,"metres":256,"sky":plan.sky,"light":plan.light,"water":low<0.,"sea":plan.island||plan.coast,
         "low":low,"high":high,"lava":plan.sky=="volcanic","surfaces":[soil,"dirt","stone","snow"],"models":{},"places":[]});
     let mut steps = vec![];
-    let library = match home.join("kits").canonicalize() {
+    let library = match home.join("kits").real() {
         Ok(path) => Some(path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.to_string()),

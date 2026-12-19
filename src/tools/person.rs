@@ -1,12 +1,13 @@
 //! What a person playing says to the AI. They say it to ces itself, in a window of the system's, and it is kept where no game can
 //! write: so nothing that a game does can pass for it.
+use super::own::Real;
 use super::own;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn kept(project: &Path) -> Option<PathBuf> {
-    let support = super::own::support().canonicalize().ok()?;
+    let support = super::own::support().real().ok()?;
     let hash = crate::hash(project.to_string_lossy().bytes().map(u64::from));
     Some(support.join(format!("Command Engine/said/{hash:016x}.txt")))
 }

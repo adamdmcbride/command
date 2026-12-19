@@ -2,10 +2,7 @@
 //! Payload names are fixed here. Project files can never supply executable paths.
 use super::own;
 use serde_json::Value;
-use std::{
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::{Path, PathBuf};
 
 pub(super) const LOADER: &str = "Frameworks/libvulkan.1.dylib";
 pub(super) const DRIVER: &str = "Frameworks/libvulkan_kosmickrisp.dylib";
@@ -33,20 +30,13 @@ pub(super) fn verify_digest(path: &Path, expected: &Value, label: &str) -> Resul
         return Err(format!("bad {label} pin"));
     }
     // Stream through a descriptor opened with O_NOFOLLOW_ANY by the Studio tools.
-    let data = own::file(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let result = Command::new("/usr/bin/shasum")
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .args(["-a", "256"])
-        .stdin(data)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !result.status.success()
-        || String::from_utf8_lossy(&result.stdout)
-            .split_whitespace()
-            .next()
-            != Some(expected)
-    {
+    let mut data = own::file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // In ces itself, the same on every system (no shasum on Windows)
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    std::io::copy(&mut data, &mut hash).map_err(|e| format!("{}: {e}", path.display()))?;
+    let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if got != expected.to_ascii_lowercase() {
         return Err(format!("{label} mismatch: {}", path.display()));
     }
     Ok(())

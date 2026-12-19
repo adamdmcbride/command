@@ -148,7 +148,14 @@ Fixed during the test:
 - On Windows, `ask`, `local` and `keep` fell through to the engine. The studio window then started itself again and again. They now answer empty.
 - The uninstall command was quoted by Rust for `cmd`. It now uses `raw_arg`. This fix is not re-run.
 
-Open:
-- During `play`, `ces.exe` disappeared from `app-0.3.0`. Candidates are Windows Defender, since it is an unsigned new program, or a delete in the Windows `own` layer. `play` and `check` on Windows are **not verified**.
-- The uninstall fix needs a re-run.
+Fixed in the second round. Re-run on the PC afterwards, and all of these pass: install, `new_game`, `play` headless, `check`, tool events,
+the update download and apply, Send report, and uninstall.
+- `play` read random bytes from `/dev/urandom`. It now uses `getrandom`, the system's own random source.
+- File checksums ran `/usr/bin/shasum`. They now use the `sha2` code built into `ces`.
+- Paths carried Windows' `\\?\` prefix, which Windows refuses as a program's starting folder. `own::Real` now drops the prefix.
+- `res://` paths were written with backslashes. `game::res` now writes forward slashes.
+- Errors from the Windows `own` layer and from engine starts now name their path.
+- Uninstall: `cmd` now gets the line through `raw_arg`.
+
+Not a fault: `ces.exe` "disappearing" was the first install failing on a folder left locked by a test that kept running. It was not Defender.
 - The test harness passes JSON through stdin (`-`), because PowerShell 5.1 strips the quotes.

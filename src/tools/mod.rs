@@ -24,6 +24,7 @@ mod parts;
 mod person;
 mod reference;
 
+use own::Real;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
@@ -72,7 +73,7 @@ pub fn main() -> Option<i32> {
 #[cfg(unix)]
 fn studio() {
     use std::os::unix::process::CommandExt;
-    let Ok(me) = std::env::current_exe().and_then(|me| me.canonicalize()) else { return };
+    let Ok(me) = std::env::current_exe().and_then(|me| me.real()) else { return };
     let window = me.parent().and_then(|place| place.parent()).map(|place| place.join("Resources/studio.pck"));
     if let Some(window) = window.filter(|window| window.is_file()) {
         let error = std::process::Command::new(me).arg("--main-pack").arg(window).exec();

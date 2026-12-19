@@ -1,6 +1,7 @@
 //! Puts the AIs that make things (`make.rs`) on this Mac: those that suit its memory, with nothing to choose. `ces local` tells what
 //! suits it and what of that is missing; `ces local get` fetches it, telling how far it is, and stops when stdin closes; the next goes
 //! on from there. The studio's window (`app/`) asks both.
+use super::own::Real;
 use super::make;
 use super::own;
 use serde_json::{json, Value};
@@ -78,7 +79,7 @@ fn free(place: &Path) -> u64 {
 
 /// The programs that come with the studio, when it is an app.
 fn ours(file: &str) -> Option<PathBuf> {
-    let me = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let me = std::env::current_exe().ok()?.real().ok()?;
     let path = me.parent()?.parent()?.join("Resources/makers").join(Path::new(file).file_name()?);
     path.is_file().then_some(path)
 }

@@ -43,9 +43,11 @@ fn told<T>(path: &Path, result: Result<T>) -> std::result::Result<T, String> {
 
 /// A file to read.
 pub fn file(path: &Path) -> Result<File> {
-    checked(path)?;
-    let file = File::open(path)?;
-    if file.metadata()?.is_file() { Ok(file) } else { Err(Error::other("not a file")) }
+    // (the error names the path, as macOS's does through `told`)
+    let named = |error: Error| Error::new(error.kind(), format!("{}: {error}", path.display()));
+    checked(path).map_err(named)?;
+    let file = File::open(path).map_err(named)?;
+    if file.metadata().map_err(named)?.is_file() { Ok(file) } else { Err(named(Error::other("not a file"))) }
 }
 
 pub fn read(path: &Path) -> Result<Vec<u8>> {

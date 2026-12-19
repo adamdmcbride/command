@@ -1,4 +1,5 @@
 //! Makes a game into a program that runs on its own: the engine, and the game's files in one pack. Here a Mac app; `kits.rs` the rest.
+use super::own::Real;
 use super::game::{self, Game, Options};
 use super::own::{self, Bench};
 use serde_json::{json, Value};
@@ -120,7 +121,7 @@ pub(super) const HOST_ARCH: &str = if cfg!(target_arch = "aarch64") { "arm64" } 
 
 /// The app's folder, the problems seen in its first second, and its size.
 pub fn build(project: &Path) -> Result<Value, String> {
-    let program = game::engine()?.canonicalize().map_err(|error| error.to_string())?;
+    let program = game::engine()?.real().map_err(|error| error.to_string())?;
     app(project, &program, None, true)
 }
 

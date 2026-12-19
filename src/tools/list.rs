@@ -1,4 +1,5 @@
 //! The tools an agent has. One list, used by the MCP server and the command line.
+use super::own::Real;
 use super::own;
 use super::game::{Begin, Game, Options};
 use super::{make, reference};
@@ -134,7 +135,7 @@ pub fn project(args: &Value) -> Result<PathBuf, String> {
     let whole: PathBuf = std::path::absolute(path).map(|path| path.components().collect()).map_err(|error| format!("{path}: {error}"))?;
     // as it is without links, so that any in it are the game's own (own.rs); a new game's folder may not be there yet
     let there = whole.ancestors().find(|up| up.exists()).unwrap_or(&whole);
-    let real = there.canonicalize().map_err(|error| format!("{path}: {error}"))?;
+    let real = there.real().map_err(|error| format!("{path}: {error}"))?;
     Ok(real.join(whole.strip_prefix(there).unwrap_or(Path::new(""))).components().collect())
 }
 
@@ -586,7 +587,7 @@ fn make_one(args: &Value) -> Reply {
 /// A file of the game's, by its place in it.
 fn inside(project: &Path, file: &str) -> Result<String, String> {
     let file = file.trim_start_matches("res://");
-    let real = |path: &Path| path.canonicalize().ok();
+    let real = |path: &Path| path.real().ok();
     match (real(&project.join(file)), real(project)) {
         (Some(path), Some(project)) if path.is_file() && path.starts_with(&project) => Ok(file.into()),
         _ => Err(format!("{file} is not in {}", project.display())),

@@ -9,6 +9,23 @@ pub use windows::*;
 #[cfg(unix)]
 pub use unix::*;
 
+/// A path with every link and `..` resolved, as canonicalize gives it; on Windows without the `\\?\` it puts in front, which Windows
+/// itself refuses in places (a program's starting folder) and other programs do not expect.
+pub trait Real {
+    fn real(&self) -> std::io::Result<std::path::PathBuf>;
+}
+
+impl Real for std::path::Path {
+    fn real(&self) -> std::io::Result<std::path::PathBuf> {
+        let path = self.canonicalize()?;
+        #[cfg(windows)]
+        if let Some(rest) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")).filter(|rest| !rest.starts_with("UNC")) {
+            return Ok(std::path::PathBuf::from(rest));
+        }
+        Ok(path)
+    }
+}
+
 /// Where programs keep their own data for this person: ~/Library/Application Support on a Mac, %LOCALAPPDATA% on Windows.
 pub fn support() -> std::path::PathBuf {
     #[cfg(windows)]

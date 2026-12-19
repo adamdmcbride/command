@@ -1,4 +1,5 @@
 //! Host-installed gameplay adapters. Game projects cannot register an executable.
+use super::own::Real;
 use super::own;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,7 +23,7 @@ fn registry() -> Result<PathBuf, String> {
         .ancestors()
         .find(|p| p.exists())
         .ok_or("no existing registry parent")?;
-    let resolved = existing.canonicalize().map_err(|e| e.to_string())?;
+    let resolved = existing.real().map_err(|e| e.to_string())?;
     Ok(resolved.join(root.strip_prefix(existing).map_err(|e| e.to_string())?))
 }
 
@@ -43,7 +44,7 @@ fn bundled() -> Option<PathBuf> {
     [parent.join("addons"), parent.join("../Resources/addons")]
         .into_iter()
         .find(|p| p.is_dir())
-        .and_then(|p| p.canonicalize().ok())
+        .and_then(|p| p.real().ok())
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
@@ -197,11 +198,11 @@ pub(super) fn manage(args: &[String]) -> Result<Value, String> {
                 PathBuf::from(source)
             };
             let package = source
-                .canonicalize()
+                .real()
                 .map_err(|e| format!("{}: {e}", source.display()))?;
             let data = manifest(&package)?;
             let config = Path::new(config)
-                .canonicalize()
+                .real()
                 .map_err(|e| format!("{config}: {e}"))?;
             if !read_json(&config)?.is_object() {
                 return Err("configuration must be a JSON object".into());

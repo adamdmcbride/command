@@ -1,4 +1,5 @@
 //! One running game: the engine's process, the link to the agent script inside it, and what it printed.
+use super::own::Real;
 use super::own;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -160,7 +161,7 @@ fn approved_override(program: &Path, project: Option<&Path>, pins: [&str; 4]) ->
     let [entry, profiles, graphics, graph] = pins;
     let dir = program.parent().filter(|p| p.ends_with("Contents/MacOS"))
         .ok_or("COMMAND_ENGINE needs an approved Studio app")?;
-    if !program.is_absolute() || program.canonicalize().as_deref().ok() != Some(program)
+    if !program.is_absolute() || program.real().as_deref().ok() != Some(program)
         || project.is_some_and(|root| program.starts_with(root)) {
         return Err("invalid COMMAND_ENGINE path".into());
     }
@@ -263,6 +264,13 @@ const OTHER_ASSETS: [(&str, &str); 12] = [("blend", "glb"), ("obj", "glb"), ("st
     ("dae", "glb"), ("aiff", "wav"), ("flac", "ogg")];
 
 /// The named classes of the game's scripts, as the engine reads them.
+/// A file's place as the engine names it: `res://` and forward slashes, on Windows too.
+pub fn res(project: &Path, path: &Path) -> String {
+    let inside = path.strip_prefix(project).unwrap_or(path);
+    let parts: Vec<String> = inside.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
+    format!("res://{}", parts.join("/"))
+}
+
 fn classes<'a>(project: &Path, files: impl Iterator<Item = &'a PathBuf>) -> String {
     let word = |line: &str, start: &str| line.strip_prefix(start).map(|rest| rest.split('#').next().unwrap_or("").trim().to_string());
     let mut list = Vec::new();
@@ -270,9 +278,9 @@ fn classes<'a>(project: &Path, files: impl Iterator<Item = &'a PathBuf>) -> Stri
         let Ok(text) = own::read_text(path) else { continue };
         let Some(class) = text.lines().find_map(|line| word(line.trim_start().trim_start_matches("@abstract "), "class_name ")) else { continue };
         let name = class.split_whitespace().next().unwrap_or("").to_string();
-        let place = path.strip_prefix(project).unwrap_or(path).display();
+        let place = res(project, path);
         let has = |mark: &str| text.lines().any(|line| line.trim_start().starts_with(mark));
-        list.push(format!("{{\n\"base\": &\"{}\",\n\"class\": &\"{name}\",\n\"icon\": \"\",\n\"is_abstract\": {},\n\"is_tool\": {},\n\"language\": &\"GDScript\",\n\"path\": \"res://{place}\"\n}}",
+        list.push(format!("{{\n\"base\": &\"{}\",\n\"class\": &\"{name}\",\n\"icon\": \"\",\n\"is_abstract\": {},\n\"is_tool\": {},\n\"language\": &\"GDScript\",\n\"path\": \"{place}\"\n}}",
             base(project, &text, 0), has("@abstract class_name"), has("@tool")));
     }
     format!("list=[{}]\n", list.join(", "))
@@ -350,7 +358,7 @@ fn app_command(program: &Path, kit: &Path, folder: &Path) -> Result<Command, Str
 }
 
 fn sandboxed(program: &Path, kit: &Path, project: &Path, folder: &Path, home: &str) -> Result<Command, String> {
-    let real = |path: &Path| path.canonicalize().map_err(|error| format!("{}: {error}", path.display()));
+    let real = |path: &Path| path.real().map_err(|error| format!("{}: {error}", path.display()));
     let home = folder.join(home);
     let resolved = runtime::resolve(program, kit)?;
     if selected_override(Some(project))?.is_some_and(|selected| selected != kit) {
@@ -374,7 +382,7 @@ fn shut_in(program: &Path, project: &Path, mesa: bool) -> Command {
     }
     let mut command = Command::new("/usr/bin/sandbox-exec");
     let cache = Command::new("/usr/bin/getconf").arg("DARWIN_USER_CACHE_DIR").output().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default();
-    let cache = Path::new(&cache).canonicalize().unwrap_or_else(|_| "/nowhere".into());
+    let cache = Path::new(&cache).real().unwrap_or_else(|_| "/nowhere".into());
     for (name, path) in [("PROGRAM", program), ("FOLDER", program.parent().unwrap_or(program)), ("PROJECT", project), ("CACHE", &cache)] {
         command.arg("-D").arg(format!("{name}={}", path.display()));
     }
@@ -395,7 +403,7 @@ fn shut_in(program: &Path, _: &Path, _: bool) -> Command {
 
 /// Starts it, to end when these tools do.
 fn spawn(command: &mut Command, log: &Log) -> Result<Child, String> {
-    let mut child = command.spawn().map_err(|error| format!("engine: {error}"))?;
+    let mut child = command.spawn().map_err(|error| format!("engine {:?} in {:?}: {error}", command.get_program(), command.get_current_dir()))?;
     running().extend(child.stdin.take().map(|line| (child.id(), line)));
     log.listen(child.stdout.take().unwrap(), child.stderr.take().unwrap());
     Ok(child)
@@ -581,7 +589,7 @@ fn import(project: &Path, folder: &Path, files: &[(PathBuf, SystemTime)]) -> Res
     let tests = project.join("tests");
     let wanted: Vec<Value> = files.iter().filter(|(path, _)| ends(path, &ASSETS) && !path.starts_with(&tests) && !as_it_is(project, path)).filter_map(|(path, _)| {
         let stamp = stamp(path);
-        let place = format!("res://{}", path.strip_prefix(project).unwrap_or(path).display());
+        let place = res(project, path);
         (!imported(project, path, &stamp)).then(|| json!({"place": place, "from": path, "to": made_from(&place), "stamp": stamp}))
     }).collect();
     let place = |one: &Value| one["place"].as_str().unwrap_or("").to_string();
@@ -708,7 +716,7 @@ pub fn write_new(path: &Path, text: &str) -> Result<(), String> {
 /// The libraries a game brings for the engine to load before any script.
 fn libraries(project: &Path, files: &[(PathBuf, SystemTime)]) -> String {
     files.iter().filter(|(path, _)| ends(path, &["gdextension"]))
-        .map(|(path, _)| format!("res://{}\n", path.strip_prefix(project).unwrap_or(path).display())).collect()
+        .map(|(path, _)| format!("{}\n", res(project, path))).collect()
 }
 
 impl Game {
@@ -740,7 +748,7 @@ impl Game {
         door.set_nonblocking(true).map_err(|error| error.to_string())?;
         let port = door.local_addr().map_err(|error| error.to_string())?.port();
         let mut random = [0u8; 16];
-        std::fs::File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut random)).map_err(|error| error.to_string())?; // not a game's
+        getrandom::fill(&mut random).map_err(|error| format!("no random numbers: {error}"))?; // the system's own, on every system
         let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         start
             .env("COMMAND_SHOW", options.show.as_deref().unwrap_or("")).env("COMMAND_PORT", port.to_string()).env("COMMAND_TOKEN", &token).env("COMMAND_SEED", options.seed.to_string())
