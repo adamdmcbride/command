@@ -25,7 +25,7 @@ This replaces the earlier "private use only, no updater" line in `docs/SHARED_RE
 | JavaScript game rules (QuickJS-ng) and web pages | `studio/script`, `studio/web` | Builds. |
 | Command's battle simulation (`CommandBattle`) | `studio/battle` → `sim/core` | Built by `build.sh windows`. Earlier Dozen runs on the PC: 491/491 hashes, and 60,259 sim checks bit-identical to the Mac. |
 | World and effects graphics, adaptive graph, binding classes | `studio/graphics`, `studio/binding` | Built by `build.sh windows`. Adaptive graph runs on Windows are still open in `TASK_OWNERSHIP.md`. |
-| Our Godot fork without its editor | `tools/command-godot/GodotRevision` 13c17c4d7 | **Kit built** on the M3 with llvm-mingw 20261215 (`engine/kit.sh windows`). `godot_windows.cpp` now calls `command_tools()`, as the Mac does, so the engine program also answers tool commands. |
+| Our Godot engine without its editor | `tools/command-godot/GodotRevision` 13c17c4d7 | **Kit built** on the M3 with llvm-mingw 20261215 (`engine/kit.sh windows`). `godot_windows.cpp` now calls `command_tools()`, as the Mac does, so the engine program also answers tool commands. |
 | Studio window | `studio/app` (`main.gd`, `release.gd`) | Runs from its project folder with `--path`. The installed edition adds the consent dialog, update button, log switch and Send report. |
 | `play`, `check`, `state`, `model` (runs a game) | `studio/src/tools/game.rs` | Needs the Windows engine beside `ces.exe`. **Games are not sandboxed on Windows**: macOS uses `sandbox-exec` and Windows has no counterpart yet. Planned: AppContainer or a restricted job object. |
 | `build` for Windows, Mac, Pi, web and phones | `studio/src/tools/build.rs`, `engine/host` | Mac-hosted today: lipo, codesign and the Apple SDKs. On Windows, only the Windows target can work. Not yet tried. |
@@ -119,7 +119,7 @@ Rust's `x86_64-pc-windows-gnu` target with llvm-mingw needs `libgcc.a` and `libg
 ## Keeping it current (R-0693)
 
 - `studio-package` refuses to package if the checkout lacks a commit of `main`, has uncommitted changes, or the kit was built from a different Godot revision than `GodotRevision`. Set `STUDIO_GODOT_REVISION` when building the kit.
-- Still to do: merge the newest upstream Godot into the fork. Then check three.js, Blender and every other upstream the studio carries against its newest release before each package, and list them in `version.json`.
+- Still to do: merge the newest upstream Godot into our engine. Then check three.js, Blender and every other upstream the studio carries against its newest release before each package, and list them in `version.json`.
 
 ## Not done yet
 
