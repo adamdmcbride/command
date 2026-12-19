@@ -37,8 +37,9 @@ Mesa alone and 152 fps on hand-written native Metal. At a 60 fps cap, live match
 
 ## Open source first, native drivers where they win
 
-Everything is drawn through Vulkan on open-source **Mesa** drivers: KosmicKrisp on the Mac (over Metal), Dozen on Windows (over
-DirectX 12) and V3DV on the Raspberry Pi 5. On top of that, our Mesa changes let one frame mix work:
+The aim is that everything draws through Vulkan on open-source **Mesa** drivers. Today that is V3DV on the Raspberry Pi 5 and
+KosmicKrisp (over Metal) on Mac builds made with the Mesa kit. Dozen (over DirectX 12) on Windows is a trial: the released Windows
+build still uses the graphics card's own Vulkan driver. On top of that, our Mesa changes let one frame mix work:
 
 - The same frame and command buffer can run selected jobs directly on the native API: Metal 4 or DirectX 12 shadow draws, and Metal
   compute for reflection and fog history, reflection tracing, fog and the final copy. The graph times the Mesa and native versions
@@ -53,7 +54,8 @@ DirectX 12) and V3DV on the Raspberry Pi 5. On top of that, our Mesa changes let
 
 - So far the native jobs win only a few: in most timed runs Mesa's own path was as fast, and the graph kept it. Whole frames are
   not yet reliably faster than native Metal (one battle scene is 3% behind).
-- On Windows the DirectX 12 path draws identical images on NVIDIA, Intel and AMD cards; its speed on real PCs is not measured yet.
+- On Windows, Dozen draws identical images on NVIDIA, Intel and AMD cards, but its speed on real PCs is not measured yet, so the
+  release does not use it.
 - More choices are coming:
   - path tracing, ReSTIR lighting and the SGSR upscaler as live graph choices (today the traced sun is chosen at load time)
   - continuous render scale
@@ -63,6 +65,8 @@ DirectX 12) and V3DV on the Raspberry Pi 5. On top of that, our Mesa changes let
 **Windows**: download the Setup file from [Releases](https://github.com/adamdmcbride/command/releases). It updates itself. It asks before sending anonymous
 performance and crash logs, and never sends your prompts, games or files.
 
+**Full feature list:** [`docs/STUDIO_FEATURES.md`](docs/STUDIO_FEATURES.md).
+
 ## What is in this repository
 
 Everything needed to build the studio, with no private inputs:
@@ -70,7 +74,7 @@ Everything needed to build the studio, with no private inputs:
 | Folder | What it is | Licence |
 |---|---|---|
 | `studio/` | Command Engine Studio: `ces` (AI tools and MCP server, physics, models, animation, land, paths, game AI, scripting), the C++ binding and graphics, the studio window, the engine kit scripts, the Windows release tools. Details: [`studio/README.md`](studio/README.md). | GPL-3.0-or-later |
-| `godot-engine/` | Our Godot engine source at commit `13c17c4d7` (4.7-stable lineage with our ray tracing, path tracing, ReSTIR, Metal 4, MetalFX, Mesa-layer hand-off and other changes; the history of changes is in `tools/command-godot/GodotSource`). The studio builds it without the editor. | MIT (Godot's own) |
+| `godot-engine/` | Our Godot engine source at commit `13c17c4d7` (upstream Godot 4.8-stable with our ray tracing, path tracing, ReSTIR, Metal 4, MetalFX, Mesa-layer hand-off and other changes; the history of changes is in `tools/command-godot/GodotSource`). The studio builds it without the editor. | MIT (Godot's own) |
 | `sim/` | Command's native battle simulation, built into `ces` as `CommandBattle`. Its movement rules are ported from Recoil's GPL source. | GPL-2.0-or-later |
 | `dispatcher/` | The native work dispatcher the graphics use. | GPL-3.0-or-later, as the studio |
 | `drivers/` | The graphics drivers and libraries we built (Mesa for the Pi 5 and Intel Haswell, ray queries, OpenGL 4.6 and Vulkan 1.4 on V3D, OpenCL, kernel V3D memory, Gamescope, haswell-graphics), shared with Command OS. Details: [`drivers/README.md`](drivers/README.md). | MIT / GPL-2.0 / BSD-2 per upstream |

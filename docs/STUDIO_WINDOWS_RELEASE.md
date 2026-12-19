@@ -159,3 +159,20 @@ the update download and apply, Send report, and uninstall.
 
 Not a fault: `ces.exe` "disappearing" was the first install failing on a folder left locked by a test that kept running. It was not Defender.
 - The test harness passes JSON through stdin (`-`), because PowerShell 5.1 strips the quotes.
+
+## 2026-12-19, later: v0.3.0 published, full source, drivers
+
+- v0.3.0 was built from main `0bccbe784`, with the freshness check passed (`test_build: false`), and published at
+  https://github.com/adamdmcbride/command/releases/tag/v0.3.0. The PC downloaded it from GitHub, its checksum matched, it
+  installed, reported itself up to date, and uninstalled.
+- The public repository holds the full source in the same layout as this one: `studio/`, `godot-engine/` (our engine at `13c17c4d7`), `sim/`,
+  `dispatcher/`, `tools/command-godot/`, and the scripts and docs the build reads. A fresh clone builds `ces`.
+- `drivers/` holds our graphics drivers and libraries, shared with Command OS. They are made by `scripts/export_command_drivers.py`, and
+  `drivers/MANIFEST.json` records each source commit.
+- Shortcuts and the Apps list entry, tested on the PC with a throwaway folder and a test registry key:
+  - Install makes both shortcuts and the entry.
+  - Uninstall removes exactly what `made.json` lists. Before this fix, any uninstall deleted a real install's shortcuts and entry by name.
+  - An install from 0.3.0, in the usual place with no `made.json`, still loses its shortcuts and entry on uninstall.
+- The world-export test no longer fails when run in parallel: 0 of 8 runs, down from about 1 in 4.
+- Not on Windows yet: AI sign-in, local AI model making, a sandbox for games being checked, building other platforms from Windows,
+  and a native Windows build of the studio (it is cross-built on a Mac). The Cloudflare log receiver is not deployed. The release is not code-signed.

@@ -37,8 +37,9 @@ Mesa alone and 152 fps on hand-written native Metal. At a 60 fps cap, live match
 
 ## Open source first, native drivers where they win
 
-Everything is drawn through Vulkan on open-source **Mesa** drivers: KosmicKrisp on the Mac (over Metal), Dozen on Windows (over
-DirectX 12) and V3DV on the Raspberry Pi 5. On top of that, our Mesa changes let one frame mix work:
+The aim is that everything draws through Vulkan on open-source **Mesa** drivers. Today that is V3DV on the Raspberry Pi 5 and
+KosmicKrisp (over Metal) on Mac builds made with the Mesa kit. Dozen (over DirectX 12) on Windows is a trial: the released Windows
+build still uses the graphics card's own Vulkan driver. On top of that, our Mesa changes let one frame mix work:
 
 - The same frame and command buffer can run selected jobs directly on the native API: Metal 4 or DirectX 12 shadow draws, and Metal
   compute for reflection and fog history, reflection tracing, fog and the final copy. The graph times the Mesa and native versions
@@ -53,7 +54,8 @@ DirectX 12) and V3DV on the Raspberry Pi 5. On top of that, our Mesa changes let
 
 - So far the native jobs win only a few: in most timed runs Mesa's own path was as fast, and the graph kept it. Whole frames are
   not yet reliably faster than native Metal (one battle scene is 3% behind).
-- On Windows the DirectX 12 path draws identical images on NVIDIA, Intel and AMD cards; its speed on real PCs is not measured yet.
+- On Windows, Dozen draws identical images on NVIDIA, Intel and AMD cards, but its speed on real PCs is not measured yet, so the
+  release does not use it.
 - More choices are coming:
   - path tracing, ReSTIR lighting and the SGSR upscaler as live graph choices (today the traced sun is chosen at load time)
   - continuous render scale
