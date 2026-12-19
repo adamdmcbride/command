@@ -11,7 +11,7 @@ through the studio's own tools. The engine exists for four things:
 
 ## How it picks the best picture for each machine
 
-**The adaptive graph** (`binding/adaptive_graph.h`, `binding/geometry_choice.h`) runs inside every game while it plays.
+**The adaptive graph** (`studio/binding/adaptive_graph.h`, `studio/binding/geometry_choice.h`) runs inside every game while it plays.
 
 - *What it measures.* At start it records the GPU, driver, features, limits and formats. Every frame it reads the frame time, CPU main
   and render time, and GPU time, and it notes the slowest frame in each window. Machines without GPU timers fall back to frame time.
@@ -46,7 +46,7 @@ DirectX 12) and V3DV on the Raspberry Pi 5. On top of that, our Mesa changes let
   Images match byte for byte either way.
 - Presentation goes straight to the Metal drawable. On a 583-frame test, driver submissions fell from 3,624 to 1,875 and
   semaphore waits from 1,764 to 15.
-- The same graph also works inside Mesa itself for any Vulkan program, not only ours (`engine/mesa_graph.cpp`).
+- The same graph also works inside Mesa itself for any Vulkan program, not only ours (`studio/engine/mesa_graph.cpp`).
   vkQuake ran at 817 fps on it, against 374 on MoltenVK.
 
 **What is not done yet**
@@ -60,146 +60,28 @@ DirectX 12) and V3DV on the Raspberry Pi 5. On top of that, our Mesa changes let
   - batching Vulkan submissions into single Metal commits
   - a GPU-picking service
 
-**Windows**: download the Setup file from [Releases](../../releases). It updates itself. It asks before sending anonymous
+**Windows**: download the Setup file from [Releases](https://github.com/adamdmcbride/command/releases). It updates itself. It asks before sending anonymous
 performance and crash logs, and never sends your prompts, games or files.
 
-## For developers
+## What is in this repository
 
-One program, `ces`: a game engine that an AI drives. Plan: `docs/COMMAND_ENGINE_STUDIO_PLAN.md`.
+Everything needed to build the studio, with no private inputs:
 
-- `src/` (Rust): `tools/` (an MCP server, `ces mcp`, and the same tools on the command line, `ces play '{"steps":[...]}'`),
-  `physics/` (Box3D, in `box3d/`, behind our own calls: every shape, joints, walkers, rays, sweeps, saves; threaded, the same bits with any number of threads) and `models/`
-  (shapes, cutting, bevels, smoothing), `anim/` (people and other bodies that walk), `land/` (hills made by rules), `paths/` (ways, crowds) and `minds/` (game AI).
-- The [gameplay add-on interface](GAMEPLAY_ADDONS.md) lets installed adapters launch games and verify recordings. The bundled Beyond All Reason / Recoil adapter supports replay verification. BAR Play is disabled.
-- `battle/`: builds Command's battle simulation (`../sim/core`, the same code Command runs) into `ces`, as `CommandBattle`.
-- `graphics/`: `world/` (crowds, ground, plants, icons, fog) and `effects/` (explosions, weapons, fire, shields). C++, built into `ces`.
-- `script/`: games as a scene and rules in JavaScript (QuickJS-ng), the same in the app and in a browser; saving and loading.
-- `web/`: those games as web pages.
-- `binding/` (C++): those as the classes games use, `CommandPhysics`, `CommandModel`, `CommandLand` and the rest; `CommandDriver`, which runs inside a game for
-  the tools; reading pictures, sounds and models.
-- `engine/`: puts all of that into our Godot, without its editor.
-- `template/`: what `new_game` makes, with the instructions agents read. `examples/`: games made with it.
+| Folder | What it is | Licence |
+|---|---|---|
+| `studio/` | Command Engine Studio: `ces` (AI tools and MCP server, physics, models, animation, land, paths, game AI, scripting), the C++ binding and graphics, the studio window, the engine kit scripts, the Windows release tools. Details: [`studio/README.md`](studio/README.md). | GPL-3.0-or-later |
+| `godot-engine/` | Our Godot engine source at commit `13c17c4d7` (4.7-stable lineage with our ray tracing, path tracing, ReSTIR, Metal 4, MetalFX, Mesa-layer hand-off and other changes; the history of changes is in `tools/command-godot/GodotSource`). The studio builds it without the editor. | MIT (Godot's own) |
+| `sim/` | Command's native battle simulation, built into `ces` as `CommandBattle`. Its movement rules are ported from Recoil's GPL source. | GPL-2.0-or-later |
+| `dispatcher/` | The native work dispatcher the graphics use. | GPL-3.0-or-later, as the studio |
+| `tools/command-godot/` | The engine pin (`GodotRevision`) and its lineage (`GodotSource`). | |
+| `scripts/`, `docs/`, `godot/foundation/` | The few scripts, docs and one shader-limits table the studio build reads from beside it. | |
 
-`./build.sh` makes the program, with an engine made by `engine/kit.sh` (see `engine/README.md`). `cargo test` runs the Rust tests. For local play and Mac export,
-use the reviewed Studio app directly with `COMMAND_ENGINE` unset. Separate tools builds require
-[compile-time approval for an external app](engine/MAC_MESA.md#separate-tools-build). A loose player is ineligible.
+Game art and game data are not included. Scenarios in `sim/scenarios` name data folders (`data.nosync`) that you supply yourself.
 
-A game that `ces` runs (`play`, `check`, `model`, an import) is shut in by macOS's own sandbox (`src/tools/shut_in.sb`), as its code may be anyone's. It can write in
-its own folder only (not its notes to agents, nor links), and Metal's cache of shaders; read that, the system and no one's files; start no programs; talk to this Mac only.
-Not shut in: a game that `build` made, as any app; what a game uses up of the machine's time and memory; other servers on this Mac, which it can reach; what it shows or says (what a person playing says
-is asked by `ces` itself, in a window of the system's). `ces`'s own reading and writing goes through no link in a game (`src/tools/own.rs`).
-If `ces` itself runs in a sandbox, that one holds its games in place of this. Windows and phones only run built games.
+## Building from source
 
-Limits today: the studio runs on macOS on Apple Silicon; its games also on iPhone, iPad, Apple TV, Windows and in browsers. Physics does not sit behind Godot's body nodes (those use Jolt:
-`physics/3d/physics_engine="Jolt Physics"`).
+- **macOS (Apple Silicon)**: in `godot-engine/`, run `../studio/engine/kit.sh mac`, then `studio/build.sh`. See `studio/engine/README.md`.
+- **Windows edition**: built today by cross-compiling on a Mac with llvm-mingw. In `godot-engine/`, run `../studio/engine/kit.sh windows`, then build `ces` for `x86_64-pc-windows-gnu` and package it with `studio/release/launcher` (`studio-package`). The steps and exact toolchain versions are in [`docs/STUDIO_WINDOWS_RELEASE.md`](docs/STUDIO_WINDOWS_RELEASE.md). A native build on Windows is not set up yet.
+- `godot_voxel` and `godot-cpp` are fetched by the kit scripts at pinned commits.
 
-Known fault in our Godot build (9ff4d4b22, also the 5e9eb3201 build): on Metal with Forward+, a scene of one sun, a floor and a
-box gets no sun shadow. Stock Godot, the Mobile renderer and Vulkan draw it. New games turn the ray-traced sun off
-(`rendering/lights_and_shadows/directional_shadow/ray_traced=false`) until that is fixed.
-
-Licence: the GNU GPL, version 3 or any later one (`LICENSE`), with others' work as `THIRD_PARTY.md` lists. Code that is GPL "v2 or later" (Command's
-`sim/`, Recoil's) may come in; code that is version 2 alone may not, as some of what is already here (Apache-2.0) does not go with it.
-No game's content is here: art, models, unit lists and rules of one game belong to that game.
-
-### Build All
-
-For an existing game, run `ces build '{"project":"/absolute/project","kind":"all"}'` or use the same
-arguments in the MCP build tool. Studio exports with the available kits, lists missing kits and returns
-per-target errors. Run the selected Studio app. Keep the native Mac kit out of COMMAND_KITS.
-For `kind=all`, Studio checks the Mac plans and stages Linux and Windows inputs privately before project preparation.
-An invalid kit stops export. A missing optional kit stays unavailable. Errors after preparation can leave partial output.
-Foreign Mac payloads require pinned profile siblings and do not run on the host during export.
-Keep each launcher, its .profiles file and siblings together. Studio resolves a verified sibling before
-the game enters its single-program sandbox. A standalone exported launcher carries its own digest pins.
-
-For source builds, run `./build.sh all --dry-run` to see the local targets, missing prerequisites and proposed profiles.
-Run `./build.sh all --output target/release-01 --project /absolute/project` to build the available kits and export
-the project with the approved Studio app selected for each target. The host export has its own `app` row.
-Stage an imported host kit without `--project`. It cannot supply the export worker. The output must be fresh.
-Project exports use the existing project build directory and can replace prior exports. Inspect `report.json` for
-individual results. A successful partial build leaves unavailable platforms listed. Physical checks remain separate.
-
-| Kit | Baseline and optional variants | Input |
-| --- | --- | --- |
-| mac | arm64, M3, M5 | KIT |
-| mac-intel | x86_64, x86-64-v3 | KIT-intel from a separate ARCH=x86_64 kit.sh mac run |
-| windows | x86_64, x86-64-v3 | KIT-windows or approved prebuilt runtimes |
-| pi | arm64, Cortex-A76 | KIT-portable-pi and KIT-pi, or approved prebuilt runtimes |
-| linux, linux-arm | x86_64 with v3, arm64 with Pi 5 A76 | approved prebuilt runtimes |
-| ios, tvos and their simulators | arm64 | existing per-SDK kits |
-| page | wasm32 | bun and Rust web target, JavaScript rules |
-
-KIT is the usual base path from build.sh. Prepare independent baseline engine kits in dedicated checkouts.
-For Pi use `engine/pi-wrappers.sh DIR PYTHON generic` for the portable kit and the default wrapper for A76.
-Use a baseline cross-linker for the selector, e.g. CES_PI_LINKER pointing at the generic clang wrapper.
-CES_LINUX_LINKER and CES_LINUX_ARM_LINKER serve the generic Linux targets. Windows cross-builds use LLVM MinGW.
-The mac and mac-intel exports check each library with lipo and use separate output folders.
-Only a native app runs the launch smoke check. Cross-architecture exports mark that check unverified.
-Intel macOS needs an x86_64 kit. Linux needs supplied dynamic glibc executables with matching loader paths.
-An ELF header alone cannot distinguish a Pi build from a generic ARM64 build. Keep the two manifests distinct.
-The build profiles tune Studio Rust and presentation C++ over the supplied engine. Battle CMake retains
-its strict simulation settings. Build All does not rebuild Godot, install SDKs, sign for distribution or select a GPU.
-The Pi export retains its V3DV check. Use the same data pack for the CPU variants within each kit.
-
-### Pi asset cooking
-
-For Pi Vulkan exports with `build` (kind `pi` or the Pi part of `all`) or `pi_check`,
-`frame_queue` requests 2–3 queued frames and `swapchain` requests 2–4 images.
-Omit either to preserve its project setting. The surface may limit the actual image count.
-These options require the Pi graphics profile and are incompatible with GLES.
-
-The Pi build and pi_check accept an asset preset via `target` (pi5 by default, steam-deck, mac,
-windows or web). It changes asset settings only. The Pi 5 default caps the long edge at 2048
-and requests ETC2 for pictures at least 256 pixels on both sides after resizing. Narrow UI art
-stays lossless. Set `max_texture` to 0 for the 7680 device limit. Set `texture_format` to
-`etc2_astc`, `s3tc_bptc` or `none` instead of the legacy `textures` option. Check S3TC support
-on the intended device before using a desktop preset. Legacy `textures: keep` uses the device
-limit unless a cap is supplied. Original images remain intact. The next
-normal import restores the derived cache. Board overrides include `chunk_size` (64 or larger),
-`chunk_range` (0 disables distance culling) and `impostor_px` (1 or larger).
-The Pi profile accepts a 3D scale from 2/3 through 1 for a 1080p output. HUD sizing stays independent.
-
-An optional `prebake_script` under `[studio]` in project.godot runs inside Studio's project sandbox.
-It needs a GPU and project content. Studio passes `--out` with a fresh directory and ships the
-result beside the executable in `prebaked/`. A failed script or empty output stops the export.
-Use Studio 4.8 stable with its Mesa/Vulkan kit for both import and baking.
-
-Use `--inputs runtimes.json` to replace complete desktop target groups with trusted builds. Add `--inputs-only`
-for staging and testing the launchers without any Studio source builds. A minimal input looks like this.
-
-```json
-{"windows":{"portable":{"path":"/absolute/base.exe","sha256":"<64 hex digits>","abi":"6935"},
-            "avx2":{"path":"/absolute/v3.exe","sha256":"<64 hex digits>","abi":"6935"}}}
-```
-
-The ABI label and compiler profile are attestations from the builder. Check them against production records
-before supplying the manifest. Build All verifies file format, architecture, digest and matching ABI labels.
-The baseline launcher verifies pins again before execution with shasum, sha256sum or Windows certutil.
-It checks the full x86-64-v3 feature list including FMA and BMI, Apple chip family, or Pi 5 model and all A76 cores.
-Unknown CPUs and missing or altered optional binaries use portable. No compatible verified runtime means launch fails.
-Use `COMMAND_SHOW_RUNTIME=1` for a trace and `--command-portable` as the first launcher argument or
-`COMMAND_PORTABLE=1` to force baseline. Pass `--main-pack` to override the adjacent pack.
-
-On macOS, ship only one default pack for Command Engine Studio. If both `studio.pck` and
-`Command Engine Studio.pck` are present, the launcher requires `--main-pack FILE` first,
-optionally preceded by one of `--headless`, `--windowed` or `--path PROJECT`. Use a path
-that starts with a directory or file name, or prefix a name starting with a dash with `./`.
-If the game itself needs a `--main-pack` argument, put the `--` or `++` separator
-immediately after the pack file so the launcher can distinguish it from an option value.
-
-Run `cargo test --offline --locked --manifest-path engine/host/Cargo.toml --target-dir target/host`
-to check the Rust planner and launcher. On Unix, set `CES_SELECTOR_CASES` to an absolute path
-to run additional selector cases from JSON. The native host test suite covers the standard desktop matrix.
-The first invocation of `./build.sh all` compiles the Rust tool. A dry run may update Cargo's cache
-and leaves the requested output alone. Page templates alone do not count as a successful kit build.
-Repeated options, ambiguous input names and invalid declared variants fail before staging.
-The Rust host uses the existing Studio runtime selector for each project export.
-
-For an authorized private Mac smoke, unset `COMMAND_ENGINE` and run
-`CES_TEST_MAC_APP=1 cargo test --release --offline --locked --test mac_exports -- --exact --ignored installed_studio_exports_portable`
-from `studio/`. Confirm the result lists exactly one pass.
-The [Studio selector](../docs/STUDIO_RUNTIME_SELECTION.md) requires a reviewed local receipt.
-This test also needs `mac_package.files` covering the signed app, launcher, portable and M5 players,
-profile list and graphics payload. It invokes Studio directly, builds a temporary project with
-`kind=app`, checks signatures and graphics files, then starts the exported portable player headlessly.
-It leaves the cross-target Build All matrix and GPU qualification to separate checks.
+If you only want to use the studio on Windows, install it from [Releases](https://github.com/adamdmcbride/command/releases). No build is needed.

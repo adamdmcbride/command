@@ -1,0 +1,211 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="MetalRayTracing" inherits="RefCounted" api_type="core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
+	<brief_description>
+		Metal ray tracing beyond what [RenderingDevice] shaders reach (macOS only).
+	</brief_description>
+	<description>
+		Runs Metal Shading Language kernels with the ray-tracing features SPIR-V shaders cannot express on Metal: custom intersection functions through intersection and visible function tables, intersection function buffers (Metal 4, macOS 26), curves, motion keyframes and motion blur, multi-level instancing, instance counts written by the GPU, acceleration-structure copies and compaction, per-primitive data, extended limits, ray queries in object, mesh and tile shaders, persistent kernels (macOS 27), and the MetalFX temporal denoised scaler with all of its inputs.
+		Structures are referred to by integer handles. Each call records one command buffer on a queue of its own on the [RenderingDevice]'s Metal device (or the system's Metal device when there is none, as in headless runs) and waits for the GPU.
+		Bindings are an [Array] whose index is the [code][[buffer(n)]][/code] index: an [int] structure handle, a [PackedByteArray] (input, read back), [code]{"out": size}[/code] (a zeroed buffer, read back), [code]{"bytes": PackedByteArray}[/code], [code]{"structures": [handles]}[/code] (their GPU resource IDs, for acceleration structures inside argument structs), [code]{"ift": PackedStringArray, "buffers": [PackedByteArray]}[/code], [code]{"vft": PackedStringArray}[/code] or [code]{"ifb": PackedStringArray, "stride": int}[/code].
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="blas_boxes">
+			<return type="int" />
+			<param index="0" name="min_max" type="PackedVector3Array" />
+			<param index="1" name="options" type="Dictionary" default="{}" />
+			<description>
+				Builds a primitive structure of bounding boxes from [param min_max] (pairs of minimum and maximum corners) and returns its handle, or [code]0[/code] with [method get_error] set. Hits on boxes are decided by intersection functions. [param options]: [code]opaque[/code], [code]function_offset[/code] (intersection function table offset of the geometry), [code]allow_duplicate_calls[/code], [code]primitive_data[/code] and [code]primitive_data_stride[/code], [code]keyframes[/code] (an [Array] of [PackedVector3Array], motion boxes), [code]motion_start[/code], [code]motion_end[/code], [code]extended_limits[/code].
+			</description>
+		</method>
+		<method name="blas_curves">
+			<return type="int" />
+			<param index="0" name="points" type="PackedVector3Array" />
+			<param index="1" name="radii" type="PackedFloat32Array" />
+			<param index="2" name="segment_starts" type="PackedInt32Array" />
+			<param index="3" name="options" type="Dictionary" default="{}" />
+			<description>
+				Builds a primitive structure of curves (macOS 14) and returns its handle. [param segment_starts] holds the index of each segment's first control point. [param options] adds [code]basis[/code] ([code]"catmull_rom"[/code], [code]"bspline"[/code], [code]"linear"[/code] or [code]"bezier"[/code]), [code]type[/code] ([code]"round"[/code] or [code]"flat"[/code]), [code]points_per_segment[/code] and [code]end_caps[/code] to the options of [method blas_boxes].
+			</description>
+		</method>
+		<method name="blas_triangles">
+			<return type="int" />
+			<param index="0" name="vertices" type="PackedVector3Array" />
+			<param index="1" name="indices" type="PackedInt32Array" />
+			<param index="2" name="options" type="Dictionary" default="{}" />
+			<description>
+				Builds a primitive structure of triangles and returns its handle. [param options] are those of [method blas_boxes]; with [code]keyframes[/code] each keyframe replaces [param vertices] (motion triangles).
+			</description>
+		</method>
+		<method name="compile">
+			<return type="bool" />
+			<param index="0" name="source" type="String" />
+			<param index="1" name="language_version" type="String" default="&quot;&quot;" />
+			<description>
+				Compiles Metal Shading Language [param source] into the library later calls take their functions from, replacing the previous one. [param language_version] is [code]"3.1"[/code], [code]"3.2"[/code], [code]"4.0"[/code] or [code]"4.1"[/code]; empty uses the compiler's default. Returns [code]false[/code] with the compiler's message in [method get_error].
+			</description>
+		</method>
+		<method name="copy">
+			<return type="int" />
+			<param index="0" name="handle" type="int" />
+			<param index="1" name="compact" type="bool" default="false" />
+			<description>
+				Copies the structure [param handle] into a new one and returns its handle. With [param compact], the copy is compacted to the size the GPU reported after the build.
+			</description>
+		</method>
+		<method name="denoise">
+			<return type="Array" />
+			<param index="0" name="frames" type="Array" />
+			<param index="1" name="options" type="Dictionary" default="{}" />
+			<description>
+				Runs the MetalFX temporal denoised scaler (macOS 26) over [param frames] in order and returns one [constant Image.FORMAT_RGBAH] [Image] per frame, the size of the input. Each frame is a [Dictionary] of [Image]s of one size: [code]color[/code], [code]depth[/code] ([constant Image.FORMAT_RF], reversed unless [code]depth_reversed[/code] is [code]false[/code]), [code]motion[/code] (in pixels times [code]motion_scale[/code]), [code]normal[/code], [code]roughness[/code], [code]diffuse_albedo[/code] and [code]specular_albedo[/code]; and optionally [code]reactive[/code], [code]specular_hit_distance[/code] and [code]strength[/code] (1 marks pixels the denoiser ignores), each used when frame 0 has it; plus [code]jitter[/code] ([Vector2]) and [code]reset[/code] (default: frame 0 only). [param options]: [code]auto_exposure[/code], [code]depth_reversed[/code], [code]motion_scale[/code] ([Vector2]), [code]world_to_view[/code] and [code]view_to_clip[/code] ([Projection]). Returns an empty [Array] with [method get_error] set on failure.
+			</description>
+		</method>
+		<method name="dispatch">
+			<return type="Array" />
+			<param index="0" name="kernel" type="String" />
+			<param index="1" name="threads" type="Vector3i" />
+			<param index="2" name="bindings" type="Array" />
+			<description>
+				Runs the kernel [param kernel] over [param threads] threads with [param bindings] (see the class description) and waits for it. Returns an [Array] as long as [param bindings] holding the read-back [PackedByteArray] of each [PackedByteArray] or [code]out[/code] binding, [code]null[/code] elsewhere; empty on error.
+			</description>
+		</method>
+		<method name="dispatch_persistent">
+			<return type="Array" />
+			<param index="0" name="kernel" type="String" />
+			<param index="1" name="bindings" type="Array" />
+			<param index="2" name="threads_per_threadgroup" type="int" default="64" />
+			<description>
+				Runs [param kernel], a [code][[persistent]][/code] kernel (MSL 4.1, macOS 27), as a persistent kernel: its pipeline is built with [code]optimizeForPersistentKernel[/code] and the SIMD-group-parallel forward-progress guarantee, and it is dispatched as the number of threadgroups the device recommends for [param threads_per_threadgroup] threads, or 8 when the device gives no recommendation. Returns what [method dispatch] returns. See [method get_persistent_threadgroups].
+			</description>
+		</method>
+		<method name="draw_mesh">
+			<return type="Image" />
+			<param index="0" name="object_function" type="String" />
+			<param index="1" name="mesh_function" type="String" />
+			<param index="2" name="fragment_function" type="String" />
+			<param index="3" name="size" type="Vector2i" />
+			<param index="4" name="threadgroups" type="Vector3i" />
+			<param index="5" name="object_threads" type="Vector3i" />
+			<param index="6" name="mesh_threads" type="Vector3i" />
+			<param index="7" name="bindings" type="Array" />
+			<description>
+				Draws with an object, mesh and fragment function into a [param size] RGBA8 target and returns it as an [Image] ([code]null[/code] on error). Structure handles in [param bindings] are passed as their GPU resource IDs, for an argument struct holding an [code]instance_acceleration_structure[/code].
+			</description>
+		</method>
+		<method name="draw_tile">
+			<return type="Image" />
+			<param index="0" name="tile_function" type="String" />
+			<param index="1" name="size" type="Vector2i" />
+			<param index="2" name="tile_size" type="Vector2i" />
+			<param index="3" name="bindings" type="Array" />
+			<description>
+				Runs the tile function [param tile_function] over a [param size] RGBA8 target in tiles of [param tile_size] pixels and returns the target as an [Image].
+			</description>
+		</method>
+		<method name="frame_dispatch">
+			<return type="bool" />
+			<param index="0" name="program" type="int" />
+			<param index="1" name="threads" type="Vector3i" />
+			<param index="2" name="buffers" type="Dictionary" />
+			<param index="3" name="textures" type="Array" />
+			<description>
+				Runs a program of [method frame_program] as part of the frame being drawn. Call it on the render thread, as from a [CompositorEffect]; nothing waits for the GPU. [param buffers] maps buffer indices to a [PackedByteArray] (4096 bytes in all, rounded up to 256 each) or a buffer [RID] of the [RenderingDevice]; [param textures] holds texture [RID]s, for the texture indices from 0. Returns [code]false[/code] with [method get_error] set if it could not.
+			</description>
+		</method>
+		<method name="frame_move">
+			<return type="bool" />
+			<param index="0" name="handle" type="int" />
+			<param index="1" name="transforms" type="PackedFloat32Array" />
+			<description>
+				Moves the instances of a structure made by [method tlas] with the [code]dynamic[/code] option and rebuilds it as part of the frame being drawn, before later [method frame_dispatch] calls. [param transforms] holds 12 numbers an instance: the rows of a 3 x 4 matrix.
+			</description>
+		</method>
+		<method name="frame_program">
+			<return type="int" />
+			<param index="0" name="kernel" type="String" />
+			<param index="1" name="bindings" type="Array" />
+			<description>
+				Prepares a kernel of the compiled library for [method frame_dispatch] and returns its handle, or [code]0[/code] with [method get_error] set. [param bindings] are those of [method dispatch]. Needs Metal to draw the picture. Keep the structures it names until it is freed.
+			</description>
+		</method>
+		<method name="frame_program_free">
+			<return type="void" />
+			<param index="0" name="program" type="int" />
+			<description>
+				Frees a program of [method frame_program]. Frames that already use it keep what they need.
+			</description>
+		</method>
+		<method name="get_device_name" qualifiers="const">
+			<return type="String" />
+			<description>
+				Returns the name of the Metal device in use.
+			</description>
+		</method>
+		<method name="get_error" qualifiers="const">
+			<return type="String" />
+			<description>
+				Returns the message of the last failed call.
+			</description>
+		</method>
+		<method name="get_last_gpu_time_ms" qualifiers="const">
+			<return type="float" />
+			<description>
+				Returns the GPU time, in milliseconds, of the last command buffer the module waited for (a build, [method dispatch], draw or copy), from the command buffer's GPU start and end times.
+			</description>
+		</method>
+		<method name="get_persistent_recommendation" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns the threadgroup count the device recommended for the last [method dispatch_persistent] ([code]0[/code]: none given).
+			</description>
+		</method>
+		<method name="get_persistent_threadgroups" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns the threadgroup count the last [method dispatch_persistent] used.
+			</description>
+		</method>
+		<method name="get_size" qualifiers="const">
+			<return type="int" />
+			<param index="0" name="handle" type="int" />
+			<description>
+				Returns the allocated size in bytes of the structure [param handle].
+			</description>
+		</method>
+		<method name="is_available" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] when a Metal device with ray tracing is available.
+			</description>
+		</method>
+		<method name="release">
+			<return type="void" />
+			<param index="0" name="handle" type="int" />
+			<description>
+				Frees the structure [param handle].
+			</description>
+		</method>
+		<method name="supports_metal4" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] when the device runs Metal 4 (macOS 26, [code]MTLGPUFamilyMetal4[/code]); intersection function buffers need it.
+			</description>
+		</method>
+		<method name="supports_persistent_kernels" qualifiers="const">
+			<return type="bool" />
+			<description>
+				Returns [code]true[/code] when the system has persistent compute kernels (macOS 27).
+			</description>
+		</method>
+		<method name="tlas">
+			<return type="int" />
+			<param index="0" name="instances" type="Array" />
+			<param index="1" name="options" type="Dictionary" default="{}" />
+			<description>
+				Builds an instance structure from [param instances] and returns its handle. Each instance is a [Dictionary]: [code]as[/code] (a handle, which may itself be an instance structure: multi-level instancing), [code]transform[/code], [code]mask[/code], [code]function_offset[/code], [code]user_id[/code], [code]opaque[/code], [code]non_opaque[/code], [code]disable_culling[/code], [code]flip[/code], and [code]motion[/code] (an [Array] of [Transform3D] keyframes) with [code]motion_start[/code] and [code]motion_end[/code]. [param options]: [code]extended_limits[/code], and [code]count_kernel[/code], a kernel run before the build that writes the instance count to its buffer 0.
+			</description>
+		</method>
+	</methods>
+</class>

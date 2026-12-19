@@ -1,0 +1,274 @@
+--- a/thirdparty/spirv-cross/spirv_msl.cpp
++++ b/thirdparty/spirv-cross/spirv_msl.cpp
+@@ -1735,6 +1735,7 @@ string CompilerMSL::compile()
+ 	analyze_interlocked_resource_usage();
+ 	analyze_workgroup_variables();
+ 	preprocess_op_codes();
++	analyze_opaque_ray_queries();
+ 	build_implicit_builtins();
+ 
+ 	if (needs_manual_helper_invocation_updates() && needs_helper_invocation)
+@@ -1932,6 +1933,157 @@ void CompilerMSL::preprocess_op_codes()
+ 	}
+ }
+ 
++// Godot (RT-FAST): see MSLOptions::ray_query_opaque_intersector.
++void CompilerMSL::analyze_opaque_ray_queries()
++{
++	opaque_intersector_ray_queries.clear();
++	opaque_intersector_ray_queries_triangle_data.clear();
++	if (!msl_options.ray_query_opaque_intersector || !is_intersection_query() || !msl_options.supports_msl_version(2, 4))
++		return;
++
++	std::unordered_set<uint32_t> candidates;
++	std::unordered_set<uint32_t> rejected;
++	std::unordered_set<uint32_t> needs_triangle_data;
++
++	// Returns the ray query variable an id names, or 0 (and rejects its backing variable) if it is
++	// not a plain function-local ray query variable.
++	uint32_t current_function = 0;
++	auto query_var = [&](uint32_t id) -> uint32_t {
++		auto *var = maybe_get<SPIRVariable>(id);
++		if (!var)
++		{
++			auto *backing = maybe_get_backing_variable(id);
++			if (backing)
++				rejected.insert(backing->self);
++			return 0;
++		}
++		// glslang declares rayQueryEXT locals as Private globals. Those move into the entry point,
++		// and into other functions as parameters, which keep the query type: lower them only when the
++		// entry point alone uses them.
++		bool private_elsewhere = var->storage == StorageClassPrivate && current_function != ir.default_entry_point;
++		if ((var->storage != StorageClassFunction && var->storage != StorageClassPrivate) || private_elsewhere ||
++		    get_variable_data_type(*var).basetype != SPIRType::RayQuery || !get_variable_data_type(*var).array.empty())
++		{
++			rejected.insert(var->self);
++			return 0;
++		}
++		return var->self;
++	};
++
++	// A lowered query never commits a bounding box: that takes GenerateIntersection, which keeps the
++	// query. So it may skip boxes (assume_geometry_type(triangle)) whatever SkipAABBs says. The only
++	// observable difference is a Proceed loop that counts box candidates: it now sees none.
++	const uint32_t required = RayFlagsOpaqueKHRMask;
++	const uint32_t forbidden = RayFlagsNoOpaqueKHRMask | RayFlagsSkipTrianglesKHRMask | RayFlagsCullOpaqueKHRMask;
++
++	ir.for_each_typed_id<SPIRFunction>([&](uint32_t func_id, SPIRFunction &func) {
++		current_function = func_id;
++		for (auto block_id : func.blocks)
++		{
++			auto &block = get<SPIRBlock>(block_id);
++			for (auto &i : block.ops)
++			{
++				auto *ops = stream(i);
++				auto op = static_cast<Op>(i.op);
++				switch (op)
++				{
++				case OpRayQueryInitializeKHR:
++				{
++					uint32_t v = query_var(ops[0]);
++					if (!v)
++						break;
++					auto *c = maybe_get<SPIRConstant>(ops[2]);
++					uint32_t flags = c ? c->scalar() : 0;
++					if (c && c->specialization)
++						c = nullptr;
++					if (c && (flags & required) == required && (flags & forbidden) == 0)
++						candidates.insert(v);
++					else
++						rejected.insert(v);
++					break;
++				}
++				case OpRayQueryProceedKHR:
++					query_var(ops[2]);
++					break;
++				case OpRayQueryTerminateKHR:
++					query_var(ops[0]);
++					break;
++				case OpRayQueryGetRayTMinKHR:
++				case OpRayQueryGetWorldRayOriginKHR:
++				case OpRayQueryGetWorldRayDirectionKHR:
++					query_var(ops[2]);
++					break;
++				case OpRayQueryGetIntersectionTypeKHR:
++				case OpRayQueryGetIntersectionTKHR:
++				case OpRayQueryGetIntersectionInstanceCustomIndexKHR:
++				case OpRayQueryGetIntersectionInstanceIdKHR:
++				case OpRayQueryGetIntersectionGeometryIndexKHR:
++				case OpRayQueryGetIntersectionPrimitiveIndexKHR:
++				case OpRayQueryGetIntersectionBarycentricsKHR:
++				case OpRayQueryGetIntersectionFrontFaceKHR:
++				{
++					uint32_t v = query_var(ops[2]);
++					if (!v)
++						break;
++					auto *c = maybe_get<SPIRConstant>(ops[3]);
++					if (!c || c->scalar_i32() == 0) // Candidate (or unknown): needs a real query.
++						rejected.insert(v);
++					else if (op == OpRayQueryGetIntersectionBarycentricsKHR || op == OpRayQueryGetIntersectionFrontFaceKHR)
++						needs_triangle_data.insert(v);
++					break;
++				}
++				case OpRayQueryGetRayFlagsKHR:
++				case OpRayQueryGetIntersectionCandidateAABBOpaqueKHR:
++				case OpRayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR:
++				case OpRayQueryGetIntersectionObjectRayDirectionKHR:
++				case OpRayQueryGetIntersectionObjectRayOriginKHR:
++				case OpRayQueryGetIntersectionObjectToWorldKHR:
++				case OpRayQueryGetIntersectionWorldToObjectKHR:
++				{
++					uint32_t v = query_var(ops[2]);
++					if (v)
++						rejected.insert(v);
++					break;
++				}
++				case OpRayQueryConfirmIntersectionKHR:
++				case OpRayQueryGenerateIntersectionKHR:
++				{
++					uint32_t v = query_var(ops[0]);
++					if (v)
++						rejected.insert(v);
++					break;
++				}
++				case OpFunctionCall:
++					// A ray query passed to a function keeps the type the callee declares.
++					for (uint32_t arg = 3; arg < i.length; arg++)
++					{
++						auto *var = maybe_get<SPIRVariable>(ops[arg]);
++						if (var && get_variable_data_type(*var).basetype == SPIRType::RayQuery)
++							rejected.insert(var->self);
++					}
++					break;
++				default:
++					break;
++				}
++			}
++		}
++	});
++
++	for (uint32_t v : candidates)
++	{
++		if (rejected.count(v))
++			continue;
++		opaque_intersector_ray_queries.insert(v);
++		if (needs_triangle_data.count(v))
++			opaque_intersector_ray_queries_triangle_data.insert(v);
++	}
++}
++
++bool CompilerMSL::is_opaque_intersector_ray_query(uint32_t id) const
++{
++	return opaque_intersector_ray_queries.count(id) != 0;
++}
++
+ // Move the Private and Workgroup global variables to the entry function.
+ // Non-constant variables cannot have global scope in Metal.
+ void CompilerMSL::localize_global_variables()
+@@ -8025,6 +8177,44 @@ void CompilerMSL::emit_custom_functions()
+ 			statement("");
+ 			break;
+ 
++		case SPVFuncImplRayQueryOpaqueIntersector:
++			// Godot (RT-FAST): an opaque-only ray query traced with Metal's intersector.
++			statement("template<typename... Tags>");
++			statement("struct spvOpaqueRayQuery");
++			begin_scope();
++			statement("typename raytracing::intersector<Tags...>::result_type r;");
++			statement("raytracing::ray rr;");
++			statement("template<typename AS>");
++			statement("void reset(raytracing::ray p_ray, AS p_as, uint p_mask, uint p_flags)");
++			begin_scope();
++			statement("rr = p_ray;");
++			statement("raytracing::intersector<Tags...> i;");
++			statement("i.assume_geometry_type(raytracing::geometry_type::triangle);");
++			statement("i.force_opacity(raytracing::forced_opacity::opaque);");
++			statement("i.accept_any_intersection((p_flags & ", RayFlagsTerminateOnFirstHitKHRMask, ") != 0);");
++			statement("if ((p_flags & ", RayFlagsCullBackFacingTrianglesKHRMask, ") != 0)");
++			statement("    i.set_triangle_cull_mode(raytracing::triangle_cull_mode::back);");
++			statement("if ((p_flags & ", RayFlagsCullFrontFacingTrianglesKHRMask, ") != 0)");
++			statement("    i.set_triangle_cull_mode(raytracing::triangle_cull_mode::front);");
++			statement("r = i.intersect(p_ray, p_as, p_mask);");
++			end_scope();
++			statement("bool next() { return false; }");
++			statement("void abort() {}");
++			statement("raytracing::intersection_type get_committed_intersection_type() const { return r.type; }");
++			statement("float get_committed_distance() const { return r.distance; }");
++			statement("uint get_committed_instance_id() const { return r.instance_id; }");
++			statement("uint get_committed_user_instance_id() const { return r.user_instance_id; }");
++			statement("uint get_committed_primitive_id() const { return r.primitive_id; }");
++			statement("uint get_committed_geometry_id() const { return r.geometry_id; }");
++			statement("float2 get_committed_triangle_barycentric_coord() const { return r.triangle_barycentric_coord; }");
++			statement("bool is_committed_triangle_front_facing() const { return r.triangle_front_facing; }");
++			statement("float get_ray_min_distance() const { return rr.min_distance; }");
++			statement("float3 get_world_space_ray_origin() const { return rr.origin; }");
++			statement("float3 get_world_space_ray_direction() const { return rr.direction; }");
++			end_scope_decl();
++			statement("");
++			break;
++
+ 		case SPVFuncImplRayQueryIntersectionParams:
+ 			statement("intersection_params spvMakeIntersectionParams(uint flags)");
+ 			begin_scope();
+@@ -10330,6 +10520,14 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
+ 	{
+ 		flush_variable_declaration(ops[0]);
+ 		register_write(ops[0]);
++		if (is_opaque_intersector_ray_query(ops[0]))
++		{
++			add_spv_func_and_recompile(SPVFuncImplRayQueryOpaqueIntersector);
++			statement(to_expression(ops[0]), ".reset(", "raytracing::ray(", to_expression(ops[4]), ", ", to_expression(ops[6]), ", ",
++			          to_expression(ops[5]), ", ", to_expression(ops[7]), "), ", to_expression(ops[1]), ", ",
++			          to_expression(ops[3]), ", ", to_expression(ops[2]), ");");
++			break;
++		}
+ 		add_spv_func_and_recompile(SPVFuncImplRayQueryIntersectionParams);
+ 
+ 		statement(to_expression(ops[0]), ".reset(", "ray(", to_expression(ops[4]), ", ", to_expression(ops[6]), ", ",
+@@ -16713,6 +16911,10 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member)
+ 			SPIRV_CROSS_THROW("Acceleration Structure Type is supported in MSL 2.3 and above.");
+ 		break;
+ 	case SPIRType::RayQuery:
++		if (id && is_opaque_intersector_ray_query(id))
++			return opaque_intersector_ray_queries_triangle_data.count(id) ?
++			           "spvOpaqueRayQuery<raytracing::instancing, raytracing::triangle_data>" :
++			           "spvOpaqueRayQuery<raytracing::instancing>";
+ 		return "raytracing::intersection_query<raytracing::instancing, raytracing::triangle_data>";
+ 	case SPIRType::MeshGridProperties:
+ 		return "mesh_grid_properties";
+--- a/thirdparty/spirv-cross/spirv_msl.hpp
++++ b/thirdparty/spirv-cross/spirv_msl.hpp
+@@ -512,6 +512,13 @@ public:
+ 		// The bug has been reported to Apple, and will hopefully be fixed in future releases.
+ 		bool replace_recursive_inputs = false;
+ 
++		// Godot (RT-FAST): lower a ray query whose flags are a constant with Opaque set (and none of
++		// NoOpaque, SkipTriangles, CullOpaque), that is only initialized, proceeded,
++		// terminated and read for committed results, to Metal's intersector, which traces such rays
++		// faster than intersection_query on Apple GPUs. Proceed then returns false at once, which is
++		// what Vulkan specifies for a query whose every hit is opaque. Other queries are unchanged.
++		bool ray_query_opaque_intersector = false;
++
+ 		// If set, manual fixups of gradient vectors for cube texture lookups will be performed.
+ 		// All released Apple Silicon GPUs to date behave incorrectly when sampling a cube texture
+ 		// with explicit gradients. They will ignore one of the three partial derivatives based
+@@ -880,6 +887,7 @@ protected:
+ 		SPVFuncImplConvertYCbCrBT2020,
+ 		SPVFuncImplDynamicImageSampler,
+ 		SPVFuncImplRayQueryIntersectionParams,
++		SPVFuncImplRayQueryOpaqueIntersector,
+ 		SPVFuncImplVariableDescriptor,
+ 		SPVFuncImplVariableSizedDescriptor,
+ 		SPVFuncImplVariableDescriptorArray,
+@@ -981,6 +989,10 @@ protected:
+ 	bool is_mesh_shader() const;
+ 
+ 	void preprocess_op_codes();
++	void analyze_opaque_ray_queries();
++	bool is_opaque_intersector_ray_query(uint32_t id) const;
++	std::unordered_set<uint32_t> opaque_intersector_ray_queries;
++	std::unordered_set<uint32_t> opaque_intersector_ray_queries_triangle_data;
+ 	void localize_global_variables();
+ 	void extract_global_variables_from_functions();
+ 	void mark_packable_structs();
