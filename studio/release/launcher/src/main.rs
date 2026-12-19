@@ -659,7 +659,11 @@ fn uninstall(purge: bool) -> i32 {
         return 1;
     }
     event("uninstalled", json!({ "purge": purge }));
-    if let Some(made) = fs::read_to_string(root.join("made.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+    // an install from before made.json (0.3.0), in the usual place, made the usual shortcuts and Apps list entry
+    let usual = root == local_app_data().join("Programs").join(NAME);
+    let made = fs::read_to_string(root.join("made.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .or_else(|| usual.then(|| json!({ "key": key(), "links": links() })));
+    if let Some(made) = made {
         if let Some(key) = made["key"].as_str().filter(|key| key.starts_with(r"HKCU\Software\")) {
             let _ = run("reg.exe", &["delete", key, "/f"]);
         }
