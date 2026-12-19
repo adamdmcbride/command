@@ -1,0 +1,330 @@
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -2072,7 +2072,7 @@
+ 	// thread. Costs are measured only while asked for, as it takes three timestamps and an empty hand-off a frame.
+ 	enum StudioTask { STUDIO_GEOMETRY, STUDIO_LIGHTING, STUDIO_DEPTH, STUDIO_POST, STUDIO_TRANSFER, STUDIO_METAL_COPY,
+ 		STUDIO_SHADOW_ORDER, STUDIO_REFLECTION_HISTORY, STUDIO_FOG_TRANSFER, STUDIO_FOG_METAL,
+-		STUDIO_TRACE, STUDIO_INTEGRATE, STUDIO_ATLAS, STUDIO_TASK_COUNT };
++		STUDIO_TRACE, STUDIO_INTEGRATE, STUDIO_ATLAS, STUDIO_NATIVE_SHADOW, STUDIO_TASK_COUNT };
+ 	uint64_t studio_shader_id(RID p_shader) {
+ 		const Shader *shader = shader_owner.get_or_null(p_shader);
+ 		return shader ? shader->driver_id.id : 0;
+--- a/servers/rendering/rendering_device_graph.h
++++ b/servers/rendering/rendering_device_graph.h
+@@ -76,6 +76,15 @@
+ 		Type type = TYPE_NONE;
+ 	};
+ 
++	// A private Mesa entry point lends the current depth encoder for one
++	// immediate indexed draw. It never owns the render pass or its stores.
++	using PrepareShadow = void *(*)(void *, uint32_t, uint32_t, uint32_t, uint64_t *);
++	struct ShadowRoute {
++		const void *owner;
++		PrepareShadow prepare;
++		uint64_t token;
++	};
++
+ 	struct DrawListInstruction {
+ 		enum Type {
+ 			TYPE_NONE,
+@@ -86,6 +95,7 @@
+ 			TYPE_CLEAR_ATTACHMENTS,
+ 			TYPE_DRAW,
+ 			TYPE_DRAW_INDEXED,
++			TYPE_SHADOW_INDEXED,
+ 			TYPE_DRAW_INDIRECT,
+ 			TYPE_DRAW_INDEXED_INDIRECT,
+ 			TYPE_DRAW_MESH_TASKS,
+@@ -671,6 +681,11 @@
+ 		uint32_t first_index = 0;
+ 	};
+ 
++	struct ShadowIndexedInstruction : DrawListDrawIndexedInstruction {
++		ShadowRoute route;
++		bool encode(RenderingDeviceDriver *p_driver, RenderingDeviceDriver::CommandBufferID p_buffer) const;
++	};
++
+ 	struct DrawListDrawIndirectInstruction : DrawListInstruction {
+ 		RDD::BufferID buffer;
+ 		uint32_t offset = 0;
+--- a/servers/rendering/renderer_rd/one_frame.h
++++ b/servers/rendering/renderer_rd/one_frame.h
+@@ -41,8 +41,53 @@
+ 	static inline uint64_t copy_token = 0;
+ 	static inline uint32_t copy_result = 0;
+ 	static inline uint32_t effect_result = 0;
++	static inline HashMap<const void *, RenderingDeviceGraph::PrepareShadow> shadow_hooks;
++	static inline uint32_t shadow_native = 0, shadow_fallback = 0;
+ 
+ public:
++	static bool dozen(const void *p_driver) {
++		MutexLock lock(mutex);
++		const String *id = drivers.getptr(p_driver);
++		return required && !restricted && id && id->begins_with("Dozen Mesa ");
++	}
++	static void shadow_hook(const void *p_driver, RenderingDeviceGraph::PrepareShadow p_fn) {
++		MutexLock lock(mutex);
++		if (p_fn) shadow_hooks.insert(p_driver, p_fn);
++	}
++	static inline thread_local RenderingDeviceGraph::ShadowRoute shadow{};
++	struct ShadowScope {
++		const RenderingDeviceGraph::ShadowRoute saved = shadow;
++		ShadowScope(RID target, Vector2i size, uint32_t layout) {
++			shadow = {};
++			if (!required || restricted || !target.is_valid()) return;
++			const void *owner = RD::get_singleton()->get_device_driver();
++			RenderingDeviceGraph::PrepareShadow hook;
++			{
++				MutexLock lock(mutex);
++				const auto *entry = shadow_hooks.getptr(owner);
++				if (!entry) return;
++				hook = *entry;
++			}
++			const uint64_t token = offer(target, size, RD::STUDIO_NATIVE_SHADOW, layout);
++			if (token) shadow = { owner, hook, token };
++		}
++		~ShadowScope() { shadow = saved; }
++	};
++	static void shadow_done(uint64_t token, uint32_t taken, uint32_t fallback) {
++		MutexLock lock(mutex);
++		if (!token || token != copy_token) return;
++		shadow_native += taken;
++		shadow_fallback += fallback;
++		// A cascade can mix ordinary and direct draws. Only reject the
++		// provider if no indexed caster could be handed off.
++		const uint32_t bit = 1u << (RD::STUDIO_NATIVE_SHADOW - RD::STUDIO_SHADOW_ORDER);
++		effect_result &= ~(bit << 16);
++		effect_result |= bit << (shadow_native ? 8 : 16);
++	}
++	static uint64_t studio_shadow_state() {
++		MutexLock lock(mutex);
++		return (uint64_t(shadow_fallback) << 32) | shadow_native;
++	}
+ 	// The low byte lists available jobs, the next completed alternatives,
+ 	// then refusals. Never let a late encoder publish into a newer view.
+ 	static uint32_t studio_effects_state() {
+@@ -131,6 +176,7 @@
+ 		if (p_target != pass_target) {
+ 			pass_result = 0;
+ 			effect_result = 0;
++			shadow_native = shadow_fallback = 0;
+ 			copy_result = 0;
+ 			++copy_token;
+ 		}
+@@ -155,6 +201,7 @@
+ 		if (pass_target != p_target) return {};
+ 		++copy_token;
+ 		effect_result = 0;
++		shadow_native = shadow_fallback = 0;
+ 		copy_result = 0;
+ 		return Passes{ p_target, pass_request };
+ 	}
+@@ -253,6 +300,7 @@
+ 		MutexLock lock(mutex);
+ 		if (p_identity.is_empty()) {
+ 			drivers.erase(p_driver);
++			shadow_hooks.erase(p_driver);
+ 		} else {
+ 			drivers.insert(p_driver, p_identity);
+ 		}
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -10424,6 +10424,7 @@
+ 	ClassDB::bind_method(D_METHOD("studio_geometry_time", "task"), &RenderingDevice::studio_geometry_time, DEFVAL(0));
+ 	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_passes", "target", "request"), &OneFrame::studio_passes);
+ 	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_passes_state"), &OneFrame::studio_passes_state);
++	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_shadow_state"), &OneFrame::studio_shadow_state);
+ 	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_effects_state"), &OneFrame::studio_effects_state);
+ 	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_route_temporal", "target", "size", "trial"), &OneFrame::route_temporal);
+ 	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_temporal_state", "target"), &OneFrame::studio_temporal_state);
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -1676,7 +1676,16 @@
+ 
+ 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
+ 	if (functions.GetDeviceProcAddr != nullptr) {
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
+ 		if (studio_kosmickrisp) {
++			OneFrame::shadow_hook(this, RenderingDeviceGraph::PrepareShadow(functions.GetDeviceProcAddr(vk_device, "vkCmdPrepareMetalShadowV1CMD")));
++		}
++#elif defined(WINDOWS_ENABLED)
++		if (OneFrame::dozen(this)) {
++			OneFrame::shadow_hook(this, RenderingDeviceGraph::PrepareShadow(functions.GetDeviceProcAddr(vk_device, "vkCmdPrepareD3D12ShadowV1CMD")));
++		}
++#endif
++		if (studio_kosmickrisp) {
+ 			cmd_native_handoff = PFN_vkCmdNativeHandoffCMD(functions.GetDeviceProcAddr(vk_device, "vkCmdNativeHandoffCMD"));
+ 			get_native_texture = PFN_vkGetNativeTextureCMD(functions.GetDeviceProcAddr(vk_device, "vkGetNativeTextureCMD"));
+ 		}
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -1870,6 +1870,9 @@
+ 		viewport_size = rb->get_internal_size();
+ 	}
+ 
++	// With no intervening GI or traced shadows, fold the initial depth
++	// clear into the atlas load action and avoid storing an empty atlas.
++	bool deferred_clear = false;
+ 	p_render_data->cube_shadows.clear();
+ 	p_render_data->shadows.clear();
+ 	p_render_data->directional_shadows.clear();
+@@ -1939,8 +1942,12 @@
+ 		if (p_render_data->directional_shadows.size() || rt_shadows.size()) {
+ 			//open the pass for directional shadows (cleared also when traced, so nothing stale is sampled)
+ 			light_storage->update_directional_shadow_atlas();
+-			RD::get_singleton()->draw_list_begin(light_storage->direction_shadow_get_fb(), RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
+-			RD::get_singleton()->draw_list_end();
++			deferred_clear = !p_use_gi && !rt_sun_light.is_valid() && work.target.is_valid() &&
++					p_render_data->shadows.is_empty() && p_render_data->directional_shadows.size() >= 2;
++			if (!deferred_clear) {
++				RD::get_singleton()->draw_list_begin(light_storage->direction_shadow_get_fb(), RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
++				RD::get_singleton()->draw_list_end();
++			}
+ 		}
+ 	}
+ 
+@@ -1999,14 +2006,14 @@
+ 	}
+ 
+ 	if (render_shadows) {
+-		// A directional atlas was cleared in full before GI. On devices that
+-		// benefit from tile locality, keep all cascades in one hardware pass.
++		// Keep compatible cascades in one pass. GI and traced paths
++		// retain their early clear.
+ 		// A positional atlas may need partial clears and must stay separate.
+ 		RD *rd = RD::get_singleton();
+ 		const auto &passes = scene_state.shadow_passes;
+ 		const RID atlas = light_storage->direction_shadow_get_fb();
+ 		bool eligible = (work.active & OneFrame::SUN) && work.target.is_valid() &&
+-				p_render_data->shadows.is_empty() && rt_shadows.is_empty() && passes.size() >= 2 &&
++				p_render_data->shadows.is_empty() && rt_shadows.is_empty() && !passes.is_empty() &&
+ 				passes.size() == p_render_data->directional_shadows.size() && atlas.is_valid();
+ 		const Size2i size = eligible ? Size2i(rd->framebuffer_get_size(atlas)) : Size2i();
+ 		if (eligible) {
+@@ -2018,8 +2025,9 @@
+ 				}
+ 			}
+ 		}
+-		const uint64_t token = eligible ? OneFrame::offer(work.target, size, RD::STUDIO_ATLAS, passes.size()) : 0;
+-		const RD::DrawListID list = token ? rd->draw_list_begin(atlas, RD::DRAW_DEFAULT_ALL) : RD::INVALID_ID;
++		const uint64_t token = eligible && passes.size() >= 2 ? OneFrame::offer(work.target, size, RD::STUDIO_ATLAS, passes.size()) : 0;
++		const RD::DrawListID list = token ? rd->draw_list_begin(atlas, deferred_clear ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f) : RD::INVALID_ID;
++		OneFrame::ShadowScope shadow_scope(eligible ? work.target : RID(), size, (passes.size() << 1) | uint32_t(list != RD::INVALID_ID));
+ 		if (list != RD::INVALID_ID) {
+ 			const RD::FramebufferFormatID format = rd->framebuffer_get_format(atlas);
+ 			for (const auto &shadow_pass : passes) {
+@@ -2032,6 +2040,10 @@
+ 			rd->draw_list_end();
+ 			OneFrame::effect_done(token, RD::STUDIO_ATLAS, true);
+ 		} else {
++			if (deferred_clear) {
++				rd->draw_list_begin(atlas, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
++				rd->draw_list_end();
++			}
+ 			if (token) OneFrame::effect_done(token, RD::STUDIO_ATLAS, false);
+ 			_render_shadow_end();
+ 		}
+--- a/servers/rendering/rendering_device_graph.cpp
++++ b/servers/rendering/rendering_device_graph.cpp
+@@ -1240,6 +1240,8 @@
+ #if PRINT_DRAW_LIST_STATS
+ 	draw_list_total_size += p_instruction_data_size;
+ #endif
++	uint64_t shadow_token = 0;
++	uint32_t native_count = 0, fallback_count = 0;
+ 
+ 	uint32_t instruction_data_cursor = 0;
+ 	while (instruction_data_cursor < p_instruction_data_size) {
+@@ -1288,6 +1290,21 @@
+ 				driver->command_render_draw_mesh_tasks(p_command_buffer, mesh_instruction->x, mesh_instruction->y, mesh_instruction->z);
+ 				instruction_data_cursor += sizeof(DrawListDrawMeshTasksInstruction);
+ 			} break;
++			case DrawListInstruction::TYPE_SHADOW_INDEXED: {
++				const auto *draw = reinterpret_cast<const ShadowIndexedInstruction *>(instruction);
++				if (shadow_token != draw->route.token) {
++					if (shadow_token) OneFrame::shadow_done(shadow_token, native_count, fallback_count);
++					shadow_token = draw->route.token;
++					native_count = fallback_count = 0;
++				}
++				if (draw->encode(driver, p_command_buffer)) {
++					++native_count;
++				} else {
++					driver->command_render_draw_indexed(p_command_buffer, draw->index_count, draw->instance_count, draw->first_index, 0, 0);
++					++fallback_count;
++				}
++				instruction_data_cursor += sizeof(ShadowIndexedInstruction);
++			} break;
+ 			case DrawListInstruction::TYPE_DRAW_INDEXED: {
+ 				const DrawListDrawIndexedInstruction *draw_indexed_instruction = reinterpret_cast<const DrawListDrawIndexedInstruction *>(instruction);
+ 				driver->command_render_draw_indexed(p_command_buffer, draw_indexed_instruction->index_count, draw_indexed_instruction->instance_count, draw_indexed_instruction->first_index, 0, 0);
+@@ -1352,6 +1369,7 @@
+ 
+ 		instruction_data_cursor = GRAPH_ALIGN(instruction_data_cursor);
+ 	}
++	if (shadow_token) OneFrame::shadow_done(shadow_token, native_count, fallback_count);
+ }
+ 
+ void RenderingDeviceGraph::_add_draw_list_begin(FramebufferCache *p_framebuffer_cache, RDD::RenderPassID p_render_pass, RDD::FramebufferID p_framebuffer, Rect2i p_region, VectorView<AttachmentOperation> p_attachment_operations, VectorView<RDD::RenderPassClearValue> p_attachment_clear_values, BitField<RDD::PipelineStageBits> p_stages, uint32_t p_breadcrumb, bool p_split_cmd_buffer) {
+@@ -1933,6 +1951,10 @@
+ 				print_line("\tDRAW MESH TASKS", mesh_instruction->x, mesh_instruction->y, mesh_instruction->z);
+ 				instruction_data_cursor += sizeof(DrawListDrawMeshTasksInstruction);
+ 			} break;
++			case DrawListInstruction::TYPE_SHADOW_INDEXED: {
++				print_line("\tSHADOW INDICES");
++				instruction_data_cursor += sizeof(ShadowIndexedInstruction);
++			} break;
+ 			case DrawListInstruction::TYPE_DRAW_INDEXED: {
+ 				const DrawListDrawIndexedInstruction *draw_indexed_instruction = reinterpret_cast<const DrawListDrawIndexedInstruction *>(instruction);
+ 				print_line("\tDRAW INDICES", draw_indexed_instruction->index_count, "INSTANCES", draw_indexed_instruction->instance_count, "FIRST INDEX", draw_indexed_instruction->first_index);
+@@ -2709,8 +2731,16 @@
+ }
+ 
+ void RenderingDeviceGraph::add_draw_list_draw_indexed(uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index) {
+-	DrawListDrawIndexedInstruction *instruction = reinterpret_cast<DrawListDrawIndexedInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListDrawIndexedInstruction)));
+-	instruction->type = DrawListInstruction::TYPE_DRAW_INDEXED;
++	DrawListDrawIndexedInstruction *instruction;
++	if (OneFrame::shadow.token && OneFrame::shadow.owner == driver) {
++		auto *draw = reinterpret_cast<ShadowIndexedInstruction *>(_allocate_draw_list_instruction(sizeof(ShadowIndexedInstruction)));
++		draw->type = DrawListInstruction::TYPE_SHADOW_INDEXED;
++		draw->route = OneFrame::shadow;
++		instruction = draw;
++	} else {
++		instruction = reinterpret_cast<DrawListDrawIndexedInstruction *>(_allocate_draw_list_instruction(sizeof(DrawListDrawIndexedInstruction)));
++		instruction->type = DrawListInstruction::TYPE_DRAW_INDEXED;
++	}
+ 	instruction->index_count = p_index_count;
+ 	instruction->instance_count = p_instance_count;
+ 	instruction->first_index = p_first_index;
+@@ -3334,3 +3364,32 @@
+ 
+ 	memdelete(p_cache);
+ }
++
++#ifdef WINDOWS_ENABLED
++#include <d3d12.h>
++#endif
++
++bool RenderingDeviceGraph::ShadowIndexedInstruction::encode(RenderingDeviceDriver *p_driver, RenderingDeviceDriver::CommandBufferID p_buffer) const {
++#if (defined(MACOS_ENABLED) && defined(METAL_ENABLED)) || defined(WINDOWS_ENABLED)
++	static const bool decline = OS::get_singleton()->get_environment("COMMAND_TEST_DECLINE_EFFECTS") == "1";
++	if (decline || !index_count || !instance_count || p_driver != route.owner || !route.prepare) return false;
++	void *buffer = p_driver->command_buffer_get_native_handle(p_buffer);
++	if (!buffer) return false;
++	// Mesa owns the render pass, depth state, barriers, bindings and
++	// pipeline. The returned encoder is valid for this single draw only.
++	uint64_t range[3] = {};
++	void *encoder = route.prepare(buffer, index_count, instance_count, first_index, range);
++	if (!encoder) return false;
++#ifdef WINDOWS_ENABLED
++	static_cast<ID3D12GraphicsCommandList1 *>(encoder)->DrawIndexedInstanced(index_count, instance_count, first_index, 0, 0);
++#else
++	// Mesa has already applied first_index to the index buffer address.
++	static_cast<MTL4::RenderCommandEncoder *>(encoder)->drawIndexedPrimitives(
++			MTL::PrimitiveTypeTriangle, index_count, range[2] == 2 ? MTL::IndexTypeUInt16 : MTL::IndexTypeUInt32,
++			range[0], range[1], instance_count, 0, 0);
++#endif
++	return true;
++#else
++	return false;
++#endif
++}

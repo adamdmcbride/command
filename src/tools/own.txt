@@ -1,0 +1,841 @@
+CommandPhysics < RefCounted: Command Engine's 3D physics: fast, and the same on every machine. Make one, step it once a physics frame, copy transforms to nodes. Bodies and joints are numbers.
+	add_box(size: Vector3, transform: Transform3D, mass: float) -> int: A box about its middle; size is its whole size. Mass 0 never moves.
+	add_sphere(radius: float, position: Vector3, mass: float) -> int: A ball.
+	add_capsule(radius: float, height: float, transform: Transform3D, mass: float) -> int: A pill along y about its middle; height is its whole height, round ends and all.
+	add_hull(points: PackedVector3Array, transform: Transform3D, mass: float) -> int: A lump wrapped round points (44 at the most) about its place, as a broken-off piece: mesh.get_faces() will do. Flat ones become a thin box. Mass 0 never moves.
+	add_mesh(mesh: Mesh, transform: Transform3D) -> int: A model just as it is drawn, to stand on and bump into. It never moves.
+	set_mesh(body: int, mesh: Mesh) -> bool: Another mesh for one add_mesh made, as dug ground needs; what lies on it wakes.
+	add_ground(heights: PackedFloat32Array, wide: int, cell: float, position: Vector3, edge: bool = true) -> int: Land from rows along x of `wide` heights, `cell` metres apart, its middle at position. Solid below, and walkers stop at its edge (unless edge is false, or there is something beyond to stand on). CommandLand makes the heights.
+	add_walker(radius: float, height: float, position: Vector3, mass: float) -> int: A person, upright. Position is the middle: it stands half its height above the floor. Stands on slopes up to 50 degrees.
+	is_walker(body: int) -> bool
+	walk(walker: int, velocity: Vector3, jump: float = 0.0): Call each physics frame before step. Velocity over the ground in metres a second (y is not used); jump is the speed up on the frame it jumps (5.0 is about 1.3 m), else 0.
+	on_floor(walker: int) -> bool: Stands, or did a moment ago.
+	step(seconds: float): Moves everything on. Call once in _physics_process with delta.
+	show(body: int, node: Node3D, place: Transform3D = Transform3D()): From now on the node goes where the body goes, smoothly. A walker's only moves: turn it yourself. place: of the node in the body.
+	hide(node: Node3D): Show it no more.
+	get_transform(body: int) -> Transform3D: Where it is: its middle.
+	set_transform(body: int, transform: Transform3D): Puts it somewhere.
+	get_velocity(body: int) -> Vector3: Metres a second.
+	get_spin(body: int) -> Vector3: Radians a second about each axis.
+	set_motion(body: int, velocity: Vector3, spin: Vector3): Sets both.
+	push(body: int, push: Vector3, at: Vector3): A blow, in kg m/s, at a place in the world.
+	remove(body: int): Takes it away.
+	has(body: int) -> bool: Is there still.
+	set_surface(body: int, friction: float, bounce: float): 0 to 1 each.
+	set_layers(body: int, layer: int, mask: int, ghost: bool = false): Touches bodies whose layer is in its mask. A ghost stops nothing but is told of in get_began: for pickups and zones.
+	get_began() -> PackedInt32Array: Bodies that began touching in the last step, two numbers a pair.
+	ray(from: Vector3, to: Vector3) -> Dictionary: The first thing hit: body, position, normal; or {} for nothing.
+	sweep_sphere(radius: float, from: Vector3, to: Vector3) -> Dictionary: As ray, for a ball that goes there; part is how far it gets, 0 to 1. What it starts in does not count.
+	sweep_box(size: Vector3, from: Transform3D, to: Vector3) -> Dictionary
+	sweep_capsule(radius: float, height: float, from: Vector3, to: Vector3) -> Dictionary: An upright one.
+	set_fast(body: int, fast: bool = true): For bullets. Nothing goes through what never moves; this one goes through nothing that moves either.
+	set_sea(level: float, waves: float = 0.0): Water up to there everywhere, with waves so high. Not needed where a CommandGround has a sea: bodies float in that by themselves. What is lighter than its size in water (1000 kg a cubic metre) floats, drifts and bobs; walkers swim.
+	fill(at: Vector3) -> bool: Fills the hollow of the ground (add_ground, CommandEarth) round a place with water, as high as the place: a lake. It is drawn, and flows: over the land, off its edge and into the sea, round what is heavy or never moves (walls, dams), and on when that goes or the ground is dug.
+	pour(at: Vector3, amount: float) -> bool: So many cubic metres of water there; below 0 takes it away. Each frame for a spring: pour(at, 5.0 * delta) feeds a river.
+	rain(deep: float): So many metres of water on all the ground.
+	set_ground(ground: int, heights: PackedFloat32Array) -> bool: Other heights for one add_ground made: dug, and water goes by it.
+	water_at(at: Vector3) -> Dictionary: The water there: top (how high), depth, flow (Vector3, metres a second); or {}.
+	in_water(body: int) -> float: How much of it is under water, 0 to 1.
+	sail(body: int, gas: float, steer: float = 0.0, speed: float = 8.0): Drives a body in water as a boat, its front at -z; each frame before step. Gas and steer from -1 to 1. A box (1.9, 0.9, 4.2) of 2200 kg is a good hull; show a model by it.
+	save() -> PackedByteArray: The whole world, to go back to: an undo or a replay. Only this build of the game can load it, so saved games keep places and speeds instead.
+	load(saved: PackedByteArray) -> bool: Puts it back, to the bit; false if it is from another build.
+	add_ball_joint(a: int, b: int, at: Vector3) -> int: Ties two bodies at a place; they turn freely. Tied bodies pass through each other. Returns the joint's number.
+	add_hinge(a: int, b: int, at: Vector3, axis: Vector3) -> int: Turns about one axis only: doors, wheels.
+	add_weld(a: int, b: int, at: Vector3) -> int: Held fast.
+	add_rope(a: int, b: int, at_a: Vector3, at_b: Vector3, length: float) -> int: No further apart than length.
+	add_rod(a: int, b: int, at_a: Vector3, at_b: Vector3, length: float) -> int: Always length apart.
+	set_motor(joint: int, speed: float, twist: float): Turns a hinge at speed (radians a second) with at most that twist (N m).
+	remove_joint(joint: int): Unties.
+	set_gravity(gravity: Vector3): (0, -9.8, 0) to begin with.
+	set_wind(wind: Vector3): On every CommandSoft, in metres a second, besides a CommandWeather's.
+	get_buffer(first: int, count: int) -> PackedFloat32Array: Transforms of bodies in a row, for MultiMesh.buffer.
+	get_count() -> int: How many bodies.
+	get_awake() -> int: How many are moving.
+	get_handle() -> int: For CommandCharacters and the like, not for games.
+	get_hash() -> int: One number for the whole state: equal on two machines if they agree.
+CommandModel < RefCounted: 3D models from code. A script extends it and has func _make(). Use: node.mesh = preload("res://models/x.gd").new().mesh(). Metres; y is up; the front is -z. Look with the `model` tool.
+	mesh() -> ArrayMesh: The model, with its materials (one surface a paint). Keep it: each call makes it anew.
+	paint(color: Color, roughness: float = 0.7, metal: float = 0.0, glow: float = 0.0): For the shapes after it.
+	paint_with(material: Material): The same with a material of your own.
+	box(size: Vector3): Starts a part; every shape is about the middle of the model (0, 0, 0).
+	ball(radius: float, sides: int = 24): A sphere.
+	cylinder(radius: float, height: float, sides: int = 24): Along y.
+	cone(low: float, high: float, height: float, sides: int = 24): Radius at the bottom and at the top, along y.
+	ring(radius: float, thickness: float, sides: int = 24): A doughnut, lying flat.
+	sheet(size: Vector2, across: int = 1, along: int = 1): Flat, facing up, in that many squares.
+	prism(outline: PackedVector2Array, height: float): An outline in x and z, raised.
+	lathe(outline: PackedVector2Array, sides: int = 24): Vector2(radius, height) from bottom to top, turned about y.
+	pipe(path: PackedVector4Array, sides: int = 12): Along Vector4(x, y, z, radius).
+	take(mesh: Mesh) -> bool: Starts a part from any mesh, such as a .glb's, with its materials but not how their pictures lie.
+	tidy(faces: int) -> bool: The last part remade of about so many even faces with four sides: for what a scan or an AI made, before it is bent, smoothed or cut. Sharp small parts come out soft.
+	bake(detailed: Mesh, simple: Mesh) -> ArrayMesh: Static. `simple` with the looks of `detailed`, as pictures and bumps: model.take(scan); model.tidy(3000); CommandModel.bake(scan, model.mesh()). Seconds: do it once and ResourceSaver.save it.
+	move(by: Vector3): Moves the last part, like all the changes below.
+	turn(axis: Vector3, degrees: float): About the model's middle (0, 0, 0), so turn before you move.
+	scale(by: Vector3): From the model's middle.
+	mirror(axis: Vector3): Adds its mirror image on the other side of the model's middle.
+	repeat(count: int, step: Vector3, axis: Vector3 = (0, 1, 0), degrees: float = 0.0): Count in all, each `step` further and `degrees` more turned about the model's middle: a ring of 8 is move(out), then repeat(8, Vector3.ZERO, Vector3.UP, 45).
+	bevel(width: float, steps: int = 1): Cuts its edges off; more steps are rounder.
+	smooth(times: int = 1): Rounds all of it.
+	bumps(far: float, size: float, seed: int = 1): Rough, as a rock is. It needs points to move: smooth first, or a ball.
+	taper(top: float): The top that many times as wide as the bottom.
+	twist(degrees: float): Degrees a metre, about y.
+	pull(way: Vector3, far: float, size: float = 1.0): The faces looking that way move out, sized anew.
+	slice(way: Vector3, far: float): New edges all round the last part, where a plane far along way goes through: its shape stays, with more faces to pick.
+	pick(box: AABB, way: Vector3 = Vector3.ZERO) -> int: Picks those faces of the last part with their middle in the box (and that look that way); returns how many. Until pick_all or another shape, pull (which way it likes), move, turn, scale (from their own middle), bevel (their edges) and dye are done to them alone. A window: slice four times, pick its pane, pull(Vector3.BACK, -0.1), dye.
+	pick_all(): The whole part again.
+	dye(): The picked faces, or all of the last part, get the paint set last.
+	cut(): The last part cut out of the one before it.
+	add(): The last two parts made one solid.
+	keep(): Only where the last two parts both are.
+	group(): The last two held together, so that the next change is to both.
+	blend(radius: float, count: int = 2): The last so many parts run together as clay, rounded that far where they meet: a creature's body, a tree. Small sharp things come out soft: add them after.
+	set_sharp_angle(degrees: float): Edges that turn more look sharp (30).
+CommandGarage < RefCounted: Any model's paint and parts, changed in a line: for the `model` tool's `do`, or a game. var garage := CommandGarage.new(); garage.open("res://models/x.glb").paint("lid", "red").save(). Every call but the asking ones gives the garage back. `what` is parts: names, roles or sides, such as "wheel", "left door" or "lid, lock" ("": all); or an AABB, the faces in it; or a Vector3, the part there. A color may be text: "dark red", "#c02010". Places are the model's own, in metres; the front is -z.
+	open(model: Variant) -> CommandGarage: A .glb, .gltf, .fbx, .tscn, CommandModel script, a node in the game (which then changes as it stands), or "" for an empty one.
+	model() -> Node3D: The model, to add_child.
+	parts(words: String = "") -> Array: Its parts, or those: name, role, pivot, box, what each is on.
+	hit(from: Vector3, to: Vector3) -> Dictionary: What a line meets first: part, place, normal, color; or {}. In the game: hit(camera.project_ray_origin(mouse), far along). Its place is for paint and brush.
+	paint(what: Variant, color: Variant): In that colour, keeping the light and dark of its picture.
+	recolor(from: Variant, to: Variant, what: Variant = ""): All that is of one colour becomes another: recolor("red", "blue").
+	team(what: Variant): In the key colour that CommandModelMaterial.dress(model, CommandModelMaterial.MASK_KEY_COLOUR) draws in each team's.
+	finish(what: Variant, roughness: float = -1, metal: float = -1, glow: float = -1): 0 to 1, glow more; below 0 stays.
+	wear(what: Variant, much: float = 0.5): Dirt, in patches and low down.
+	brush(place: Vector3, radius: float, color: Variant): A round dab on all that is so near.
+	put(name: String, thing: Variant, on: String = "", at: Variant = Vector3.ZERO): A new part on a part or an empty node (a socket), at a Vector3 or Transform3D from it. The thing: the words of a kept part, a file ("res://models/x.glb"), a part of one ("res://models/x.glb:turret"), a Mesh, a CommandModel; null makes a socket.
+	take_off(what: String): And what is on it. An empty node stays in its place, for another.
+	swap(what: String, thing: Variant): Something else as big in the same place, on the same node, so that it moves and aims as before. It is painted as that part was.
+	resize(what: String, times: float): About its pivot, with what is on it.
+	mirror(what: String, axis: Vector3 = Vector3.RIGHT): Another on the other side; "wheel_left" makes (or replaces) "wheel_right".
+	split(what: String, by: Variant = null, name: String = ""): In two by a Plane(up, far) (what is above it is the new part) or by an AABB (the faces in it); or in its separate pieces. Split, then pivot, for a lid that opens.
+	rename(what: String, name: String)
+	pivot(what: String, place: Vector3): Where it turns about.
+	keep(what: String, name: String = "", words: String = ""): Puts a copy in the game's own parts, models/parts, to be found by those words.
+	kept(words: String = "") -> PackedStringArray: The names of those kept, or of those with such words or role.
+	set_roles(roles: Dictionary): What a name says a part is: {"gun": "barrel sleeve", ...}. The usual ones are there.
+	get_roles() -> Dictionary
+	save(file: String = "") -> bool: As a new version of its .glb, seen at once in the running game.
+	undo() -> bool: Takes back the last change; after save, the last version.
+	redo() -> bool: The version that undo took back.
+	is_changed() -> bool: Since it was saved.
+CommandLand < RefCounted: Land from code: hills, islands, roads, rivers, and where things grow. Its middle is at (0, 0); places are Vector2(x, z); metres. Kinds of ground: 0 grass, 1 rock, 2 sand, 3 earth, 4 snow.
+	start(size: Vector2, metres: float = 1.0): Flat land that big, with a point every so many metres. Call first.
+	hills(height: float, size: float, seed: int = 1): Up to height above and below, about size across. Adds to what is there, as does ridges.
+	ridges(height: float, size: float, seed: int = 1): Mountains with sharp crests, upward.
+	island(beach: float, depth: float): The edges sink to depth under 0, over beach metres. Put water at height 0. Raise the land first or the hollows flood.
+	terrace(step: float): Steps of land.
+	erode(rain: float = 1.0, seed: int = 1): Rain carves gullies; 1 is a drop on every point. Makes hills look real.
+	raise(at: Vector2, radius: float, by: float): A smooth rise, or a hollow below 0.
+	flatten(at: Vector2, radius: float) -> float: Level ground to build on, easing into the rest. Returns its height.
+	smooth(at: Vector2, radius: float, times: int = 3): Evens it out.
+	road(places: PackedVector2Array, width: float, kind: int = 3): A way through those places, level across and even along. Kind -1 paints nothing.
+	river(places: PackedVector2Array, width: float, depth: float, kind: int = 2): A bed that only runs down.
+	paint(at: Vector2, radius: float, kind: int): What it is made of there.
+	paint_where(kind: int, slope: Vector2 = (0, 90), height: Vector2 = (-1e6, 1e6)): Everywhere between those slopes (degrees) and heights: paint_where(1, Vector2(35, 90)) makes cliffs rock.
+	colour(kind: int, colour: Color): A kind's colour, 0 to 255 kinds.
+	scatter(count: int, apart: float, kind: int = -1, steepest: float = 90, height: Vector2 = (-1e6, 1e6), seed: int = 1) -> PackedVector3Array: Places on the land for trees, rocks, pickups: at least that far apart, on one kind of ground, between heights.
+	height(at: Vector2) -> float: Of the land there, as physics has it.
+	nearest_sample(at: Vector2, line: PackedVector2Array, stride: int = 1) -> float: Distance to the closest sampled point, starting at zero with a positive stride. An empty line gives infinity.
+	heights() -> PackedFloat32Array: For CommandPhysics.add_ground(land.heights(), land.get_wide(), land.get_cell(), Vector3.ZERO).
+	get_wide() -> int: Points along x.
+	get_cell() -> float: Metres between points.
+	mesh() -> ArrayMesh: It, coloured plainly by kind. CommandGround.set_land(land) looks far better.
+	mask() -> Image: Kinds 0 to 3 as red, green, blue and alpha, 4 as none of them, for a shader of your own.
+CommandBlasts < CommandEffect: Explosions, fire, smoke, hits. play("explosion", at); other names: small_explosion big_explosion huge_explosion plasma_burst muzzle impact burn damage_smoke debris shed beam_hit lightning_strike dust wash spray mist splash crackle build pickup teleport (wash and build go on until stopped).
+	load_text(text: String) -> String
+	load_file(path: String) -> String
+	names() -> PackedStringArray
+	play(name: String, at: Vector3, up: Vector3 = Vector3(0, 1, 0), scale: float = 1.0, tint: Color = Color(1, 1, 1, 1), seed: int = 0) -> int
+	move(id: int, at: Vector3, up: Vector3 = Vector3(0, 1, 0))
+	set_strength(id: int, strength: float)
+	stop(id: int)
+	muzzle(at: Vector3, way: Vector3, size: float = 1.0)
+	impact(at: Vector3, normal: Vector3 = Vector3(0, 1, 0), size: float = 1.0)
+	debris(at: Vector3, up: Vector3 = Vector3(0, 1, 0), size: float = 1.0)
+	burn(at: Vector3, size: float = 1.0) -> int
+	smoke(at: Vector3, size: float = 1.0) -> int
+CommandCharacters < Node3D: People and other bodies that stand, walk, run, jump and put their feet on the ground. One object for each kind of body.
+	make_person(height: float = 1.75) -> bool
+	add_bone(name: String, parent: int, position: Vector3, thickness: float) -> int
+	make_skeleton(front: Vector3 = Vector3(0, 0, -1)) -> bool
+	use_skeleton(skeleton: Skeleton3D, front: Vector3 = Vector3(0, 0, 1)) -> bool
+	fit_person(mesh: Mesh, height: float = 1.75, front: Vector3 = Vector3(0, 0, -1)) -> ArrayMesh: In place of make_person and set_mesh: bones that fit any model of a person, as an AI or a scan made it: upright, arms and legs apart. front: the way it faces; what `make` makes faces -z, others often +z. Up to half a minute: ResourceSaver.save what it returns, and give it that the next time.
+	make_moves(walk: float = 1.4, run: float = 4.2) -> bool
+	add_animation(name: String, animation: Animation, root_bone: String = "", made_for: Skeleton3D = null) -> bool: made_for: the skeleton of the model it came with, if that is another: matched by bone names.
+	add_event(clip: String, at: float, name: String) -> bool
+	set_states(text: String) -> bool
+	set_mesh(mesh: ArrayMesh)
+	skin_mesh(mesh: ArrayMesh) -> ArrayMesh
+	set_physics(physics: RefCounted)
+	set_detail(near: float, threads: int = 0)
+	add(walker: int = -1, position: Vector3 = Vector3(0, 0, 0)) -> int
+	remove(character: int)
+	has(character: int) -> bool
+	drive(character: int, position: Vector3, velocity: Vector3, floor: bool = true)
+	add_move(name: String, poses: String) -> bool: A move from a few poses, for `play`: """0 hand.R 0.3 1.0 0.1\n0.2 hand.R 0.3 1.9 -0.1, chest -10 20 0\n0.35 hand.R 0.1 0.9 0.6, chest 25 -20 0, say hit\n0.8 hand.R 0.3 1.0 0.1""". A line: seconds, then parts of the body, with commas. hand.L hand.R foot.L foot.R: where they are, metres right, up and ahead of its feet. hips: metres they move. spine chest neck head: degrees ahead, right, leaning right. say X: an event. A line `loop`: it goes round. A line `stay`: its end stays, as of one who sits or is dead.
+	play(character: int, name: String, speed: float = 1.0) -> bool: A move or clip over what it does; its upper body only while it walks. "" ends one that goes round or stays.
+	get_playing(character: int) -> String
+	set_rooted(character: int, on: bool): Its animation moves it. In a game played online the others' orders are then waited for.
+	face(character: int, direction: Vector3)
+	stop_facing(character: int)
+	look(character: int, at: Vector3)
+	stop_looking(character: int)
+	reach(character: int, hand: int, at: Vector3)
+	stop_reaching(character: int, hand: int)
+	set_value(character: int, name: String, value: float)
+	get_value(character: int, name: String) -> float
+	step(seconds: float, eye: Vector3): In a game played online: how people stand, what they say (take_events) and where their bones are depends on the eye, so a step of the game may ask for none of it: only for walkers, and steps counted.
+	get_state(character: int) -> String
+	get_trace(character: int) -> String
+	take_events() -> Array
+	get_place(character: int) -> Transform3D
+	get_bone(character: int, bone: String) -> Transform3D
+	get_rest(bone: String) -> Vector3
+	get_root_motion(character: int) -> Transform3D
+	get_clips() -> PackedStringArray
+	get_hash() -> int
+	wear(character: int, model: Node3D)
+CommandCrowd < Node3D: Thousands of copies of a model with moving parts, in few draws.
+	add_kind(model: Node3D, middle: Node3D = null, far: Node3D = null) -> int
+	add_motion(kind: int, motion: CommandMotion) -> int
+	get_parts(kind: int) -> PackedStringArray
+	find_part(kind: int, name: String) -> int
+	get_mesh(kind: int, distance: int = 0) -> ArrayMesh
+	add(kind: int, place: Transform3D) -> int
+	add_many(kind: int, places: PackedFloat32Array) -> PackedInt32Array
+	remove(id: int)
+	clear()
+	get_count() -> int
+	set_place(id: int, place: Transform3D)
+	get_place(id: int) -> Transform3D
+	set_places(ids: PackedInt32Array, places: PackedFloat32Array)
+	get_spots(ids: PackedInt32Array) -> PackedVector3Array
+	set_moving(id: int, speed: Vector3, turn: float = 0.0)
+	set_team(id: int, colour: Color)
+	set_damage(id: int, amount: float)
+	set_built(id: int, amount: float)
+	set_glow(id: int, amount: float)
+	set_flash(id: int, amount: float)
+	set_marked(id: int, outline: bool, ring: bool, colour: Color)
+	play(id: int, motion: int, speed: float = 1.0, blend: float = 0.2, from: float = 0.0)
+	pose_part(id: int, part: int, turn: Transform3D)
+	pose_many(ids: PackedInt32Array, part: int, turns: PackedVector4Array)
+	set_poses(ids: PackedInt32Array, places: PackedFloat32Array, in_model: bool = false): Every part of many copies of a kind: 12 numbers a part.
+	spin_part(id: int, part: int, axis: Vector3, speed: float)
+	release_parts(id: int)
+	get_part_place(id: int, part: int) -> Transform3D
+	advance(seconds: float)
+	set_paused(paused: bool)
+	get_paused() -> bool
+	set_numbers(ids: PackedInt32Array, numbers: PackedFloat32Array): Four a copy, for the model's own shader.
+	set_shared(name: StringName, value: Variant): One of that shader's values, for all.
+	set_detail(middle: float, far: float)
+	set_changeover(big: float, small: float)
+	set_outline(pixels: float)
+	set_team_floor(amount: float): How bright team colours are with no light.
+	set_ring_ground(heights: Texture2D, corner: Vector2, metres: float, base: float = 0.0)
+	set_shadows(on: bool)
+	get_cost() -> Dictionary
+CommandEffect < Node: What all effects nodes have. Add one to the scene and call it; those in one world share what they draw.
+	set_sun(direction: Vector3, color: Color, sky: Color)
+	set_wind(wind: Vector3)
+	set_enabled(on: bool): Hides this kind.
+	set_all_enabled(on: bool): Hides all kinds.
+	set_seed(seed: int)
+	clear_all()
+	counts() -> Dictionary
+	prepare()
+	material(name: String) -> RID
+CommandFlames < CommandEffect: Jets and rockets.
+	add(at: Vector3, way: Vector3, radius: float = 0.3, length: float = 2.5, style: int = 0, color: Color = Color(2.2, 3, 5, 1), outer: Color = Color(0.35, 0.7, 2.4, 1)) -> int
+	move(id: int, at: Vector3, way: Vector3)
+	move_many(ids: PackedInt64Array, at: PackedVector3Array, way: PackedVector3Array)
+	set_power(id: int, power: float)
+	remove(id: int)
+CommandFog < Node3D: What a side has not seen is dark. Sight is a byte a cell: UNSEEN, SEEN (before), VISIBLE or DETECTED (by radar).
+	set_grid(wide: int, high: int, metres: float, corner: Vector2)
+	set_sight(side: int, cells: PackedByteArray)
+	set_viewers(sides: PackedInt32Array)
+	get_sight(at: Vector3) -> int
+	set_fade(seconds: float)
+	set_look(unseen: Color, known: Color): The skyline too: a colour like the sky's makes a mist of it.
+	set_detected_look(detected: Color)
+	set_edge(ragged: float)
+	cover(material: Material) -> Material
+	cover_all(root: Node) -> int
+	add_blip(at: Vector3, colour: Color, pixels: float = 30.0, doubt: float = 0.0) -> int
+	add_ghost(mesh: Mesh, place: Transform3D, colour: Color) -> int
+	move_blip(id: int, at: Vector3)
+	remove(id: int)
+	get_marks() -> int
+	set_paused(paused: bool)
+	get_paused() -> bool
+	get_microseconds() -> float
+	enum Sight: UNSEEN, SEEN, VISIBLE, DETECTED
+	signal ghost_gone(id: int)
+CommandGround < Node3D: Land, drawn finer near the camera, with grass, five kinds of ground and water with waves. set_land(land) does it all; or set_heights, and then its corner is at the node.
+	set_land(land: CommandLand): All of it at once: heights, materials by kind, grass in the wind, and the sea at 0 if it is an island. Its middle is at (0, 0), and places are as the land has them.
+	set_grass(height: float = 0.35): Metres; 0 for none. On kind 0 round the camera. Goes by CommandWeather's wind.
+	part_grass(places: PackedVector3Array, radius: float = 0.7): Pushed aside where up to 8 people stand: each frame.
+	set_waves(height: float): Of the highest. Not called: by how wide the water is; a pond has none.
+	wave_at(at: Vector2) -> float: How high the water's top is there now, for boats: the same on every machine in _physics_process.
+	set_heights(heights: PackedFloat32Array, wide: int, high: int, metres: float)
+	set_height_image(image: Image, metres: float, low: float, high: float)
+	height_at(at: Vector2) -> float
+	normal_at(at: Vector2) -> Vector3
+	get_size() -> Vector2
+	set_layer(layer: int, colour: Color, second: Color, roughness: float = 0.9)
+	set_layer_where(layer: int, slope: Vector2, height: Vector2, soft: float = 5.0)
+	set_layer_textures(layer: int, colour: Texture2D, normal: Texture2D = null, metres: float = 2.0): Metres: how much land the picture covers. It is laid so that it does not repeat.
+	set_mask(mask: Texture2D): Over the whole land: red, green, blue and alpha are how much of kinds 0 to 3.
+	set_flat(colour: Color): The land in one flat colour, unlit. Alpha 0: as it is.
+	set_glow(where: Texture2D, strength: float = 2.0): Where the land shines by itself (lava): the picture's red.
+	set_picture(picture: Image, detail: float = 0.6) -> bool: One painting over the whole land.
+	set_picture_folder(folder: String, detail: float = 0.6) -> bool: The same, large, from tiles.
+	cut_picture(picture: Image, folder: String, quality: float = 0.9) -> bool: Makes the tiles.
+	set_picture_detail(detail: float)
+	set_picture_rock(how_much: float): 0 to 1: rougher cliffs, where the painting only runs down them.
+	set_picture_pages(tiles: int): The most tiles loaded at once.
+	clear_picture()
+	get_picture_waiting() -> int
+	set_normal_map(map: Texture2D, depth: float = 1.0)
+	set_detail(reach: float)
+	set_live_shadows(on: bool)
+	bake_shadow(sun: Vector3, soft: float = 1.5)
+	clear_shadow()
+	get_height_texture() -> Texture2D
+	set_water(level: float, clear_to: float = 8.0, shore: float = 4.0, beyond: float = 0.0): A sea or lake all at one height. A CommandPhysics' bodies float in it. For water that flows: CommandPhysics.fill and pour.
+	set_water_colours(shallow: Color, deep: Color, foam: Color)
+	clear_water()
+	depth_at(at: Vector2) -> float
+	get_water_material() -> ShaderMaterial
+	get_material() -> ShaderMaterial
+	get_cost() -> Dictionary
+	get_patches() -> PackedFloat32Array
+	choose_for(eye: Vector3)
+CommandHaze < CommandEffect: Bent air.
+	add(at: Vector3, size: float, way: Vector3 = Vector3(0, 2, 0), strength: float = 1.0) -> int
+	pop(at: Vector3, size: float, life: float = 0.5, strength: float = 1.0)
+	move(id: int, at: Vector3, way: Vector3)
+	set_strength(id: int, strength: float)
+	remove(id: int)
+CommandIcons < Node3D: Marks for what is too far off to see.
+	add_shape(shape: int, mark: int = 0) -> int
+	add_picture(picture: Image, tinted: bool = false) -> int
+	add(icon: int, place: Vector3, colour: Color, across: float) -> int
+	remove(id: int)
+	clear()
+	set_place(id: int, place: Vector3)
+	set_places(ids: PackedInt32Array, places: PackedVector3Array)
+	set_colour(id: int, colour: Color)
+	set_icon(id: int, icon: int)
+	set_chosen(id: int, chosen: bool)
+	set_size(pixels: float)
+	set_changeover(big: float, small: float)
+	get_blend(id: int) -> float
+	get_drawn() -> int
+	get_microseconds() -> float
+	enum Shape: NONE, CIRCLE, SQUARE, DIAMOND, TRIANGLE, PENTAGON, HEXAGON, SHIELD, CHEVRON, CROSS, STAR, BAR, DOT
+CommandLights < CommandEffect: Many small lights; the ones that matter most are lit.
+	add(at: Vector3, color: Color = Color(1, 0.8, 0.5, 1), range: float = 8.0, energy: float = 2.0, flicker: float = 0.0) -> int
+	flash(at: Vector3, color: Color = Color(1, 0.8, 0.5, 1), range: float = 8.0, energy: float = 4.0, life: float = 0.3)
+	move(id: int, at: Vector3)
+	move_many(ids: PackedInt64Array, at: PackedVector3Array)
+	set_energy(id: int, energy: float)
+	release(id: int, fade: float = 0.3)
+	set_most(count: int)
+CommandMinds < RefCounted: Game AI: plans as text, eyes and ears, and why each did what it did. Each mind is a number.
+	read(text: String) -> String
+	add(mind: String, kind: String, position: Vector3) -> int
+	add_thing(kind: String, position: Vector3) -> int
+	remove(id: int)
+	place(id: int, position: Vector3, facing: Vector3 = Vector3(0, 0, 0))
+	set_body(id: int, body: int)
+	set_senses(id: int, sight: float, degrees: float, hearing: float, kinds: PackedStringArray = PackedStringArray())
+	set_fact(id: int, fact: String, value: Variant)
+	get_fact(id: int, fact: String)
+	noise(position: Vector3, far: float, kind: String, by: int = -1)
+	think(seconds: float, through: RefCounted = null)
+	get_started() -> PackedInt32Array
+	get_action(id: int) -> String
+	get_args(id: int) -> Dictionary
+	finish(id: int, worked: bool = true)
+	get_why(id: int) -> String
+	get_trace(id: int) -> String
+CommandModelMaterial < ShaderMaterial: One material for any model: team colour, glow, wear, damage, being built.
+	from(material: Material) -> CommandModelMaterial
+	dress(model: Node3D, mask_from: int, mask: Texture2D = null)
+	set_look(model: Node3D, team: Color, damage: float = 0.0, built: float = 1.0, glow: float = 1.0, flash: float = 0.0)
+	set_mask(from: int, texture: Texture2D = null, channel: int = 0)
+	set_key_colour(colour: Color, reach: float = 0.25)
+	set_glow(texture: Texture2D, channel: int, colour: Color, strength: float, in_team_colour: bool = true)
+	set_wear(amount: float, metres: float = 1.5)
+	set_build(colour: Color, metres: float = 0.35)
+	set_team_floor(amount: float)
+	set_two_sided(on: bool)
+	enum MaskFrom: MASK_NONE, MASK_TEXTURE, MASK_VERTEX_ALPHA, MASK_KEY_COLOUR
+CommandMotion < Resource: An animation recorded for a CommandCrowd to play.
+	bake(model: Node3D, animation: StringName, rate: float = 30.0, looped: bool = false) -> CommandMotion
+	bake_poses(model: Node3D, seconds: float, rate: float, pose: Callable) -> CommandMotion
+	get_steps() -> int
+	get_seconds() -> float
+	get_bytes() -> int
+	part_at(seconds: float, part: int) -> Transform3D
+	set_parts(parts: PackedStringArray)
+	get_parts() -> PackedStringArray
+	set_data(data: PackedByteArray)
+	get_data() -> PackedByteArray
+	set_rate(rate: float)
+	get_rate() -> float
+	set_loop(loop: bool)
+	get_loop() -> bool
+CommandOrbs < CommandEffect: Balls of energy.
+	add(at: Vector3, radius: float = 1.0, color: Color = Color(0.5, 2.6, 1.6, 1), second: Color = Color(0.1, 0.5, 0.6, 1)) -> int
+	move(id: int, at: Vector3)
+	set_energy(id: int, energy: float)
+	set_radius(id: int, radius: float)
+	remove(id: int)
+CommandPaths < RefCounted: Finds ways over a ground and walks crowds along them. Agents and sizes are numbers.
+	setup(corner: Vector3, size: Vector2, cell: float = 0.25, floors: int = 2) -> bool
+	add_size(radius: float, height: float, slope: float = 45.0, step: float = 0.4) -> int
+	set_heights(heights: PackedFloat32Array) -> bool
+	add_physics(physics: RefCounted)
+	add_box(size: Vector3, transform: Transform3D) -> int
+	remove_box(box: int)
+	set_wall(from: Vector3, to: Vector3, wall: bool = true)
+	set_cost(from: Vector3, to: Vector3, cost: int)
+	add_link(from: Vector3, to: Vector3, both: bool = true, kind: int = 0) -> int
+	remove_link(link: int)
+	find(size: int, from: Vector3, to: Vector3, near: bool = false) -> PackedVector3Array
+	is_clear(size: int, from: Vector3, to: Vector3) -> bool
+	add_agent(size: int, position: Vector3, speed: float) -> int
+	remove_agent(agent: int)
+	set_walker(agent: int, walker: int)
+	set_speed(agent: int, speed: float)
+	go(agents: PackedInt32Array, to: Vector3)
+	stop(agent: int)
+	set_budget(places: int)
+	step(seconds: float, physics: RefCounted = null)
+	get_position(agent: int) -> Vector3
+	get_velocity(agent: int) -> Vector3
+	get_state(agent: int) -> int
+	get_link(agent: int) -> int
+	get_arrived() -> PackedInt32Array
+	get_buffer(first: int, count: int, up: float = 0.0) -> PackedFloat32Array
+	get_count() -> int
+	get_hash() -> int
+CommandPlantMaterial < ShaderMaterial: Wind for any plant: CommandPlantMaterial.from(material), on one or on a MultiMesh of thousands. Goes by CommandWeather, or by set_wind.
+	from(material: Material) -> CommandPlantMaterial
+	set_wind(way: Vector2, strength: float)
+	set_air(wind: Vector3)
+	set_air_everywhere(wind: Vector3)
+	set_gusts(metres: float, speed: float, amount: float)
+	set_plant(height: float, stiffness: float = 1.0, flutter: float = 0.3)
+	set_two_sided(on: bool)
+	set_clock(seconds: float)
+CommandScars < CommandEffect: Burnt marks on the ground.
+	add(at: Vector3, size: float, normal: Vector3 = Vector3(0, 1, 0), life: float = 40.0, soot: Color = Color(0.01, 0.009, 0.008, 0.9), glow: Color = Color(0, 0, 0, 1), cooling: float = 2.0)
+	set_most(count: int)
+	set_picture(texture: RID)
+CommandShields < CommandEffect: Round shields that show where they are hit.
+	add(at: Vector3, radius: float, color: Color = Color(0.25, 0.8, 2, 1), weak: Color = Color(2, 0.45, 0.15, 1)) -> int
+	move(id: int, at: Vector3)
+	set_radius(id: int, radius: float)
+	set_strength(id: int, strength: float)
+	hit(id: int, where: Vector3, power: float = 1.0)
+	remove(id: int)
+CommandShots < CommandEffect: Bolts, plasma, missiles, beams and lightning that fly by themselves and bring their own light.
+	bolt(at: Vector3, velocity: Vector3, color: Color = Color(5, 2, 0.5, 1), size: float = 0.12, life: float = 0.0) -> int
+	plasma(at: Vector3, velocity: Vector3, color: Color = Color(0.4, 1.7, 4, 1), size: float = 0.4, life: float = 0.0) -> int
+	big(at: Vector3, velocity: Vector3, color: Color = Color(4.5, 1.7, 0.4, 1), size: float = 1.5, life: float = 0.0) -> int
+	missile(at: Vector3, velocity: Vector3, color: Color = Color(5, 2.6, 1.1, 1), size: float = 0.3, life: float = 0.0) -> int
+	beam(from: Vector3, to: Vector3, color: Color = Color(4, 0.5, 0.4, 1), size: float = 0.2, life: float = 0.0) -> int
+	lightning(from: Vector3, to: Vector3, color: Color = Color(1.6, 2.4, 6, 1), size: float = 0.25, life: float = 0.0) -> int
+	move(id: int, at: Vector3, velocity: Vector3)
+	move_many(ids: PackedInt64Array, at: PackedVector3Array, velocity: PackedVector3Array)
+	aim(id: int, from: Vector3, to: Vector3)
+	set_beams(thickness: float = 1.0, brightness: float = 1.0, widest: float = 0.15, brightest: float = 2.2): All beams, and the most they may be.
+	remove(id: int)
+	has(id: int) -> bool
+	place(id: int) -> Vector3
+CommandTrails < CommandEffect: Smoke or glow left behind: add, then extend each frame, then finish.
+	add(color: Color, width: float = 0.3, life: float = 1.5, style: int = 0) -> int
+	extend(id: int, at: Vector3)
+	extend_many(ids: PackedInt64Array, at: PackedVector3Array)
+	finish(id: int)
+CommandWeather < CommandEffect: Rain, snow, wind, wet ground, lightning: turn("rain", 4.0). Names: drizzle rain storm snow blizzard windy. One for a world. Smoke and all CommandPlantMaterial go by its wind.
+	load_text(text: String) -> String
+	load_file(path: String) -> String
+	names() -> PackedStringArray
+	turn(name: String, seconds: float = 4.0)
+	end(seconds: float = 4.0)
+	strike(at: Vector3, bright: float = 3.0, color: Color = Color(0.48, 0.6, 1, 1))
+	set_floor(height: float)
+	wind() -> Vector3
+	state() -> Dictionary
+	signal struck(at: Vector3)
+CommandSound < RefCounted: Sounds from code. Make it, start parts (tone, tune, ready), change the last, then stream(). Or a script extends it and has func _make(). Make each once.
+	ready(name: String, seed: int = 1): One of jump, coin, hit, shot, laser, blast, hurt, step, click, whoosh, power, win, lose, splash, wind, engine. Another seed, a little different.
+	tone(voice: String, hz: float, seconds: float): Starts a part. Voices: sine, square, saw, triangle, string, bell, noise (hz 0); struck: wood, metal, glass, stone.
+	tune(voice: String, notes: String, beat: float = 0.25): Starts a part: "C4 E4 G4*2 - A4+C5": a beat in seconds each, *2 twice as long, - a rest, + together.
+	start_at(seconds: float): When the last part begins.
+	slide(times: float): Its pitch ends at so many times what it began at.
+	wobble(often: float, half_steps: float): Up and down, so often a second.
+	swell(rise: float, fall: float): Seconds; steady between. Without it a note dies away.
+	louder(times: float): 1 is as it was, which is half of full.
+	low(from: float, to: float = 0.0): Keeps what is below, in Hz, sliding from one to the other.
+	high(hz: float): Keeps what is above.
+	rough(much: float): 0 to 1.
+	echo(after: float, much: float): Seconds; 0 to 0.9.
+	room(seconds: float, much: float): As in a hall; 0 to 1.
+	stream(again: float = -1.0) -> AudioStreamWAV: For an AudioStreamPlayer. Again: repeats so many seconds apart with no seam; 0 once; -1 as a ready one should.
+	heard() -> String: What it is like, in words.
+	hear(stream: AudioStreamWAV) -> String: The same of a wav file. Static.
+CommandCar < Node3D: A car with springs and tyres that grip and slide. Set top_speed (30 metres a second), quick (7, how fast it gains it), grip (1; ice 0.2). The front is -z. CommandCamera.follow(car) follows it.
+	make(world: CommandPhysics, body: Mesh, wheel: Mesh = null, mass: float = 1000.0): In the scene, where it stands. The body's shape without wheels, which go to its corners. A wheel of your own turns about x; its size is its mesh's.
+	drive(gas: float, steer: float, brake: float = 0.0, handbrake: float = 0.0): Each physics frame, before world.step. Gas -1 (back) to 1; steer -1 left to 1; brakes 0 to 1; the handbrake makes the tail slide round.
+	get_slip() -> float: 0 to 1, how the tyres slide: for squeals and smoke.
+	upright(): Back on its wheels.
+	get_speed() -> float: Metres a second, ahead; below 0 backward.
+	get_wheels_down() -> int: How many touch the ground.
+	get_body() -> int: Its body in the world. Its place is the node's.
+	set_top_speed(speed: float): Metres a second.
+	get_top_speed() -> float: Metres a second.
+	set_quick(quick: float): Metres a second, gained each second.
+	get_quick() -> float: Metres a second, gained each second.
+	set_grip(grip: float): 1 is a road.
+	get_grip() -> float: 1 is a road.
+CommandSoft < MeshInstance3D: Cloth, rope and jelly in a CommandPhysics: they meet its bodies and land, push and pull them, and draw themselves. Put it in the scene in its place, then make one of these, once. Wind: a CommandWeather's and world.set_wind. material_override: how it looks.
+	make_cloth(world: CommandPhysics, size: Vector2, hold: String = "top", color: Color = grey): A flag, curtain, banner, sail, net, standing about the node as a QuadMesh does. Held by its "top", "left", "right", top "corners", all "edges" or "none", which go with its parent.
+	make_cape(world: CommandPhysics, people: CommandCharacters, character: int, length: float = 0.0, color: Color = red): On the shoulders of a person of make_person's. Length 0: to the calves.
+	make_from(world: CommandPhysics, mesh: Mesh): Cloth of any mesh, of up to about 2000 triangles. Then pin it.
+	make_rope(world: CommandPhysics, from: Vector3, to: Vector3, a: int = -1, b: int = -1, slack: float = 1.0, radius: float = 0.03, look: String = "rope"): Between two places, on bodies a and b (-1: on nothing, in the air), which it ties. Slack 1.2: a fifth too long. Looks: rope, chain, cable.
+	make_jelly(world: CommandPhysics, mesh: Mesh, mass: float, firm: float = 0.5): A closed mesh that squashes and comes back. Firm: 0 to 1.
+	pin(at: Vector3, radius: float, to: Variant = null): Holds what is near a place to a body (its number), to a Node3D, or where it is.
+	unpin(): Lets go of all.
+	cut(part: float): A rope, 0 at its beginning to 1 at its end.
+	push(push: Vector3, at: Vector3, radius: float): A blow, in kg m/s, at a place.
+	get_points() -> PackedVector3Array: Where its points are.
+	set_stiff(stiff: float): Before making cloth: 0 silk, 0.1, 1 canvas.
+	get_stiff() -> float: As set.
+	set_weight(weight: float): Before making cloth: kilograms a square metre. 0.2.
+	get_weight() -> float: As set.
+	set_tear(times: float): Cloth tears where it is pulled so many times as long: 1.4. 0: never.
+	get_tear() -> float: As set.
+CommandRubble < Node3D: Things that break into pieces, which fall in a CommandPhysics. One for each model, then any number of smashes. Set seconds (10): how long pieces lie; 0: always.
+	make(model: CommandModel, world: CommandPhysics, count: int = 12, seed: int = 1): Cuts the model into pieces, with solid insides. Takes a moment: once, at the start. Not the mesh: preload("res://models/crate.gd").new().
+	smash(at: Transform3D, from: Vector3, speed: float = 5.0, mass: float = 20.0, motion: Vector3 = (0, 0, 0)): Pieces where the model was, flying from a place. Hide the whole one and remove its body first. Mass is all of it; motion: how it was moving.
+	stand(at: Transform3D, mass: float = 200.0, held: PackedVector3Array = []) -> int: A wall or house, in place of the model and its body: it stands, with bodies, until hit; then only what was hit falls, and what that held up. It is held at its foot, or at `held`: places of the model.
+	hit(at: Vector3, radius: float, speed: float = 5.0) -> int: Breaks off what stands there: a shot, a blast. Returns how many pieces fell.
+	clear(): No pieces.
+	get_count() -> int: Pieces about now.
+	set_seconds(seconds: float): How long pieces lie.
+	get_seconds() -> float: How long pieces lie.
+CommandEarth < Node3D: Land that can be dug anywhere, with caves. Its middle is at (0, 0). It is made around the camera over a second or so. Godot's own bodies and rays meet it; a CommandPhysics' do after set_physics.
+	make(heights: PackedFloat32Array, wide: int, cell: float, caves: float = 0.0, seed: int = 1): earth.make(land.heights(), land.get_wide(), land.get_cell(), 0.5) from a CommandLand. Caves: 0 none to 1 many.
+	dig(at: Vector3, radius: float): Takes a ball away: a blast, a spade.
+	fill(at: Vector3, radius: float): Puts a ball of earth there.
+	tunnel(places: PackedVector3Array, radius: float): Digs along a way.
+	hit(from: Vector3, to: Vector3) -> Variant: Where a line first meets it, or null. For digging where one points.
+	set_physics(physics: CommandPhysics): Its bodies land on this too, dug or not. Its rays and sweeps meet only what is near its bodies: use hit.
+	solid(at: Vector3) -> bool: Whether that is inside the earth.
+	is_drawn(at: Vector3) -> bool: Whether it is there yet. Wait for it before putting things down.
+	set_surfaces(top: ORMMaterial3D, earth: ORMMaterial3D, rock: ORMMaterial3D): From CommandSurface.make. Its own: grass, dirt, stone.
+	save() -> PackedFloat32Array: All the digging so far.
+	load(saved: PackedFloat32Array): Digs it again, on land made the same.
+CommandMap < Node3D: A world the Asset Studio made: its land, sea, villages, woods and sky. Its middle is at (0, 0); metres.
+	open(folder: String) -> bool: The folder with world.json, such as "res://world".
+	height(at: Vector2) -> float
+	places(kind: String) -> Array[Transform3D]: Where each of a kind stands: "house", "plant", "well".
+	get_about() -> Dictionary: All of world.json.
+	watch(folder: String): Shows a world while it is made; signal changed() each time more of it has come.
+	things() -> PackedStringArray: The models' names. places(name) numbers the copies from 0.
+	add(thing: String, at: Transform3D) -> int
+	move(thing: String, which: int, at: Transform3D)
+	remove(thing: String, which: int)
+	save() -> bool: Keeps what was moved, added and removed.
+	show_as(what: String): "instance" (each thing its own flat colour), "normal", "depth"; "" again as it is.
+	get_ground() -> CommandGround
+	add_to(physics: CommandPhysics) -> int: The land, for its bodies to stand on.
+CommandPlaces < Node3D: A world too big to hold at once. Scenes are read from disk as the camera comes near, and go as it leaves; from far off each is drawn as one simple model of itself, thousands in few draws. Signals came(id, node) and going(id, node): keep what changed there, for when it comes again.
+	put(scene: String, at: Transform3D, reach: float = 150.0) -> int: A scene's place, and how many metres off it comes. Its first node is a Node3D. Put all of them at the start: tens of thousands are fine.
+	take(id: int): Away for good: cut down, picked up.
+	node(id: int) -> Node3D: What is there now, or null.
+	loaded() -> int: How many are here.
+	wait(): Brings all that is near now, at once. After making the world, and after a jump.
+CommandVoices < Node3D: Plays any number of sounds in the world, a battle's worth; only those that would be heard most are really played. One for a game, instead of an AudioStreamPlayer3D for each thing.
+	play(stream: AudioStream, at: Vector3, loud: float = 1.0, pitch: float = 1.0) -> int: A CommandSound's stream(), or a file. Loud: 1 as made. Pitch: change it a little each time.
+	move(id: int, at: Vector3): For one that goes on, such as an engine: each frame.
+	set_loud(id: int, loud: float, pitch: float = 1.0)
+	stop(id: int): One that ends by itself needs none.
+	count() -> int: Going on.
+	heard() -> int: Of those, really played: 32 at most, 5 of one sound.
+	set_walls(on: bool): Sounds are dull behind walls, come round corners and ring in halls, by rays through every mesh and CommandGround; what is seen only (a crowd, smoke, grass) is left out. A node with set_meta("sound_material", "wood") is of that: brick carpet ceramic concrete glass gravel metal plaster rock wood, or none.
+	through(id: int) -> float: With set_walls(true): how much of it gets to the camera, 0 to 1. Asked soon after it began, 1.
+CommandPowers < RefCounted: Powers (a dash, a spell), numbers (health, mana) and buffs. One for a game. Games in JavaScript have it in scene.json.
+	define(powers: Dictionary, buffs: Dictionary = {}) -> bool: {"dash": {"cost": {"mana": 10}, "lasts": 0.5, "cools": 2, "buffs": ["swift"]}}, {"swift": {"number": "speed", "times": 2}}. A buff has add, times, gains (a second), lasts, stacks.
+	add(what: Variant) -> int: A thing: {"numbers": {"health": 100, "mana": {"at": 20, "most": 50, "gains": 2}}, "powers": ["dash"]}, or what save() gave.
+	remove(id: int)
+	use(id: int, power: String) -> bool: False: not now.
+	block(id: int, power: String, yes: bool = true)
+	state(id: int, power: String) -> String: ready, short (it cannot pay), active, cooling or blocked.
+	left(id: int, power: String) -> float: Seconds, of active or cooling.
+	number(id: int, name: String) -> float: With its buffs.
+	change(id: int, name: String, by: float): From 0 to its most.
+	buff(id: int, name: String, seconds: float = -1.0): -1: as long as it lasts; 0 ends it.
+	step(seconds: float): In _physics_process. Then come the signals.
+	save(id: int) -> String
+	signal began(id: int, power: String)
+	signal ended(id: int, power: String)
+CommandTalk < RefCounted: Conversations, quests and stories written in ink (inkle's language), as a file (one a story, no INCLUDE) or text. Drawn in one line by CommandHud: await hud.converse(talk, "Ana"). One CommandTalk for each story; it keeps its own place and variables.
+	start(ink: String, seed: int = 1) -> bool: "res://talk/smith.ink", or ink itself. From the top. False: an error says which line.
+	say() -> String: The next line, or "" when there is a choice to make or it is over.
+	choices() -> PackedStringArray: What can be answered now. None, and nothing to say: it is over.
+	choose(which: int): Answers; then say().
+	tags() -> PackedStringArray: The line's #tags, such as "gives sword", for the game to act on.
+	go(knot: String): To a part by name: "smith" or "smith.ask".
+	value(name: String) -> Variant: An ink VAR; null if there is none.
+	set_value(name: String, value: Variant): Changes an ink VAR: a number, true or false, or text.
+	save() -> String: All of where it is, for a saved game.
+	load(saved: String): Goes back there. start() the same story first.
+CommandDetail < Node3D: A model of millions of triangles, drawn as fine as can be seen from where the camera is. Set mesh, like a MeshInstance3D's. Copies of one mesh share it. For what does not bend.
+	all(under: Node) -> int: Static. Does it for every big mesh in a scene, such as a .glb put in the game. How many it did.
+	set_mesh(mesh: Mesh): Takes about a second a million triangles: at the start.
+	get_mesh() -> Mesh: As set.
+	set_material(material: Material): In place of the mesh's own.
+	get_material() -> Material: As set.
+	save(mesh: Mesh, file: String) -> bool: Static. Makes a .detail file of it, for set_file. Once, while making the game.
+	set_file(file: String): In place of a mesh: the model is read from its .detail file bit by bit, as it is seen, so it may be larger than memory.
+	get_file() -> String: As set.
+	drawn() -> int: Triangles drawn now.
+	whole() -> int: Triangles it has.
+CommandSurface < RefCounted: Materials from code, that fit any shape: wood, planks, brick, tiles, stone, cobbles, concrete, metal, rust, plates, grass, dirt, sand, snow, marble, leather, cloth, lava.
+	make(name: String, color: Color = (0, 0, 0, 0), worn: float = 0.3, seed: int = 1) -> ORMMaterial3D: Static. No colour: its own. Worn: 0 new to 1 old. Takes a moment: make each once, at the start.
+CommandCamera < Camera3D: A 3D camera that follows, keeps out of walls, sees through CommandCraft's things that hide whom it follows, shakes and plays shots. Set also (nodes to keep in view), distance, height (of where it looks above what it follows), wide (degrees). Signal shots_done.
+	follow(target: Node3D, view: String = "behind", distance: float = 0.0, seconds: float = 0.6): Views: behind, eyes, top, side. Distance 0: as before. Called again it goes over smoothly.
+	turn(degrees: Vector2): By mouse or stick (behind, eyes).
+	face(yaw: float, pitch: float): Looks that way; degrees.
+	get_yaw() -> float: Degrees. To walk the way it looks: Input.get_vector(...).rotated(-deg_to_rad(camera.get_yaw())).
+	shake(much: float = 0.4): 0 to 1.
+	shots(list: Array): Dictionaries: from (a place or node), look, and maybe to, seconds (3), wide, ease (seconds gliding to it). Then it follows again.
+	skip(): Ends the shots.
+	in_shots() -> bool: Playing them.
+	set_walls(world: CommandPhysics, body: int = -1): Keeps out of its bodies, but for that one and walkers. Godot's own bodies need nothing.
+	set_also(nodes: Array): Nodes to keep in view with the one it follows (behind, top, side).
+	get_also() -> Array: Those.
+	set_distance(metres: float): How far back.
+	get_distance() -> float: How far back.
+	set_height(metres: float): Of where it looks, above what it follows.
+	get_height() -> float: Of where it looks, above what it follows.
+	set_wide(degrees: float): How much it sees, top to bottom.
+	get_wide() -> float: How much it sees, top to bottom.
+CommandGame < Node3D: A game in JavaScript, scene.json and game.js (kind js): runs it. JAVASCRIPT.md in such a game says how.
+CommandWorld < Object: What all the graphics share.
+	set_metre(units: float): For a game whose units are not metres: how many make one. Once, first. The ground's and water's patterns and all the effects' sizes follow.
+	get_metre() -> float
+CommandBattle < RefCounted: A battle of thousands of units that move, find ways, fight, build and earn, the same on every machine; 30 steps a second. It draws nothing. Units are numbers. AGENTS.md shows start's words; examples/skirmish is a whole game.
+	start(battle: Dictionary) -> bool: units, weapons, size, heights and the rest. Call first; again for a new battle.
+	add_team(team: int, side: int, metal: float = 1000.0, energy: float = 1000.0) -> bool: Teams of one side are friends.
+	add_unit(name: String, team: int, at: Vector2, degrees: float = 0.0) -> int: The unit's number, or 0.
+	remove_unit(unit: int)
+	move(units: PackedInt32Array, to: Vector2, queue: bool = false) -> bool: Many keep their places by each other. queue: after what they are doing.
+	fight(units: PackedInt32Array, to: Vector2, queue: bool = false) -> bool: Goes there, and fights what it meets.
+	patrol(units: PackedInt32Array, to: Vector2, queue: bool = false) -> bool
+	attack(units: PackedInt32Array, target: int, queue: bool = false) -> bool
+	guard(units: PackedInt32Array, who: int, queue: bool = false) -> bool
+	repair(units: PackedInt32Array, who: int, queue: bool = false) -> bool
+	build(units: PackedInt32Array, name: String, at: Vector2, facing: int = 0, queue: bool = false) -> bool
+	make(factory: int, name: String, count: int = 1) -> bool
+	stop(units: PackedInt32Array) -> bool
+	give_order(unit: int, id: int, with: PackedFloat32Array, options: int = 0) -> bool: Any order of the simulation's own.
+	step(frames: int = 1)
+	step_hashes(frames: int) -> PackedInt64Array: Advance the battle and return its state hash after each step, in order.
+	get_frame() -> int
+	get_hash() -> int: The same on two machines if the battles are.
+	get_height(at: Vector2) -> float
+	get_units() -> PackedInt32Array
+	get_unit(unit: int, side: int = -1) -> Dictionary: name, team, at (a Vector3, y up; orders are given a Vector2 of its x and z), degrees, aim, health (0 to 1), built, moving, firing.
+	get_team(team: int) -> Dictionary: metal, energy, metal_income, energy_income, side.
+	get_view(side: int = -1) -> Dictionary: units, 12 numbers each: id, kind from 1, team, x, y, z, degrees, aim, health, built, up x, up z; and shots.
+	take_events() -> Array: What happened since the last time: {what: created, finished, destroyed, fired, beam, explosion, hurt or shield, ...}.
+CommandSky < Node3D: Sun, sky, clouds and air for a 3D game, at any hour: add one, and no WorldEnvironment or light of your own. Variables: hour (0 to 24; sunrise 6, sunset 18, moonlight after 19), clouds (0 to 1), mist (0 to 1), north (degrees), sun (the light), environment.
+	lite() -> bool: Whether the project requests lightweight shaders.
+CommandStyle < CanvasLayer: An art style over a whole game, whatever is in it; the HUD stays as it is: add_child(CommandStyle.new("toon")). Set style: "" toon comic painting sketch pixel noir film retro; strength (0 to 1).
+	lite() -> bool: Whether the project requests lightweight shaders.
+CommandOpponent < RefCounted: A computer player for any CommandBattle: earns, builds, scouts, raids and attacks by what the battle's words say its units are. It sees only its side's view and gives only orders a person could. Same battle, seed and steps, same orders: in a lockstep game each machine runs it and nothing of it is sent.
+	start(battle: CommandBattle, team: int, level: String, words: Dictionary): Once the team is added. level: "easy", "normal" or "hard". words: what the battle's start was given. For it alone, words may hold "spots": [Vector2], where units with "spot": true may be built: the game must see that nobody builds them elsewhere.
+	think(): Each step, before battle.step().
+	orders: int: How many it gave.
+	refused: int: How many of those the battle refused.
+CommandHud < CanvasLayer: What a player reads over the game: words and bars in the corners and at the edges of any screen, and news that fades.
+	put(name: String, words: String, place: String = "top left", size: int = 22, color: Variant = null): Optional Color for this update. Omit to restore the theme. Words there, which the next put of that name changes; "" takes them away. Places: top left, top, top right, left, middle, right, bottom left, bottom, bottom right.
+	bar(name: String, part: float, color: Color = red, place: String = "top left"): A bar with its name; part is 0 to 1.
+	say(words: String, seconds: float = 3.0): News at the top, that fades.
+	converse(talk: CommandTalk, who: String): All of a conversation, from where talk.go("ana") put it: await hud.converse(talk, "Ana"). Then look at talk.value(...). The box never hides who speaks.
+	talk(who: String, words: String, answers: Array = ["Go on"]): The same box without ink: then await hud.answered; then quiet().
+	quiet(): The talk is over.
+	talking: bool: The hero should stand still meanwhile.
+	signal answered(which: int): From 0.
+CommandPerson < CommandModel: A dressed person 1.75 m tall for CommandCharacters: people.set_mesh(CommandPerson.new().varied(3).mesh()): face, hands, hair, clothes. Set before mesh(): shirt, trousers, skin, hair, shoes (Colors); cut (short long bun curly none); hat ("" straw cap hood); wears (tunic dress vest apron); beard; bag; at_ease (for one that never moves: no CommandCharacters).
+	varied(number: int) -> CommandPerson: Other clothes, skin and hair: CommandPerson.new().varied(3).mesh().
+CommandSafe < MarginContainer: The part of a phone's screen that no notch or round corner covers: add it to a CanvasLayer, and the HUD in it. Elsewhere it is the whole screen.
+CommandTouch < RefCounted: Fingers on a screen: taps, holds, drags, two that pinch and turn. Give it what _input gets, and the time.
+	signal tapped(at: Vector2, double: bool)
+	signal two_finger_tapped(at: Vector2)
+	signal held(at: Vector2): Still down, and has not moved.
+	signal hold_released(at: Vector2)
+	signal dragged(at: Vector2, by: Vector2): One finger.
+	signal drag_ended(at: Vector2, speed: Vector2)
+	signal box_changed(rect: Rect2): A finger that moves after a hold.
+	signal box_ended(rect: Rect2)
+	signal two_fingers(middle: Vector2, by: Vector2, scale: float, turn: float)
+	touch(event: InputEvent, now: int): now is Time.get_ticks_msec().
+	tick(now: int): Each frame.
+	active() -> bool
+	cancel()
+CommandStrategyCamera < Camera3D: A camera over a place on the ground, for strategy and city games. Add it, and the player has it: arrows, WASD, the screen's edges and the middle button move it, the wheel zooms to the pointer, Q, E and alt+wheel turn, ctrl+wheel tilts; pads, trackpads and fingers too. Set also: place, distance, yaw, pitch (degrees; it goes there smoothly), nearest (10), farthest (1000), area (Rect2 of x and z it stays in), ground (a Callable such as land.height: how high it is at a Vector2), sun (a light whose shadows then reach as far as is seen), pan_speed, zoom_speed, edge_scroll, player_moves, touch (its CommandTouch: connect to its tapped). Keys: the actions camera_left, _right, _up, _down, _in, _out, _turn_left, _turn_right, unless project.godot has its own.
+	go(to: Variant, far_off: float = 0.0, seconds: float = 0.6): Glides to a place, a node or a get_view(). far_off: how far away then; 0 as before.
+	fit(things: Array = [], seconds: float = 0.6): To see all those nodes or places; none: the whole area.
+	follow(nodes: Array = []): Stays with them until the player moves it. None: stops.
+	is_following() -> bool
+	back(forward: bool = false) -> bool: To before the last go or fit, or forward again. False if there is none.
+	get_view() -> Dictionary: place, distance, yaw, pitch: for go, or a saved game.
+	place_under(screen: Vector2) -> Vector3: The ground at a pixel, for clicks: camera.place_under(event.position). Vector3.INF for the sky.
+	pan(by: Vector2): Metres right and down the screen.
+	zoom(steps: float, screen: Vector2 = Vector2.INF): Notches of a wheel, nearer is positive; what is at that pixel stays there.
+	turn(degrees: Vector2): By a mouse or stick.
+	shake(much: float = 0.4): 0 to 1.
+CommandCamera2D < Camera2D: The camera of a 2D game: follows smoothly, looks ahead, stays in the level, shakes. Set also: near (2: twice as big), ahead (seconds it looks ahead), still (Vector2 the followed may move before it does), also (more nodes to keep in the picture).
+	follow(node: Node2D)
+	stay_in(level: Variant): A Rect2, or a TileMapLayer.
+	shake(much: float = 0.4): 0 to 1.
+CommandMenu < CanvasLayer: A game's title, pause and end screens and its settings (volume, music, full screen, language, keys), kept; mouse, keys or pad. Add one to the main scene, with title and words set; Esc pauses. Its look is the project's theme. Music plays on the bus "Music". Set also: title ("" for none), words, controls (a CommandControls), still (false: the game goes on behind it).
+	signal began()
+	signal paused(on: bool)
+	play()
+	pause()
+	over(says: String, more: String = ""): The end: over("You win!", "Score 12"), and Play again.
+	again(): The main scene made anew, with no title.
+	is_open() -> bool
+	add_setting(name: String, usual: Variant, changed: Callable): One more in the settings, kept: a bool is a switch, 0.0 to 1.0 a slider, an Array of words a choice. changed is called with it now and whenever it changes.
+CommandPhoto < Node: Photo mode and filming for a 3D game: add it, start(). The HUD hides by itself. Set also: hidden (3D nodes to hide), folder (user://photos), ground (a Callable: how high it is at a Vector2; it stays above).
+	signal saved(path: String)
+	signal stopped()
+	start() -> bool: Holds the game still; the player flies about (WASD, Q, E, right button, wheel, ctrl+wheel the lens, or a pad). Enter or pad A takes a picture, Esc leaves.
+	circle(at: Variant = null) -> bool: The game goes on, and a camera turns slowly round a place or node; null: what is ahead. Esc leaves. For fixed shots, CommandCamera.shots.
+	stop(): Everything as it was.
+	is_on() -> bool
+	shoot(path: String = "") -> String: await photo.shoot(): saves a picture of what is seen (with the HUD unless it is on); where, or "" (headless).
+CommandControls < Node: Players put actions on other keys, mouse or pad buttons, and it is kept. Add it: it has all of project.godot's actions. Then menu.add_child(controls.panel()). Ask Input as ever. Keys: "W", "Ctrl+S", "Mouse left", "Mouse wheel up", "Pad a", "Pad left shoulder", "Pad right trigger", "Pad left stick up", "Pad up". Set also: file (user://controls.cfg), pointer (a pad's left stick moves the mouse; a clicks), using_pad (read it).
+	signal changed(): A key, or the player took up or left a pad: write text() again.
+	signal learned(action: StringName, lost: Array): After learn; lost had that key before. Action "" if Esc.
+	add(action: StringName, keys: Array = [], words: String = "", section: String = "", context: String = ""): One more action: controls.add("fire", ["Mouse left", "Pad right trigger"], "Fire"). No keys: words for one there is. Two of different contexts may share a key.
+	panel() -> Control: The list of keys for a menu, each changed by clicking it. Give it a size.
+	text(action: StringName, words: String = "") -> String: Its key as this keyboard or pad has it: "W", "Cross"; with words "Jump [Space]".
+	printed(key: String) -> String: The same of a key.
+	list() -> Array[Dictionary]: action, words, section, context, keys of each.
+	rebind(action: StringName, keys: Array) -> Array: Puts it on those and keeps it. Returns the actions that lost one.
+	learn(action: StringName, instead: String = ""): The next key pressed goes to it, in place of that one or as one more.
+	reset(action: StringName = ""): As at first; none: all.
+	which(event: InputEvent, context: String = "") -> StringName: The action an event is exactly for (Ctrl+A is not A), or "".
+	pad_maker(joy_name: String) -> String: xbox, ps or switch.
+CommandAccess < RefCounted: A game for everyone: languages, colours, screen readers. All static. (Larger text and buttons: get_window().content_scale_factor.)
+	speak(language: String = "", written: String = "en") -> String: Uses locale/de.po and so on, for the player's own language or that one. Once at the start; say things with tr("words"). Returns which. Chinese, Japanese and Korean show too.
+	languages(written: String = "en") -> Array[String]: Those there are files for.
+	pretend_language(on: bool = true): All that tr reaches looks odd and longer: see what was forgotten or does not fit.
+	color(index: int) -> Color: 16 team colours that colour-blind eyes tell apart.
+	wants_less_motion() -> bool: The player's system says so: no shaking or sliding.
+	describe(control: Control, words: String, more: String = ""): What a screen reader says of a control with no words.
+	read_out(control: Control, urgent: bool = false): Says its text whenever it changes.
+	audit(menu: Node) -> Array[String]: What in a menu has no name or cannot be reached by keys and pads. [] is good; a test for every game.
+CommandOnline < Node: Play together over a network. add_child one; run(begin, step, hash_now); then host and start, or join; give(order) for all that a player does. His own orders show at once on his machine, as if there were no network: it plays ahead, and when the others did something else meanwhile it goes back and plays again, unseen. All it needs is that `step` always does the same: all the game's values in variables of its script and what they lead to, time counted in steps (no Timer, tween or await), no input, clock or delta, chance from randf and the like (the same on all machines). Sounds and sights in a step: once(). Nodes that a step ends: remove(). A game too large for that (its steps and their saving: a few hundred things in a script, some thousand bodies) waits for the others' orders instead, by itself. Players can come late, leave, crash and come back, and the host too. In the app, not in a web page. Try it out with two copies of the game: `play` steps with "in":2.
+	run(begin: Callable, step: Callable, hash_now: Callable = Callable(), steps_a_second: int = 30): What the game does. begin(setup): make its world; setup.players are the numbers of those who play. step(orders): do the orders, [[player, order], ...], then one step, with nothing that differs between machines. An order may be anything, so check it: is that unit his? The orders "joined" and "left" say that a player came or went. hash_now() -> int finds machines that differ.
+	host(player_name: String, port: int = 8452) -> String: "" or why not. With only_here false, others in the local network find it by look; from outside, the port must be open.
+	join(player_name: String, address: String = "", port: int = 8452) -> String: An address may have its port: "10.0.0.5:8452". No address: back to the last game, after a crash. Then wait for `changed` (me is 0 or more) or `ended`.
+	look(on: bool = true) -> String: For games in the local network: `games` has them.
+	start(setup: Dictionary = {}): The host's: begins for all, again for another game. Alone, without host, it works too: one way for both.
+	give(order: Variant): An order of this player's, done on every machine in one of the next steps. Numbers, text, vectors, arrays, dictionaries.
+	once(what: String, at: Vector3 = Vector3.INF) -> bool: In a step: if online.once("shot"): $Shot.play(). Steps are played again; this is true the first time. CommandVoices, CommandBlasts and CommandShots need none.
+	remove(node: Node): In a step, in place of queue_free().
+	change(words: Dictionary): What the others are to know of this player: {"ready": true}. It is in players[me].
+	say(text: String): To all; they get `said`.
+	pause(on: bool = true): The host's.
+	kick(player: int, why: String = ""): The host's.
+	leave(): Out. If it is the host's, another player goes on as the host.
+	is_playing() -> bool
+	players: Dictionary: Number: {name, here, ping, and his change()}. The host is in it.
+	me: int: This player's number, -1 in no game.
+	hosting: bool
+	games: Array: {name, address, port, players, playing} each.
+	status: String: What to show the players: "Waiting for Ann", or "".
+	paused: bool
+	replay: CommandReplay: The game so far: online.replay.save(path). Its get_step() is where the game is, get_size() the steps that are certain.
+	only_here: bool: True: only this computer. Set it false before host or look when the player asks to play with other computers; tests and `play` stay here anyway.
+	signal changed(): players, status, games or paused.
+	signal said(player: int, text: String)
+	signal differs(player: int, step: int): That player's game has become another: something in step is not the same on all machines. An error on his says the first value that differs.
+	signal ended(why: String)
+CommandReplay < RefCounted: Keeps what every step of a game was given: for replays, saved games, and going back. For any game that does the same when given the same orders. CommandOnline has one of its own.
+	run(begin: Callable, step: Callable, hash_now: Callable = Callable()): As CommandOnline's.
+	start(setup: Dictionary = {}): A new game: calls begin.
+	add(orders: Array): The next step of it, [[player, order], ...] or []: calls step. After a seek back it goes on from there instead.
+	open(path: String) -> String: A saved one, at its start; "" or what is wrong. seek(get_size()): where it was saved.
+	save(path: String) -> String: "" or why not.
+	next() -> bool: Plays one step of those there are; false at the end.
+	seek(step: int): To any step, as fast as the game can. Back is from the start again.
+	get_step() -> int
+	get_size() -> int: How many steps there are.
+	get_setup() -> Dictionary
+	check() -> int: All of it again: the first step that came out otherwise (they are looked at every 30), or -1. Proves on one machine that a game can go online.
+	signal differs(step: int): Played again it is not what it was: the game has changed, or does not always do the same.
+CommandCraft < CommandModel: Hand-made looking things from code, worn, crooked, no two alike: CommandCraft.thing("house", 3) is a mesh. Of your own: extends CommandCraft, func _make(). Set also: variant, crooked, worn, moss (0 to 1), look (its colours), dice. `lookup` it to make a world.
+	thing(name: String, number: int = 1, colours: Dictionary = {}) -> ArrayMesh: Static. One of CommandCraft.THINGS; the same three, the same mesh, made once.
+	begin(): First in your own _make.
+	some(low: float, high: float) -> float: By chance, the same for the same variant.
+	one_of(list: Array) -> Variant
+	near(color: Color, much: float = 0.06) -> Color: Another like it.
+	wood(dark: float = 1.0): stuff("wood", look.wood).
+	stone(dark: float = 1.0): stuff("blocks", look.stone).
+	on(at: Vector3, yaw: float, off: Vector3) -> Vector3: Static. off, for one that stands at `at` turned so.
+	stuff(what: String, color: Color, glow: float = 0.0): For the shapes after it: plain wood planks blocks cobbles brick shingles thatch bark cloth metal rock.
+	block(size: Vector3, at: Vector3, yaw: float = 0.0)
+	beam(from: Vector3, to: Vector3, thick: float = 0.16, wide: float = 0.0): A squared one.
+	stick(from: Vector3, to: Vector3, thick: float = 0.08, thin: float = -1.0, sides: int = 7): A round one, a little bent.
+	drum(radius: float, height: float, at: Vector3, sides: int = 10, top: float = -1.0): Round; at is its foot.
+	lump(radius: float, at: Vector3, flat: Vector3 = Vector3.ONE, rough: float = 0.2, sides: int = 8)
+	leaves(at: Vector3, half: Vector3, many: int, color: Color, length: float = 0.35, wide: float = 0.22, hang: float = 0.15, sway: float = 0.6, round: bool = true, tips: float = 0.12): In a ball that size; flowers, wool, straw too.
+	ribbon(path: Array, wides: Array, across: Vector3, fold: float = 0.0): Through places, so wide at each: a sail, a flag, a palm's leaf.
+	stone_walls(size: Vector3, y: float = 0.0)
+	timber_walls(size: Vector3, y: float)
+	log_walls(size: Vector3, y: float = 0.0)
+	roof(wide: float, long: float, y: float, rise: float, kind: String = "shingles", over: float = 0.5, at: Vector3 = Vector3.ZERO): Its ridge along z.
+	gable(wide: float, long: float, y: float, rise: float): The wall under a roof's two ends.
+	trunk(high: float, thick: float, lean: Vector3): Of a tree; with crowns on it.
+	crown(at: Vector3, r: float, color: Color, much: float = 1.0)
+	hull(long: float, wide: float, deep: float, thick: float = 0.15): A boat's planked sides, keel at y = 0, bow to -z.
+	sail(at: Vector3, wide: float, high: float): Full of wind from +z; at: the middle of its top.
+	pennant(at: Vector3, color: Color = Color(0, 0, 0, 0)): A flag.
+	window(at: Vector3, yaw: float = 0.0, wide: float = 0.8, high: float = 1.0, shutters: bool = true, flowers: bool = false): On a wall's face.
+	door(at: Vector3, yaw: float = 0.0, wide: float = 1.1, high: float = 2.1, hood: bool = true): at: the middle of its foot.
+	chimney(at: Vector3, height: float, wide: float = 0.8)
+	lantern(at: Vector3)
+CommandScenery < Node3D: A world of CommandCraft's things on land: shape land, lay lanes, put things, strew the rest, build(). Set also: land (a CommandLand), ground (its CommandGround), clutter (barrels and flowers by walls: true), colours, mountains (metres high, far off round it: 0). CommandScenery.new(7): another number, another world. Places are Vector2(x, z).
+	curve(places: Array) -> PackedVector2Array: Static. A smooth line through places.
+	lane(places: Array, wide: float = 3.5, kind: int = 3) -> PackedVector2Array: A way to walk, smooth. Returns its line.
+	river(places: Array, wide: float = 9.0, deep: float = 3.5, kind: int = 2) -> PackedVector2Array
+	put(what: Variant, at: Vector2, yaw: float = 0.0, size: float = 1.0, number: int = 0, high: float = NAN): One of CommandCraft.THINGS or a mesh. Level ground under big ones. high: not on the land but there.
+	row(what: Variant, line: PackedVector2Array, apart: float, off: float = 0.0, yaw: float = 0.0, size: float = 1.0): Along a line, off to its right (below 0: left).
+	street(line: PackedVector2Array, what: Array, apart: float = 12.0, off: float = 4.0, most: int = 1000) -> int: Buildings on both sides, off metres from it, doors to it, that many at most.
+	keep(at: Vector2, radius: float): Before: a square or a view where no street's building nor anything strewn comes.
+	strew(what: Variant, many: int, apart: float = 3.0, how: Dictionary = {}) -> int: Where it suits. how: kind (of ground; -1 any), height, steepest, clear (metres from lanes), size (Vector2), at and within, from and beyond, bunch (0 to 1), river (within so many metres of its edge).
+	lane_at(at: Vector2) -> float: Metres to the nearest lane.
+	stream_look(bank: float = 4.0) -> ShaderMaterial: River water material using the bank width for the lightweight shader.
+	build(): All of it drawn. Once, last.
+	solid(physics: CommandPhysics): After build: land, buildings and trunks to bump into.
+	faults() -> PackedStringArray: What stands wrong, and how many of what there are.
+CommandFinish < RefCounted: What a CommandCraft's mesh goes through: all in one material, crooked, worn edges, dark corners. All static.
+	mesh(from: Mesh, how: Dictionary = {}) -> ArrayMesh: Any mesh. how: worn, crooked, moss (0 to 1), seed. With a leaves array, twig_cutouts: true cuts broad leaves and needles out of cards at length >= 0.3 and width >= 0.2. Default false.
+	evening(much: float): How bright all windows are.
+	gathered(meshes: Array, places: Array, into: PackedInt32Array, count: int) -> Array: Many of them as `count` meshes: the first is part of mesh into[0]. CommandScenery does it by itself.
+	snow(much: float): On all that looks up.
+	stuffs() -> PackedStringArray
+	material(leaves: bool = false) -> ShaderMaterial

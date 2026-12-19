@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Command Engine Studio gameplay add-on for the native BAR player."""
+from collections import deque
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+class InputError(ValueError):
+    pass
+
+
+def keys(values, allowed):
+    if not isinstance(values, dict):
+        raise InputError("Expected a JSON object.")
+    unknown = sorted(set(values) - set(allowed))
+    if unknown:
+        raise InputError("Unknown option: " + ", ".join(unknown))
+
+
+def checked_path(config, key, directory=False):
+    value = config.get(key)
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise InputError(f"Configure {key} with an absolute path.")
+    path = Path(value).resolve(strict=True)
+    if not (path.is_dir() if directory else path.is_file()):
+        raise InputError(f"Incorrect {key} path: {path}")
+    return path
+
+
+def file_in(root, value, extensions):
+    if not isinstance(value, str) or not value:
+        raise InputError("Supply an input file under the configured recordings directory.")
+    path = (root / value).resolve(strict=True)
+    if root not in path.parents or path.suffix.lower() not in extensions or not path.is_file():
+        raise InputError(f"Expected a {' or '.join(extensions)} file under recordings.")
+    return path
+
+
+def integer(value, name, low, high):
+    if type(value) is not int or not low <= value <= high:
+        raise InputError(f"{name} must be an integer from {low} through {high}.")
+    return value
+
+
+def endpoint(options):
+    if not options:
+        return "", 8452, ""
+    if not isinstance(options.get("host"), str):
+        raise InputError("Supply a numeric private game server address.")
+    host = ipaddress.ip_address(options["host"])
+    private = ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+               "::1/128", "fc00::/7", "fe80::/10")
+    if not any(host in ipaddress.ip_network(prefix) for prefix in private):
+        raise InputError("Supply a numeric private or loopback game server address.")
+    port = integer(options.get("port", 8452), "port", 1, 65535)
+    name = options.get("player")
+    if not isinstance(name, str) or not name.strip() or len(name) > 24 or not name.isprintable():
+        raise InputError("Supply the player name reserved by the stock server (1 to 24 printable characters).")
+    return str(host), port, name.strip()
+
+
+def play(config, options):
+    keys(options, ["host", "port", "player"])
+    host, port, name = endpoint(options)
+    raise InputError("BAR Play requires verified Studio player selection")
+    godot = checked_path(config, "godot")
+    project = checked_path(config, "project", True)
+    engine = checked_path(config, "engine_root", True)
+    media = checked_path(config, "stock_data", True)
+    native = checked_path(config, "native_data", True)
+    for file in (project / "project.godot", engine / "sim/oracle/demo.py", native / "defs.json"):
+        if not file.is_file():
+            raise InputError(f"Missing native player prerequisite: {file}")
+    if not (media / "packages").is_dir() or not (media / "pool").is_dir():
+        raise InputError("Choose the stock_data directory containing BAR's packages and pool folders.")
+    # Durable session logs are separate from the read-only user's package and game.
+    sessions = Path(os.environ["CES_ADDON_CONFIG"]).parent / "bar-recoil-sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    session = Path(tempfile.mkdtemp(prefix="play-", dir=sessions))
+    marker, log = session / "startup.json", session / "game.log"
+    env = dict(os.environ, GODOT_GAME_CONTENT_ROOT=str(engine), COMMAND_DATA_DIR=str(media),
+               COMMAND_RECOIL_PLAYER_DATA=str(native), CES_BAR_HOST=host, CES_BAR_PORT=str(port),
+               CES_BAR_PLAYER=name, CES_BAR_STARTUP=str(marker))
+    command = [str(godot), "--path", str(project)]
+    if sys.platform == "darwin":
+        command.extend(["--rendering-driver", "metal"])
+    command.extend(["--script", str(Path(__file__).resolve().with_name("play.gd")), "--", "--data-dir", str(media)])
+    with log.open("wb") as stream:
+        child = subprocess.Popen(command, env=env, cwd=project, stdin=subprocess.DEVNULL,
+                                 stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+    deadline = time.monotonic() + 45
+    while not marker.is_file() and child.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if not marker.is_file():
+        if child.poll() is None:
+            child.terminate()
+        raise InputError(f"The BAR player did not open its multiplayer menu. See {log}")
+    status = json.loads(marker.read_text())
+    return {**status, "protocol": "2026.09.03", "pid": child.pid, "session": str(session), "log": str(log)}
+
+
+def read_answers(path, seat=None):
+    rows = {}
+    with path.open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            columns = line.split()
+            if len(columns) != (2 if seat is None else 3):
+                raise InputError(f"{path.name}:{line_number}: invalid checksum row.")
+            if seat is not None:
+                recorded_seat = integer(int(columns.pop(0)), "recorded seat", 0, 250)
+                if recorded_seat != seat:
+                    continue
+            frame, checksum = columns
+            width = r"[a-fA-F0-9]{1,8}" if seat is None else r"[a-fA-F0-9]{8}"
+            if not frame.isdecimal() or not re.fullmatch(width, checksum):
+                raise InputError(f"{path.name}:{line_number}: expected a tick number and eight hex digits.")
+            frame = int(frame)
+            if frame in rows:
+                raise InputError(f"{path.name}:{line_number}: duplicate tick {frame}.")
+            rows[frame] = checksum.lower().zfill(8)
+    return rows
+
+
+def recent_orders(scenario, tick):
+    recent = deque(maxlen=5)
+    for frame, actions in scenario["net"]["frames"]:
+        if frame > tick:
+            break
+        for action in actions:
+            if action[0] in ("select", "command", "aicommand", "aicommands"):
+                recent.append({"tick": frame, "order": action})
+    return list(recent)
+
+
+def first_difference(native, stock, through, scenario):
+    for frame in range(through + 1):
+        actual, expected = native.get(frame), stock.get(frame)
+        if actual is None or expected is None or actual != expected:
+            return {"tick": frame, "native": actual, "stock": expected, "recent_orders": recent_orders(scenario, frame)}
+    return None
+
+
+def check_echoes(responses, stock, seat, through):
+    checked = 0
+    for player, frame, value, _ in responses:
+        if player != seat:
+            continue
+        if frame not in stock and frame <= through:
+            # The comparison reports the first hole with native value and orders.
+            continue
+        if stock.get(frame) != f"{value:08x}":
+            raise InputError(f"The stock trace does not match the recording's seat {seat} echo at tick {frame}.")
+        checked += 1
+    if not checked:
+        raise InputError("No stock checksum echoes connect this recording to the selected seat's trace.")
+    return checked
+
+
+def digest(path):
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
+def replay(config, options):
+    keys(options, ["demo", "checksums", "seat", "through"])
+    recordings = checked_path(config, "recordings", True)
+    recording = file_in(recordings, options.get("demo"), (".sdf", ".sdfz"))
+    reference = file_in(recordings, options.get("checksums"), (".tsv",))
+    seat = integer(options.get("seat", 0), "seat", 0, 250)
+    native_data = checked_path(config, "native_data", True)
+    engine = checked_path(config, "engine_root", True)
+    runner = checked_path(config, "runner")
+
+    # Reuse the matching loader's version checks, authoritative packet order, map and seed.
+    sys.path.insert(0, str(engine / "sim/oracle"))
+    import demo
+    recording_data = demo.load(recording)
+    scenario, _, dropped = demo.build_scenario(recording_data, data=str(native_data))
+    if dropped:
+        raise InputError(f"Replay contains an unsupported event at tick {dropped[0][0]}.")
+    frames = scenario["frames"]
+    through = integer(options.get("through", frames - 1), "through", 0, frames - 1)
+    if scenario.get("engine") != "2026.09.03":
+        raise InputError("This add-on supports Recoil 2026.09.03. Select its matching export and recording.")
+    game = demo.parse_script(recording_data.script)
+    roster = dict(demo.sections(game, "player"))
+    if seat not in roster or int(roster[seat].get("spectator", 0)) != 0:
+        raise InputError(f"Seat {seat} is not a playing seat in the recording.")
+    stock = read_answers(reference, seat)
+    # Check every available anchor even for a short requested prefix: two games may
+    # start alike. Missing ticks inside the requested prefix are reported separately.
+    echoes = check_echoes(demo.sync_responses(recording_data), stock, seat, through)
+
+    # The native simulator sees only the scenario. Its reference answers are compared after it exits.
+    scenario["frames"] = through + 1
+    with tempfile.TemporaryDirectory(prefix="ces-bar-replay-") as folder:
+        temp = Path(folder)
+        path, answers = temp / "scenario.json", temp / "native.tsv"
+        path.write_text(json.dumps(scenario), encoding="utf-8")
+        with (temp / "run.log").open("w+") as log:
+            result = subprocess.run([str(runner), "--recoil-exact", f"--sync-answers={answers}",
+                                     str(path), os.devnull], stdout=log, stderr=subprocess.STDOUT)
+            if result.returncode or not answers.is_file():
+                log.seek(0)
+                tail = log.read()[-600:].strip()
+                raise InputError(f"Native replay failed (exit {result.returncode}). {tail}")
+            log.seek(0)
+            victory = re.search(r"^BARSIM_GAME_OVER frame=(\d+) winners=(\[[0-9, ]*\])", log.read(), re.M)
+        native = read_answers(answers)
+
+    receipt = {"game_id": recording_data.header["gameID"], "game": game["gametype"], "map": game["mapname"],
+               "protocol": scenario["engine"], "stock_seat": seat, "recorded_ticks": frames,
+               "complete_recording": recording_data.header["complete"],
+               "stock_player": roster[seat].get("name"), "comparison": "Recoil per-tick sync checksum",
+               "first_tick": 0, "through": through, "reference_echoes": echoes,
+               "recording_sha256": digest(recording), "reference_sha256": digest(reference)}
+    if victory:
+        receipt.update(victory_tick=int(victory[1]), winning_ally_teams=json.loads(victory[2]))
+    difference = first_difference(native, stock, through, scenario)
+    return dict(receipt, ok=difference is None, matched_prefix=difference["tick"] if difference else through + 1,
+                first_difference=difference)
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("play", "replay"):
+        raise InputError("Select play or replay.")
+    config_path = os.environ.get("CES_ADDON_CONFIG", "")
+    if not Path(config_path).is_absolute():
+        raise InputError("Install the add-on with a local configuration file.")
+    config = json.loads(Path(config_path).read_text())
+    keys(config, ["recordings", "engine_root", "runner", "native_data", "godot", "project", "stock_data"])
+    options = json.load(sys.stdin)
+    try:
+        return (play if sys.argv[1] == "play" else replay)(config, options)
+    except Exception as error:
+        # The trusted simulator's reader defines its own exception types.
+        if type(error).__name__ == "DemoError":
+            raise InputError(str(error)) from error
+        raise
+
+
+if __name__ == "__main__":
+    try:
+        result = main()
+    except (OSError, ValueError, ImportError, KeyError, TypeError) as error:
+        result = {"ok": False, "error": str(error)}
+    print(json.dumps(result, separators=(",", ":")))
+    sys.exit(0 if result["ok"] else 1)

@@ -1,0 +1,88 @@
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -15,6 +15,7 @@
+ #include "kk_format.h"
+ #include "kk_image_view.h"
+ #include "kk_instance.h"
++#include "kk_native.h"
+ #include "kk_physical_device.h"
+ #include "kk_query_pool.h"
+ 
+@@ -2648,6 +2649,56 @@
+    ralloc_free(data);
+ }
+ 
++/* Studio's in-pass ABI. Only lend the current encoder for one immediate
++ * indexed depth draw. The regular Vulkan path handles all emulation. */
++void *
++kk_prepare_shadow(void *buffer, uint32_t count, uint32_t instances,
++                  uint32_t first, uint64_t *out)
++{
++   VK_FROM_HANDLE(kk_cmd_buffer, cmd, (VkCommandBuffer)buffer);
++   struct kk_graphics_state *gfx = &cmd->state.gfx;
++   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
++   const unsigned bytes = gfx->index.bytes_per_index;
++   if (!count || !instances || !out || vk_command_buffer_has_error(&cmd->vk) ||
++       !gfx->render.depth_att.iview || gfx->render.color_att_count ||
++       gfx->render.view_mask || cmd->state.cond_render.enabled ||
++       cmd->state.shaders[MESA_SHADER_TESS_EVAL] ||
++       cmd->state.shaders[MESA_SHADER_GEOMETRY] ||
++       dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
++       dyn->ia.primitive_restart_enable || (bytes != 2 && bytes != 4) ||
++       !gfx->index.gpu.addr ||
++       ((uint64_t)first + count) * bytes > gfx->index.gpu.range)
++      return NULL;
++
++   struct kk_draw_command data = {
++      .prim = MESA_PRIM_TRIANGLES,
++      .upload_mask = build_per_draw_upload_mask(cmd),
++      .index_buffer = gfx->index.gpu,
++      .index_buffer_el_size_B = bytes,
++      .indexed = true,
++      .draw_count = 1,
++      .flatshade_first = dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
++      .indexed_draws[0] = {count, instances, first, 0, 0},
++   };
++   if (requires_unroll(cmd, &data))
++      return NULL;
++
++   kk_flush_gfx_state(cmd);
++   if (cmd->state.shaders[MESA_SHADER_FRAGMENT])
++      kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_FRAGMENT);
++   kk_cmd_barrier_chain_clear_stage(cmd, MTL_STAGE_VERTEX);
++   struct kk_draw_data draw = build_draw_data(cmd, &data, 0);
++   if (data.upload_mask)
++      kk_upload_per_draw_data(cmd, data.upload_mask, 0, &draw, false);
++   if (gfx->need_to_start_render_pass)
++      kk_flush_gfx_state(cmd);
++   struct kk_addr_range index = kk_sanitize_index_range(cmd, draw.index.gpu);
++   out[0] = index.addr;
++   out[1] = index.range;
++   out[2] = bytes;
++   return cs_get_render(cmd);
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ kk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
+                   uint32_t instanceCount, uint32_t firstIndex,
+--- a/src/kosmickrisp/vulkan/kk_native.c
++++ b/src/kosmickrisp/vulkan/kk_native.c
+@@ -79,6 +79,8 @@
+ PFN_vkVoidFunction
+ kk_native_get_proc_addr(const char *name)
+ {
++   if (!strcmp(name, "vkCmdPrepareMetalShadowV1CMD"))
++      return (PFN_vkVoidFunction)kk_prepare_shadow;
+    if (!strcmp(name, "vkCmdNativeHandoffCMD"))
+       return (PFN_vkVoidFunction)kk_CmdNativeHandoffCMD;
+    if (!strcmp(name, "vkGetNativeTextureCMD"))
+--- a/src/kosmickrisp/vulkan/kk_native.h
++++ b/src/kosmickrisp/vulkan/kk_native.h
+@@ -22,6 +22,7 @@
+ typedef void (*PFN_nativeHandoffCMD)(void *device, void *cmd, void *compiler,
+                                      void *fence, void *user);
+ 
++void *kk_prepare_shadow(void *, uint32_t, uint32_t, uint32_t, uint64_t *);
+ PFN_vkVoidFunction kk_native_get_proc_addr(const char *name);
+ 
+ #endif

@@ -1,0 +1,604 @@
+diff --git a/drivers/apple_embedded/display_server_apple_embedded.mm b/drivers/apple_embedded/display_server_apple_embedded.mm
+index 9bf86bd7a0..15899a4205 100644
+--- a/drivers/apple_embedded/display_server_apple_embedded.mm
++++ b/drivers/apple_embedded/display_server_apple_embedded.mm
+@@ -705,7 +705,7 @@
+ 	ERR_FAIL_INDEX(p_screen, screen_count);
+ 
+ 	screen_orientation = p_orientation;
+-#ifdef IOS_ENABLED
++#if defined(IOS_ENABLED) && !defined(TVOS_ENABLED) // a TV does not rotate
+ 	// Under the SwiftUI app lifecycle, GDTViewController is wrapped by a UIHostingController
+ 	// that is the window's root VC. iOS queries the root VC for orientation preferences, so we
+ 	// must install the selectors on the hosting class before requesting an orientation update.
+@@ -746,7 +746,11 @@
+ }
+ 
+ bool DisplayServerAppleEmbedded::is_touchscreen_available() const {
++#if defined(TVOS_ENABLED)
++	return false; // the Siri Remote's touch surface is not a touch screen
++#else
+ 	return true;
++#endif
+ }
+ 
+ _FORCE_INLINE_ int _convert_utf32_offset_to_utf16(const String &p_existing_text, int p_pos) {
+@@ -825,6 +829,17 @@ _FORCE_INLINE_ int _convert_utf32_offset_to_utf16(const String &p_existing_text,
+ 	}
+ }
+ 
++#if defined(TVOS_ENABLED)
++// tvOS has no UIPasteboard; the clipboard stays inside the app.
++static String tvos_clipboard;
++void DisplayServerAppleEmbedded::clipboard_set(const String &p_text) {
++	tvos_clipboard = p_text;
++}
++
++String DisplayServerAppleEmbedded::clipboard_get() const {
++	return tvos_clipboard;
++}
++#else
+ void DisplayServerAppleEmbedded::clipboard_set(const String &p_text) {
+ 	[UIPasteboard generalPasteboard].string = [NSString stringWithUTF8String:p_text.utf8().get_data()];
+ }
+@@ -834,6 +849,7 @@ _FORCE_INLINE_ int _convert_utf32_offset_to_utf16(const String &p_existing_text,
+ 
+ 	return String::utf8([text UTF8String]);
+ }
++#endif
+ 
+ void DisplayServerAppleEmbedded::screen_set_keep_on(bool p_enable) {
+ 	[UIApplication sharedApplication].idleTimerDisabled = p_enable;
+diff --git a/drivers/apple_embedded/godot_app_delegate_apple_embedded.mm b/drivers/apple_embedded/godot_app_delegate_apple_embedded.mm
+index 8124eb3d40..f3cc681ead 100644
+--- a/drivers/apple_embedded/godot_app_delegate_apple_embedded.mm
++++ b/drivers/apple_embedded/godot_app_delegate_apple_embedded.mm
+@@ -439,6 +439,7 @@ - (void)application:(UIApplication *)application didFailToContinueUserActivityWi
+ 	}
+ }
+ 
++#if !defined(TVOS_ENABLED) // no Home Screen quick actions on tvOS
+ - (void)application:(UIApplication *)application performActionForShortcutItem:(UIApplicationShortcutItem *)shortcutItem completionHandler:(void (^)(BOOL succeeded))completionHandler {
+ 	for (GDTAppDelegateServiceProtocol *service in services) {
+ 		if (![service respondsToSelector:_cmd]) {
+@@ -448,6 +449,7 @@ - (void)application:(UIApplication *)application performActionForShortcutItem:(U
+ 		[service application:application performActionForShortcutItem:shortcutItem completionHandler:completionHandler];
+ 	}
+ }
++#endif
+ 
+ // MARK: WatchKit
+ 
+diff --git a/drivers/apple_embedded/godot_app_delegate_service_apple_embedded.mm b/drivers/apple_embedded/godot_app_delegate_service_apple_embedded.mm
+index c326680c0c..13dd8194c2 100644
+--- a/drivers/apple_embedded/godot_app_delegate_service_apple_embedded.mm
++++ b/drivers/apple_embedded/godot_app_delegate_service_apple_embedded.mm
+@@ -111,7 +111,9 @@ - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(
+ 		category = AVAudioSessionCategoryMultiRoute;
+ 	} else if (sessionCategorySetting == SESSION_CATEGORY_PLAY_AND_RECORD) {
+ 		category = AVAudioSessionCategoryPlayAndRecord;
++#if !defined(TVOS_ENABLED) // no built-in speaker option on tvOS
+ 		options |= AVAudioSessionCategoryOptionDefaultToSpeaker;
++#endif
+ 		options |= AVAudioSessionCategoryOptionAllowBluetoothA2DP;
+ 		options |= AVAudioSessionCategoryOptionAllowAirPlay;
+ 	} else if (sessionCategorySetting == SESSION_CATEGORY_PLAYBACK) {
+diff --git a/drivers/apple_embedded/godot_view_apple_embedded.mm b/drivers/apple_embedded/godot_view_apple_embedded.mm
+index aaf3c160f3..8cf1eae9d2 100644
+--- a/drivers/apple_embedded/godot_view_apple_embedded.mm
++++ b/drivers/apple_embedded/godot_view_apple_embedded.mm
+@@ -37,7 +37,9 @@
+ #import "drivers/apple_embedded/display_server_apple_embedded.h"
+ #import "drivers/apple_embedded/godot_view_renderer.h"
+ 
++#if !defined(TVOS_ENABLED) // tvOS has no CoreMotion
+ #import <CoreMotion/CoreMotion.h>
++#endif
+ 
+ static const int max_touches = 32;
+ static const float earth_gravity = 9.80665;
+@@ -61,7 +63,9 @@ @interface GDTView () {
+ 
+ @property(strong, nonatomic) CALayer<GDTDisplayLayer> *renderingLayer;
+ 
++#if !defined(TVOS_ENABLED) // tvOS has no CoreMotion
+ @property(strong, nonatomic) CMMotionManager *motionManager;
++#endif
+ 
+ @property(assign, nonatomic) BOOL delegateDidFinishSetUp;
+ 
+@@ -105,10 +109,12 @@ - (void)dealloc {
+ 		self.renderingLayer = nil;
+ 	}
+ 
++#if !defined(TVOS_ENABLED) // no CoreMotion on tvOS
+ 	if (self.motionManager) {
+ 		[self.motionManager stopDeviceMotionUpdates];
+ 		self.motionManager = nil;
+ 	}
++#endif
+ 
+ 	if (self.displayLink) {
+ 		[self.displayLink invalidate];
+@@ -146,6 +152,7 @@ - (void)godot_commonInit {
+ 
+ 	[self clearTouches];
+ 
++#if !defined(TVOS_ENABLED) // no multitouch or CoreMotion on tvOS
+ 	self.multipleTouchEnabled = YES;
+ 
+ 	// Configure and start accelerometer
+@@ -158,6 +165,7 @@ - (void)godot_commonInit {
+ 			self.motionManager = nil;
+ 		}
+ 	}
++#endif
+ }
+ 
+ - (void)system_theme_changed {
+@@ -423,6 +431,9 @@ - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+ // MARK: Motion
+ 
+ - (void)handleMotion {
++#if defined(TVOS_ENABLED) // no CoreMotion on tvOS
++	return;
++#else
+ 	if (!self.motionManager) {
+ 		return;
+ 	}
+@@ -500,6 +511,7 @@ - (void)handleMotion {
+ 			DisplayServerAppleEmbedded::get_singleton()->update_device_orientation(device_orientation);
+ 		} break;
+ 	}
++#endif // TVOS_ENABLED
+ }
+ 
+ @end
+diff --git a/drivers/apple_embedded/godot_view_controller.h b/drivers/apple_embedded/godot_view_controller.h
+index 1cdd6b4265..6a794afe75 100644
+--- a/drivers/apple_embedded/godot_view_controller.h
++++ b/drivers/apple_embedded/godot_view_controller.h
+@@ -40,7 +40,7 @@
+ @property(nonatomic, readonly, strong) GDTView *godotView;
+ @property(nonatomic, readonly, strong) GDTKeyboardInputView *keyboardView;
+ 
+-#ifdef IOS_ENABLED
++#if defined(IOS_ENABLED) && !defined(TVOS_ENABLED) // not on tvOS
+ - (void)propagateUIPreferencesToRootViewController;
+ #endif
+ 
+diff --git a/drivers/apple_embedded/godot_view_controller.mm b/drivers/apple_embedded/godot_view_controller.mm
+index 466f6f74e4..ccd1e9ee81 100644
+--- a/drivers/apple_embedded/godot_view_controller.mm
++++ b/drivers/apple_embedded/godot_view_controller.mm
+@@ -54,11 +54,63 @@ @interface GDTViewController () <GDTViewDelegate>
+ 
+ @implementation GDTViewController
+ 
++#if defined(TVOS_ENABLED)
++// the Siri Remote's buttons (and a game controller's, through the focus
++// system) come as UIPresses without a keyboard key. They become the keys Godot's
++// ui_* actions already know: the clickpad's centre / Select -> Enter, its edges and
++// swipes the system turns into arrows -> arrow keys, Menu (Back) -> Escape,
++// Play/Pause -> Media Play. Godot takes Menu itself, so the app does not drop to the
++// Home Screen at the first Back; the TV button always leaves.
++static Key tvos_press_key(UIPress *press) {
++	switch (press.type) {
++		case UIPressTypeUpArrow:
++			return Key::UP;
++		case UIPressTypeDownArrow:
++			return Key::DOWN;
++		case UIPressTypeLeftArrow:
++			return Key::LEFT;
++		case UIPressTypeRightArrow:
++			return Key::RIGHT;
++		case UIPressTypeSelect:
++			return Key::ENTER;
++		case UIPressTypeMenu:
++			return Key::ESCAPE;
++		case UIPressTypePlayPause:
++			return Key::MEDIAPLAY;
++		default:
++			return Key::NONE;
++	}
++}
++
++- (BOOL)tvosHandlePresses:(NSSet<UIPress *> *)presses pressed:(bool)pressed {
++	BOOL handled = NO;
++	for (UIPress *press in presses) {
++		if (press.key != nil) {
++			continue; // a keyboard's key: the ordinary path below
++		}
++		Key key = tvos_press_key(press);
++		if (key == Key::NONE) {
++			continue;
++		}
++		handled = YES;
++		if (DisplayServerAppleEmbedded::get_singleton() && !DisplayServerAppleEmbedded::get_singleton()->is_keyboard_active()) {
++			DisplayServerAppleEmbedded::get_singleton()->key(key, 0, key, key, 0, pressed, KeyLocation::UNSPECIFIED);
++		}
++	}
++	return handled;
++}
++#endif
++
+ - (GDTView *)godotView {
+ 	return (GDTView *)self.view;
+ }
+ 
+ - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
++#if defined(TVOS_ENABLED)
++	if ([self tvosHandlePresses:presses pressed:true]) {
++		return; // not to UIKit, whose Menu would leave the app
++	}
++#endif
+ 	[super pressesBegan:presses withEvent:event];
+ 
+ 	if (!DisplayServerAppleEmbedded::get_singleton() || DisplayServerAppleEmbedded::get_singleton()->is_keyboard_active()) {
+@@ -94,6 +146,11 @@ - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)eve
+ }
+ 
+ - (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
++#if defined(TVOS_ENABLED)
++	if ([self tvosHandlePresses:presses pressed:false]) {
++		return;
++	}
++#endif
+ 	[super pressesEnded:presses withEvent:event];
+ 
+ 	if (!DisplayServerAppleEmbedded::get_singleton() || DisplayServerAppleEmbedded::get_singleton()->is_keyboard_active()) {
+@@ -166,13 +223,15 @@ - (void)viewDidLoad {
+ 	[self observeKeyboard];
+ 	[self displayLoadingOverlay];
+ 
++#if !defined(TVOS_ENABLED) // not on tvOS
+ 	[self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
++#endif
+ }
+ 
+ - (void)viewDidAppear:(BOOL)animated {
+ 	[super viewDidAppear:animated];
+ 	[self.godotView startRendering];
+-#ifdef IOS_ENABLED
++#if defined(IOS_ENABLED) && !defined(TVOS_ENABLED) // not on tvOS
+ 	[self propagateUIPreferencesToRootViewController];
+ #endif
+ }
+@@ -187,6 +246,7 @@ - (void)observeKeyboard {
+ 	self.keyboardView = [GDTKeyboardInputView new];
+ 	[self.view addSubview:self.keyboardView];
+ 
++#if !defined(TVOS_ENABLED) // tvOS shows its own full-screen keyboard
+ 	print_verbose("Adding observer for keyboard show/hide.");
+ 	[[NSNotificationCenter defaultCenter]
+ 			addObserver:self
+@@ -198,6 +258,7 @@ - (void)observeKeyboard {
+ 			   selector:@selector(keyboardHidden:)
+ 				   name:UIKeyboardDidHideNotification
+ 				 object:nil];
++#endif
+ }
+ 
+ - (void)displayLoadingOverlay {
+@@ -224,6 +285,9 @@ - (BOOL)godotViewFinishedSetup:(GDTView *)view {
+ 	[self.godotLoadingOverlay removeFromSuperview];
+ 	self.godotLoadingOverlay = nil;
+ 
++#if defined(TVOS_ENABLED) // a TV is always landscape (and has no UIInterfaceOrientation)
++	int out = DisplayServerEnums::SENSOR_ORIENTATION_LANDSCAPE;
++#else
+ #if defined(VISIONOS_ENABLED)
+ 	UIInterfaceOrientation orientation = self.view.window.windowScene.effectiveGeometry.interfaceOrientation;
+ #else
+@@ -235,6 +299,7 @@ - (BOOL)godotViewFinishedSetup:(GDTView *)view {
+ 	} else if (UIInterfaceOrientationIsLandscape(orientation)) {
+ 		out = DisplayServerEnums::SENSOR_ORIENTATION_LANDSCAPE;
+ 	}
++#endif
+ 	DisplayServerAppleEmbedded::get_singleton()->emit_signal(SNAME("orientation_changed"), out);
+ 
+ 	return YES;
+@@ -254,7 +319,7 @@ - (void)dealloc {
+ }
+ 
+ // Propagate UI preferences to the root VC (the SwiftUI hosting controller doesn't delegate these).
+-#ifdef IOS_ENABLED
++#if defined(IOS_ENABLED) && !defined(TVOS_ENABLED) // not on tvOS
+ - (void)propagateUIPreferencesToRootViewController {
+ 	UIViewController *rootVC = self.view.window.rootViewController;
+ 	if (!rootVC || rootVC == self) {
+@@ -286,7 +351,7 @@ - (void)propagateUIPreferencesToRootViewController {
+ 
+ // MARK: Orientation
+ 
+-#ifdef IOS_ENABLED
++#if defined(IOS_ENABLED) && !defined(TVOS_ENABLED) // not on tvOS
+ - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+ 	[super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+ 
+@@ -315,6 +380,7 @@ - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIVi
+ }
+ #endif
+ 
++#if !defined(TVOS_ENABLED) // no orientation, status bar, home indicator or keyboard frame on tvOS
+ - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
+ 	if (GLOBAL_GET("display/window/ios/suppress_ui_gesture")) {
+ 		return UIRectEdgeAll;
+@@ -398,6 +464,7 @@ - (void)keyboardOnScreen:(NSNotification *)notification {
+ 		DisplayServerAppleEmbedded::get_singleton()->virtual_keyboard_set_height(keyboardFrame.size.height);
+ 	}
+ }
++#endif // !TVOS_ENABLED
+ 
+ - (void)keyboardHidden:(NSNotification *)notification {
+ 	if (DisplayServerAppleEmbedded::get_singleton()) {
+diff --git a/drivers/apple_embedded/godot_view_renderer.mm b/drivers/apple_embedded/godot_view_renderer.mm
+index 7f36ad92ba..87ea3e277a 100644
+--- a/drivers/apple_embedded/godot_view_renderer.mm
++++ b/drivers/apple_embedded/godot_view_renderer.mm
+@@ -39,7 +39,9 @@
+ #include "servers/audio/audio_server.h"
+ 
+ #import <AudioToolbox/AudioServices.h>
++#if !defined(TVOS_ENABLED) // tvOS has no CoreMotion
+ #import <CoreMotion/CoreMotion.h>
++#endif
+ #import <GameController/GameController.h>
+ #import <QuartzCore/QuartzCore.h>
+ #import <UIKit/UIKit.h>
+diff --git a/drivers/apple_embedded/os_apple_embedded.mm b/drivers/apple_embedded/os_apple_embedded.mm
+index f948d56212..cfa43b98eb 100644
+--- a/drivers/apple_embedded/os_apple_embedded.mm
++++ b/drivers/apple_embedded/os_apple_embedded.mm
+@@ -773,6 +773,13 @@ Rect2 fit_keep_aspect_covered(const Vector2 &p_container, const Vector2 &p_rect)
+ 	if (p_feature == "mobile") {
+ 		return true;
+ 	}
++#if defined(TVOS_ENABLED)
++	// the Apple TV build is the iOS platform built for tvOS; it keeps the
++	// "ios" feature (OS.get_name() "iOS") and adds "tvos" so a game can tell a TV apart.
++	if (p_feature == "tvos") {
++		return true;
++	}
++#endif
+ 
+ 	return false;
+ }
+diff --git a/drivers/metal/rendering_context_driver_metal.cpp b/drivers/metal/rendering_context_driver_metal.cpp
+index d52124dbab..40f2a573f1 100644
+--- a/drivers/metal/rendering_context_driver_metal.cpp
++++ b/drivers/metal/rendering_context_driver_metal.cpp
+@@ -284,9 +284,12 @@ public:
+ 		front = (front + 1) % frame_buffers.size();
+ 
+ 		if (drawable != nullptr) {
++#if !TARGET_OS_SIMULATOR // it has no presentDrawable:afterMinimumDuration:
+ 			if (vsync_mode != DisplayServerEnums::VSYNC_DISABLED) {
+ 				p_cmd_buffer->get_command_buffer()->presentDrawableAfterMinimumDuration(drawable, present_minimum_duration);
+-			} else {
++			} else
++#endif
++			{
+ 				p_cmd_buffer->get_command_buffer()->presentDrawable(drawable);
+ 			}
+ 		}
+diff --git a/drivers/metal/rendering_device_driver_metal.cpp b/drivers/metal/rendering_device_driver_metal.cpp
+index e53922f4f3..75665b93e4 100644
+--- a/drivers/metal/rendering_device_driver_metal.cpp
++++ b/drivers/metal/rendering_device_driver_metal.cpp
+@@ -251,6 +251,11 @@ bool RenderingDeviceDriverMetal::is_valid_linear(const TextureFormat &p_format)
+ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p_format, const TextureView &p_view) {
+ 	NS::SharedPtr<MTL::TextureDescriptor> desc = NS::TransferPtr(MTL::TextureDescriptor::alloc()->init());
+ 	desc->setTextureType(TEXTURE_TYPE[p_format.texture_type]);
++	// the Simulator has no arrays of cubes: there they are 6 pictures a cube, as emulate_cube_array has the shaders read them
++	const bool cubes_as_2d = TARGET_OS_SIMULATOR && p_format.texture_type == TEXTURE_TYPE_CUBE_ARRAY;
++	if (cubes_as_2d) {
++		desc->setTextureType(MTL::TextureType2DArray);
++	}
+ 
+ 	PixelFormats &formats = *pixel_formats;
+ 	desc->setPixelFormat((MTL::PixelFormat)formats.getMTLPixelFormat(p_format.format));
+@@ -265,7 +270,7 @@ RDD::TextureID RenderingDeviceDriverMetal::texture_create(const TextureFormat &p
+ 			p_format.texture_type == TEXTURE_TYPE_2D_ARRAY) {
+ 		desc->setArrayLength(p_format.array_layers);
+ 	} else if (p_format.texture_type == TEXTURE_TYPE_CUBE_ARRAY) {
+-		desc->setArrayLength(p_format.array_layers / 6);
++		desc->setArrayLength(cubes_as_2d ? p_format.array_layers : p_format.array_layers / 6);
+ 	}
+ 
+ 	// TODO(sgc): Evaluate lossy texture support (perhaps as a project option?)
+@@ -3202,6 +3207,11 @@ RenderingDeviceDriverMetal::RenderingDeviceDriverMetal(RenderingContextDriverMet
+ 	if (OS::get_singleton()->get_processor_name().contains("Virtual")) {
+ 		sync_mode = HazardTracking;
+ 	}
++#if TARGET_OS_SIMULATOR
++	// the Simulator's Metal only allows heaps in private storage, so the
++	// barriers mode (placement heaps in shared memory) cannot start there.
++	sync_mode = HazardTracking;
++#endif
+ 
+ #if TARGET_OS_OSX
+ 	if (String res = OS::get_singleton()->get_environment("GODOT_MTL_SHADER_LOAD_STRATEGY"); res == U"lazy") {
+@@ -3450,7 +3460,7 @@ Error RenderingDeviceDriverMetal::_initialize(uint32_t p_device_index, uint32_t
+ 	}
+ 
+ 	// The Metal renderer requires Apple4 family. This is 2017 era A11 chips and newer.
+-	if (device_properties->features.highestFamily < MTL::GPUFamilyApple4) {
++	if (!TARGET_OS_SIMULATOR && device_properties->features.highestFamily < MTL::GPUFamilyApple4) {
+ 		String error_string = vformat("Your Apple GPU does not support the following features, which are required to use Metal-based renderers in Godot:\n\n");
+ 		if (!device_properties->features.imageCubeArray) {
+ 			error_string += "- No support for image cube arrays.\n";
+diff --git a/drivers/metal/rendering_shader_container_metal.cpp b/drivers/metal/rendering_shader_container_metal.cpp
+index b3e4c21134..113325f5eb 100644
+--- a/drivers/metal/rendering_shader_container_metal.cpp
++++ b/drivers/metal/rendering_shader_container_metal.cpp
+@@ -30,6 +30,8 @@
+ 
+ #include "rendering_shader_container_metal.h"
+ 
++#include <TargetConditionals.h>
++
+ #include "core/io/file_access.h"
+ #include "core/io/marshalls.h"
+ #include "core/os/os.h"
+@@ -421,6 +423,7 @@ bool RenderingShaderContainerMetal::_set_code_from_spirv(const ReflectShader &p_
+ 	msl_options.pad_fragment_output_components = true;
+ 	msl_options.r32ui_alignment_constant_id = R32UI_ALIGNMENT_CONSTANT_ID;
+ 	msl_options.agx_manual_cube_grad_fixup = true;
++	msl_options.emulate_cube_array = TARGET_OS_SIMULATOR;
+ 	if (reflection_data.has_multiview) {
+ 		msl_options.multiview = true;
+ 		msl_options.multiview_layered_rendering = true;
+@@ -644,7 +647,7 @@ bool RenderingShaderContainerMetal::_set_code_from_spirv(const ReflectShader &p_
+ 						} break;
+ 						case SpvDimCube: {
+ 							if (image.arrayed) {
+-								found->texture_type = MTL::TextureTypeCubeArray;
++								found->texture_type = TARGET_OS_SIMULATOR ? MTL::TextureType2DArray : MTL::TextureTypeCubeArray;
+ 							} else {
+ 								found->texture_type = MTL::TextureTypeCube;
+ 							}
+diff --git a/drivers/sdl/SDL_build_config_private.h b/drivers/sdl/SDL_build_config_private.h
+index 8bfed71bd2..be0e0bb552 100644
+--- a/drivers/sdl/SDL_build_config_private.h
++++ b/drivers/sdl/SDL_build_config_private.h
+@@ -163,7 +163,11 @@
+ // iOS/visionOS defines.
+ #elif defined(IOS_ENABLED) || defined(VISIONOS_ENABLED)
+ 
+-#ifdef IOS_ENABLED
++#if defined(TVOS_ENABLED)
++#define SDL_PLATFORM_PRIVATE_NAME "tvOS"
++// the system allocator (SDL's own dlmalloc needs sbrk, which tvOS lacks).
++#define HAVE_MALLOC 1
++#elif defined(IOS_ENABLED)
+ #define SDL_PLATFORM_PRIVATE_NAME "iOS"
+ #else
+ #define SDL_PLATFORM_PRIVATE_NAME "visionOS"
+diff --git a/drivers/unix/os_unix.cpp b/drivers/unix/os_unix.cpp
+index 86af7ba652..ab7314df40 100644
+--- a/drivers/unix/os_unix.cpp
++++ b/drivers/unix/os_unix.cpp
+@@ -694,7 +694,7 @@ Dictionary OS_Unix::execute_with_pipe(const String &p_path, const List<String> &
+ 	}
+ 
+ 	Dictionary ret;
+-#ifdef __EMSCRIPTEN__
++#if defined(__EMSCRIPTEN__) || defined(TVOS_ENABLED) // tvOS has no fork/exec
+ 	// Don't compile this code at all to avoid undefined references.
+ 	// Actual virtual call goes to OS_Web.
+ 	ERR_FAIL_V(ret);
+@@ -839,7 +839,7 @@ bool OS_Unix::_check_pid_is_running(const pid_t p_pid, int *r_status) const {
+ }
+ 
+ Error OS_Unix::execute(const String &p_path, const List<String> &p_arguments, String *r_pipe, int *r_exitcode, bool read_stderr, Mutex *p_pipe_mutex, bool p_open_console) {
+-#ifdef __EMSCRIPTEN__
++#if defined(__EMSCRIPTEN__) || defined(TVOS_ENABLED) // tvOS has no fork/exec
+ 	// Don't compile this code at all to avoid undefined references.
+ 	// Actual virtual call goes to OS_Web.
+ 	ERR_FAIL_V(ERR_BUG);
+@@ -913,7 +913,7 @@ Error OS_Unix::execute(const String &p_path, const List<String> &p_arguments, St
+ }
+ 
+ Error OS_Unix::create_process(const String &p_path, const List<String> &p_arguments, ProcessID *r_child_id, bool p_open_console) {
+-#ifdef __EMSCRIPTEN__
++#if defined(__EMSCRIPTEN__) || defined(TVOS_ENABLED) // tvOS has no fork/exec
+ 	// Don't compile this code at all to avoid undefined references.
+ 	// Actual virtual call goes to OS_Web.
+ 	ERR_FAIL_V(ERR_BUG);
+diff --git a/methods.py b/methods.py
+index 3dca5ad614..ca2f1134e5 100644
+--- a/methods.py
++++ b/methods.py
+@@ -636,6 +636,14 @@ def detect_darwin_sdk_path(platform, env):
+         sdk_name = "iphonesimulator"
+         var_name = "APPLE_SDK_PATH"
+ 
++    elif platform == "appletvos":  # Apple TV device
++        sdk_name = "appletvos"
++        var_name = "APPLE_SDK_PATH"
++
++    elif platform == "appletvsimulator":  # Apple TV simulator
++        sdk_name = "appletvsimulator"
++        var_name = "APPLE_SDK_PATH"
++
+     elif platform == "visionos":
+         sdk_name = "xros"
+         var_name = "APPLE_SDK_PATH"
+diff --git a/platform/ios/detect.py b/platform/ios/detect.py
+index ff5ada8850..4e619b7428 100644
+--- a/platform/ios/detect.py
++++ b/platform/ios/detect.py
+@@ -45,6 +45,8 @@ def get_opts():
+         (("APPLE_SDK_PATH", "IOS_SDK_PATH"), "Path to the iOS SDK", ""),
+         (("apple_target_triple", "ios_triple"), "Triple for the corresponding target Apple platform toolchain", ""),
+         BoolVariable(("simulator", "ios_simulator"), "Build for Simulator", False),
++        # build this iOS platform for Apple TV (appletvos / appletvsimulator SDKs).
++        BoolVariable("tvos", "Build for tvOS (Apple TV) instead of iOS", False),
+         BoolVariable("generate_bundle", "Generate an APP bundle after building iOS/macOS binaries", False),
+         # Screen reader support.
+         (
+@@ -121,7 +123,22 @@ def configure(env: "SConsEnvironment"):
+ 
+     ## Compile flags
+ 
+-    if env["simulator"]:
++    if env["tvos"]:
++        # tvOS 17.0 covers every Apple TV that still gets updates (HD, 4K 1st-3rd gen).
++        if env["simulator"]:
++            env["APPLE_PLATFORM"] = "appletvsimulator"
++            env.Append(ASFLAGS=["-mtvos-simulator-version-min=17.0"])
++            env.Append(CCFLAGS=["-mtvos-simulator-version-min=17.0"])
++            env.Append(CPPDEFINES=["IOS_SIMULATOR", "TVOS_SIMULATOR"])
++            env.extra_suffix = ".tvos.simulator" + env.extra_suffix
++        else:
++            env["APPLE_PLATFORM"] = "appletvos"
++            env.Append(ASFLAGS=["-mtvos-version-min=17.0"])
++            env.Append(CCFLAGS=["-mtvos-version-min=17.0"])
++            env.extra_suffix = ".tvos" + env.extra_suffix
++        env.Append(CPPDEFINES=["TVOS_ENABLED"])
++        env["accesskit"] = False  # no AccessKit build for tvOS
++    elif env["simulator"]:
+         env["APPLE_PLATFORM"] = "iossimulator"
+         env.Append(ASFLAGS=["-mios-simulator-version-min=15.0"])
+         env.Append(CCFLAGS=["-mios-simulator-version-min=15.0"])
+@@ -189,10 +206,6 @@ def configure(env: "SConsEnvironment"):
+             )
+             env["accesskit"] = False
+ 
+-    if env["metal"] and env["simulator"]:
+-        print_warning("iOS Simulator does not support the Metal rendering driver")
+-        env["metal"] = False
+-
+     if env["metal"]:
+         env.AppendUnique(CPPDEFINES=["METAL_ENABLED"])
+         env.Prepend(
+diff --git a/platform_methods.py b/platform_methods.py
+index 4211fe18f2..5b7d6d9428 100644
+--- a/platform_methods.py
++++ b/platform_methods.py
+@@ -396,6 +396,10 @@ def setup_swift_builder(
+     elif apple_platform == "iossimulator":
+         target_suffix = "ios15.0-simulator"  # iOS 15.0 needed for SwiftUI lifecycle
+ 
++    elif apple_platform == "appletvos":
++        target_suffix = "tvos17.0"
++    elif apple_platform == "appletvsimulator":
++        target_suffix = "tvos17.0-simulator"
+     elif apple_platform == "visionos":
+         target_suffix = "xros26.0"
+ 
+diff --git a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+index b85e12fefd..f25dfa3cbb 100644
+--- a/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
++++ b/servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.cpp
+@@ -3631,6 +3631,9 @@ RenderForwardMobile::RenderForwardMobile() {
+ 	{
+ 		//lightmaps
+ 		scene_state.max_lightmaps = MAX_LIGHTMAPS;
++#ifdef IOS_SIMULATOR
++		scene_state.max_lightmaps = 1; // its Metal takes 31 textures at once, and these are 16
++#endif
+ 		defines += "\n#define MAX_LIGHTMAP_TEXTURES " + itos(scene_state.max_lightmaps) + "\n";
+ 		defines += "\n#define MAX_LIGHTMAPS " + itos(scene_state.max_lightmaps) + "\n";
+ 

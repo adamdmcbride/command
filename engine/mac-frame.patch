@@ -1,0 +1,65 @@
+--- a/core/os/os.cpp
++++ b/core/os/os.cpp
+@@ -41,0 +42 @@
++#include <dispatch/dispatch.h>
+@@ -704,0 +706,7 @@
++
++namespace {
++// The Mac may coalesce nanosleep wakeups by several milliseconds. Use
++// one strict timer only for the active player's existing frame deadline.
++class CommandFrameTimer {
++	dispatch_semaphore_t signal = dispatch_semaphore_create(0);
++	dispatch_source_t timer = nullptr;
+@@ -705,0 +714,43 @@
++public:
++	CommandFrameTimer() {
++		if (!signal) {
++			return;
++		}
++		timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT,
++				dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
++		if (!timer) {
++			dispatch_release(signal);
++			return;
++		}
++		dispatch_set_context(timer, signal);
++		dispatch_source_set_event_handler_f(timer, [](void *p_signal) {
++			dispatch_semaphore_signal(static_cast<dispatch_semaphore_t>(p_signal));
++		});
++		dispatch_source_set_cancel_handler_f(timer, [](void *p_signal) {
++			dispatch_release(static_cast<dispatch_semaphore_t>(p_signal));
++		});
++		dispatch_resume(timer);
++	}
++
++	~CommandFrameTimer() {
++		if (timer) {
++			dispatch_source_cancel(timer);
++			dispatch_release(timer);
++		}
++	}
++
++	void wait(uint64_t p_usec) {
++		if (!timer) {
++			return;
++		}
++		// A callback delivered after the previous timeout must not
++		// turn the next wait into an immediate success.
++		while (dispatch_semaphore_wait(signal, DISPATCH_TIME_NOW) == 0) {
++		}
++		const dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, p_usec * NSEC_PER_USEC);
++		dispatch_source_set_timer(timer, deadline, DISPATCH_TIME_FOREVER, 0);
++		dispatch_semaphore_wait(signal, dispatch_time(deadline, NSEC_PER_MSEC));
++	}
++};
++} // namespace
++
+@@ -731,0 +783,8 @@
++		if (current_ticks < target_ticks && p_can_draw && !p_wake_for_events && max_fps >= 30 &&
++				!is_in_low_processor_usage_mode() && !Engine::get_singleton()->is_editor_hint()) {
++			static CommandFrameTimer timer;
++			timer.wait(target_ticks - current_ticks);
++			// Timer delivery can be early. Keep the original deadline and
++			// remaining sleep, including after a delayed prior signal.
++			current_ticks = get_ticks_usec();
++		}

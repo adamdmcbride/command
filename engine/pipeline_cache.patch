@@ -1,0 +1,1330 @@
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -5658,18 +5658,33 @@
+-Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
+-	DEV_ASSERT(pipelines_cache.vk_cache);
+-
+-	pipelines_cache.buffer.resize(pipelines_cache.current_size + sizeof(PipelineCacheHeader));
+-
+-	VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &pipelines_cache.current_size, pipelines_cache.buffer.ptrw() + sizeof(PipelineCacheHeader));
+-	// Incomplete is OK because the cache may have grown since the size was queried (unless when exiting).
+-	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS && err != VK_INCOMPLETE, Vector<uint8_t>(), vformat("Couldn't get Vulkan pipeline cache data (VkResult error %d).", err));
+-
+-	// The real buffer size may now be bigger than the updated current_size.
+-	// We take into account the new size but keep the buffer resized in a worst-case fashion.
+-
+-	PipelineCacheHeader *header = (PipelineCacheHeader *)pipelines_cache.buffer.ptrw();
+-	header->data_size = pipelines_cache.current_size;
+-	header->data_hash = hash_murmur3_buffer(pipelines_cache.buffer.ptr() + sizeof(PipelineCacheHeader), pipelines_cache.current_size);
+-
+-	return pipelines_cache.buffer;
+-}
++Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
++	// Query on the save worker. Pipelines can be added between either Vulkan call.
++	const size_t limit = size_t(CLAMP(int(GLOBAL_GET("rendering/rendering_device/pipeline_cache/max_size_mb")), 1, 2047)) * 1024 * 1024 - sizeof(PipelineCacheHeader);
++	size_t capacity = 0;
++	for (int attempt = 0; attempt < 3; ++attempt) {
++		const size_t required = pipeline_cache_query_size();
++		ERR_FAIL_COND_V(!required || required > limit, Vector<uint8_t>());
++		capacity = MAX(capacity, required);
++		// Bounded slack for concurrent compiles. Never exceed the configured file limit.
++		capacity += MIN(limit - capacity, MAX(size_t(4096), capacity / 8));
++		ERR_FAIL_COND_V(pipelines_cache.buffer.resize(sizeof(PipelineCacheHeader) + capacity) != OK, Vector<uint8_t>());
++
++		size_t written = capacity;
++		uint8_t *data = pipelines_cache.buffer.ptrw() + sizeof(PipelineCacheHeader);
++		VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &written, data);
++		if (err == VK_INCOMPLETE) {
++			if (capacity == limit) {
++				break;
++			}
++			capacity += MIN(limit - capacity, capacity / 2);
++			continue;
++		}
++		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS || !written || written > capacity, Vector<uint8_t>(), vformat("Invalid Vulkan pipeline cache result %d.", err));
++		ERR_FAIL_COND_V(pipelines_cache.buffer.resize(sizeof(PipelineCacheHeader) + written) != OK, Vector<uint8_t>());
++		pipelines_cache.current_size = written;
++		PipelineCacheHeader *header = (PipelineCacheHeader *)pipelines_cache.buffer.ptrw();
++		header->data_size = written;
++		header->data_hash = hash_murmur3_buffer(pipelines_cache.buffer.ptr() + sizeof(PipelineCacheHeader), written);
++		return pipelines_cache.buffer;
++	}
++	WARN_PRINT("Pipeline cache kept growing, retaining the previous file.");
++	return Vector<uint8_t>();
++}
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -9484,73 +9484,117 @@
+-void RenderingDevice::update_pipeline_cache(bool p_closing) {
+-	ERR_FAIL_COND(!pipeline_cache_enabled);
+-
+-	_THREAD_SAFE_METHOD_
+-
+-	{
+-		bool still_saving = pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID && !WorkerThreadPool::get_singleton()->is_task_completed(pipeline_cache_save_task);
+-		if (still_saving) {
+-			if (p_closing) {
+-				WorkerThreadPool::get_singleton()->wait_for_task_completion(pipeline_cache_save_task);
+-				pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
+-			} else {
+-				// We can't save until the currently running save is done. We'll retry next time; worst case, we'll save when exiting.
+-				return;
+-			}
+-		}
+-	}
+-
+-	if (pipeline_cache_full) {
+-		return;
+-	}
+-
+-	{
+-		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
+-		ERR_FAIL_COND(!new_pipelines_cache_size);
+-		if (new_pipelines_cache_size > pipeline_cache_max_size) {
+-			// The driver cache is never pruned; serializing past 2 GiB overflows the cache format.
+-			pipeline_cache_full = true;
+-			WARN_PRINT(vformat("Pipeline cache (%.1f MiB) exceeds rendering/rendering_device/pipeline_cache/max_size_mb; no longer saving it.", new_pipelines_cache_size / (1024.0f * 1024.0f)));
+-			return;
+-		}
+-		size_t difference = new_pipelines_cache_size - pipeline_cache_size;
+-
+-		bool must_save = false;
+-
+-		if (p_closing) {
+-			must_save = difference > 0;
+-		} else {
+-			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
+-			must_save = difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval;
+-		}
+-
+-		if (must_save) {
+-			pipeline_cache_size = new_pipelines_cache_size;
+-		} else {
+-			return;
+-		}
+-	}
+-
+-	if (p_closing) {
+-		_save_pipeline_cache(this);
+-	} else {
+-		pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(&_save_pipeline_cache, this, false, "PipelineCacheSave");
+-	}
+-}
+-
+-void RenderingDevice::_save_pipeline_cache(void *p_data) {
+-	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
+-
+-	self->_thread_safe_.lock();
+-	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
+-	self->_thread_safe_.unlock();
+-
+-	if (cache_blob.is_empty()) {
+-		return;
+-	}
+-	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
+-
+-	Ref<FileAccess> f = FileAccess::open(self->pipeline_cache_file_path, FileAccess::WRITE, nullptr);
+-	if (f.is_valid()) {
+-		f->store_buffer(cache_blob);
+-	}
+-}
++void RenderingDevice::update_pipeline_cache(bool p_closing) {
++	ERR_FAIL_COND(!pipeline_cache_enabled);
++
++	_THREAD_SAFE_METHOD_
++
++	// Only one owner may reap a save. The pool forgets a completed task at wait.
++	// A full cache has already stopped scheduling. Close that same gate before
++	// releasing the lock for shutdown, so concurrent creators cannot reap or enqueue.
++	if (pipeline_cache_full) {
++		return;
++	}
++	if (p_closing) {
++		pipeline_cache_full = true;
++	}
++	const WorkerThreadPool::TaskID task = pipeline_cache_save_task;
++	if (task != WorkerThreadPool::INVALID_TASK_ID) {
++		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
++		const bool complete = pool->is_task_completed(task);
++		if (!complete && !p_closing) {
++			return;
++		}
++		if (!complete) {
++			// Finalize calls us outside the RD mutex. The worker needs it to finish.
++			_thread_safe_method_.temp_unlock();
++		}
++		const Error result = pool->wait_for_task_completion(task);
++		if (!complete) {
++			_thread_safe_method_.temp_relock();
++		}
++		// Continuing with an unjoined worker could destroy a live Vulkan cache.
++		CRASH_COND_MSG(result != OK || pipeline_cache_save_task != task, "Lost pipeline cache save task ownership.");
++		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
++	}
++	{
++		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
++		ERR_FAIL_COND(!new_pipelines_cache_size);
++		if (new_pipelines_cache_size > pipeline_cache_max_size) {
++			// The driver cache is never pruned; serializing past 2 GiB overflows the cache format.
++			pipeline_cache_full = true;
++			WARN_PRINT(vformat("Pipeline cache (%.1f MiB) exceeds rendering/rendering_device/pipeline_cache/max_size_mb; no longer saving it.", new_pipelines_cache_size / (1024.0f * 1024.0f)));
++			return;
++		}
++		if (!p_closing && pipeline_cache_size == SIZE_MAX) {
++			return;
++		}
++		size_t difference = new_pipelines_cache_size > pipeline_cache_size ? new_pipelines_cache_size - pipeline_cache_size : 0;
++
++		bool must_save = false;
++
++		if (p_closing) {
++			must_save = difference > 0 || pipeline_cache_size == SIZE_MAX;
++		} else {
++			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
++			must_save = difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval;
++		}
++
++		if (!must_save) {
++			return;
++		}
++	}
++
++	if (p_closing) {
++		_save_pipeline_cache(this);
++	} else {
++		pipeline_cache_save_task = WorkerThreadPool::get_singleton()->add_native_task(&_save_pipeline_cache, this, false, "PipelineCacheSave");
++	}
++}
++
++void RenderingDevice::_save_pipeline_cache(void *p_data) {
++	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
++	self->_thread_safe_.lock();
++	const size_t queried = self->driver->pipeline_cache_query_size();
++	Vector<uint8_t> cache_blob;
++	if (queried && queried <= self->pipeline_cache_max_size) {
++		cache_blob = self->driver->pipeline_cache_serialize();
++	}
++	self->_thread_safe_.unlock();
++
++	// Publish only a complete, closed file in the same directory as its destination.
++	bool saved = false;
++	if (!cache_blob.is_empty() && size_t(cache_blob.size()) <= self->pipeline_cache_max_size) {
++		const String path = self->pipeline_cache_file_path;
++		const String tmp = path + "." + itos(OS::get_singleton()->get_process_id()) + "." + itos(OS::get_singleton()->get_ticks_usec()) + ".tmp";
++		Ref<FileAccess> file = FileAccess::open(tmp, FileAccess::WRITE);
++		bool valid = file.is_valid() && file->store_buffer(cache_blob);
++		if (valid) {
++			file->flush();
++			valid = file->get_error() == OK;
++		}
++		file.unref();
++		if (valid) {
++			file = FileAccess::open(tmp, FileAccess::READ);
++			valid = file.is_valid() && file->get_length() == uint64_t(cache_blob.size());
++			uint8_t block[16384];
++			for (size_t offset = 0; valid && offset < size_t(cache_blob.size());) {
++				const size_t count = MIN(sizeof(block), size_t(cache_blob.size()) - offset);
++				valid = file->get_buffer(block, count) == count && memcmp(block, cache_blob.ptr() + offset, count) == 0;
++				offset += count;
++			}
++			file.unref();
++		}
++		saved = valid && DirAccess::rename_absolute(tmp, path) == OK;
++		if (!saved) {
++			DirAccess::remove_absolute(tmp);
++		}
++	}
++	// On failure retry at shutdown only, avoiding a write storm on a full disk.
++	{
++		MutexLock lock(self->_thread_safe_);
++		self->pipeline_cache_size = saved ? queried : SIZE_MAX;
++	}
++	if (saved) {
++		print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
++	} else {
++		WARN_PRINT("Pipeline cache save failed, retaining the previous file.");
++	}
++}
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -818,7 +818,11 @@
+-		physical_device_properties = device_props.properties;
+-
+-		_check_driver_workarounds(physical_device_properties, &driver_props);
+-		OneFrame::identify(this, String::utf8(driver_props.driverName) + " " + String::utf8(driver_props.driverInfo));
+-
+-	} else {
+-		vkGetPhysicalDeviceProperties(physical_device, &physical_device_properties);
++		physical_device_properties = device_props.properties;
++
++		_check_driver_workarounds(physical_device_properties, &driver_props);
++		const String identity = String::utf8(driver_props.driverName) + " " + String::utf8(driver_props.driverInfo);
++		OneFrame::identify(this, identity);
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++		studio_kosmickrisp = OneFrame::required && !OneFrame::restricted && identity.begins_with("KosmicKrisp Mesa ");
++#endif
++
++	} else {
++		vkGetPhysicalDeviceProperties(physical_device, &physical_device_properties);
+@@ -1672,8 +1676,10 @@
+-
+-	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
+-	if (functions.GetDeviceProcAddr != nullptr) {
+-		cmd_native_handoff = PFN_vkCmdNativeHandoffCMD(functions.GetDeviceProcAddr(vk_device, "vkCmdNativeHandoffCMD"));
+-		get_native_texture = PFN_vkGetNativeTextureCMD(functions.GetDeviceProcAddr(vk_device, "vkGetNativeTextureCMD"));
+-		device_functions.CreateSwapchainKHR = PFN_vkCreateSwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateSwapchainKHR"));
+-		device_functions.DestroySwapchainKHR = PFN_vkDestroySwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkDestroySwapchainKHR"));
+-		device_functions.GetSwapchainImagesKHR = PFN_vkGetSwapchainImagesKHR(functions.GetDeviceProcAddr(vk_device, "vkGetSwapchainImagesKHR"));
++
++	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
++	if (functions.GetDeviceProcAddr != nullptr) {
++		if (studio_kosmickrisp) {
++			cmd_native_handoff = PFN_vkCmdNativeHandoffCMD(functions.GetDeviceProcAddr(vk_device, "vkCmdNativeHandoffCMD"));
++			get_native_texture = PFN_vkGetNativeTextureCMD(functions.GetDeviceProcAddr(vk_device, "vkGetNativeTextureCMD"));
++		}
++		device_functions.CreateSwapchainKHR = PFN_vkCreateSwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateSwapchainKHR"));
++		device_functions.DestroySwapchainKHR = PFN_vkDestroySwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkDestroySwapchainKHR"));
++		device_functions.GetSwapchainImagesKHR = PFN_vkGetSwapchainImagesKHR(functions.GetDeviceProcAddr(vk_device, "vkGetSwapchainImagesKHR"));
+--- a/drivers/vulkan/rendering_device_driver_vulkan.h
++++ b/drivers/vulkan/rendering_device_driver_vulkan.h
+@@ -868,6 +868,7 @@
+-	virtual uint64_t limit_get(Limit p_limit) override final;
+-	virtual uint64_t api_trait_get(ApiTrait p_trait) override final;
+-	virtual bool has_feature(Features p_feature) override final;
+-	virtual bool has_native_handoff() const override final { return cmd_native_handoff != nullptr && get_native_texture != nullptr; }
+-	virtual void *native_texture_get(uint64_t p_image) override final;
+-	virtual void command_native_handoff(CommandBufferID p_cmd_buffer, NativeHandoffCallback p_callback, void *p_userdata) override final;
++	virtual uint64_t limit_get(Limit p_limit) override final;
++	virtual uint64_t api_trait_get(ApiTrait p_trait) override final;
++	virtual bool has_feature(Features p_feature) override final;
++	bool studio_kosmickrisp = false;
++	virtual bool has_native_handoff() const override final { return cmd_native_handoff != nullptr && get_native_texture != nullptr; }
++	virtual void *native_texture_get(uint64_t p_image) override final;
++	virtual void command_native_handoff(CommandBufferID p_cmd_buffer, NativeHandoffCallback p_callback, void *p_userdata) override final;
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -2551,6 +2551,10 @@
+-	}
+-#endif
+-
+-	if (rendering_method == "one") {
+-		OneMode::ask();
+-		rendering_method = "forward_plus";
++	}
++#endif
++
++	if (OneFrame::required && display_driver != NULL_DISPLAY_DRIVER) {
++		rendering_method = "one";
++		rendering_driver = "vulkan";
++	}
++	if (rendering_method == "one") {
++		OneMode::ask();
++		rendering_method = "forward_plus";
+@@ -2706,6 +2710,11 @@
+-			recovery = recovery && arg != "--script" && arg != "-s" && arg != "--headless";
+-		}
+-		GraphicsRecovery::begin(rendering_method, rendering_driver, recovery);
+-	}
+-
+-	// Default to ProjectSettings default if nothing set on the command line.
++			recovery = recovery && arg != "--script" && arg != "-s" && arg != "--headless";
++		}
++		GraphicsRecovery::begin(rendering_method, rendering_driver, recovery);
++		if (OneFrame::required && display_driver != NULL_DISPLAY_DRIVER &&
++				(rendering_method != "forward_plus" || rendering_driver != "vulkan")) {
++			ERR_PRINT("Studio graphics recovery requires the Mesa Vulkan device");
++			goto error;
++		}
++	}
++
++	// Default to ProjectSettings default if nothing set on the command line.
+@@ -3512,7 +3521,7 @@
+-			}
+-		}
+-
+-		if (err == OK && display_server && OneFrame::requested() && (display_server->get_name() != NULL_DISPLAY_DRIVER || RD::get_singleton() != nullptr) && !OneFrame::identity(RD::get_singleton()).contains("Mesa")) {
+-			ERR_PRINT("ONE_FRAME_REFUSED active Vulkan driver did not identify Mesa");
+-			err = ERR_UNAVAILABLE;
+-		}
++			}
++		}
++
++		if (err == OK && display_server && OneFrame::requested() && (display_server->get_name() != NULL_DISPLAY_DRIVER || RD::get_singleton() != nullptr) && !OneFrame::verified(RD::get_singleton())) {
++			ERR_PRINT("ONE_FRAME_REFUSED active Vulkan driver did not identify Mesa");
++			err = ERR_UNAVAILABLE;
++		}
+--- a/servers/rendering/renderer_rd/effects/metal_fx.cpp
++++ b/servers/rendering/renderer_rd/effects/metal_fx.cpp
+@@ -155,9 +155,8 @@
+-	if (scaler && !handoff) {
+-		scaler->release();
+-	} else if (scaler) {
+-		// The GPU may still be using it and Metal 4 command buffers retain
+-		// nothing: let it go half a second from now.
+-		id_release_later(scaler);
+-	}
+-}
+-
++	if (scaler && !handoff) {
++		scaler->release();
++	} else if (scaler) {
++		// Metal 4 command buffers do not retain the scaler. Wait for the RD fence.
++		RD::get_singleton()->retire_native(scaler, [](void *p_object) { static_cast<MTLFX::TemporalScalerBase *>(p_object)->release(); });
++	}
++}
++
+@@ -234,16 +233,15 @@
+-		return;
+-	}
+-	MTL::Device *dev = dst->device();
+-	// One for the program: making it costs, and it keeps nothing of a context.
+-	static MTL4::Compiler *compiler = nullptr;
+-	if (compiler == nullptr) {
+-		NS::SharedPtr<MTL4::CompilerDescriptor> compiler_desc = NS::TransferPtr(MTL4::CompilerDescriptor::alloc()->init());
+-		NS::Error *error = nullptr;
+-		compiler = dev->newCompiler(compiler_desc.get(), &error);
+-		if (compiler == nullptr) {
+-			p_ctx->why = "no Metal 4 compiler";
+-			return;
+-		}
+-	}
+-
+-	// What was rendered is what MetalFX gets: formats and sizes of the textures themselves.
++		return;
++	}
++	MTL::Device *dev = dst->device();
++	if (p_ctx->scaler) {
++		return; // Size and format are fixed for the lifetime of this render buffer.
++	}
++	NS::SharedPtr<MTL4::CompilerDescriptor> compiler_desc = NS::TransferPtr(MTL4::CompilerDescriptor::alloc()->init());
++	NS::Error *error = nullptr;
++	auto compiler = NS::TransferPtr(dev->newCompiler(compiler_desc.get(), &error));
++	if (!compiler.get()) {
++		p_ctx->why = "no Metal 4 compiler";
++		return;
++	}
++
++	// What was rendered is what MetalFX gets: formats and sizes of the textures themselves.
+@@ -257,7 +255,7 @@
+-	desc->setMotionTextureFormat(motion->pixelFormat());
+-	desc->setOutputTextureFormat(dst->pixelFormat());
+-	desc->setAutoExposureEnabled(false);
+-	MTL4FX::TemporalScaler *scaler = desc->newTemporalScaler(dev, compiler);
+-	if (scaler == nullptr) {
+-		p_ctx->why = vformat("MetalFX made no scaler for %dx%d to %dx%d", (int)src->width(), (int)src->height(), (int)dst->width(), (int)dst->height());
+-		return;
++	desc->setMotionTextureFormat(motion->pixelFormat());
++	desc->setOutputTextureFormat(dst->pixelFormat());
++	desc->setAutoExposureEnabled(false);
++	MTL4FX::TemporalScaler *scaler = desc->newTemporalScaler(dev, compiler.get());
++	if (scaler == nullptr) {
++		p_ctx->why = vformat("MetalFX made no scaler for %dx%d to %dx%d", (int)src->width(), (int)src->height(), (int)dst->width(), (int)dst->height());
++		return;
+@@ -297,8 +295,13 @@
+-		if (p_ctx->failed) {
+-			print_verbose("MetalFX refused; FSR 2 draws instead: " + p_ctx->why + ".");
+-		}
+-	}
+-	RD::get_singleton()->native_job_note("metalfx_temporal", handoff, !p_ctx->failed, p_ctx->why);
+-	return !p_ctx->failed;
+-}
+-
++		if (p_ctx->failed) {
++			print_verbose("MetalFX refused; FSR 2 draws instead: " + p_ctx->why + ".");
++		}
++	} else if (handoff && !p_ctx->failed) {
++		_check_handoff(p_ctx, p_params);
++		p_ctx->failed = !p_ctx->why.is_empty();
++	}
++	if (p_ctx->failed) {
++		RD::get_singleton()->native_job_note("metalfx_temporal", handoff, false, p_ctx->why);
++	}
++	return !p_ctx->failed;
++}
++
+@@ -343,14 +346,8 @@
+-	MTL::Texture *motion = (MTL::Texture *)driver->native_texture_get(args->motion.id);
+-	MTL::Texture *dst = (MTL::Texture *)driver->native_texture_get(args->dst.id);
+-	MTL::Texture *exposure = args->exposure.id ? (MTL::Texture *)driver->native_texture_get(args->exposure.id) : nullptr;
+-	MFXTemporalContext *ctx = args->ctx;
+-	ERR_FAIL_COND(!src || !depth || !motion || !dst);
+-
+-	if (ctx->failed || !ctx->scaler) {
+-		return; // Not reached: prepare() comes first.
+-	}
+-
+-	MTL4FX::TemporalScaler *scaler = static_cast<MTL4FX::TemporalScaler *>(ctx->scaler);
+-	scaler->setFence((MTL::Fence *)p_fence);
+-	scaler->setReset(args->reset);
+-	scaler->setColorTexture(src);
++	MTL::Texture *motion = (MTL::Texture *)driver->native_texture_get(args->motion.id);
++	MTL::Texture *dst = (MTL::Texture *)driver->native_texture_get(args->dst.id);
++	MTL::Texture *exposure = args->exposure.id ? (MTL::Texture *)driver->native_texture_get(args->exposure.id) : nullptr;
++	ERR_FAIL_COND(!src || !depth || !motion || !dst || !args->scaler);
++	MTL4FX::TemporalScaler *scaler = static_cast<MTL4FX::TemporalScaler *>(args->scaler);
++	scaler->setFence((MTL::Fence *)p_fence);
++	scaler->setReset(args->reset);
++	scaler->setColorTexture(src);
+@@ -361,6 +358,7 @@
+-	scaler->setJitterOffsetY(args->jitter_offset.y);
+-	scaler->setOutputTexture(dst);
+-	scaler->encodeToCommandBuffer((MTL4::CommandBuffer *)p_command_buffer);
+-}
+-
+-void MFXTemporalEffect::callback(RDD *p_driver, RDD::CommandBufferID p_command_buffer, CallbackArgs *p_userdata) {
++	scaler->setJitterOffsetY(args->jitter_offset.y);
++	scaler->setOutputTexture(dst);
++	scaler->encodeToCommandBuffer((MTL4::CommandBuffer *)p_command_buffer);
++	RD::get_singleton()->native_job_note("metalfx_temporal", true, true);
++}
++
++void MFXTemporalEffect::callback(RDD *p_driver, RDD::CommandBufferID p_command_buffer, CallbackArgs *p_userdata) {
+--- a/servers/rendering/renderer_rd/effects/ss_effects.h
++++ b/servers/rendering/renderer_rd/effects/ss_effects.h
+@@ -84,6 +84,25 @@
+-public:
+-	static SSEffects *get_singleton() { return singleton; }
+-
+-	SSEffects();
+-	~SSEffects();
+-
++public:
++	static SSEffects *get_singleton() { return singleton; }
++
++	// Render thread only. Keep allocation, depth downsampling and dispatch
++	// in agreement, then restore the project's settings for the next view.
++	struct ViewSampling {
++		SSEffects &effects;
++		const bool ssr, ssil, ssao;
++		explicit ViewSampling(SSEffects &p_effects) :
++				effects(p_effects), ssr(effects.ssr_half_size), ssil(effects.ssil_half_size), ssao(effects.ssao_half_size) {}
++		void apply(bool p_ssr, bool p_ssil, bool p_ssao) {
++			effects.ssr_half_size = p_ssr;
++			effects.ssil_half_size = p_ssil;
++			effects.ssao_half_size = p_ssao;
++		}
++		~ViewSampling() {
++			effects.ssr_half_size = ssr;
++			effects.ssil_half_size = ssil;
++			effects.ssao_half_size = ssao;
++		}
++	};
++
++	SSEffects();
++	~SSEffects();
++
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -33,6 +33,7 @@
+-#include "core/templates/paged_allocator.h"
+-#include "servers/rendering/multi_uma_buffer.h"
+-#include "servers/rendering/renderer_rd/cluster_builder_rd.h"
+-#include "servers/rendering/renderer_rd/effects/dlss.h"
+-#include "servers/rendering/renderer_rd/effects/fsr2.h"
+-#include "servers/rendering/renderer_rd/effects/frame_between.h"
++#include "core/templates/paged_allocator.h"
++#include "servers/rendering/multi_uma_buffer.h"
++#include "servers/rendering/renderer_rd/cluster_builder_rd.h"
++#include "servers/rendering/renderer_rd/one_frame.h"
++#include "servers/rendering/renderer_rd/effects/dlss.h"
++#include "servers/rendering/renderer_rd/effects/fsr2.h"
++#include "servers/rendering/renderer_rd/effects/frame_between.h"
+@@ -316,6 +317,7 @@
+-	struct RenderElementInfo;
+-
+-	struct RenderListParameters {
+-		GeometryInstanceSurfaceDataCache **elements = nullptr;
+-		RenderElementInfo *element_info = nullptr;
+-		int element_count = 0;
++	struct RenderElementInfo;
++
++	struct RenderListParameters {
++		bool combined_depth = false;
++		GeometryInstanceSurfaceDataCache **elements = nullptr;
++		RenderElementInfo *element_info = nullptr;
++		int element_count = 0;
+@@ -543,6 +545,7 @@
+-		bool used_sss = false;
+-		bool used_lightmap = false;
+-		bool used_opaque_stencil = false;
+-
+-		struct ShadowPass {
+-			uint32_t element_from;
++		bool used_sss = false;
++		bool used_lightmap = false;
++		bool used_opaque_stencil = false;
++		bool needs_material_depth = false;
++
++		struct ShadowPass {
++			uint32_t element_from;
+@@ -1021,7 +1024,7 @@
+-	/* Volumetric fog */
+-	RID shadow_sampler;
+-
+-	void _update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, const RendererRD::Fog::VolumetricFogRayQueryShadows *p_ray_query_shadows = nullptr);
+-
+-	/* Render shadows */
+-
++	/* Volumetric fog */
++	RID shadow_sampler;
++
++	void _update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, const RendererRD::Fog::VolumetricFogRayQueryShadows *p_ray_query_shadows = nullptr, bool p_reduce_grid = false);
++
++	/* Render shadows */
++
+@@ -1041,7 +1044,7 @@
+-	uint32_t one_decal_layers = 0xFFFFFFFF;
+-
+-	void _setup_lights_cluster_decals(RenderDataRD *p_render_data, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool p_raster_decals = true, bool p_defer_bake = false);
+-	void _pre_opaque_render(RenderDataRD *p_render_data, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices);
+-	void _process_sss(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_camera);
+-
+-	/* Debug */
++	uint32_t one_decal_layers = 0xFFFFFFFF;
++
++	void _setup_lights_cluster_decals(RenderDataRD *p_render_data, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool p_raster_decals = true, bool p_defer_bake = false);
++	void _pre_opaque_render(RenderDataRD *p_render_data, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices, OneFrame::Passes &work);
++	void _process_sss(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_camera);
++
++	/* Debug */
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -86,6 +86,7 @@
+-	uses_transmittance = false;
+-	uses_time = false;
+-	writes_modelview_or_projection = false;
+-	uses_world_coordinates = false;
+-	uses_particle_trails = false;
+-	uses_z_clip_scale = false;
++	uses_transmittance = false;
++	uses_time = false;
++	writes_modelview_or_projection = false;
++	custom_depth = false;
++	uses_world_coordinates = false;
++	uses_particle_trails = false;
++	uses_z_clip_scale = false;
+@@ -146,6 +147,7 @@
+-	actions.render_mode_flags["wireframe"] = &wireframe;
+-	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
+-	actions.render_mode_flags["world_vertex_coords"] = &uses_world_coordinates;
+-
+-	actions.render_mode_values["billboard"] = Pair<int *, int>(&billboard_modei, RenderingBillboard::MODE_ENABLED);
+-	actions.render_mode_values["billboard_y"] = Pair<int *, int>(&billboard_modei, RenderingBillboard::MODE_FIXED_Y);
++	actions.render_mode_flags["wireframe"] = &wireframe;
++	actions.render_mode_flags["particle_trails"] = &uses_particle_trails;
++	actions.render_mode_flags["world_vertex_coords"] = &uses_world_coordinates;
++	actions.render_mode_flags["skip_vertex_transform"] = &custom_depth;
++
++	actions.render_mode_values["billboard"] = Pair<int *, int>(&billboard_modei, RenderingBillboard::MODE_ENABLED);
++	actions.render_mode_values["billboard_y"] = Pair<int *, int>(&billboard_modei, RenderingBillboard::MODE_FIXED_Y);
+@@ -196,6 +198,7 @@
+-	actions.write_flag_pointers["PROJECTION_MATRIX"] = &writes_projection;
+-	actions.write_flag_pointers["VERTEX"] = &uses_vertex;
+-	actions.write_flag_pointers["POSITION"] = &uses_position;
+-	actions.write_flag_pointers["TANGENT"] = &writes_tangent;
+-	actions.write_flag_pointers["BINORMAL"] = &writes_tangent;
+-	actions.write_flag_pointers["Z_CLIP_SCALE"] = &uses_z_clip_scale;
++	actions.write_flag_pointers["PROJECTION_MATRIX"] = &writes_projection;
++	actions.write_flag_pointers["VERTEX"] = &uses_vertex;
++	actions.write_flag_pointers["POSITION"] = &uses_position;
++	actions.write_flag_pointers["DEPTH"] = &custom_depth;
++	actions.write_flag_pointers["TANGENT"] = &writes_tangent;
++	actions.write_flag_pointers["BINORMAL"] = &writes_tangent;
++	actions.write_flag_pointers["Z_CLIP_SCALE"] = &uses_z_clip_scale;
+@@ -593,7 +596,7 @@
+-		depth_stencil_state.back_op = op;
+-	}
+-
+-	const bool depth_pre_pass_enabled = SceneShaderForwardClustered::singleton->depth_prepass_enabled;
+-
+-	RD::RenderPrimitive primitive_rd_table[RSE::PRIMITIVE_MAX] = {
+-		RD::RENDER_PRIMITIVE_POINTS,
++		depth_stencil_state.back_op = op;
++	}
++
++	const bool depth_pre_pass_enabled = SceneShaderForwardClustered::singleton->depth_prepass_enabled && !p_pipeline_key.combined_depth;
++
++	RD::RenderPrimitive primitive_rd_table[RSE::PRIMITIVE_MAX] = {
++		RD::RENDER_PRIMITIVE_POINTS,
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h
+@@ -241,6 +241,7 @@
+-			ShaderSpecialization shader_specialization = {};
+-			uint32_t wireframe = false;
+-			uint32_t ubershader = false;
+-
+-			uint32_t hash() const {
+-				uint32_t h = hash_murmur3_one_64(vertex_format_id);
++			ShaderSpecialization shader_specialization = {};
++			uint32_t wireframe = false;
++			uint32_t ubershader = false;
++			bool combined_depth = false;
++
++			uint32_t hash() const {
++				uint32_t h = hash_murmur3_one_64(vertex_format_id);
+@@ -254,7 +255,7 @@
+-				h = hash_murmur3_one_32(shader_specialization.packed_1, h);
+-				h = hash_murmur3_one_32(shader_specialization.packed_2, h);
+-				h = hash_murmur3_one_32(wireframe, h);
+-				h = hash_murmur3_one_32(ubershader, h);
+-				return hash_fmix32(h);
+-			}
+-		};
++				h = hash_murmur3_one_32(shader_specialization.packed_1, h);
++				h = hash_murmur3_one_32(shader_specialization.packed_2, h);
++				h = hash_murmur3_one_32(wireframe, h);
++				h = hash_murmur3_one_32(ubershader | (uint32_t(combined_depth) << 1), h);
++				return hash_fmix32(h);
++			}
++		};
+@@ -316,6 +317,7 @@
+-		bool uses_vertex_time = false;
+-		bool uses_fragment_time = false;
+-		bool writes_modelview_or_projection = false;
+-		bool uses_world_coordinates = false;
+-		RenderingBillboard::Settings billboard;
+-		RTVertexCapture::ShaderTraits rt_capture;
++		bool uses_vertex_time = false;
++		bool uses_fragment_time = false;
++		bool writes_modelview_or_projection = false;
++		bool custom_depth = false;
++		bool uses_world_coordinates = false;
++		RenderingBillboard::Settings billboard;
++		RTVertexCapture::ShaderTraits rt_capture;
+--- a/servers/rendering/renderer_rd/one_frame.h
++++ b/servers/rendering/renderer_rd/one_frame.h
+@@ -9,8 +9,139 @@
+-class OneFrame {
+-	static inline Mutex mutex;
+-	static inline HashMap<const void *, String> drivers;
+-
+-public:
+-	static void identify(const void *p_driver, const String &p_identity) {
+-		MutexLock lock(mutex);
+-		if (p_identity.is_empty()) {
++class OneFrame {
++	static inline Mutex mutex;
++	static inline HashMap<const void *, String> drivers;
++	static inline RID temporal_target;
++	static inline Vector2i temporal_size;
++	static inline RID trial_target;
++	static inline Vector2i trial_size;
++	static inline uint64_t grant = 0;
++	static inline int temporal_result = 0;
++
++public:
++	// The player owns one view. Requests, available alternatives and the
++	// paths that actually ran are separate so fallback is observable.
++	enum Task : uint32_t {
++		LISTS = 1, SHADOW_LOD = 2, SSR = 4, SSIL = 8, SSAO = 16, FOG = 32,
++		SUN = 64, RT_SUN = 128, RT_REFLECTIONS = 256, RT_AO = 512, XE_AO = 1024,
++		CONTACT = 2048, LEAN = 4096, DEPTH = 8192, SUBPASS = 16384, TILE = 32768,
++	};
++	struct Passes {
++		RID target;
++		uint32_t request = 0, available = 0, used = 0, active = 0, layout = 0;
++	};
++
++private:
++	static inline RID pass_target;
++	static inline uint32_t pass_request = 0;
++	static inline uint64_t pass_result = 0;
++
++public:
++	static void studio_passes(RID p_target, uint32_t p_request) {
++		MutexLock lock(mutex);
++		if (!required) return;
++		if (p_target != pass_target) pass_result = 0;
++		pass_target = p_target;
++		pass_request = p_request;
++	}
++	static uint64_t studio_passes_state() {
++		MutexLock lock(mutex);
++		return pass_result;
++	}
++	static Passes begin_passes(RID p_target) {
++		if (!required || !p_target.is_valid()) return {};
++		MutexLock lock(mutex);
++		return pass_target == p_target ? Passes{ p_target, pass_request } : Passes{};
++	}
++	static void finish_passes(const Passes &p) {
++		if (!p.target.is_valid()) return;
++		MutexLock lock(mutex);
++		if (p.target == pass_target && p.request == pass_request) {
++			pass_result = p.available | (uint64_t(p.used) << 16) | (uint64_t(p.active) << 32) | (uint64_t(p.layout) << 48);
++		}
++	}
++
++	// A trial or measured winner applies to just this render target at this size.
++	// Project settings alone cannot route a job to a native encoder.
++	static bool route_temporal(RID p_target, Vector2i p_size, bool p_trial) {
++		MutexLock lock(mutex);
++		if (!required || restricted || !p_target.is_valid()) {
++			return false;
++		}
++		// Probe timestamps cover only warmup. Keep ownership through all timed frames.
++		if (p_trial) {
++			if (p_size == Vector2i()) {
++				if (trial_target != p_target) return false;
++				trial_target = RID();
++			} else {
++				if (trial_target.is_valid()) return false;
++				trial_target = p_target;
++				trial_size = p_size;
++			}
++			return true;
++		}
++		if (p_size == Vector2i()) {
++			if (temporal_target == p_target) {
++				temporal_target = RID();
++			}
++			return true;
++		}
++		++grant;
++		temporal_result = 0;
++		temporal_target = p_target;
++		temporal_size = p_size;
++		return true;
++	}
++
++	static bool temporal_allowed(RID p_target, Vector2i p_size, Vector2i p_internal, uint64_t &r_grant) {
++		MutexLock lock(mutex);
++		r_grant = 0;
++		if (!p_target.is_valid() || p_internal != Vector2i(ceilf(p_size.x * 0.67f), ceilf(p_size.y * 0.67f))) {
++			return false;
++		}
++		if (trial_target.is_valid()) {
++			return trial_target == p_target && trial_size == p_size;
++		}
++		if (temporal_target != p_target || temporal_size != p_size || temporal_result < 0) return false;
++		r_grant = grant;
++		return true;
++	}
++
++	// Calibrations have no settled grant. A delayed completion cannot
++	// revoke or claim a later choice, even on the same render target.
++	static void finish_temporal(uint64_t p_grant, bool p_encoded) {
++		MutexLock lock(mutex);
++		if (p_grant && p_grant == grant && temporal_target.is_valid() && temporal_result >= 0) {
++			temporal_result = p_encoded ? 1 : -1;
++		}
++	}
++
++	static int studio_temporal_state(RID p_target) {
++		MutexLock lock(mutex);
++		return p_target.is_valid() && p_target == temporal_target ? temporal_result : 0;
++	}
++
++	static inline bool required = false;
++	static inline bool restricted = false;
++
++	static void require_mesa() {
++		required = true;
++		OS::get_singleton()->set_environment("GODOT_ONE_MODE", "auto");
++		OS::get_singleton()->set_environment("GODOT_ONE_FRAME", "auto");
++	}
++
++	static bool verified(const RD *p_rd) {
++		const String id = identity(p_rd);
++		if (required) {
++#if defined(MACOS_ENABLED)
++			return id.begins_with("KosmicKrisp Mesa ");
++#elif defined(WINDOWS_ENABLED)
++			return id.begins_with("Dozen Mesa ");
++#elif defined(__linux__) && defined(__aarch64__)
++			return id.begins_with("V3DV Mesa ");
++#endif
++		}
++		return id.contains("Mesa");
++	}
++
++	static void identify(const void *p_driver, const String &p_identity) {
++		MutexLock lock(mutex);
++		if (p_identity.is_empty()) {
+@@ -22,7 +153,7 @@
+-
+-	static bool requested() {
+-		static const bool enabled = OS::get_singleton()->get_environment("GODOT_ONE_FRAME") == "auto";
+-		return enabled;
+-	}
+-
+-	static bool tracing() {
++
++	static bool requested() {
++		static const bool enabled = OS::get_singleton()->get_environment("GODOT_ONE_FRAME") == "auto";
++		return required || enabled;
++	}
++
++	static bool tracing() {
+@@ -30,7 +161,7 @@
+-		return enabled;
+-	}
+-
+-	static String identity(RD *p_rd) {
+-		if (!p_rd) {
+-			return String();
+-		}
++		return enabled;
++	}
++
++	static String identity(const RD *p_rd) {
++		if (!p_rd) {
++			return String();
++		}
+--- a/servers/rendering/renderer_rd/one_mode.h
++++ b/servers/rendering/renderer_rd/one_mode.h
+@@ -36,6 +36,9 @@
+-	static bool enabled() {
+-		if (state < 0) {
+-			state = _find();
+-		}
+-		return state > 0;
+-	}
++	static bool enabled() {
++		if (state < 0) {
++			state = _find();
++			if (OS::get_singleton()->get_environment("GODOT_ONE_MODE") == "auto") {
++				OS::get_singleton()->set_environment("GODOT_ONE_MODE", state == 2 ? "lean" : "full");
++			}
++		}
++		return state > 0;
++	}
+--- a/servers/rendering/renderer_viewport.cpp
++++ b/servers/rendering/renderer_viewport.cpp
+@@ -49,13 +49,14 @@
+-#include "servers/rendering/rendering_server_globals.h"
+-#include "servers/rendering/storage/texture_storage.h"
+-
+-#ifndef XR_DISABLED
+-#include "servers/xr/xr_interface.h"
+-#include "servers/xr/xr_server.h"
+-
+-#ifdef RD_ENABLED
+-#include "servers/rendering/renderer_rd/effects/frame_between.h"
+-#endif
+-#endif // XR_DISABLED
+-
+-#ifdef STREAMLINE_ENABLED
++#include "servers/rendering/rendering_server_globals.h"
++#include "servers/rendering/storage/texture_storage.h"
++
++#ifdef RD_ENABLED
++#include "servers/rendering/renderer_rd/effects/frame_between.h"
++#endif
++
++#ifndef XR_DISABLED
++#include "servers/xr/xr_interface.h"
++#include "servers/xr/xr_server.h"
++
++#endif // XR_DISABLED
++
++#ifdef STREAMLINE_ENABLED
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -29,6 +29,7 @@
+-/**************************************************************************/
+-
+-#include "rendering_device.h"
+-#include "rendering_device.compat.inc"
+-
+-#include "core/config/engine.h"
++/**************************************************************************/
++
++#include "rendering_device.h"
++#include "renderer_rd/one_frame.h"
++#include "rendering_device.compat.inc"
++
++#include "core/config/engine.h"
+@@ -8740,7 +8741,16 @@
+-	local_device_processing = false;
+-}
+-
+-void RenderingDevice::_free_pending_resources(int p_frame) {
+-	// Free in dependency usage order, so nothing weird happens.
+-	// Pipelines.
+-	while (frames[p_frame].render_pipelines_to_dispose_of.front()) {
++	local_device_processing = false;
++}
++
++void RenderingDevice::retire_native(void *p_object, void (*p_release)(void *)) {
++	frames[frame].native_resources.push_back({ p_object, p_release });
++	frames_pending_resources_for_processing = uint32_t(frames.size());
++}
++
++void RenderingDevice::_free_pending_resources(int p_frame) {
++	for (auto &res : frames[p_frame].native_resources) {
++		res.release(res.object);
++	}
++	frames[p_frame].native_resources.clear();
++	// Free in dependency usage order, so nothing weird happens.
++	// Pipelines.
++	while (frames[p_frame].render_pipelines_to_dispose_of.front()) {
+@@ -8929,6 +8939,10 @@
+-	}
+-
+-	frames[frame].timestamp_result_count = frames[frame].timestamp_count;
+-	if (native_jobs_measure.is_set()) {
+-		_native_jobs_read_marks();
+-	}
++	}
++
++	frames[frame].timestamp_result_count = frames[frame].timestamp_count;
++	if (frames[frame].geometry_epoch) {
++		_read_geometry_time();
++		frames[frame].geometry_epoch = 0;
++	}
++	if (native_jobs_measure.is_set()) {
++		_native_jobs_read_marks();
++	}
+@@ -9635,8 +9649,81 @@
+-	frames[frame].timestamp_names[frames[frame].timestamp_count] = p_name;
+-	frames[frame].timestamp_cpu_values[frames[frame].timestamp_count] = OS::get_singleton()->get_ticks_usec();
+-	frames[frame].timestamp_count++;
+-}
+-
+-void RenderingDevice::native_job_note(const String &p_job, bool p_handoff, bool p_taken, const String &p_why) {
+-	MutexLock lock(native_jobs_mutex);
+-	NativeJob &job = native_jobs[p_job];
++	frames[frame].timestamp_names[frames[frame].timestamp_count] = p_name;
++	frames[frame].timestamp_cpu_values[frames[frame].timestamp_count] = OS::get_singleton()->get_ticks_usec();
++	frames[frame].timestamp_count++;
++}
++
++void RenderingDevice::studio_geometry(RID p_viewport, RID p_target, uint64_t p_epoch, bool p_split, bool p_measure, int p_task) {
++	ERR_FAIL_INDEX(p_task, STUDIO_TASK_COUNT);
++	GeometryTrial &geometry = pass_trials[p_task];
++	MutexLock lock(geometry.mutex);
++	geometry.layout = UINT32_MAX;
++	geometry.target = p_target;
++	geometry.epoch = p_epoch;
++	geometry.split = p_split;
++	geometry.measure = p_measure;
++	geometry.size = Vector2i();
++	geometry.result = 0;
++	if (p_measure) {
++		const String id = itos(p_viewport.get_id());
++		geometry.begin = "vp_begin_" + id;
++		geometry.end = "vp_end_" + id;
++	}
++}
++
++bool RenderingDevice::prefer_alternate(RID p_target, bool p_eligible, Vector2i p_size, StudioTask p_task, uint32_t p_layout) {
++	ERR_FAIL_INDEX_V(p_task, STUDIO_TASK_COUNT, false);
++	GeometryTrial &geometry = pass_trials[p_task];
++	MutexLock lock(geometry.mutex);
++	if (!geometry.epoch || geometry.target != p_target) {
++		return false;
++	}
++	if (!p_eligible || (geometry.size != Vector2i() && geometry.size != p_size) ||
++			(geometry.layout != UINT32_MAX && geometry.layout != p_layout)) {
++		geometry.result = -1;
++		geometry.epoch = 0;
++		return false;
++	}
++	geometry.size = p_size;
++	geometry.layout = p_layout;
++	if (geometry.measure) {
++		frames[frame].geometry_epoch = geometry.epoch;
++		frames[frame].sampled_task = p_task;
++	}
++	return geometry.split;
++}
++
++void RenderingDevice::_read_geometry_time() {
++	GeometryTrial &geometry = pass_trials[frames[frame].sampled_task];
++	MutexLock lock(geometry.mutex);
++	const auto &record = frames[frame];
++	if (!geometry.measure || geometry.epoch != record.geometry_epoch) {
++		return;
++	}
++	// Reuse the root viewport's two GPU queries. Never time a subview, or
++	// combine samples from before and after a layout or scene transition.
++	uint64_t start = 0;
++	for (uint32_t i = 0; i < record.timestamp_result_count; ++i) {
++		const String &name = record.timestamp_result_names[i];
++		if (name == geometry.begin) {
++			start = driver->timestamp_query_result_to_time(record.timestamp_result_values[i]);
++		} else if (name == geometry.end && start) {
++			const uint64_t end = driver->timestamp_query_result_to_time(record.timestamp_result_values[i]);
++			if (end > start) {
++				geometry.result = (end - start) / 1000000.0;
++			}
++			return;
++		}
++	}
++}
++
++double RenderingDevice::studio_geometry_time(int p_task) {
++	ERR_FAIL_INDEX_V(p_task, STUDIO_TASK_COUNT, -1);
++	GeometryTrial &geometry = pass_trials[p_task];
++	MutexLock lock(geometry.mutex);
++	const double result = geometry.result;
++	geometry.result = 0;
++	return result;
++}
++
++void RenderingDevice::native_job_note(const String &p_job, bool p_handoff, bool p_taken, const String &p_why) {
++	MutexLock lock(native_jobs_mutex);
++	NativeJob &job = native_jobs[p_job];
+@@ -9658,6 +9745,9 @@
+-
+-void RenderingDevice::_native_jobs_read_marks() {
+-	MutexLock lock(native_jobs_mutex);
+-	for (uint32_t i = 0; i < frames[frame].timestamp_result_count; i++) {
+-		const String &name = frames[frame].timestamp_result_names[i];
+-		if (!name.begins_with("native_job|")) {
++
++void RenderingDevice::_native_jobs_read_marks() {
++	MutexLock lock(native_jobs_mutex);
++	for (KeyValue<String, NativeJob> &kv : native_jobs) {
++		kv.value.marks[0] = kv.value.marks[1] = 0;
++	}
++	for (uint32_t i = 0; i < frames[frame].timestamp_result_count; i++) {
++		const String &name = frames[frame].timestamp_result_names[i];
++		if (!name.begins_with("native_job|")) {
+@@ -9669,7 +9759,7 @@
+-		}
+-		const int part = name.get_slicec('|', 2).to_int();
+-		const uint64_t t = driver->timestamp_query_result_to_time(frames[frame].timestamp_result_values[i]); // Nanoseconds.
+-		if (part < 2) {
+-			job->marks[part] = t;
+-		} else if (job->marks[0] != 0 && job->marks[1] >= job->marks[0] && t >= job->marks[1]) {
+-			job->handoff_ms = job->handoff ? (job->marks[1] - job->marks[0]) / 1000000.0 : 0.0;
++		}
++		const int part = name.get_slicec('|', 2).to_int();
++		const uint64_t t = driver->timestamp_query_result_to_time(frames[frame].timestamp_result_values[i]); // Nanoseconds.
++		if (part == 0 || part == 1) {
++			job->marks[part] = t;
++		} else if (job->marks[0] != 0 && job->marks[1] >= job->marks[0] && t >= job->marks[1]) {
++			job->handoff_ms = job->handoff ? (job->marks[1] - job->marks[0]) / 1000000.0 : 0.0;
+@@ -9683,6 +9773,26 @@
+-Dictionary RenderingDevice::native_jobs_get() const {
+-	MutexLock lock(native_jobs_mutex);
+-	Dictionary jobs;
+-	for (const KeyValue<String, NativeJob> &kv : native_jobs) {
+-		Dictionary job;
+-		job["handoff"] = kv.value.handoff;
++Dictionary RenderingDevice::native_jobs_get() const {
++	MutexLock lock(native_jobs_mutex);
++	Dictionary jobs;
++	jobs["driver"] = OneFrame::identity(this);
++	jobs["mesa_vulkan"] = OneFrame::required && OneFrame::verified(this);
++	jobs["metalfx_available"] = driver->has_native_handoff();
++	if (OneFrame::restricted) {
++		jobs["metalfx_blocked"] = "Play sandbox cannot prewarm MetalFX";
++	}
++	const auto &tasks = driver->tasks;
++	Dictionary commands;
++	commands["draw"] = tasks.draw.get();
++	commands["compute"] = tasks.compute.get();
++	commands["rays"] = tasks.ray.get();
++	commands["copies_and_clears"] = tasks.transfer.get();
++	commands["callbacks"] = tasks.callback.get();
++	commands["barriers_and_timestamps"] = tasks.control.get();
++	jobs["commands"] = commands;
++	jobs["clustered_tile"] = tasks.tile.get();
++	jobs["clustered_split"] = tasks.split.get();
++	jobs["subpass"] = tasks.subpass.get();
++	jobs["full_post"] = tasks.post.get();
++	jobs["fsr2"] = tasks.fsr2.get();
++	for (const KeyValue<String, NativeJob> &kv : native_jobs) {
++		Dictionary job;
++		job["handoff"] = kv.value.handoff;
+@@ -10227,6 +10337,12 @@
+-
+-	ClassDB::bind_method(D_METHOD("get_memory_usage", "type"), &RenderingDevice::get_memory_usage);
+-
+-	ClassDB::bind_method(D_METHOD("native_jobs_get"), &RenderingDevice::native_jobs_get);
+-	ClassDB::bind_method(D_METHOD("native_jobs_set_measured", "enabled"), &RenderingDevice::native_jobs_set_measured);
+-	ClassDB::bind_method(D_METHOD("native_jobs_measured"), &RenderingDevice::native_jobs_measured);
++
++	ClassDB::bind_method(D_METHOD("get_memory_usage", "type"), &RenderingDevice::get_memory_usage);
++
++	ClassDB::bind_method(D_METHOD("studio_geometry", "viewport", "target", "epoch", "split", "measure", "task"), &RenderingDevice::studio_geometry, DEFVAL(0));
++	ClassDB::bind_method(D_METHOD("studio_geometry_time", "task"), &RenderingDevice::studio_geometry_time, DEFVAL(0));
++	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_passes", "target", "request"), &OneFrame::studio_passes);
++	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_passes_state"), &OneFrame::studio_passes_state);
++	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_route_temporal", "target", "size", "trial"), &OneFrame::route_temporal);
++	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_temporal_state", "target"), &OneFrame::studio_temporal_state);
++	ClassDB::bind_method(D_METHOD("native_jobs_get"), &RenderingDevice::native_jobs_get);
++	ClassDB::bind_method(D_METHOD("native_jobs_set_measured", "enabled"), &RenderingDevice::native_jobs_set_measured);
++	ClassDB::bind_method(D_METHOD("native_jobs_measured"), &RenderingDevice::native_jobs_measured);
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -1927,6 +1927,11 @@
+-
+-	struct Frame {
+-		// List in usage order, from last to free to first to free.
+-		List<Buffer> buffers_to_dispose_of;
+-		List<Texture> textures_to_dispose_of;
+-		List<Framebuffer> framebuffers_to_dispose_of;
++
++	struct Frame {
++		// List in usage order, from last to free to first to free.
++		struct NativeResource {
++			void *object;
++			void (*release)(void *);
++		};
++		LocalVector<NativeResource> native_resources;
++		List<Buffer> buffers_to_dispose_of;
++		List<Texture> textures_to_dispose_of;
++		List<Framebuffer> framebuffers_to_dispose_of;
+@@ -1985,6 +1990,8 @@
+-
+-		TightLocalVector<String> timestamp_names;
+-		TightLocalVector<uint64_t> timestamp_cpu_values;
+-		uint32_t timestamp_count = 0;
+-		TightLocalVector<String> timestamp_result_names;
+-		TightLocalVector<uint64_t> timestamp_cpu_result_values;
++
++		TightLocalVector<String> timestamp_names;
++		TightLocalVector<uint64_t> timestamp_cpu_values;
++		uint64_t geometry_epoch = 0;
++		uint8_t sampled_task = 0;
++		uint32_t timestamp_count = 0;
++		TightLocalVector<String> timestamp_result_names;
++		TightLocalVector<uint64_t> timestamp_cpu_result_values;
+@@ -2063,6 +2070,11 @@
+-
+-	// Jobs handed to something native (MetalFX): whether each was taken, why not, and what it cost. Read from any
+-	// thread. Costs are measured only while asked for, as it takes three timestamps and an empty hand-off a frame.
+-	void native_job_note(const String &p_job, bool p_handoff, bool p_taken, const String &p_why = String());
+-	void native_job_mark(const String &p_job, int p_part); // 0: before an empty hand-off, 1: before the job, 2: after it.
+-	bool native_jobs_measured() const { return native_jobs_measure.is_set(); }
++
++	// Jobs handed to something native (MetalFX): whether each was taken, why not, and what it cost. Read from any
++	// thread. Costs are measured only while asked for, as it takes three timestamps and an empty hand-off a frame.
++	enum StudioTask { STUDIO_GEOMETRY, STUDIO_LIGHTING, STUDIO_DEPTH, STUDIO_POST, STUDIO_TASK_COUNT };
++	void studio_geometry(RID p_viewport, RID p_target, uint64_t p_epoch, bool p_split, bool p_measure, int p_task = STUDIO_GEOMETRY);
++	double studio_geometry_time(int p_task = STUDIO_GEOMETRY);
++	bool prefer_alternate(RID p_target, bool p_eligible, Vector2i p_size, StudioTask p_task = STUDIO_GEOMETRY, uint32_t p_layout = 0);
++	void retire_native(void *p_object, void (*p_release)(void *));
++	void native_job_note(const String &p_job, bool p_handoff, bool p_taken, const String &p_why = String());
++	void native_job_mark(const String &p_job, int p_part); // 0: before an empty hand-off, 1: before the job, 2: after it.
++	bool native_jobs_measured() const { return native_jobs_measure.is_set(); }
+@@ -2070,6 +2082,20 @@
+-	Dictionary native_jobs_get() const;
+-
+-private:
+-	struct NativeJob {
+-		bool handoff = false;
+-		bool taken = false;
++	Dictionary native_jobs_get() const;
++
++private:
++	// Match asynchronous viewport timestamps to the pass layout that produced them.
++	struct GeometryTrial {
++		Mutex mutex;
++		RID target;
++		String begin, end;
++		uint64_t epoch = 0;
++		Vector2i size;
++		bool split = false;
++		bool measure = false;
++		double result = 0;
++		uint32_t layout = UINT32_MAX;
++	} pass_trials[STUDIO_TASK_COUNT];
++	void _read_geometry_time();
++
++	struct NativeJob {
++		bool handoff = false;
++		bool taken = false;
+--- a/servers/rendering/rendering_device_driver.h
++++ b/servers/rendering/rendering_device_driver.h
+@@ -1015,6 +1015,11 @@
+-	virtual uint64_t api_trait_get(ApiTrait p_trait);
+-	virtual bool has_feature(Features p_feature) = 0;
+-
+-	// Native hand-off: a job recorded by the system's own graphics API inside this
+-	// driver's command buffer (Command's Mesa layer: a Metal job in a Vulkan one).
+-	typedef void (*NativeHandoffCallback)(void *p_device, void *p_command_buffer, void *p_compiler, void *p_fence, void *p_userdata);
++	virtual uint64_t api_trait_get(ApiTrait p_trait);
++	virtual bool has_feature(Features p_feature) = 0;
++
++	struct Tasks {
++		SafeNumeric<uint64_t> draw, compute, ray, transfer, callback, control;
++		SafeNumeric<uint64_t> tile, split, subpass, post, fsr2;
++	} tasks;
++
++	// Native hand-off: a job recorded by the system's own graphics API inside this
++	// driver's command buffer (Command's Mesa layer: a Metal job in a Vulkan one).
++	typedef void (*NativeHandoffCallback)(void *p_device, void *p_command_buffer, void *p_compiler, void *p_fence, void *p_userdata);
+--- a/servers/rendering/rendering_device_graph.cpp
++++ b/servers/rendering/rendering_device_graph.cpp
+@@ -1150,10 +1150,13 @@
+-
+-void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level) {
+-	driver->command_group_begin(r_command_buffer);
+-	for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
+-		const uint32_t command_index = p_sorted_commands[i].index;
+-		const uint32_t command_data_offset = command_data_offsets[command_index];
+-		const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
+-		_run_label_command_change(r_command_buffer, command->label_index, p_level, false, true, &p_sorted_commands[i], p_sorted_commands_count - i, r_current_label_index, r_current_label_level);
+-
+-		switch (command->type) {
++
++void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level) {
++	driver->command_group_begin(r_command_buffer);
++	using C = RecordedCommand;
++	uint32_t counts[C::TYPE_MAX] = {};
++	for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
++		const uint32_t command_index = p_sorted_commands[i].index;
++		const uint32_t command_data_offset = command_data_offsets[command_index];
++		const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
++		counts[command->type]++;
++		_run_label_command_change(r_command_buffer, command->label_index, p_level, false, true, &p_sorted_commands[i], p_sorted_commands_count - i, r_current_label_index, r_current_label_level);
++
++		switch (command->type) {
+@@ -1321,6 +1324,18 @@
+-		}
+-	}
+-	driver->command_group_end(r_command_buffer);
+-}
+-
+-void RenderingDeviceGraph::_run_label_command_change(RDD::CommandBufferID p_command_buffer, int32_t p_new_label_index, int32_t p_new_level, bool p_ignore_previous_value, bool p_use_label_for_empty, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, int32_t &r_current_label_index, int32_t &r_current_label_level) {
++		}
++	}
++	driver->command_group_end(r_command_buffer);
++	auto &tasks = driver->tasks;
++	const uint32_t control = counts[C::TYPE_FULL_BARRIER] + counts[C::TYPE_CAPTURE_TIMESTAMP];
++	const uint32_t ray = counts[C::TYPE_RAYTRACING_LIST] + counts[C::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD] +
++			counts[C::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_UPDATE] + counts[C::TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD] +
++			counts[C::TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_UPDATE] + counts[C::TYPE_ACCELERATION_STRUCTURE_BUILD_BATCH] + counts[C::TYPE_ACCELERATION_STRUCTURE_COMPACT];
++	const uint32_t transfer = p_sorted_commands_count - control - ray - counts[C::TYPE_DRAW_LIST] - counts[C::TYPE_COMPUTE_LIST] - counts[C::TYPE_DRIVER_CALLBACK];
++	if (counts[C::TYPE_DRAW_LIST]) tasks.draw.add(counts[C::TYPE_DRAW_LIST]);
++	if (counts[C::TYPE_COMPUTE_LIST]) tasks.compute.add(counts[C::TYPE_COMPUTE_LIST]);
++	if (counts[C::TYPE_DRIVER_CALLBACK]) tasks.callback.add(counts[C::TYPE_DRIVER_CALLBACK]);
++	if (ray) tasks.ray.add(ray);
++	if (transfer) tasks.transfer.add(transfer);
++	if (control) tasks.control.add(control);
++}
++
++void RenderingDeviceGraph::_run_label_command_change(RDD::CommandBufferID p_command_buffer, int32_t p_new_label_index, int32_t p_new_level, bool p_ignore_previous_value, bool p_use_label_for_empty, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, int32_t &r_current_label_index, int32_t &r_current_label_level) {
+--- a/servers/rendering/rendering_server_default.cpp
++++ b/servers/rendering/rendering_server_default.cpp
+@@ -39,12 +39,13 @@
+-#include "servers/rendering/rendering_device.h"
+-#include "servers/rendering/rendering_server_globals.h"
+-
+-#ifndef XR_DISABLED
+-#include "servers/xr/xr_server.h"
+-
+-#ifdef RD_ENABLED
+-#include "servers/rendering/renderer_rd/effects/frame_between.h"
+-#endif
+-#endif
+-
+-#ifdef STREAMLINE_ENABLED
++#include "servers/rendering/rendering_device.h"
++#include "servers/rendering/rendering_server_globals.h"
++
++#ifdef RD_ENABLED
++#include "servers/rendering/renderer_rd/effects/frame_between.h"
++#endif
++
++#ifndef XR_DISABLED
++#include "servers/xr/xr_server.h"
++
++#endif
++
++#ifdef STREAMLINE_ENABLED

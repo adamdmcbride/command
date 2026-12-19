@@ -1,0 +1,92 @@
+--- a/include/godot_cpp/classes/wrapped.hpp
++++ b/include/godot_cpp/classes/wrapped.hpp
+@@ -41,0 +42,4 @@
++#include <atomic>
++#include <mutex>
++#include <optional>
++
+@@ -44 +47,0 @@
+-#include <mutex>
+@@ -48,0 +52,42 @@
++
++namespace internal {
++// Class names must keep a stable address while bindings are active, but must
++// release their references before the engine destroys its StringName table.
++class ClassNameSlot {
++	inline static ClassNameSlot *head = nullptr;
++	inline static std::mutex mutex;
++	ClassNameSlot *next = nullptr;
++	std::optional<StringName> value;
++	std::atomic<bool> ready{ false };
++
++public:
++	inline static uint64_t generation = 1;
++
++	template <class Char>
++	const StringName &get(const Char *p_name) {
++		if (!ready.load(std::memory_order_acquire)) {
++			std::lock_guard<std::mutex> lock(mutex);
++			if (!value) {
++				value.emplace(p_name);
++				next = head;
++				head = this;
++				ready.store(true, std::memory_order_release);
++			}
++		}
++		return *value;
++	}
++
++	// Called after users of class references have stopped, at final CORE teardown.
++	static void clear() {
++		std::lock_guard<std::mutex> lock(mutex);
++		++generation;
++		while (head) {
++			ClassNameSlot *slot = head;
++			head = slot->next;
++			slot->next = nullptr;
++			slot->ready.store(false, std::memory_order_release);
++			slot->value.reset();
++		}
++	}
++};
++} // namespace internal
+@@ -139,2 +184,2 @@
+-		static const StringName string_name = StringName("Wrapped");
+-		return string_name;
++		static ::godot::internal::ClassNameSlot string_name;
++		return string_name.get("Wrapped");
+@@ -262,2 +307,2 @@
+-		static bool initialized = false; \
+-		if (initialized) { \
++		static uint64_t initialized = 0; \
++		if (initialized == ::godot::internal::ClassNameSlot::generation) { \
+@@ -271 +316 @@
+-		initialized = true; \
++		initialized = ::godot::internal::ClassNameSlot::generation; \
+@@ -275,2 +320,2 @@
+-		static const ::godot::StringName string_name = ::godot::StringName(U## #m_class); \
+-		return string_name; \
++		static ::godot::internal::ClassNameSlot string_name; \
++		return string_name.get(U## #m_class); \
+@@ -488,2 +533,2 @@
+-		static const ::godot::StringName string_name = ::godot::StringName(#m_alias_for); \
+-		return string_name; \
++		static ::godot::internal::ClassNameSlot string_name; \
++		return string_name.get(#m_alias_for); \
+--- a/src/core/class_db.cpp
++++ b/src/core/class_db.cpp
+@@ -460,0 +461,2 @@
++		instance_binding_callbacks.clear();
++		internal::ClassNameSlot::clear();
+--- a/src/godot.cpp
++++ b/src/godot.cpp
+@@ -281,0 +282,4 @@
++		if (p_level == GDEXTENSION_INITIALIZATION_CORE) {
++			// A subsequent in-process load needs fresh library, token and callbacks.
++			api_initialized = false;
++		}
+--- a/src/classes/wrapped.cpp
++++ b/src/classes/wrapped.cpp
+@@ -154 +154 @@
+-	engine_class_registration_callbacks.clear();
++	// The statically linked engine class registrars run once per process, not per load.

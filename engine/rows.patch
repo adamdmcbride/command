@@ -1,0 +1,60 @@
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -2851,6 +2851,10 @@
+ 	uint32_t block_size = get_compressed_image_format_block_byte_size(texture->format);
+ 
+ 	uint32_t region_size = texture_upload_region_size_px;
++	// Pi 5 experiment. V3DV may create one render job per update region.
++	// Keep compressed, pitched fallback, and multidimensional layouts unchanged.
++	static const bool whole_rows = OS::get_singleton()->get_environment("COMMAND_PI_WHOLE_ROWS") == "1";
++	const bool try_rows = whole_rows && block_w == 1 && block_h == 1 && pixel_size && texture->depth == 1 && texture->mipmaps == 1;
+ 
+ 	const uint8_t *read_ptr = p_data.ptr();
+ 
+@@ -2872,15 +2876,30 @@
+ 		const uint8_t *read_ptr_mipmap = read_ptr + mipmap_offset;
+ 		tight_mip_size = image_total - mipmap_offset;
+ 
++		uint32_t tile_w = region_size;
++		uint32_t tile_h = region_size;
++		if (try_rows && region_size && width == logic_width && height == logic_height && (width > region_size || height > region_size)) {
++			const uint32_t row_step = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP);
++			const uint32_t row_pitch = STEPIFY(width * pixel_size, row_step);
++			// _staging_buffer_allocate requires a non-segmented request strictly smaller than a block.
++			if (row_pitch && row_pitch < upload_staging_buffers.block_size) {
++				const uint32_t rows = MIN(height, (upload_staging_buffers.block_size - 1) / row_pitch);
++				const uint32_t old_regions = ((width + region_size - 1) / region_size) * ((height + region_size - 1) / region_size);
++				if ((height + rows - 1) / rows < old_regions) {
++					tile_w = width;
++					tile_h = rows;
++				}
++			}
++		}
+ 		for (uint32_t z = 0; z < depth; z++) {
+ 			const uint8_t *read_ptr_mipmap_layer = read_ptr_mipmap + (tight_mip_size / depth) * z;
+-			for (uint32_t y = 0; y < height; y += region_size) {
+-				for (uint32_t x = 0; x < width; x += region_size) {
+-					uint32_t region_w = MIN(region_size, width - x);
+-					uint32_t region_h = MIN(region_size, height - y);
+-
+-					uint32_t region_logic_w = MIN(region_size, logic_width - x);
+-					uint32_t region_logic_h = MIN(region_size, logic_height - y);
++			for (uint32_t y = 0; y < height; y += tile_h) {
++				for (uint32_t x = 0; x < width; x += tile_w) {
++					uint32_t region_w = MIN(tile_w, width - x);
++					uint32_t region_h = MIN(tile_h, height - y);
++
++					uint32_t region_logic_w = MIN(tile_w, logic_width - x);
++					uint32_t region_logic_h = MIN(tile_h, logic_height - y);
+ 
+ 					uint32_t region_pitch = get_compressed_image_format_pixels_shifted(texture->format, region_w * pixel_size * block_w);
+ 					uint32_t pitch_step = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP);
+@@ -9422,7 +9441,7 @@
+ 
+ 	texture_upload_region_size_px = GLOBAL_GET("rendering/rendering_device/staging_buffer/texture_upload_region_size_px");
+ 	texture_upload_region_size_px = Math::nearest_power_of_2_templated(texture_upload_region_size_px);
+-	print_line(vformat("PI_TEXTURE_BOUNDS max=7680 framebuffer=%dx%d block=%d whole_rows=absent", driver->limit_get(LIMIT_MAX_FRAMEBUFFER_WIDTH), driver->limit_get(LIMIT_MAX_FRAMEBUFFER_HEIGHT), upload_staging_buffers.block_size));
++	print_line(vformat("PI_TEXTURE_BOUNDS max=7680 framebuffer=%dx%d block=%d whole_rows=%s", driver->limit_get(LIMIT_MAX_FRAMEBUFFER_WIDTH), driver->limit_get(LIMIT_MAX_FRAMEBUFFER_HEIGHT), upload_staging_buffers.block_size, OS::get_singleton()->get_environment("COMMAND_PI_WHOLE_ROWS")));
+ 
+ 	texture_download_region_size_px = GLOBAL_GET("rendering/rendering_device/staging_buffer/texture_download_region_size_px");
+ 	texture_download_region_size_px = Math::nearest_power_of_2_templated(texture_download_region_size_px);

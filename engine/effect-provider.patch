@@ -1,0 +1,886 @@
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -2070,7 +2070,17 @@
+
+ 	// Jobs handed to something native (MetalFX): whether each was taken, why not, and what it cost. Read from any
+ 	// thread. Costs are measured only while asked for, as it takes three timestamps and an empty hand-off a frame.
+-	enum StudioTask { STUDIO_GEOMETRY, STUDIO_LIGHTING, STUDIO_DEPTH, STUDIO_POST, STUDIO_TRANSFER, STUDIO_METAL_COPY, STUDIO_TASK_COUNT };
++	enum StudioTask { STUDIO_GEOMETRY, STUDIO_LIGHTING, STUDIO_DEPTH, STUDIO_POST, STUDIO_TRANSFER, STUDIO_METAL_COPY,
++		STUDIO_SHADOW_ORDER, STUDIO_REFLECTION_HISTORY, STUDIO_FOG_TRANSFER, STUDIO_FOG_METAL,
++		STUDIO_TRACE, STUDIO_INTEGRATE, STUDIO_ATLAS, STUDIO_TASK_COUNT };
++	uint64_t studio_shader_id(RID p_shader) {
++		const Shader *shader = shader_owner.get_or_null(p_shader);
++		return shader ? shader->driver_id.id : 0;
++	}
++	bool studio_addressable(RID p_buffer) {
++		const Buffer *buffer = _get_buffer_from_owner(p_buffer);
++		return buffer && buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT);
++	}
+ 	Error studio_screen_copy(RID p_from, RID p_to, Vector2i p_size, uint64_t p_token);
+ 	void studio_geometry(RID p_viewport, RID p_target, uint64_t p_epoch, bool p_split, bool p_measure, int p_task = STUDIO_GEOMETRY);
+ 	double studio_geometry_time(int p_task = STUDIO_GEOMETRY);
+--- a/servers/rendering/rendering_device_graph.cpp
++++ b/servers/rendering/rendering_device_graph.cpp
+@@ -29,7 +29,240 @@
+ /**************************************************************************/
+
+ #include "rendering_device_graph.h"
++#include "renderer_rd/one_frame.h"
++
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++#include <Metal/Metal.hpp>
++#include <future>
++std::string studio_trace_source(const Vector<uint8_t> &code, uint32_t level);
++
++namespace {
++using HistoryPipeline = NS::SharedPtr<MTL::ComputePipelineState>;
++// Prepare once outside the frame thread. Keep the Vulkan job until the
++// pipeline is ready. A different device cannot use this device's state.
++HistoryPipeline history_pipeline(MTL::Device *p_device) {
++	static const auto device = NS::RetainPtr(p_device);
++	if (!p_device || device.get() != p_device) return {};
++	static auto compiling = std::async(std::launch::async, []() -> HistoryPipeline {
++		auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
++		// The original copy shader maps infinities and NaNs component by
++		// component. A plain texture transfer would poison later frames.
++		const char *source = R"metal(
++			#include <metal_stdlib>
++			using namespace metal;
++			kernel void clean_history(texture2d<half, access::read> src [[texture(0)]],
++					texture2d<half, access::write> dst [[texture(1)]], uint2 p [[thread_position_in_grid]]) {
++				half4 v = src.read(p);
++				dst.write(select(v, half4(100, 100, 100, 1), !isfinite(v)), p);
++			}
++		)metal";
++		NS::Error *error = nullptr;
++		auto options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
++		options->setMathMode(MTL::MathModeSafe);
++		auto library = NS::TransferPtr(device->newLibrary(NS::String::string(source, NS::UTF8StringEncoding), options.get(), &error));
++		if (!library) return {};
++		auto fn = NS::TransferPtr(library->newFunction(NS::String::string("clean_history", NS::UTF8StringEncoding)));
++		if (!fn) return {};
++		return NS::TransferPtr(device->newComputePipelineState(fn.get(), &error));
++	}).share();
++	if (compiling.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return {};
++	return compiling.get();
++}
++
++static const char *integration_source = R"metal(
++	#include <metal_stdlib>
++	using namespace metal;
++	// Same front-to-back integration as volumetric_fog_process.glsl MODE_FOG.
++	kernel void integrate(texture3d<float, access::read> density [[texture(0)]],
++			texture3d<float, access::write> result [[texture(1)]],
++			constant float *params [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
++		float4 accum(0.f, 0.f, 0.f, 1.f);
++		float previous = 0.f;
++		float cell = 1.f / float(density.get_depth());
++		for (uint i = 0; i < density.get_depth(); ++i) {
++			uint3 pos(p, i);
++			float4 fog = density.read(pos);
++			float z = params[4] * pow(float(i) * cell + cell * 0.5f, params[24]);
++			float trans = exp(-abs(previous - z) * fog.a);
++			accum.rgb += ((fog.rgb - fog.rgb * trans) / max(fog.a, 0.00001f)) * accum.a;
++			accum.a *= trans;
++			previous = z;
++			result.write(all(isfinite(accum)) ? clamp(accum, 0.f, 65504.f) : float4(0.f), pos);
++		}
++	}
++)metal";
++
++// Three bounded slots. Never wait for the compiler on the render thread,
++// or borrow the program of a different device or shader revision.
++static HistoryPipeline job_pipeline(MTL::Device *device, int index, const Vector<uint8_t> *code = nullptr) {
++	struct Slot {
++		NS::SharedPtr<MTL::Device> owner;
++		Vector<uint8_t> program;
++		std::shared_future<HistoryPipeline> compiling;
++	};
++	static Slot slots[3];
++	static Mutex mutex;
++	MutexLock lock(mutex);
++	if (!device || index < 0 || index >= 3) return {};
++	auto &slot = slots[index];
++	if (!slot.owner) {
++		if (index && (!code || code->is_empty() || code->size() % 4)) return {};
++		slot.owner = NS::RetainPtr(device);
++		if (code) slot.program = *code;
++		slot.compiling = std::async(std::launch::async, [device, index, program = slot.program]() -> HistoryPipeline {
++			auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
++			std::string source = index ? studio_trace_source(program, index - 1) : integration_source;
++			if (source.empty()) return {};
++			auto options = NS::TransferPtr(MTL::CompileOptions::alloc()->init());
++			options->setMathMode(MTL::MathModeSafe);
++			NS::Error *error = nullptr;
++			auto library = NS::TransferPtr(device->newLibrary(NS::String::string(source.c_str(), NS::UTF8StringEncoding), options.get(), &error));
++			if (!library) return {};
++			auto fn = NS::TransferPtr(library->newFunction(NS::String::string(index ? "studio_trace" : "integrate", NS::UTF8StringEncoding)));
++			if (!fn) return {};
++			return NS::TransferPtr(device->newComputePipelineState(fn.get(), &error));
++		}).share();
++	}
++	if (slot.owner.get() != device || (code && slot.program.ptr() != code->ptr() && slot.program != *code) ||
++			slot.compiling.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return {};
++	return slot.compiling.get();
++}
++
++struct MetalEffect {
++	OneFrame::Effect work;
++	bool taken = false;
++	static void encode(void *p_device, void *p_buffer, void *, void *p_fence, void *p_context) {
++		static const bool refuse = OS::get_singleton()->get_environment("COMMAND_TEST_DECLINE_EFFECTS") == "1";
++		if (refuse) return;
++		auto &effect = *static_cast<MetalEffect *>(p_context);
++		auto *src = static_cast<MTL::Texture *>(effect.work.src);
++		auto *dst = static_cast<MTL::Texture *>(effect.work.dst);
++		auto *device = static_cast<MTL::Device *>(p_device);
++		if (!device || !p_buffer || !p_fence || !src || !dst || src == dst || src->device() != device || dst->device() != device) return;
++		const bool volume = effect.work.job == RD::STUDIO_FOG_METAL;
++		const bool integrate = effect.work.job == RD::STUDIO_INTEGRATE;
++		const bool trace = effect.work.job == RD::STUDIO_TRACE;
++		const auto type = (volume || integrate) ? MTL::TextureType3D : MTL::TextureType2D;
++		if (src->textureType() != type || dst->textureType() != type || src->sampleCount() != 1 || dst->sampleCount() != 1 ||
++				src->pixelFormat() != MTL::PixelFormatRGBA16Float || dst->pixelFormat() != src->pixelFormat() ||
++				effect.work.level > 1 || (src->width() >> effect.work.level) != dst->width() ||
++				(src->height() >> effect.work.level) != dst->height() || src->depth() != dst->depth()) return;
++		NS::SharedPtr<MTL4::ArgumentTable> args;
++		HistoryPipeline pipeline;
++		if (!volume) {
++			if (trace || integrate) {
++				if (!effect.work.address) return;
++				pipeline = job_pipeline(device, trace ? 1 + effect.work.level : 0);
++			} else if (effect.work.job == RD::STUDIO_REFLECTION_HISTORY) {
++				pipeline = history_pipeline(device);
++			}
++			if (!pipeline) return;
++			auto desc = NS::TransferPtr(MTL4::ArgumentTableDescriptor::alloc()->init());
++			desc->setMaxTextureBindCount(trace ? 5 : 2);
++			desc->setMaxBufferBindCount(trace ? 2 : integrate ? 1 : 0);
++			NS::Error *error = nullptr;
++			args = NS::TransferPtr(device->newArgumentTable(desc.get(), &error));
++			if (!args) return;
++			args->setTexture(src->gpuResourceID(), 0);
++			args->setTexture(dst->gpuResourceID(), trace ? 3 : 1);
++			if (integrate || trace) args->setAddress(effect.work.address, 0);
++			if (trace) {
++				auto *hiz = static_cast<MTL::Texture *>(effect.work.hiz);
++				auto *normal = static_cast<MTL::Texture *>(effect.work.normal);
++				auto *levels = static_cast<MTL::Texture *>(effect.work.levels);
++				for (auto *texture : { hiz, normal, levels }) {
++					if (!texture || texture->device() != device || texture->textureType() != type || texture->sampleCount() != 1 ||
++							texture->width() != dst->width() || texture->height() != dst->height()) return;
++				}
++				if (hiz->pixelFormat() != MTL::PixelFormatR32Float || normal->pixelFormat() != MTL::PixelFormatRGBA8Unorm ||
++						levels->pixelFormat() != MTL::PixelFormatR8Unorm || hiz->mipmapLevelCount() != effect.work.mip_count ||
++						src->mipmapLevelCount() <= effect.work.level) return;
++				args->setAddress(effect.work.address + 512, 1);
++				args->setTexture(hiz->gpuResourceID(), 1);
++				args->setTexture(normal->gpuResourceID(), 2);
++				args->setTexture(levels->gpuResourceID(), 4);
++			}
++		}
++		auto *encoder = static_cast<MTL4::CommandBuffer *>(p_buffer)->computeCommandEncoder();
++		if (!encoder) return;
++		auto *fence = static_cast<MTL::Fence *>(p_fence);
++		encoder->waitForFence(fence, MTL::StageAll);
++		if (volume) {
++			encoder->copyFromTexture(src, 0, 0, MTL::Origin(0, 0, 0), MTL::Size(src->width(), src->height(), src->depth()), dst, 0, 0, MTL::Origin(0, 0, 0));
++		} else {
++			encoder->setComputePipelineState(pipeline.get());
++			encoder->setArgumentTable(args.get());
++			encoder->dispatchThreads(MTL::Size(dst->width(), dst->height(), 1), MTL::Size(8, 8, 1));
++		}
++		encoder->updateFence(fence, MTL::StageAll);
++		encoder->endEncoding();
++		effect.taken = true;
++	}
++};
++} // namespace
++#endif
+
++// The Mesa bridge normally exposes mip zero. SSR also reads lower Hi-Z
++// levels and sometimes mip one of history. Keep a full view for the lifetime
++// of the owning Vulkan view, including all in-flight submissions.
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++namespace {
++Mutex mip_mutex;
++HashMap<uint64_t, NS::SharedPtr<MTL::Texture>> mip_views;
++}
++void OneFrame::drop_view(uint64_t p_view) {
++	MutexLock lock(mip_mutex);
++	mip_views.erase(p_view);
++}
++#endif
++
++void *OneFrame::sampled_view(RID p_texture, uint32_t p_levels) {
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++	auto *base = static_cast<MTL::Texture *>(native(p_texture));
++	if (!base || base->mipmapLevelCount() >= p_levels) return base;
++	auto *parent = base->parentTexture();
++	if (!parent || parent->mipmapLevelCount() < p_levels || parent->arrayLength() != 1 ||
++			base->parentRelativeLevel() || base->parentRelativeSlice() || parent->pixelFormat() != base->pixelFormat()) return nullptr;
++	if (parent->textureType() == MTL::TextureType2D) return parent;
++	if (parent->textureType() != MTL::TextureType2DArray) return nullptr;
++	const uint64_t view = RD::get_singleton()->get_driver_resource(RD::DRIVER_RESOURCE_TEXTURE_VIEW, p_texture);
++	if (!view) return nullptr;
++	MutexLock lock(mip_mutex);
++	if (auto *cached = mip_views.getptr(view)) return cached->get();
++	auto result = NS::TransferPtr(parent->newTextureView(base->pixelFormat(), MTL::TextureType2D,
++			NS::Range::Make(0, p_levels), NS::Range::Make(0, 1)));
++	if (!result) return nullptr;
++	mip_views.insert(view, result);
++	return result.get();
++#else
++	return nullptr;
++#endif
++}
++
++bool OneFrame::compute_ready(RID p_texture, RID p_trace, uint32_t p_level) {
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++	auto *texture = static_cast<MTL::Texture *>(native(p_texture));
++	if (!texture || p_level > 1) return false;
++	if (!p_trace.is_valid()) return bool(job_pipeline(texture->device(), 0));
++	const uint64_t id = RD::get_singleton()->studio_shader_id(p_trace);
++	MutexLock lock(mutex);
++	const auto *code = trace_sources.getptr(id);
++	return code && bool(job_pipeline(texture->device(), 1 + p_level, code));
++#else
++	return false;
++#endif
++}
++
++bool OneFrame::history_ready(RID p_source) {
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++	RD *rd = RD::get_singleton();
++	auto *src = static_cast<MTL::Texture *>(rd->get_device_driver()->native_texture_get(rd->get_driver_resource(RD::DRIVER_RESOURCE_TEXTURE, p_source)));
++	return src && history_pipeline(src->device());
++#else
++	return false;
++#endif
++}
++
+ #define PRINT_RENDER_GRAPH 0
+ #define FORCE_FULL_ACCESS_BITS 0
+ #define PRINT_RESOURCE_TRACKER_TOTAL 0
+@@ -919,6 +1152,22 @@
+ 				const ComputeListBindUniformSetsInstruction *bind_uniform_sets_instruction = reinterpret_cast<const ComputeListBindUniformSetsInstruction *>(instruction);
+ 				driver->command_bind_compute_uniform_sets(p_command_buffer, VectorView<RDD::UniformSetID>(bind_uniform_sets_instruction->uniform_set_ids(), bind_uniform_sets_instruction->set_count), bind_uniform_sets_instruction->shader, bind_uniform_sets_instruction->first_set_index, bind_uniform_sets_instruction->set_count, bind_uniform_sets_instruction->dynamic_offsets_mask);
+ 				instruction_data_cursor += sizeof(ComputeListBindUniformSetsInstruction) + sizeof(RDD::UniformSetID) * bind_uniform_sets_instruction->set_count;
++			} break;
++			case ComputeListInstruction::TYPE_EFFECT_DISPATCH: {
++				const auto *job = reinterpret_cast<const EffectDispatch *>(instruction);
++				const auto task = RD::StudioTask(job->job);
++				bool taken = false;
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++				if (driver->has_native_handoff() && driver == RD::get_singleton()->get_device_driver()) {
++					MetalEffect native{ { job->token, job->source, job->dest, task, job->hiz,
++							job->normal, job->levels, job->address, job->level, job->mip_count } };
++					driver->command_native_handoff(p_command_buffer, MetalEffect::encode, &native);
++					taken = native.taken;
++				}
++#endif
++				if (!taken) driver->command_compute_dispatch(p_command_buffer, job->x_groups, job->y_groups, job->z_groups);
++				OneFrame::effect_done(job->token, task, taken);
++				instruction_data_cursor += sizeof(EffectDispatch);
+ 			} break;
+ 			case ComputeListInstruction::TYPE_DISPATCH: {
+ 				const ComputeListDispatchInstruction *dispatch_instruction = reinterpret_cast<const ComputeListDispatchInstruction *>(instruction);
+@@ -1806,6 +2055,10 @@
+ 					print_line("\tBIND UNIFORM SET ID", itos(bind_uniform_sets_instruction->uniform_set_ids()[i].id), "START INDEX", bind_uniform_sets_instruction->first_set_index, "DYNAMIC_OFFSETS", bind_uniform_sets_instruction->dynamic_offsets_mask);
+ 				}
+ 				instruction_data_cursor += sizeof(ComputeListBindUniformSetsInstruction) + sizeof(RDD::UniformSetID) * bind_uniform_sets_instruction->set_count;
++			} break;
++			case ComputeListInstruction::TYPE_EFFECT_DISPATCH: {
++				print_line("\tEFFECT DISPATCH");
++				instruction_data_cursor += sizeof(EffectDispatch);
+ 			} break;
+ 			case ComputeListInstruction::TYPE_DISPATCH: {
+ 				const ComputeListDispatchInstruction *dispatch_instruction = reinterpret_cast<const ComputeListDispatchInstruction *>(instruction);
+@@ -2263,8 +2516,27 @@
+ }
+
+ void RenderingDeviceGraph::add_compute_list_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) {
+-	ComputeListDispatchInstruction *instruction = reinterpret_cast<ComputeListDispatchInstruction *>(_allocate_compute_list_instruction(sizeof(ComputeListDispatchInstruction)));
+-	instruction->type = ComputeListInstruction::TYPE_DISPATCH;
++	ComputeListDispatchInstruction *instruction;
++	if (OneFrame::pending.token) {
++		const auto effect = OneFrame::pending;
++		OneFrame::pending = {};
++		auto *native = reinterpret_cast<EffectDispatch *>(_allocate_compute_list_instruction(sizeof(EffectDispatch)));
++		native->type = ComputeListInstruction::TYPE_EFFECT_DISPATCH;
++		native->source = effect.src;
++		native->dest = effect.dst;
++		native->hiz = effect.hiz;
++		native->normal = effect.normal;
++		native->levels = effect.levels;
++		native->address = effect.address;
++		native->level = effect.level;
++		native->mip_count = effect.mip_count;
++		native->job = effect.job;
++		native->token = effect.token;
++		instruction = native;
++	} else {
++		instruction = reinterpret_cast<ComputeListDispatchInstruction *>(_allocate_compute_list_instruction(sizeof(ComputeListDispatchInstruction)));
++		instruction->type = ComputeListInstruction::TYPE_DISPATCH;
++	}
+ 	instruction->x_groups = p_x_groups;
+ 	instruction->y_groups = p_y_groups;
+ 	instruction->z_groups = p_z_groups;
+--- a/servers/rendering/rendering_device_graph.h
++++ b/servers/rendering/rendering_device_graph.h
+@@ -67,6 +67,7 @@
+ 			TYPE_BIND_PIPELINE,
+ 			TYPE_BIND_UNIFORM_SETS,
+ 			TYPE_DISPATCH,
++			TYPE_EFFECT_DISPATCH,
+ 			TYPE_DISPATCH_INDIRECT,
+ 			TYPE_SET_PUSH_CONSTANT,
+ 			TYPE_UNIFORM_SET_PREPARE_FOR_USE
+@@ -797,6 +798,19 @@
+ 		uint32_t x_groups = 0;
+ 		uint32_t y_groups = 0;
+ 		uint32_t z_groups = 0;
++	};
++
++	struct EffectDispatch : ComputeListDispatchInstruction {
++		uint64_t token;
++		void *source;
++		void *dest;
++		void *hiz;
++		void *normal;
++		void *levels;
++		uint64_t address;
++		uint32_t level;
++		uint32_t mip_count;
++		uint32_t job;
+ 	};
+
+ 	struct ComputeListDispatchIndirectInstruction : ComputeListInstruction {
+--- a/servers/rendering/renderer_rd/one_frame.h
++++ b/servers/rendering/renderer_rd/one_frame.h
+@@ -40,13 +40,97 @@
+ 	static inline uint64_t pass_result = 0;
+ 	static inline uint64_t copy_token = 0;
+ 	static inline uint32_t copy_result = 0;
++	static inline uint32_t effect_result = 0;
+
+ public:
++	// The low byte lists available jobs, the next completed alternatives,
++	// then refusals. Never let a late encoder publish into a newer view.
++	static uint32_t studio_effects_state() {
++		MutexLock lock(mutex);
++		return effect_result;
++	}
++	static uint64_t offer(RID p_target, Vector2i p_size, RD::StudioTask p_task, uint32_t p_layout = 0) {
++		if (!required || !p_target.is_valid()) return 0;
++		RD *rd = RD::get_singleton();
++		if (!verified(rd)) return 0;
++		uint64_t token;
++		{
++			MutexLock lock(mutex);
++			if (p_target != pass_target) return 0;
++			effect_result |= 1u << (p_task - RD::STUDIO_SHADOW_ORDER);
++			token = copy_token;
++		}
++		return rd->prefer_alternate(p_target, true, p_size, p_task, p_layout) ? token : 0;
++	}
++	static void effect_done(uint64_t p_token, RD::StudioTask p_task, bool p_taken) {
++		MutexLock lock(mutex);
++		if (p_token == copy_token) effect_result |= 1u << ((p_taken ? 8 : 16) + p_task - RD::STUDIO_SHADOW_ORDER);
++	}
++	// The next direct dispatch retains its Vulkan descriptors, barriers and
++	// original workgroup count. Only its encoder can change.
++	struct Effect {
++		uint64_t token;
++		void *src;
++		void *dst;
++		RD::StudioTask job;
++		void *hiz;
++		void *normal;
++		void *levels;
++		uint64_t address;
++		uint32_t level;
++		uint32_t mip_count;
++	};
++	// Bind the exact single-view SSR program, including shader-cache hits.
++	// A name match alone must never be sufficient to choose the program.
++	static inline HashMap<uint64_t, Vector<uint8_t>> trace_sources;
++	static void trace_code(uint64_t p_id, const Vector<uint8_t> &p_code) {
++		MutexLock lock(mutex);
++		if (p_code.is_empty()) trace_sources.erase(p_id);
++		else trace_sources.insert(p_id, p_code);
++	}
++	static void *sampled_view(RID p_texture, uint32_t p_levels);
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++	static void drop_view(uint64_t p_view);
++#endif
++	static bool compute_ready(RID p_texture, RID p_trace = RID(), uint32_t p_level = 0);
++	static bool addressable() {
++		return metal_path() && RD::get_singleton()->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS);
++	}
++	static RID parameters(uint32_t p_bytes, uint32_t p_extended = 0) {
++		if (addressable()) {
++			RID result = RD::get_singleton()->uniform_buffer_create(p_extended ? p_extended : p_bytes, {}, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT);
++			if (result.is_valid()) return result;
++		}
++		return RD::get_singleton()->uniform_buffer_create(p_bytes);
++	}
++	static inline thread_local Effect pending{};
++	static bool history_ready(RID p_source);
++	static bool metal_path() {
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++		return required && !restricted && RD::get_singleton()->get_device_driver()->has_native_handoff();
++#else
++		return false;
++#endif
++	}
++	static void *native(RID p_rid) {
++		RD *rd = RD::get_singleton();
++		return rd->get_device_driver()->native_texture_get(rd->get_driver_resource(RD::DRIVER_RESOURCE_TEXTURE, p_rid));
++	}
++	static void arm(uint64_t p_token, RD::StudioTask p_job, RID p_src, RID p_dst) {
++		pending = { p_token, native(p_src), native(p_dst), p_job, nullptr, nullptr, nullptr, 0, 0, 0 };
++	}
++	static void disarm() {
++		if (pending.token) {
++			effect_done(pending.token, pending.job, false);
++			pending = {};
++		}
++	}
+ 	static void studio_passes(RID p_target, uint32_t p_request) {
+ 		MutexLock lock(mutex);
+ 		if (!required) return;
+ 		if (p_target != pass_target) {
+ 			pass_result = 0;
++			effect_result = 0;
+ 			copy_result = 0;
+ 			++copy_token;
+ 		}
+@@ -70,6 +154,7 @@
+ 		MutexLock lock(mutex);
+ 		if (pass_target != p_target) return {};
+ 		++copy_token;
++		effect_result = 0;
+ 		copy_result = 0;
+ 		return Passes{ p_target, pass_request };
+ 	}
+--- a/servers/rendering/renderer_rd/environment/fog.cpp
++++ b/servers/rendering/renderer_rd/environment/fog.cpp
+@@ -29,6 +29,7 @@
+ /**************************************************************************/
+
+ #include "fog.h"
++#include "servers/rendering/renderer_rd/one_frame.h"
+
+ #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
+ #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
+@@ -327,7 +328,7 @@
+ 		for (int i = 0; i < VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_MAX; i++) {
+ 			volumetric_fog.process_pipelines[i].create_compute_pipeline(volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(i)));
+ 		}
+-		volumetric_fog.params_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(VolumetricFogShader::ParamsUBO));
++		volumetric_fog.params_ubo = OneFrame::parameters(sizeof(VolumetricFogShader::ParamsUBO));
+ 	}
+ }
+
+@@ -1218,10 +1219,27 @@
+
+ 	// Copy fog to history buffer
+ 	if (RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_temporal_reprojection(p_settings.env)) {
+-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, volumetric_fog.process_pipelines[VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_COPY].get_rid());
+-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->copy_uniform_set, 0);
+-		RD::get_singleton()->compute_list_dispatch_threads(compute_list, fog->width, fog->height, fog->depth);
+-		RD::get_singleton()->compute_list_add_barrier(compute_list);
++		// The temporal history is an unfiltered RGBA16F volume. Both
++		// alternatives use exactly the same source and destination.
++		const Vector2i extent(fog->width, fog->height);
++		uint64_t copy = OneFrame::offer(p_settings.studio_target, extent, RD::STUDIO_FOG_TRANSFER, fog->depth);
++		uint64_t metal = OneFrame::metal_path() ? OneFrame::offer(p_settings.studio_target, extent, RD::STUDIO_FOG_METAL, (fog->depth << 1) | bool(copy)) : 0;
++		bool copied = false;
++		if (copy && !metal) {
++			RD::get_singleton()->compute_list_end();
++			copied = RD::get_singleton()->texture_copy(fog->light_density_map, fog->prev_light_density_map,
++					Vector3(), Vector3(), Vector3(fog->width, fog->height, fog->depth), 0, 0, 0, 0) == OK;
++			OneFrame::effect_done(copy, RD::STUDIO_FOG_TRANSFER, copied);
++			compute_list = RD::get_singleton()->compute_list_begin();
++		}
++		if (!copied) {
++			RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, volumetric_fog.process_pipelines[VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_COPY].get_rid());
++			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->copy_uniform_set, 0);
++			if (metal) OneFrame::arm(metal, RD::STUDIO_FOG_METAL, fog->light_density_map, fog->prev_light_density_map);
++			RD::get_singleton()->compute_list_dispatch_threads(compute_list, fog->width, fog->height, fog->depth);
++			OneFrame::disarm();
++			RD::get_singleton()->compute_list_add_barrier(compute_list);
++		}
+ 	}
+ 	RD::get_singleton()->draw_command_end_label();
+
+@@ -1254,7 +1272,20 @@
+
+ 	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, volumetric_fog.process_pipelines[VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_FOG].get_rid());
+ 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->gi_dependent_sets.process_uniform_set, 0);
++	// Read the same tracked uniform upload and filtered volume as Vulkan.
++	static_assert(offsetof(VolumetricFogShader::ParamsUBO, fog_frustum_end) == 16);
++	static_assert(offsetof(VolumetricFogShader::ParamsUBO, detail_spread) == 96);
++	if (p_settings.studio_target.is_valid() && OneFrame::addressable() && RD::get_singleton()->studio_addressable(volumetric_fog.params_ubo) && OneFrame::verified(RD::get_singleton()) &&
++			OneFrame::compute_ready(fog->fog_map)) {
++		const uint64_t token = OneFrame::offer(p_settings.studio_target, Vector2i(fog->width, fog->height), RD::STUDIO_INTEGRATE,
++				(fog->depth << 1) | p_settings.volumetric_fog_filter_active);
++		if (token) {
++			OneFrame::arm(token, RD::STUDIO_INTEGRATE, fog->light_density_map, fog->fog_map);
++			OneFrame::pending.address = RD::get_singleton()->buffer_get_device_address(volumetric_fog.params_ubo);
++		}
++	}
+ 	RD::get_singleton()->compute_list_dispatch_threads(compute_list, fog->width, fog->height, 1);
++	OneFrame::disarm();
+
+ 	RD::get_singleton()->compute_list_end();
+
+--- a/servers/rendering/renderer_rd/effects/ss_effects.cpp
++++ b/servers/rendering/renderer_rd/effects/ss_effects.cpp
+@@ -32,6 +32,7 @@
+
+ #include "core/config/project_settings.h"
+ #include "servers/rendering/renderer_rd/effects/copy_effects.h"
++#include "servers/rendering/renderer_rd/one_frame.h"
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+ #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+ #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+@@ -438,7 +439,14 @@
+ 			Size2i dest_size = RD::get_singleton()->texture_size(dest);
+
+ 			if (m == 0 && source_size == dest_size) {
++				const RID target = p_render_buffers->get_render_target();
++				if (target.is_valid() && p_render_buffers->get_view_count() == 1 && OneFrame::metal_path() &&
++						OneFrame::verified(RD::get_singleton()) && OneFrame::history_ready(source)) {
++					const uint64_t token = OneFrame::offer(target, source_size, RD::STUDIO_REFLECTION_HISTORY, mipmaps);
++					if (token) OneFrame::arm(token, RD::STUDIO_REFLECTION_HISTORY, source, dest);
++				}
+ 				p_copy_effects.copy_to_rect(source, dest, Rect2i(Vector2i(), source_size), false, false, false, false, false, true);
++				OneFrame::disarm();
+ 			} else {
+ 				p_copy_effects.make_mipmap(source, dest, dest_size);
+ 			}
+@@ -1506,12 +1514,22 @@
+ 	ERR_FAIL_NULL(material_storage);
+
+ 	uint32_t view_count = p_render_buffers->get_view_count();
++	auto make_push = [&](uint32_t v) {
++		return ScreenSpaceReflectionPushConstant{ { p_ssr_buffers.size.width, p_ssr_buffers.size.height },
++			int32_t(p_ssr_buffers.mipmaps), p_max_steps, p_fade_out, p_fade_in, p_tolerance, p_projections[v].is_orthogonal(), v, {} };
++	};
+ 	{
+-		// Store some scene data in a UBO, in the near future we will use a UBO shared with other shaders
+-		ScreenSpaceReflectionSceneData scene_data;
+-
++		// The aligned suffix carries the exact push constants for Metal.
++		// Using one tracked buffer keeps uploads alive with the Vulkan draw.
++		struct TraceParameters {
++			ScreenSpaceReflectionSceneData scene;
++			uint8_t padding[512 - sizeof(ScreenSpaceReflectionSceneData)];
++			ScreenSpaceReflectionPushConstant push;
++		} upload{};
++		static_assert(offsetof(TraceParameters, push) == 512);
++		auto &scene_data = upload.scene;
+ 		if (ssr.ubo.is_null()) {
+-			ssr.ubo = RD::get_singleton()->uniform_buffer_create(sizeof(ScreenSpaceReflectionSceneData));
++			ssr.ubo = OneFrame::parameters(sizeof(scene_data), sizeof(upload));
+ 		}
+
+ 		Projection correction;
+@@ -1529,7 +1547,8 @@
+ 			scene_data.eye_offset[v][3] = 0.0f;
+ 		}
+
+-		RD::get_singleton()->buffer_update(ssr.ubo, 0, sizeof(ScreenSpaceReflectionSceneData), &scene_data);
++		upload.push = make_push(0);
++		RD::get_singleton()->buffer_update(ssr.ubo, 0, RD::get_singleton()->studio_addressable(ssr.ubo) ? sizeof(upload) : sizeof(scene_data), &upload);
+ 	}
+
+ 	RID linear_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+@@ -1652,16 +1671,7 @@
+
+ 		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, ssr.ssr_pipeline.get_rid());
+
+-		ScreenSpaceReflectionPushConstant push_constant;
+-		push_constant.screen_size[0] = p_ssr_buffers.size.width;
+-		push_constant.screen_size[1] = p_ssr_buffers.size.height;
+-		push_constant.mipmaps = p_ssr_buffers.mipmaps;
+-		push_constant.num_steps = p_max_steps;
+-		push_constant.curve_fade_in = p_fade_in;
+-		push_constant.distance_fade = p_fade_out;
+-		push_constant.depth_tolerance = p_tolerance;
+-		push_constant.orthogonal = p_projections[v].is_orthogonal();
+-		push_constant.view_index = v;
++		const auto push_constant = make_push(v);
+
+ 		RID last_frame_texture = p_render_buffers->get_texture_slice(RB_SCOPE_SSLF, RB_LAST_FRAME, v, 0);
+ 		if (ssr_half_size && RD::get_singleton()->texture_size(last_frame_texture) != p_ssr_buffers.size) {
+@@ -1683,7 +1693,26 @@
+ 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(ssr_shader, 0, u_last_frame, u_hiz, u_normal_roughness, u_ssr, u_mip_level, u_scene_data), 0);
+
+ 		RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
++		const RID target = p_render_buffers->get_render_target();
++		const uint32_t level = last_frame_texture == p_render_buffers->get_texture_slice(RB_SCOPE_SSLF, RB_LAST_FRAME, v, 0) ? 0 : 1;
++		if (view_count == 1 && target.is_valid() && OneFrame::addressable() && RD::get_singleton()->studio_addressable(ssr.ubo) && OneFrame::verified(RD::get_singleton()) &&
++				OneFrame::compute_ready(ssr_texture, ssr_shader, level)) {
++			const uint64_t token = OneFrame::offer(target, p_ssr_buffers.size, RD::STUDIO_TRACE,
++					(uint32_t(p_max_steps) << 3) | (level << 2) | (ssr_half_size << 1) | push_constant.orthogonal);
++			if (token) {
++				OneFrame::arm(token, RD::STUDIO_TRACE, last_frame_texture, ssr_texture);
++				auto &job = OneFrame::pending;
++				job.src = OneFrame::sampled_view(last_frame_texture, level + 1);
++				job.hiz = OneFrame::sampled_view(hiz_texture, p_ssr_buffers.mipmaps);
++				job.normal = OneFrame::native(normal_roughness_texture);
++				job.levels = OneFrame::native(mip_level_texture);
++				job.level = level;
++				job.mip_count = p_ssr_buffers.mipmaps;
++				job.address = RD::get_singleton()->buffer_get_device_address(ssr.ubo);
++			}
++		}
+ 		RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_ssr_buffers.size.width, p_ssr_buffers.size.height, 1);
++		OneFrame::disarm();
+
+ 		RD::get_singleton()->compute_list_end();
+ 	}
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -2816,6 +2816,9 @@
+
+ void RenderingDeviceDriverVulkan::texture_free(TextureID p_texture) {
+ 	TextureInfo *tex_info = (TextureInfo *)p_texture.id;
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++	if (has_native_handoff()) OneFrame::drop_view(uint64_t(tex_info->vk_view));
++#endif
+ 	vkDestroyImageView(vk_device, tex_info->vk_view, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_IMAGE_VIEW));
+ 	if (tex_info->allocation.handle) {
+ 		if (!Engine::get_singleton()->is_extra_gpu_memory_tracking_enabled()) {
+@@ -4801,10 +4804,18 @@
+ 	// Bookkeep.
+ 	ShaderInfo *shader_info_ptr = VersatileResource::allocate<ShaderInfo>(resources_allocator);
+ 	*shader_info_ptr = shader_info;
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++	if (has_native_handoff() && stage_count == 1 && strcmp(p_shader_container->shader_name.get_data(), "ScreenSpaceReflectionShaderRD:0") == 0) {
++		OneFrame::trace_code(uint64_t(shader_info_ptr), decoded_spirv);
++	}
++#endif
+ 	return ShaderID(shader_info_ptr);
+ }
+
+ void RenderingDeviceDriverVulkan::shader_free(ShaderID p_shader) {
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++	OneFrame::trace_code(p_shader.id, {});
++#endif
+ 	ShaderInfo *shader_info = (ShaderInfo *)p_shader.id;
+
+ 	for (uint32_t i = 0; i < shader_info->vk_descriptor_set_layouts.size(); i++) {
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -29,6 +29,7 @@
+ /**************************************************************************/
+
+ #include "servers/rendering/renderer_rd/one_frame.h"
++#include <vector>
+ #include "core/io/json.h"
+ #include "render_forward_clustered.h"
+
+@@ -1626,6 +1627,7 @@
+
+ 		RendererRD::Fog::VolumetricFogSettings settings;
+ 		settings.rb_size = size;
++		if (p_render_buffers->get_view_count() == 1) settings.studio_target = p_render_buffers->get_render_target();
+ 		settings.time = time;
+ 		settings.is_using_radiance_octmap_array = is_using_radiance_octmap_array();
+ 		settings.max_cluster_elements = RendererRD::LightStorage::get_singleton()->get_max_cluster_elements();
+@@ -1831,6 +1833,17 @@
+ 	}
+ 	return count;
+ }
++
++// Only the directional passes inside this scope can consume an order grant.
++// Cache full keys and a permutation, never mesh handles or caster data.
++namespace {
++struct ShadowOrderScope {
++	RID target;
++	Vector2i size;
++	uint32_t cascade;
++};
++thread_local ShadowOrderScope shadow_order;
++} // namespace
+
+ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices, OneFrame::Passes &work) {
+ 	// Render shadows while GI is rendering, due to how barriers are handled, this should happen at the same time
+@@ -1966,8 +1979,12 @@
+ 		for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
+ 			const int index = p_render_data->directional_shadows[i];
+ 			const int64_t mapped = rt_mapped.is_empty() ? -1 : rt_shadows.find(index); // (the traced light's cascades hold only what is not traced)
++			if (i < 4 && (work.active & OneFrame::SUN) && work.target.is_valid()) {
++				shadow_order = { work.target, rb->get_internal_size(), i };
++			}
+ 			const PagedArray<RenderGeometryInstance *> &casters = mapped >= 0 ? rt_mapped_casters[mapped] : p_render_data->render_shadows[index].instances;
+ 			_render_shadow_pass(p_render_data->render_shadows[index].light, p_render_data->shadow_atlas, p_render_data->render_shadows[index].pass, casters, lod_distance_multiplier, shadow_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
++			shadow_order = {};
+ 		}
+ 		//render positional shadows
+ 		for (uint32_t i = 0; i < p_render_data->shadows.size(); i++) {
+@@ -1982,7 +1999,42 @@
+ 	}
+
+ 	if (render_shadows) {
+-		_render_shadow_end();
++		// A directional atlas was cleared in full before GI. On devices that
++		// benefit from tile locality, keep all cascades in one hardware pass.
++		// A positional atlas may need partial clears and must stay separate.
++		RD *rd = RD::get_singleton();
++		const auto &passes = scene_state.shadow_passes;
++		const RID atlas = light_storage->direction_shadow_get_fb();
++		bool eligible = (work.active & OneFrame::SUN) && work.target.is_valid() &&
++				p_render_data->shadows.is_empty() && rt_shadows.is_empty() && passes.size() >= 2 &&
++				passes.size() == p_render_data->directional_shadows.size() && atlas.is_valid();
++		const Size2i size = eligible ? Size2i(rd->framebuffer_get_size(atlas)) : Size2i();
++		if (eligible) {
++			for (const auto &cascade : passes) {
++				if (cascade.framebuffer != atlas || cascade.clear_depth || cascade.pass_mode != PASS_MODE_SHADOW ||
++						!cascade.rect.has_area() || !Rect2i(Point2i(), size).encloses(cascade.rect)) {
++					eligible = false;
++					break;
++				}
++			}
++		}
++		const uint64_t token = eligible ? OneFrame::offer(work.target, size, RD::STUDIO_ATLAS, passes.size()) : 0;
++		const RD::DrawListID list = token ? rd->draw_list_begin(atlas, RD::DRAW_DEFAULT_ALL) : RD::INVALID_ID;
++		if (list != RD::INVALID_ID) {
++			const RD::FramebufferFormatID format = rd->framebuffer_get_format(atlas);
++			for (const auto &shadow_pass : passes) {
++				rd->draw_list_set_viewport(list, shadow_pass.rect);
++				rd->draw_list_disable_scissor(list); // reset to this viewport
++				RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
++				render_list_parameters.framebuffer_format = format;
++				_render_list(list, format, &render_list_parameters, 0, render_list_parameters.element_count);
++			}
++			rd->draw_list_end();
++			OneFrame::effect_done(token, RD::STUDIO_ATLAS, true);
++		} else {
++			if (token) OneFrame::effect_done(token, RD::STUDIO_ATLAS, false);
++			_render_shadow_end();
++		}
+ 	}
+
+ 	if (rt_sun_light.is_valid()) {
+@@ -3963,7 +4015,49 @@
+ 	uint32_t render_list_from = render_list[RENDER_LIST_SECONDARY].elements.size();
+ 	_fill_render_list(RENDER_LIST_SECONDARY, &render_data, pass_mode, false, false, false, true);
+ 	uint32_t render_list_size = render_list[RENDER_LIST_SECONDARY].elements.size() - render_list_from;
+-	render_list[RENDER_LIST_SECONDARY].sort_by_key_range(render_list_from, render_list_size);
++	const uint64_t order = shadow_order.target.is_valid() && render_list_size >= 2 && render_list_size <= 16384 ?
++			OneFrame::offer(shadow_order.target, shadow_order.size, RD::STUDIO_SHADOW_ORDER) : 0;
++	if (order) {
++		struct Entry {
++			uint64_t major, minor;
++			uint32_t index;
++		};
++		struct Less {
++			bool operator()(const Entry &a, const Entry &b) const {
++				return a.major == b.major ? a.minor < b.minor : a.major < b.major;
++			}
++		};
++		static thread_local std::vector<Entry> saved[4];
++		auto &keys = saved[shadow_order.cascade];
++		auto **items = render_list[RENDER_LIST_SECONDARY].elements.ptr() + render_list_from;
++		bool same = keys.size() == render_list_size;
++		if (same) {
++			for (const Entry &e : keys) {
++				const auto &k = items[e.index]->sort;
++				if (e.major != k.sort_key2 || e.minor != k.sort_key1) {
++					same = false;
++					break;
++				}
++			}
++		}
++		if (!same) {
++			keys.resize(render_list_size);
++			for (uint32_t i = 0; i < render_list_size; ++i) {
++				keys[i] = { items[i]->sort.sort_key2, items[i]->sort.sort_key1, i };
++			}
++			// Same sort and comparator, including ordering of equal keys.
++			SortArray<Entry, Less> sorter;
++			sorter.sort(keys.data(), render_list_size);
++		}
++		static thread_local std::vector<GeometryInstanceSurfaceDataCache *> ordered;
++		ordered.reserve(render_list_size);
++		for (const Entry &e : keys) ordered.push_back(items[e.index]);
++		std::copy(ordered.begin(), ordered.end(), items);
++		ordered.clear();
++		OneFrame::effect_done(order, RD::STUDIO_SHADOW_ORDER, true);
++	} else {
++		render_list[RENDER_LIST_SECONDARY].sort_by_key_range(render_list_from, render_list_size);
++	}
+ 	_fill_instance_data(RENDER_LIST_SECONDARY, p_render_info ? p_render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW] : (int *)nullptr, render_list_from, render_list_size, false);
+
+ 	{
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -10424,6 +10424,7 @@
+ 	ClassDB::bind_method(D_METHOD("studio_geometry_time", "task"), &RenderingDevice::studio_geometry_time, DEFVAL(0));
+ 	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_passes", "target", "request"), &OneFrame::studio_passes);
+ 	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_passes_state"), &OneFrame::studio_passes_state);
++	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_effects_state"), &OneFrame::studio_effects_state);
+ 	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_route_temporal", "target", "size", "trial"), &OneFrame::route_temporal);
+ 	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_temporal_state", "target"), &OneFrame::studio_temporal_state);
+ 	ClassDB::bind_method(D_METHOD("native_jobs_get"), &RenderingDevice::native_jobs_get);
+--- a/servers/rendering/renderer_rd/environment/fog.h
++++ b/servers/rendering/renderer_rd/environment/fog.h
+@@ -373,6 +373,7 @@
+ 	};
+
+ 	struct VolumetricFogSettings {
++		RID studio_target;
+ 		Vector2i rb_size;
+ 		double time;
+ 		bool is_using_radiance_octmap_array;
+--- a/drivers/metal/rendering_shader_container_metal.cpp
++++ b/drivers/metal/rendering_shader_container_metal.cpp
+@@ -43,6 +43,43 @@
+ #include <spirv_msl.hpp>
+ #include <spirv_parser.hpp>
+
++// Reuse the Vulkan pipeline's SPIR-V for the entire hierarchical ray march.
++// The native texture is the backing image. Clamp its only filtered sample
++// to the same mip that the Vulkan history view exposes at LOD zero.
++std::string studio_trace_source(const Vector<uint8_t> &code, uint32_t level) {
++	using namespace spirv_cross;
++	try {
++		CompilerMSL compiler(reinterpret_cast<const uint32_t *>(code.ptr()), code.size() / 4);
++		auto options = compiler.get_msl_options();
++		options.set_msl_version(2, 3);
++		compiler.set_msl_options(options);
++		for (uint32_t i = 0; i <= 6; ++i) {
++			MSLResourceBinding slot;
++			slot.stage = spv::ExecutionModelGLCompute;
++			slot.binding = i == 6 ? kPushConstBinding : i;
++			slot.desc_set = i == 6 ? kPushConstDescSet : 0;
++			slot.count = 1;
++			slot.msl_texture = i;
++			slot.msl_buffer = i == 6 ? 1 : 0;
++			compiler.add_msl_resource_binding(slot);
++			if (i < 3) {
++				MSLConstexprSampler sampler;
++				if (i == 0) {
++					sampler.min_filter = sampler.mag_filter = MSL_SAMPLER_FILTER_LINEAR;
++					sampler.mip_filter = MSL_SAMPLER_MIP_FILTER_LINEAR;
++					sampler.lod_clamp_enable = true;
++					sampler.lod_clamp_min = sampler.lod_clamp_max = float(level);
++				}
++				compiler.remap_constexpr_sampler_by_binding(0, i, sampler);
++			}
++		}
++		compiler.rename_entry_point("main", "studio_trace", spv::ExecutionModelGLCompute);
++		return compiler.compile();
++	} catch (const std::exception &) {
++		return {};
++	}
++}
++
+ void RenderingShaderContainerMetal::_initialize_toolchain_properties() {
+ 	if (compiler_props.is_valid()) {
+ 		return;

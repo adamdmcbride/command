@@ -1,0 +1,53 @@
+--- a/src/microsoft/vulkan/dzn_cmd_buffer.c
++++ b/src/microsoft/vulkan/dzn_cmd_buffer.c
+@@ -5811,6 +5811,50 @@
+                                           firstVertex, firstInstance);
+       }
+    }
++}
++
++/* Studio lends the list to one indexed depth draw. Preserve normal
++ * binding, multiview, diagnostic and failed-recording behavior. */
++static void *
++dzn_prepare_shadow(void *buffer, uint32_t count, uint32_t instances,
++                   uint32_t first, uint64_t *out)
++{
++   VK_FROM_HANDLE(dzn_cmd_buffer, cmd, (VkCommandBuffer)buffer);
++   const struct dzn_graphics_pipeline *pipe = (const struct dzn_graphics_pipeline *)
++      cmd->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].pipeline;
++   const D3D12_INDEX_BUFFER_VIEW *ib = &cmd->state.ib.view;
++   unsigned bytes = ib->Format == DXGI_FORMAT_R32_UINT ? 4 :
++                    ib->Format == DXGI_FORMAT_R16_UINT ? 2 : 0;
++   if (!count || !instances || !pipe || !out || !cmd->cmdlist ||
++       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       vk_command_buffer_has_error(&cmd->vk) ||
++       !cmd->state.render.attachments.depth.iview ||
++       cmd->state.render.attachments.color_count || cmd->state.render.view_mask ||
++       pipe->ia.triangle_fan || pipe->ia.topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
++       pipe->multiview.view_mask != 1 || !bytes || !ib->BufferLocation ||
++       ((uint64_t)first + count) * bytes > ib->SizeInBytes || dzn_report_skip(count))
++      return NULL;
++
++   cmd->state.sysvals.gfx.first_vertex = 0;
++   cmd->state.sysvals.gfx.base_instance = 0;
++   cmd->state.sysvals.gfx.is_indexed_draw = true;
++   cmd->state.sysvals.gfx.view_index = 0;
++   cmd->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].dirty |=
++      DZN_CMD_BINDPOINT_DIRTY_SYSVALS;
++   if (dzn_cmd_buffer_prepare_draw(cmd, true) != VK_SUCCESS)
++      return NULL;
++   dzn_report_serial(cmd);
++   dzn_report_draw(cmd, true, count, instances, first, 0);
++   return cmd->cmdlist;
++}
++
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++dzn_GetDeviceProcAddr(VkDevice device, const char *name)
++{
++   if (device && name && !strcmp(name, "vkCmdPrepareD3D12ShadowV1CMD"))
++      return (PFN_vkVoidFunction)dzn_prepare_shadow;
++   VK_FROM_HANDLE(vk_device, vk, device);
++   return vk_device_get_proc_addr(vk, name);
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL

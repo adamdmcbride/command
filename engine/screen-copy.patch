@@ -1,0 +1,344 @@
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -3438,5 +3438,5 @@
+-		if (scene_state.used_screen_texture) {
+-			// Copy screen texture to backbuffer so we can read from it
+-			_render_buffers_copy_screen_texture(p_render_data);
+-			screen_copy = true;
+-		}
++		if (scene_state.used_screen_texture) {
++			// Copy screen texture to backbuffer so we can read from it
++			_render_buffers_copy_screen_texture(p_render_data, work.target.is_valid() ? &work.layout : nullptr);
++			screen_copy = true;
++		}
+--- a/servers/rendering/renderer_rd/one_frame.h
++++ b/servers/rendering/renderer_rd/one_frame.h
+@@ -29,4 +29,9 @@
+-		uint32_t request = 0, available = 0, used = 0, active = 0, layout = 0;
+-	};
+-
+-private:
++		uint32_t request = 0, available = 0, used = 0, active = 0, layout = 0;
++	};
++	// Layout bits 0..3 describe the light set and 6..8 authored sampling.
++	enum Copy : uint32_t {
++		SCREEN = 1 << 9, CAN_TRANSFER = 1 << 10, CAN_METAL = 1 << 11,
++		TRANSFER = 1 << 12, METAL = 1 << 13, DECLINED = 1 << 14
++	};
++
++private:
+@@ -34,4 +39,6 @@
+-	static inline uint32_t pass_request = 0;
+-	static inline uint64_t pass_result = 0;
+-
+-public:
++	static inline uint32_t pass_request = 0;
++	static inline uint64_t pass_result = 0;
++	static inline uint64_t copy_token = 0;
++	static inline uint32_t copy_result = 0;
++
++public:
+@@ -39,5 +46,9 @@
+-		MutexLock lock(mutex);
+-		if (!required) return;
+-		if (p_target != pass_target) pass_result = 0;
+-		pass_target = p_target;
+-		pass_request = p_request;
++		MutexLock lock(mutex);
++		if (!required) return;
++		if (p_target != pass_target) {
++			pass_result = 0;
++			copy_result = 0;
++			++copy_token;
++		}
++		pass_target = p_target;
++		pass_request = p_request;
+@@ -45,10 +56,21 @@
+-	static uint64_t studio_passes_state() {
+-		MutexLock lock(mutex);
+-		return pass_result;
+-	}
+-	static Passes begin_passes(RID p_target) {
+-		if (!required || !p_target.is_valid()) return {};
+-		MutexLock lock(mutex);
+-		return pass_target == p_target ? Passes{ p_target, pass_request } : Passes{};
+-	}
+-	static void finish_passes(const Passes &p) {
++	static uint64_t studio_passes_state() {
++		MutexLock lock(mutex);
++		return pass_result | (uint64_t(copy_result) << 48);
++	}
++	static uint64_t native_copy_token() {
++		MutexLock lock(mutex);
++		return copy_token;
++	}
++	static void finish_copy(uint64_t p_token, bool p_taken) {
++		MutexLock lock(mutex);
++		if (p_token == copy_token) copy_result = p_taken ? METAL : (DECLINED | TRANSFER);
++	}
++	static Passes begin_passes(RID p_target) {
++		if (!required || !p_target.is_valid()) return {};
++		MutexLock lock(mutex);
++		if (pass_target != p_target) return {};
++		++copy_token;
++		copy_result = 0;
++		return Passes{ p_target, pass_request };
++	}
++	static void finish_passes(const Passes &p) {
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -32,4 +32,5 @@
+-
+-#include "servers/rendering/renderer_rd/one_mode.h"
+-
+-#ifdef WINDOWS_ENABLED
++
++#include "servers/rendering/renderer_rd/one_mode.h"
++#include "servers/rendering/renderer_rd/one_frame.h"
++
++#ifdef WINDOWS_ENABLED
+@@ -367,5 +368,5 @@
+-}
+-
+-void RendererSceneRenderRD::_render_buffers_copy_screen_texture(const RenderDataRD *p_render_data) {
+-	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+-	ERR_FAIL_COND(rb.is_null());
++}
++
++void RendererSceneRenderRD::_render_buffers_copy_screen_texture(const RenderDataRD *p_render_data, uint32_t *r_layout) {
++	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
++	ERR_FAIL_COND(rb.is_null());
+@@ -398,6 +399,34 @@
+-		RID dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, texture_name, v, 0);
+-
+-		if (can_use_storage) {
+-			copy_effects->copy_to_rect(texture, dest, Rect2i(0, 0, size.x, size.y));
+-		} else {
+-			RID fb = FramebufferCacheRD::get_singleton()->get_cache(dest);
++		RID dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, texture_name, v, 0);
++
++		bool copied = false;
++		if (r_layout && rb->get_view_count() == 1) {
++			RD *rd = RD::get_singleton();
++			const RID target = rb->get_render_target();
++			const auto from = rd->texture_get_format(texture);
++			const auto to = rd->texture_get_format(dest);
++			const bool transfer = can_use_storage && internal_size_matches && texture != dest &&
++					from.width == to.width && from.height == to.height && from.width == uint32_t(size.x) && from.height == uint32_t(size.y) &&
++					from.format == RD::DATA_FORMAT_R16G16B16A16_SFLOAT && to.format == from.format &&
++					from.samples == RD::TEXTURE_SAMPLES_1 && to.samples == from.samples &&
++					(from.usage_bits & RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT) && (to.usage_bits & RD::TEXTURE_USAGE_CAN_COPY_TO_BIT);
++			bool native = false;
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++			native = transfer && !OneFrame::restricted && rd->get_device_driver()->has_native_handoff();
++#endif
++			*r_layout |= OneFrame::SCREEN;
++			if (transfer) *r_layout |= OneFrame::CAN_TRANSFER;
++			if (native) *r_layout |= OneFrame::CAN_METAL;
++			const bool direct = rd->prefer_alternate(target, transfer, size, RD::STUDIO_TRANSFER);
++			const bool metal = rd->prefer_alternate(target, native, size, RD::STUDIO_METAL_COPY, direct);
++			if (direct || metal) {
++				copied = rd->studio_screen_copy(texture, dest, size, metal ? OneFrame::native_copy_token() : 0) == OK;
++				if (!copied) *r_layout |= OneFrame::DECLINED;
++				else if (!metal) *r_layout |= OneFrame::TRANSFER;
++			}
++		}
++		// The shader remains the same-frame fallback. Preserve the mip chain
++		// below, including for shaders that explicitly fetch nonzero levels.
++		if (can_use_storage) {
++			if (!copied) copy_effects->copy_to_rect(texture, dest, Rect2i(0, 0, size.x, size.y));
++		} else {
++			RID fb = FramebufferCacheRD::get_singleton()->get_cache(dest);
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.h
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.h
+@@ -114,5 +114,5 @@
+-	void _process_compositor_effects(RSE::CompositorEffectCallbackType p_callback_type, const RenderDataRD *p_render_data);
+-	void _render_buffers_ensure_screen_texture(const RenderDataRD *p_render_data);
+-	void _render_buffers_copy_screen_texture(const RenderDataRD *p_render_data);
+-	void _render_buffers_ensure_depth_texture(const RenderDataRD *p_render_data);
+-	void _render_buffers_copy_depth_texture(const RenderDataRD *p_render_data, bool p_use_msaa = false);
++	void _process_compositor_effects(RSE::CompositorEffectCallbackType p_callback_type, const RenderDataRD *p_render_data);
++	void _render_buffers_ensure_screen_texture(const RenderDataRD *p_render_data);
++	void _render_buffers_copy_screen_texture(const RenderDataRD *p_render_data, uint32_t *r_layout = nullptr);
++	void _render_buffers_ensure_depth_texture(const RenderDataRD *p_render_data);
++	void _render_buffers_copy_depth_texture(const RenderDataRD *p_render_data, bool p_use_msaa = false);
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -32,4 +32,5 @@
+-
+-#include "servers/rendering/renderer_rd/one_mode.h"
+-#include "render_scene_buffers_rd.compat.inc"
+-
++
++#include "servers/rendering/renderer_rd/one_mode.h"
++#include "servers/rendering/renderer_rd/one_frame.h"
++#include "render_scene_buffers_rd.compat.inc"
++
+@@ -808,4 +809,7 @@
+-
+-	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+-	if (p_msaa) {
+-		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
++
++	uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
++	if (OneFrame::required && !p_msaa && p_storage) {
++		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
++	}
++	if (p_msaa) {
++		usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -31,4 +31,7 @@
+-#include "rendering_device.h"
+-#include "renderer_rd/one_frame.h"
+-#include "rendering_device.compat.inc"
+-
++#include "rendering_device.h"
++#include "renderer_rd/one_frame.h"
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++#include <Metal/Metal.hpp>
++#endif
++#include "rendering_device.compat.inc"
++
+@@ -3506,6 +3509,57 @@
+-}
+-#endif
+-
+-Error RenderingDevice::texture_copy(RID p_from_texture, RID p_to_texture, const Vector3 &p_from, const Vector3 &p_to, const Vector3 &p_size, uint32_t p_src_mipmap, uint32_t p_dst_mipmap, uint32_t p_src_layer, uint32_t p_dst_layer) {
+-	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+-
++}
++#endif
++
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++namespace {
++// Only the root's single-view, level-zero RGBA16F copy can reach this
++// encoder. The render graph owns the same source and destination hazards
++// for both encoders. KosmicKrisp invokes the handoff synchronously.
++struct StudioScreenCopy {
++	RDD::TextureID from, to;
++	RDD::TextureCopyRegion region;
++	uint64_t token;
++	MTL::Texture *src = nullptr, *dst = nullptr;
++	bool taken = false;
++
++	static void encode(void *, void *p_buffer, void *, void *p_fence, void *p_context) {
++		auto &copy = *static_cast<StudioScreenCopy *>(p_context);
++		if (!p_buffer || !p_fence) return;
++		auto *blit = static_cast<MTL4::CommandBuffer *>(p_buffer)->computeCommandEncoder();
++		if (!blit) return;
++		auto *fence = static_cast<MTL::Fence *>(p_fence);
++		blit->waitForFence(fence, MTL::StageAll);
++		blit->copyFromTexture(copy.src, 0, 0, copy.dst, 0, 0, 1, 1);
++		blit->updateFence(fence, MTL::StageAll);
++		blit->endEncoding();
++		copy.taken = true;
++	}
++
++	static void record(RDD *p_driver, RDD::CommandBufferID p_buffer, void *p_data) {
++		auto *copy = static_cast<StudioScreenCopy *>(p_data);
++		if (copy->src && copy->dst) {
++			p_driver->command_native_handoff(p_buffer, encode, copy);
++		}
++		if (!copy->taken) {
++			p_driver->command_copy_texture(p_buffer, copy->from, RDD::TEXTURE_LAYOUT_COPY_SRC_OPTIMAL,
++					copy->to, RDD::TEXTURE_LAYOUT_COPY_DST_OPTIMAL, copy->region);
++		}
++		OneFrame::finish_copy(copy->token, copy->taken);
++		RD::get_singleton()->native_job_note("metal_screen_copy", true, copy->taken,
++				copy->taken ? String() : String("Metal declined, copied with Vulkan"));
++		memdelete(copy);
++	}
++};
++} // namespace
++#endif
++
++Error RenderingDevice::studio_screen_copy(RID p_from, RID p_to, Vector2i p_size, uint64_t p_token) {
++	return _copy_region(p_from, p_to, Vector3(), Vector3(), Vector3(p_size.x, p_size.y, 1), 0, 0, 0, 0, p_token);
++}
++
++Error RenderingDevice::texture_copy(RID p_from_texture, RID p_to_texture, const Vector3 &p_from, const Vector3 &p_to, const Vector3 &p_size, uint32_t p_src_mipmap, uint32_t p_dst_mipmap, uint32_t p_src_layer, uint32_t p_dst_layer) {
++	return _copy_region(p_from_texture, p_to_texture, p_from, p_to, p_size, p_src_mipmap, p_dst_mipmap, p_src_layer, p_dst_layer, 0);
++}
++
++Error RenderingDevice::_copy_region(RID p_from_texture, RID p_to_texture, const Vector3 &p_from, const Vector3 &p_to, const Vector3 &p_size, uint32_t p_src_mipmap, uint32_t p_dst_mipmap, uint32_t p_src_layer, uint32_t p_dst_layer, uint64_t p_token) {
++	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
++
+@@ -3583,4 +3637,33 @@
+-	}
+-
+-	draw_graph.add_texture_copy(src_tex->driver_id, src_tex->draw_tracker, dst_tex->driver_id, dst_tex->draw_tracker, copy_region);
+-
++	}
++
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++	if (p_token && driver->has_native_handoff() && !OneFrame::restricted && OneFrame::verified(this)) {
++		auto *copy = memnew(StudioScreenCopy);
++		copy->from = src_tex->driver_id;
++		copy->to = dst_tex->driver_id;
++		copy->region = copy_region;
++		copy->token = p_token;
++		auto native = [&](RID p_rid) {
++			return static_cast<MTL::Texture *>(driver->native_texture_get(get_driver_resource(DRIVER_RESOURCE_TEXTURE, p_rid)));
++		};
++		auto compatible = [&](MTL::Texture *p_texture) {
++			return p_texture && p_texture->textureType() == MTL::TextureType2D && p_texture->sampleCount() == 1 &&
++					p_texture->pixelFormat() == MTL::PixelFormatRGBA16Float &&
++					p_texture->width() == uint32_t(copy_region.size.x) && p_texture->height() == uint32_t(copy_region.size.y);
++		};
++		copy->src = native(p_from_texture);
++		copy->dst = native(p_to_texture);
++		static const bool refuse = OS::get_singleton()->get_environment("COMMAND_TEST_DECLINE_SCREEN_COPY") == "1";
++		if (refuse || !compatible(copy->src) || !compatible(copy->dst) || copy->src == copy->dst) copy->src = nullptr;
++		CallbackResource resources[2];
++		resources[0].rid = p_from_texture;
++		resources[0].usage = CALLBACK_RESOURCE_USAGE_COPY_FROM;
++		resources[1].rid = p_to_texture;
++		resources[1].usage = CALLBACK_RESOURCE_USAGE_COPY_TO;
++		if (driver_callback_add(StudioScreenCopy::record, copy, VectorView<CallbackResource>(resources, 2)) == OK) return OK;
++		memdelete(copy);
++	}
++#endif
++	if (p_token) OneFrame::finish_copy(p_token, false);
++	draw_graph.add_texture_copy(src_tex->driver_id, src_tex->draw_tracker, dst_tex->driver_id, dst_tex->draw_tracker, copy_region);
++
+--- a/servers/rendering/rendering_device.h
++++ b/servers/rendering/rendering_device.h
+@@ -2071,5 +2071,6 @@
+-	// Jobs handed to something native (MetalFX): whether each was taken, why not, and what it cost. Read from any
+-	// thread. Costs are measured only while asked for, as it takes three timestamps and an empty hand-off a frame.
+-	enum StudioTask { STUDIO_GEOMETRY, STUDIO_LIGHTING, STUDIO_DEPTH, STUDIO_POST, STUDIO_TASK_COUNT };
+-	void studio_geometry(RID p_viewport, RID p_target, uint64_t p_epoch, bool p_split, bool p_measure, int p_task = STUDIO_GEOMETRY);
+-	double studio_geometry_time(int p_task = STUDIO_GEOMETRY);
++	// Jobs handed to something native (MetalFX): whether each was taken, why not, and what it cost. Read from any
++	// thread. Costs are measured only while asked for, as it takes three timestamps and an empty hand-off a frame.
++	enum StudioTask { STUDIO_GEOMETRY, STUDIO_LIGHTING, STUDIO_DEPTH, STUDIO_POST, STUDIO_TRANSFER, STUDIO_METAL_COPY, STUDIO_TASK_COUNT };
++	Error studio_screen_copy(RID p_from, RID p_to, Vector2i p_size, uint64_t p_token);
++	void studio_geometry(RID p_viewport, RID p_target, uint64_t p_epoch, bool p_split, bool p_measure, int p_task = STUDIO_GEOMETRY);
++	double studio_geometry_time(int p_task = STUDIO_GEOMETRY);
+@@ -2095,4 +2096,5 @@
+-		uint32_t layout = UINT32_MAX;
+-	} pass_trials[STUDIO_TASK_COUNT];
+-	void _read_geometry_time();
+-
++		uint32_t layout = UINT32_MAX;
++	} pass_trials[STUDIO_TASK_COUNT];
++	Error _copy_region(RID p_from_texture, RID p_to_texture, const Vector3 &p_from, const Vector3 &p_to, const Vector3 &p_size, uint32_t p_src_mipmap, uint32_t p_dst_mipmap, uint32_t p_src_layer, uint32_t p_dst_layer, uint64_t p_token);
++	void _read_geometry_time();
++
+--- a/servers/rendering/rendering_device_graph.cpp
++++ b/servers/rendering/rendering_device_graph.cpp
+@@ -2131,4 +2131,9 @@
+-	RecordedDriverCallbackCommand *command = static_cast<RecordedDriverCallbackCommand *>(_allocate_command(sizeof(RecordedDriverCallbackCommand), command_index));
+-	command->type = RecordedCommand::TYPE_DRIVER_CALLBACK;
+-	command->callback = p_callback;
+-	command->userdata = p_userdata;
++	RecordedDriverCallbackCommand *command = static_cast<RecordedDriverCallbackCommand *>(_allocate_command(sizeof(RecordedDriverCallbackCommand), command_index));
++	command->type = RecordedCommand::TYPE_DRIVER_CALLBACK;
++	// A copy callback may emit a Vulkan transfer in place of its native
++	// operation. Include the same stage in barriers as add_texture_copy.
++	if (p_usages.size() == 2 && p_usages[0] == RESOURCE_USAGE_COPY_FROM && p_usages[1] == RESOURCE_USAGE_COPY_TO) {
++		command->self_stages = RDD::PIPELINE_STAGE_COPY_BIT;
++	}
++	command->callback = p_callback;
++	command->userdata = p_userdata;

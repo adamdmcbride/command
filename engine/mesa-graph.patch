@@ -1,0 +1,417 @@
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 639c870..41bb179 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -12,4 +12,9 @@
+ #include "kk_entrypoints.h"
+ #include "kk_image.h"
++#include "kk_physical_device.h"
++#include "kosmickrisp/bridge/mtl_compiler.h"
++#include "kosmickrisp/bridge/mtl_encoder.h"
++#include "kosmickrisp/bridge/mtl_render_state.h"
++#include "kosmickrisp/bridge/mtl_texture.h"
+ #include "kk_instance.h"
+ #include "kk_sync.h"
+@@ -125,4 +130,158 @@ kk_bind_drawable_to_vkimage(VkImage vk_image, void *drawable)
+ }
+
++/* Dedicated WSI command buffers only. The generic Mesa blit is still the
++ * fallback for any unsupported source, destination or failed pipeline. */
++extern const char *command_present_source(void);
++
++struct kk_present {
++   struct kk_device *dev;
++   mtl_render_pipeline_state *pipeline;
++   struct kk_bo *bindings;
++   mtl_texture *textures[4];
++};
++
++static void
++kk_present_release(void *state)
++{
++   struct kk_present *p = state;
++   if (p->bindings)
++      kk_destroy_bo(p->dev, p->bindings);
++   mtl_release(p->pipeline);
++   vk_free(&p->dev->vk.alloc, p);
++}
++
++static void *
++kk_present_pipeline(VkDevice device, VkFormat format, bool opaque,
++                    uint32_t count, const VkImage *sources)
++{
++   VK_FROM_HANDLE(kk_device, dev, device);
++   enum mtl_pixel_format target;
++   if (format == VK_FORMAT_B8G8R8A8_UNORM)
++      target = MTL_PIXEL_FORMAT_B8G8R8A8_UNORM;
++   else if (format == VK_FORMAT_B8G8R8A8_SRGB)
++      target = MTL_PIXEL_FORMAT_B8G8R8A8_SRGB;
++   else
++      return NULL;
++
++   if (!count || count > 4)
++      return NULL;
++
++   mtl_library *lib = mtl_new_library(dev->mtl_compiler_handle,
++      command_present_source(), kk_device_physical(dev)->info.msl_version,
++      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   if (!lib)
++      return NULL;
++
++   mtl_function_descriptor *vs =
++      mtl_new_library_function_descriptor(lib, "present_vertex");
++   mtl_function_descriptor *fs = mtl_new_library_function_descriptor(
++      lib, opaque ? "present_opaque" : "present_rgba");
++   mtl_render_pipeline_descriptor *desc = mtl_new_render_pipeline_descriptor();
++   mtl_render_pipeline_state *pipeline = NULL;
++   if (vs && fs && desc) {
++      mtl_render_pipeline_descriptor_set_vertex_shader(desc, vs);
++      mtl_render_pipeline_descriptor_set_fragment_shader(desc, fs);
++      mtl_render_pipeline_descriptor_set_input_primitive_topology(
++         desc, MTL_PRIMITIVE_TOPOLOGY_CLASS_TRIANGLE);
++      mtl_render_pipeline_descriptor_set_color_attachment_format(desc, 0, target);
++      mtl_render_pipeline_descriptor_set_raster_sample_count(desc, 1);
++      pipeline = mtl_new_render_pipeline(dev->mtl_compiler_handle, desc);
++   }
++   mtl_release(desc);
++   mtl_release(fs);
++   mtl_release(vs);
++   mtl_release(lib);
++   if (!pipeline)
++      return NULL;
++
++   /* Each Vulkan source belongs to this swapchain for its entire lifetime.
++    * Bindings are immutable, including while other images are in flight. */
++   struct kk_present *p = vk_zalloc(&dev->vk.alloc, sizeof(*p), 8,
++                                     VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!p) {
++      mtl_release(pipeline);
++      return NULL;
++   }
++   p->pipeline = pipeline;
++   p->dev = dev;
++   if (kk_alloc_bo(dev, &dev->vk.base, count * 256, 256, &p->bindings) != VK_SUCCESS ||
++       !p->bindings->cpu || !p->bindings->gpu) {
++      kk_present_release(p);
++      return NULL;
++   }
++   for (uint32_t i = 0; i < count; ++i) {
++      VK_FROM_HANDLE(kk_image, source, sources[i]);
++      mtl_texture *texture = source->planes[0].mtl_handle;
++      if (!texture || source->planes[0].layout.type != MTL_TEXTURE_TYPE_2D ||
++          source->vk.format != format) {
++         kk_present_release(p);
++         return NULL;
++      }
++      p->textures[i] = texture;
++      *(uint64_t *)((char *)p->bindings->cpu + 256 * i) =
++         mtl_texture_get_gpu_resource_id(texture);
++   }
++   return p;
++}
++
++static VkResult
++kk_present_draw(VkCommandBuffer buffer, VkImage from, VkImage to, void *state)
++{
++   VK_FROM_HANDLE(kk_cmd_buffer, cmd, buffer);
++   VK_FROM_HANDLE(kk_image, src, from);
++   VK_FROM_HANDLE(kk_image, dst, to);
++   const struct kk_image_plane *plane = &src->planes[0];
++   struct kk_present *p = state;
++   if (!plane->mtl_handle || !dst->planes[0].mtl_handle ||
++       src->vk.format != dst->vk.format || src->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
++       src->vk.array_layers != 1 || plane->layout.type != MTL_TEXTURE_TYPE_2D ||
++       src->vk.extent.width != dst->vk.extent.width ||
++       src->vk.extent.height != dst->vk.extent.height ||
++       cmd->state.gfx.render_pass_descriptor || cmd->metal.render)
++      return VK_NOT_READY;
++
++   unsigned index = 0;
++   while (index < ARRAY_SIZE(p->textures) && plane->mtl_handle != p->textures[index])
++      ++index;
++   if (index == ARRAY_SIZE(p->textures))
++      return VK_NOT_READY;
++
++   mtl_render_pass_descriptor *pass = mtl_new_render_pass_descriptor();
++   if (!pass)
++      return VK_NOT_READY;
++   mtl_render_pass_attachment_descriptor *color =
++      mtl_render_pass_descriptor_get_color_attachment(pass, 0);
++   if (!color) {
++      mtl_release(pass);
++      return VK_NOT_READY;
++   }
++   kk_cmd_bind_root_to_argument_table(cmd, p->bindings->gpu + 256 * index);
++   mtl_render_pass_attachment_descriptor_set_texture(color, dst->planes[0].mtl_handle);
++   mtl_render_pass_attachment_descriptor_set_load_action(color, MTL_LOAD_ACTION_DONT_CARE);
++   mtl_render_pass_attachment_descriptor_set_store_action(color, MTL_STORE_ACTION_STORE);
++   mtl_render_pass_descriptor_set_render_target_width(pass, src->vk.extent.width);
++   mtl_render_pass_descriptor_set_render_target_height(pass, src->vk.extent.height);
++
++   /* Use the normal encoder start/end so all pending barriers are honored. */
++   cmd->state.gfx.render_pass_descriptor = pass;
++   cs_start_render(cmd);
++   if (!cmd->metal.render) {
++      /* Starting an encoder consumes pending barriers. Never retry that
++       * command buffer through the generic path after this point. */
++      cmd->state.gfx.render_pass_descriptor = NULL;
++      mtl_release(pass);
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++   mtl_render_set_pipeline_state(cmd->metal.render, p->pipeline);
++   struct mtl_viewport viewport = {0, 0, src->vk.extent.width, src->vk.extent.height, 0, 1};
++   mtl_set_viewports(cmd->metal.render, &viewport, 1);
++   mtl_draw_primitives(cmd->metal.render, MTL_PRIMITIVE_TYPE_TRIANGLE, 0, 3, 1, 0);
++   cs_end(cmd);
++   cmd->state.gfx.render_pass_descriptor = NULL;
++   mtl_release(pass);
++   return VK_SUCCESS;
++}
++
+ static void
+ kk_wsi_cmd_blit_image(VkCommandBuffer vk_cmd, const VkBlitImageInfo2 *blit_info,
+@@ -187,4 +346,7 @@ kk_init_wsi(struct kk_physical_device *pdev)
+    wsi->metal.bind_drawable_to_vkimage = kk_bind_drawable_to_vkimage;
+    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
++   wsi->metal.present_pipeline = kk_present_pipeline;
++   wsi->metal.present_release = kk_present_release;
++   wsi->metal.present_draw = kk_present_draw;
+    wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
+    wsi->metal.get_mtl4_command_queue = kk_get_mtl4_command_queue;
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+index a1473df..5250f79 100644
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -185,4 +185,5 @@ libkk = static_library(
+ libvulkan_kosmickrisp = shared_library(
+   'vulkan_kosmickrisp',
++  meson.get_external_property('command_graph_source'),
+   link_whole: [libkk],
+   link_args: [ld_args_build_id, '-Wl,-undefined,dynamic_lookup'],
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index 6a259fa..f794ef1 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -522,4 +522,7 @@ wsi_swapchain_init(const struct wsi_device *wsi,
+
+    chain->blit.queue = NULL;
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   chain->command_graph = NULL;
++#endif
+    if (chain->blit.type != WSI_SWAPCHAIN_NO_BLIT ||
+        (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) ||
+@@ -2487,4 +2490,13 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+
+ #ifdef VK_USE_PLATFORM_METAL_EXT
++   /* A grouped present must never participate in a single-chain trial or
++    * leave its selection live for a subsequent single-chain call. */
++   if (pPresentInfo->swapchainCount > 1 && !queue->internally_synchronized) {
++      for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
++         VK_FROM_HANDLE(wsi_swapchain, chain, pPresentInfo->pSwapchains[i]);
++         if (chain->command_graph && chain->blit.queue == queue)
++            command_graph_interrupt(chain->command_graph, os_time_get_nano());
++      }
++   }
+    /* Prepare all fallback copies before resetting any throttle fence or
+     * consuming application waits. A failed prepare must be retryable. */
+@@ -2510,4 +2522,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+                   pPresentInfo->pResults[j] = result;
+             }
++            if (chain->command_graph && chain->blit.queue == queue &&
++                !queue->internally_synchronized)
++               command_graph_interrupt(chain->command_graph, os_time_get_nano());
+             STACK_ARRAY_FINISH(results);
+             return result;
+@@ -2751,4 +2766,39 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+    }
+
++   /* Keep the same image copy, waits and completion signals. When the
++    * private blit queue is the calling queue, try submitting them together
++    * without the intermediate semaphore. Use one decision for both loops. */
++   bool command_fused = false;
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   void *graph = NULL;
++   if (pPresentInfo->swapchainCount == 1 && !queue->internally_synchronized) {
++      VK_FROM_HANDLE(wsi_swapchain, chain, pPresentInfo->pSwapchains[0]);
++      if (chain->blit.queue == queue)
++         graph = chain->command_graph;
++      if (graph) {
++         /* A lone present ID uses the same per-image timeline signals in
++          * both paths. Keep timings, fences and all other extensions split. */
++         const bool plain = !pPresentInfo->pNext ||
++            (pPresentInfo->pNext == present_ids && !present_ids->pNext) ||
++            (pPresentInfo->pNext == present_ids2 && !present_ids2->pNext);
++         const bool eligible = plain && results[0] == VK_SUCCESS &&
++            pPresentInfo->waitSemaphoreCount == 1 && !needs_timing_command_buffer &&
++            !wsi->disable_unordered_submits &&
++            queue->queue_family_index == 0 && !queue->real_queue &&
++            dev->submit_mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
++            wsi_needs_present_blit(chain,
++               chain->get_wsi_image(chain, pPresentInfo->pImageIndices[0]));
++         command_fused = command_graph_begin(graph, eligible);
++         if (eligible) {
++            struct wsi_image *image =
++               chain->get_wsi_image(chain, pPresentInfo->pImageIndices[0]);
++            command_graph_copy_record(graph, image->blit.copy_ticket,
++                                      image->blit.copy_cost, image->blit.native_copy);
++         }
++      }
++   }
++   int64_t begin = graph ? os_time_get_nano() : 0;
++#endif
++
+    /* Wait on the semaphores from the client, do any blits on this queue, and
+     * signal the per-image semaphores/fences.  If a swapchain uses a separate
+@@ -2773,5 +2823,5 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+             swapchain->get_wsi_image(swapchain, image_index);
+
+-         bool separate_queue_blit = wsi_needs_present_blit(swapchain, image) &&
++         bool separate_queue_blit = !command_fused && wsi_needs_present_blit(swapchain, image) &&
+                                     swapchain->blit.queue != NULL;
+
+@@ -2891,5 +2941,5 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+          continue;
+
+-      bool separate_queue_blit = wsi_needs_present_blit(swapchain, image) &&
++      bool separate_queue_blit = !command_fused && wsi_needs_present_blit(swapchain, image) &&
+                                  swapchain->blit.queue != NULL;
+
+@@ -2933,4 +2983,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+    }
+
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   int64_t end = graph ? os_time_get_nano() : 0;
++#endif
++
+    /* Finally, we can present */
+    const VkPresentRegionsKHR *regions =
+@@ -3010,4 +3064,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+    STACK_ARRAY_FINISH(semaphore_wait_infos);
+    STACK_ARRAY_FINISH(results);
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   if (graph)
++      command_graph_end(graph, begin, end, final_result == VK_SUCCESS);
++#endif
+
+    return final_result;
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index 1772402..bce74fa 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -164,4 +164,7 @@ struct wsi_device {
+       void (*encode_drawable_present)(VkCommandBuffer cmd, void *drawable);
+       /* Required to work around Metal4 presentation bug. */
++      void *(*present_pipeline)(VkDevice, VkFormat, bool, uint32_t, const VkImage *);
++      VkResult (*present_draw)(VkCommandBuffer, VkImage, VkImage, void *);
++      void (*present_release)(void *);
+       void (*cmd_blit_image)(VkCommandBuffer cmd,
+                              const VkBlitImageInfo2 *blit_info,
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 2ad834a..e7cf04c 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -12,4 +12,5 @@
+ #include "util/cnd_monotonic.h"
+ #include "util/timespec.h"
++#include "util/os_time.h"
+ #include "util/u_vector.h"
+
+@@ -367,4 +368,5 @@ struct wsi_metal_swapchain {
+    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
+    bool opaque_composition;
++   void *copy_pipeline;
+    bool studio_eligible, studio_enabled, studio_trace;
+    uint64_t direct_count, copy_count;
+@@ -590,6 +592,26 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
+        * that. This is due to a Metal bug.
+        */
+-      wsi->metal.cmd_blit_image(image->blit.cmd_buffers[i], &blit_info,
+-                                metal_chain->opaque_composition);
++      /* Tag the encoded command, since acquisition can lead presentation
++       * by several frames. Never opt a Studio fallback into this trial. */
++      const bool candidate = metal_chain->copy_pipeline && !metal_chain->studio_enabled &&
++         wsi_metal_drawable_matches(metal_image->drawable, extent.x, extent.y,
++                                    metal_chain->vk_format);
++      uint64_t ticket = candidate ? command_graph_copy_ticket(chain->command_graph) : 0;
++      int64_t start = ticket ? os_time_get_nano() : 0;
++      VkResult draw = VK_NOT_READY;
++      if (ticket & 1)
++         draw = wsi->metal.present_draw(image->blit.cmd_buffers[i], image->image,
++                                        image->blit.image, metal_chain->copy_pipeline);
++      if (draw < 0) {
++         wsi->EndCommandBuffer(image->blit.cmd_buffers[i]);
++         return draw;
++      }
++      bool native = draw == VK_SUCCESS;
++      if (!native)
++         wsi->metal.cmd_blit_image(image->blit.cmd_buffers[i], &blit_info,
++                                   metal_chain->opaque_composition);
++      image->blit.copy_ticket = ticket;
++      image->blit.copy_cost = ticket ? os_time_get_nano() - start : 0;
++      image->blit.native_copy = native;
+
+       img_mem_barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+@@ -901,4 +923,5 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
++   command_graph_destroy(chain->base.command_graph);
+    if (chain->studio_trace)
+       fprintf(stderr, "STUDIO_COMPLETION enabled=%d reused=%llu\n",
+@@ -934,4 +957,6 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+
+    wsi_swapchain_finish(&chain->base);
++   if (chain->copy_pipeline)
++      wsi_chain->wsi->metal.present_release(chain->copy_pipeline);
+
+    vk_free(pAllocator, chain);
+@@ -1050,4 +1075,17 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       chain->blit_context = wsi_create_metal_layer_blit_context();
+
++   if (!is_sw_driver && wsi_device->metal.get_mtl4_command_queue)
++      chain->base.command_graph = command_graph_create(chain->extent.width,
++            chain->extent.height, chain->base.present_mode);
++   if (chain->base.command_graph && wsi_device->metal.present_pipeline &&
++       chain->base.blit.queue && !pCreateInfo->flags && pCreateInfo->imageArrayLayers == 1 &&
++       chain->base.image_count <= 4 &&
++       pCreateInfo->imageColorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
++      VkImage sources[4];
++      for (uint32_t i = 0; i < chain->base.image_count; ++i)
++         sources[i] = chain->images[i].base.image;
++      chain->copy_pipeline = wsi_device->metal.present_pipeline(
++         device, chain->vk_format, opaque_composition, chain->base.image_count, sources);
++   }
+    *swapchain_out = &chain->base;
+
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index 69a66be..a9fda3b 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -171,4 +171,7 @@ struct wsi_image {
+       bool direct, prepared;
+       bool reuse_completion, reused;
++      uint64_t copy_ticket;
++      int64_t copy_cost;
++      bool native_copy;
+       VkResult (*prepare)(const struct wsi_swapchain *,
+                           const struct wsi_image_info *, struct wsi_image *);
+@@ -227,6 +230,19 @@ struct wsi_image_timing_request {
+ };
+
++#ifdef VK_USE_PLATFORM_METAL_EXT
++void *command_graph_create(uint32_t width, uint32_t height, int mode);
++void command_graph_destroy(void *state);
++uint64_t command_graph_copy_ticket(void *state);
++void command_graph_copy_record(void *state, uint64_t ticket, int64_t cost, bool native);
++void command_graph_interrupt(void *state, int64_t now);
++bool command_graph_begin(void *state, bool eligible);
++void command_graph_end(void *state, int64_t begin, int64_t end, bool success);
++#endif
++
+ struct wsi_swapchain {
+    struct vk_object_base base;
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   void *command_graph;
++#endif
+
+    const struct wsi_device *wsi;

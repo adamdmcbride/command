@@ -1,0 +1,291 @@
+--- a/core/io/resource_loader.cpp
++++ b/core/io/resource_loader.cpp
+@@ -332,10 +332,26 @@
+ 	ERR_FAIL_V_MSG(Ref<Resource>(), vformat("No loader found for resource: %s (expected type: %s)", p_path, !p_type_hint.is_empty() ? p_type_hint : "unknown"));
+ }
+ 
++// All bookkeeping except the scope-exit decrement is protected by thread_load_mutex.
++// Count reservations, not just running threads: the worker may not have started yet.
++static SafeNumeric<uint32_t> pending_load_calls;
++struct LoadCallEnd {
++	~LoadCallEnd() { pending_load_calls.decrement(); }
++};
++static LocalVector<ResourceLoader::LoadToken *> cancelled_load_calls;
++static HashMap<String, uint32_t> user_path_counts;
++
+ // This implementation must allow re-entrancy for a task that started awaiting in a deeper stack frame.
+ // The load task token must be manually re-referenced before this is called, which includes threaded runs.
+ void ResourceLoader::_run_load_task(void *p_userdata) {
++	LoadCallEnd end_call;
+ 	ThreadLoadTask &load_task = *(ThreadLoadTask *)p_userdata;
++	// Transfer exactly this invocation's reference to the shutdown thread.
++	// It may be the last reference, and a pool task cannot join itself.
++	auto cancel = [&load_task]() {
++		load_task.status = THREAD_LOAD_FAILED;
++		cancelled_load_calls.push_back(load_task.load_token);
++	};
+ 	int thread_index = WorkerThreadPool::get_singleton()->get_thread_index();
+ 	String thread_waiting_on_backup;
+ 
+@@ -343,11 +359,14 @@
+ 	{
+ 		MutexLock thread_load_lock(thread_load_mutex);
+ 		if (cleaning_tasks) {
+-			load_task.status = THREAD_LOAD_FAILED;
++			cancel();
+ 			return;
+ 		}
+ 
+-		if (load_task.started_load && load_task.thread_index != thread_index) {
++		// A synchronous pool caller may finish the load inline before this queued
++		// task runs on the same worker. Join the existing completion path instead
++		// of loading twice and losing the queued task's last token reference.
++		if (load_task.started_load && (load_task.thread_index != thread_index || load_task.status != THREAD_LOAD_IN_PROGRESS)) {
+ 			// If we were already waiting for task completion in a previous
+ 			// step make sure we don't clobber the old wait.
+ 			if (thread_waiting_on.has(thread_index)) {
+@@ -491,30 +510,19 @@
+ 				// yield.
+ 				OS::get_singleton()->delay_usec(1000);
+ 			}
+-		} while (wait && status == THREAD_LOAD_IN_PROGRESS && !cleaning_tasks);
+-
++		} while (wait && status == THREAD_LOAD_IN_PROGRESS && !is_cleaning_tasks());
++
++		thread_load_mutex.lock();
+ 		if (cleaning_tasks || status != THREAD_LOAD_IN_PROGRESS) {
+ 			curr_load_task = curr_load_task_backup;
+-		}
+-
+-		if (cleaning_tasks) {
+-			load_task.status = THREAD_LOAD_FAILED;
+-			// Do not attempt to unreference the load token. Many things are
+-			// tearing down concurrently and our task might be dead already. If it is
+-			// the load token is already released.
+-			return;
+-		}
+-
+-		if (status != THREAD_LOAD_IN_PROGRESS) {
+-			// This reference can be the token's last one: the task was started again in
+-			// _load_complete_inner (on a waiting thread) and every holder let go before the
+-			// pool ran the original task here. Then free the token, but only when its task
+-			// was awaited (no one runs it again and clear() waits for no task); otherwise
+-			// leave it as before.
+ 			LoadToken *token = load_task.load_token;
+-			bool last = token->unreference();
+-			thread_load_mutex.lock();
+-			bool free_token = last && load_task.awaited;
++			bool free_token = false;
++			if (cleaning_tasks) {
++				cancel();
++			} else {
++				// A completed inline load can leave only the queued task's reference.
++				free_token = token->unreference() && load_task.awaited;
++			}
+ 			if (thread_waiting_on_backup.is_empty()) {
+ 				thread_waiting_on.erase(thread_index);
+ 			} else {
+@@ -528,7 +536,7 @@
+ 			return;
+ 		}
+ 
+-		// do it ourselves anyway
++		thread_load_mutex.unlock(); // Do it ourselves anyway.
+ 	}
+ 
+ 	// Thread-safe either if it's the current thread or a brand new one.
+@@ -650,11 +658,16 @@
+ 	}
+ 
+ 	if (cleaning_tasks) {
+-		// If we are cleaning don't wake up yielders here.
+-		// And don't unreference the load token, it will get destroyed
+-		// with the task later.
+-		load_task.status = THREAD_LOAD_FAILED;
++		cancel();
++		if (!thread_waiting_on_backup.is_empty()) {
++			thread_waiting_on[thread_index] = thread_waiting_on_backup;
++		}
+ 		thread_load_mutex.unlock();
++		curr_load_task = curr_load_task_backup;
++		if (own_mq_override) {
++			MessageQueue::set_thread_singleton_override(nullptr);
++			memdelete(own_mq_override);
++		}
+ 		return;
+ 	}
+ 
+@@ -680,10 +693,10 @@
+ 		WorkerThreadPool::get_singleton()->notify_yield_over(tid);
+ 	}
+ 
++	// Do not access the task after publishing completion and dropping the runner pin.
++	const String completed_path = load_task.local_path;
++	load_task.load_token->unreference();
+ 	thread_load_mutex.unlock();
+-
+-	// It's safe now to let the task go in case no one else was grabbing the token.
+-	load_task.load_token->unreference();
+ 
+ 	if (load_nesting == 0) {
+ 		if (own_mq_override) {
+@@ -694,7 +707,7 @@
+ 
+ 	curr_load_task = curr_load_task_backup;
+ 
+-	print_verbose(vformat("Completed load for: '%s' remapped '%s' at thread %d", load_task.local_path, remapped_path, thread_index));
++	print_verbose(vformat("Completed load for: '%s' remapped '%s' at thread %d", completed_path, remapped_path, thread_index));
+ }
+ 
+ String ResourceLoader::_validate_local_path(const String &p_path) {
+@@ -719,6 +732,7 @@
+ 		print_verbose("load_threaded_request(): Another threaded load for resource path '" + p_path + "' has been initiated. Not an error.");
+ 		LoadToken *token = E->value;
+ 		token->user_rc++;
++		user_path_counts[p_path]++;
+ 		return token;
+ 	} else {
+ 		return nullptr;
+@@ -726,9 +740,13 @@
+ }
+ 
+ void ResourceLoader::_load_threaded_request_setup_user_token(LoadToken *p_token, const String &p_path) {
+-	p_token->user_path = p_path;
+-	p_token->reference(); // Extra RC until all user requests have been gotten.
+-	p_token->user_rc = 1;
++	// Several raw paths may name one registered task. Keep one shared pin
++	// and retire each spelling when its own requests have been collected.
++	if (p_token->user_rc++ == 0) {
++		p_token->user_path = p_path;
++		p_token->reference();
++	}
++	user_path_counts[p_path] = 1;
+ 	user_load_tokens[p_path] = p_token;
+ 	print_lt("REQUEST: user load tokens: " + itos(user_load_tokens.size()));
+ }
+@@ -770,6 +788,9 @@
+ 	{
+ 		MutexLock thread_load_lock(thread_load_mutex);
+ 
++		if (cleaning_tasks) {
++			return Ref<LoadToken>();
++		}
+ 		if (p_for_user) {
+ 			LoadToken *existing_token = _load_threaded_request_reuse_user_token(p_path);
+ 			if (existing_token) {
+@@ -843,6 +864,7 @@
+ 		// which includes before the thread start, it may happen that no one is grabbing
+ 		// the token anymore so it's released.
+ 		load_task_ptr->load_token->reference();
++		pending_load_calls.increment();
+ 
+ 		if (p_thread_mode == LOAD_THREAD_FROM_CURRENT) {
+ 			// The current thread may happen to be a thread from the pool.
+@@ -959,6 +981,8 @@
+ 
+ 		LoadToken *load_token = user_load_tokens[p_path];
+ 		DEV_ASSERT(load_token->user_rc >= 1);
++		pending_load_calls.increment();
++		LoadCallEnd end_get;
+ 
+ 		// Support userland requesting on the main thread before the load is reported to be complete.
+ 		if (Thread::is_main_thread() && !load_token->local_path.is_empty()) {
+@@ -995,10 +1019,12 @@
+ 
+ 		res = _load_complete_inner(*load_token, r_error, thread_load_lock);
+ 
+-		load_token->user_rc--;
+-		if (load_token->user_rc == 0) {
++		if (--user_path_counts[p_path] == 0) {
++			user_path_counts.erase(p_path);
++			user_load_tokens.erase(p_path);
++		}
++		if (--load_token->user_rc == 0) {
+ 			load_token->user_path.clear();
+-			user_load_tokens.erase(p_path);
+ 			if (load_token->unreference()) {
+ 				memdelete(load_token);
+ 				load_token = nullptr;
+@@ -1069,12 +1095,13 @@
+ 
+ 			bool loader_is_wtp = load_task.task_id != 0;
+ 			if (loader_is_wtp) {
+-				// Loading thread is in the worker pool.
++				// Reserve the inline invocation before exposing this task to shutdown.
++				load_task.load_token->reference();
++				pending_load_calls.increment();
+ 				p_thread_load_lock.temp_unlock();
+ 
+ 				// The wtp won't let us wait on tasks that are older than us. But ResourceLoader has its own
+ 				// deadlock detection and prevention in _run_load_task(), rely on that instead.
+-				load_task.load_token->reference();
+ 				_run_load_task(&load_task);
+ 
+ 				p_thread_load_lock.temp_relock();
+@@ -1107,12 +1134,16 @@
+ 			}
+ 		}
+ 
+-		if (cleaning_tasks) {
+-			load_task.resource = Ref<Resource>();
+-			load_task.error = FAILED;
+-		}
+-
+ 		load_task_ptr = &load_task;
++	}
++
++	// A different runner can still be publishing the shared resource outside
++	// the mutex. Cancel only this caller, leaving that runner's state intact.
++	if (cleaning_tasks) {
++		if (r_error) {
++			*r_error = FAILED;
++		}
++		return Ref<Resource>();
+ 	}
+ 
+ 	Ref<Resource> resource = load_task_ptr->resource;
+@@ -1615,7 +1646,7 @@
+ 				}
+ 			}
+ 		}
+-		if (none_running) {
++		if (none_running && pending_load_calls.get() == 0) {
+ 			break;
+ 		}
+ 
+@@ -1630,13 +1661,29 @@
+ 		thread_load_lock.temp_relock();
+ 	}
+ 
++	// Workers, inline dependencies and re-entrant gets have stopped accessing
++	// their tasks. Release cancelled pins before discarding the task table.
++	for (LoadToken *token : cancelled_load_calls) {
++		if (token->unreference()) {
++			memdelete(token);
++		}
++	}
++	cancelled_load_calls.reset();
++
+ 	while (user_load_tokens.begin()) {
+-		LoadToken *user_token = user_load_tokens.begin()->value;
+-		user_load_tokens.remove(user_load_tokens.begin());
+-		DEV_ASSERT(user_token->user_rc > 0 && !user_token->user_path.is_empty());
+-		user_token->user_path.clear();
+-		user_token->user_rc = 0;
+-		user_token->unreference();
++		auto entry = user_load_tokens.begin();
++		LoadToken *user_token = entry->value;
++		const uint32_t count = user_path_counts[entry->key];
++		user_path_counts.erase(entry->key);
++		user_load_tokens.remove(entry);
++		DEV_ASSERT(count > 0 && user_token->user_rc >= count && !user_token->user_path.is_empty());
++		user_token->user_rc -= count;
++		if (!user_token->user_rc) {
++			user_token->user_path.clear();
++			if (user_token->unreference()) {
++				memdelete(user_token);
++			}
++		}
+ 	}
+ 
+ 	thread_load_tasks.clear();

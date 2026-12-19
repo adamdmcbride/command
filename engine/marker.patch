@@ -1,0 +1,164 @@
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -65,6 +65,54 @@
+ #endif
+ 
+ #define PRINT_NATIVE_COMMANDS 0
++
++// Diagnostic only. Main-thread recording and submission are paired by command buffer.
++// A buffer recorded on another thread is reported as unknown.
++namespace {
++struct OnePassMarker {
++	String passes;
++	uint32_t calls = 0;
++	uint64_t elements = 0;
++	bool open = false;
++	void close() {
++		if (open) {
++			passes += vformat("/%d/%d", calls, elements);
++			calls = 0;
++			elements = 0;
++			open = false;
++		}
++	}
++};
++static int one_mark() {
++	static const String mode = OS::get_singleton()->get_environment("COMMAND_VK_MARK");
++	static const int level = mode == "1" ? 1 : mode == "full" ? 2 : 0;
++	return level;
++}
++struct OneHistory {
++	String lines[16];
++	uint32_t count = 0;
++	void add(const String &p_line, uint64_t p_frame) {
++		lines[count++ % 16] = p_line;
++		if (one_mark() == 2 || p_frame % 32 == 0) {
++			print_line(p_line);
++		}
++	}
++	void dump(const char *p_stage, uint32_t p_fence, int p_status) {
++		print_line(vformat("ONE_FAIL stage=%s us=%d fence=%d result=%d", p_stage, OS::get_singleton()->get_ticks_usec(), p_fence, p_status));
++		for (uint32_t i = count > 16 ? count - 16 : 0; i < count; ++i) {
++			print_line(lines[i % 16]);
++		}
++	}
++};
++static thread_local OneHistory one_history;
++static bool one_main(RenderingDeviceDriverVulkan *p_driver) {
++	return one_mark() && RD::get_singleton() && RD::get_singleton()->get_device_driver() == p_driver;
++}
++static thread_local HashMap<uint64_t, OnePassMarker> one_buffers;
++static uint32_t one_fence(VkFence p_fence) {
++	return p_fence ? hash_murmur3_one_64((uint64_t)p_fence) : 0;
++}
++} // namespace
+ 
+ // Enable the use of re-spirv for optimizing shaders after applying specialization constants.
+ #define RESPV_ENABLED 1
+@@ -3270,6 +3318,9 @@
+ 	VkResult fence_status = vkGetFenceStatus(vk_device, fence->vk_fence);
+ 	if (fence_status == VK_NOT_READY) {
+ 		VkResult err = vkWaitForFences(vk_device, 1, &fence->vk_fence, VK_TRUE, UINT64_MAX);
++		if (err != VK_SUCCESS && one_main(this)) {
++			one_history.dump("wait", one_fence(fence->vk_fence), int(err));
++		}
+ 		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FAILED, vformat("Couldn't wait for Vulkan fence (VkResult error %d).", err));
+ 	}
+ 
+@@ -3476,10 +3527,28 @@
+ 		submit_info.signalSemaphoreCount = signal_semaphores.size();
+ 		submit_info.pSignalSemaphores = signal_semaphores.ptr();
+ 
++		if (one_main(this)) {
++			String passes;
++			for (uint32_t i = 0; i < p_cmd_buffers.size(); i++) {
++				OnePassMarker *mark = one_buffers.getptr(p_cmd_buffers[i].id);
++				if (mark) {
++					mark->close();
++					passes += mark->passes;
++				} else {
++					passes += " ?";
++				}
++			}
++			if (p_swap_chains.size() || !passes.is_empty()) {
++				one_history.add(vformat("ONE_SUBMIT frame=%d us=%d fence=%d chains=%d buffers=%d passes=%s", RD::get_singleton()->get_frames_drawn(), OS::get_singleton()->get_ticks_usec(), one_fence(vk_fence), p_swap_chains.size(), p_cmd_buffers.size(), passes), RD::get_singleton()->get_frames_drawn());
++			}
++		}
+ 		device_queue.submit_mutex.lock();
+ 		err = vkQueueSubmit(device_queue.queue, 1, &submit_info, vk_fence);
+ 		device_queue.submit_mutex.unlock();
+ 
++		if (err != VK_SUCCESS && one_main(this)) {
++			one_history.dump("submit", one_fence(vk_fence), int(err));
++		}
+ 		if (err == VK_ERROR_DEVICE_LOST) {
+ 			print_lost_device_info();
+ 			GraphicsRecovery::device_lost("lost");
+@@ -3696,6 +3765,9 @@
+ 	cmd_buf_begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+ 	cmd_buf_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+ 
++	if (one_mark()) {
++		one_buffers[(uint64_t)command_buffer] = OnePassMarker();
++	}
+ 	VkResult err = vkBeginCommandBuffer(command_buffer->vk_command_buffer, &cmd_buf_begin_info);
+ 	ERR_FAIL_COND_V_MSG(err, false, vformat("Couldn't begin Vulkan command buffer (VkResult error %d).", err));
+ 
+@@ -3718,6 +3790,9 @@
+ 	cmd_buf_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+ 	cmd_buf_begin_info.pInheritanceInfo = &inheritance_info;
+ 
++	if (one_mark()) {
++		one_buffers[(uint64_t)command_buffer] = OnePassMarker();
++	}
+ 	VkResult err = vkBeginCommandBuffer(command_buffer->vk_command_buffer, &cmd_buf_begin_info);
+ 	ERR_FAIL_COND_V_MSG(err, false, vformat("Couldn't begin Vulkan command buffer (VkResult error %d).", err));
+ 
+@@ -5904,6 +5979,12 @@
+ 	render_pass_begin.pClearValues = (const VkClearValue *)p_clear_values.ptr();
+ 
+ 	VkSubpassContents vk_subpass_contents = p_cmd_buffer_type == COMMAND_BUFFER_TYPE_PRIMARY ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
++	if (one_mark()) {
++		OnePassMarker &mark = one_buffers[(uint64_t)command_buffer];
++		mark.close();
++		mark.passes += vformat(" %dx%d", p_rect.size.x, p_rect.size.y);
++		mark.open = true;
++	}
+ 	vkCmdBeginRenderPass(command_buffer->vk_command_buffer, &render_pass_begin, vk_subpass_contents);
+ 
+ 	command_buffer->active_framebuffer = framebuffer;
+@@ -5953,6 +6034,12 @@
+ void RenderingDeviceDriverVulkan::command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) {
+ 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+ 	VkSubpassContents vk_subpass_contents = p_cmd_buffer_type == COMMAND_BUFFER_TYPE_PRIMARY ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
++	if (one_mark()) {
++		OnePassMarker &mark = one_buffers[(uint64_t)command_buffer];
++		mark.close();
++		mark.passes += "+";
++		mark.open = true;
++	}
+ 	vkCmdNextSubpass(command_buffer->vk_command_buffer, vk_subpass_contents);
+ }
+ 
+@@ -6042,11 +6129,21 @@
+ 
+ void RenderingDeviceDriverVulkan::command_render_draw(CommandBufferID p_cmd_buffer, uint32_t p_vertex_count, uint32_t p_instance_count, uint32_t p_base_vertex, uint32_t p_first_instance) {
+ 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
++	if (one_mark()) {
++		OnePassMarker &mark = one_buffers[(uint64_t)command_buffer];
++		mark.calls++;
++		mark.elements += uint64_t(p_vertex_count) * p_instance_count;
++	}
+ 	vkCmdDraw(command_buffer->vk_command_buffer, p_vertex_count, p_instance_count, p_base_vertex, p_first_instance);
+ }
+ 
+ void RenderingDeviceDriverVulkan::command_render_draw_indexed(CommandBufferID p_cmd_buffer, uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index, int32_t p_vertex_offset, uint32_t p_first_instance) {
+ 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
++	if (one_mark()) {
++		OnePassMarker &mark = one_buffers[(uint64_t)command_buffer];
++		mark.calls++;
++		mark.elements += uint64_t(p_index_count) * p_instance_count;
++	}
+ 	vkCmdDrawIndexed(command_buffer->vk_command_buffer, p_index_count, p_instance_count, p_first_index, p_vertex_offset, p_first_instance);
+ }
+ 
