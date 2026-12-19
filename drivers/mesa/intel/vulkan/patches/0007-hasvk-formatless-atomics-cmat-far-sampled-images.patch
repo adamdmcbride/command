@@ -1,0 +1,4082 @@
+diff --git a/src/intel/vulkan_hasvk/anv_command_atomics.cpp b/src/intel/vulkan_hasvk/anv_command_atomics.cpp
+new file mode 100644
+index 0000000..c6379f2
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_command_atomics.cpp
+@@ -0,0 +1,561 @@
++/*
++ * Command HasVK: buffer and shared-memory atomics Haswell has no message for.
++ *
++ * Gen7.5's data port does 32-bit integer atomics only (untyped, typed and
++ * SLM; PRM vol 7 "Atomic Operations").  This pass builds the rest from them,
++ * on the GPU:
++ *
++ *  - 32-bit float add / min / max (VK_EXT_shader_atomic_float, _float2):
++ *    a compare-and-swap loop on the value's bits.
++ *  - every 64-bit atomic (VK_KHR_shader_atomic_int64, 64-bit float add /
++ *    min / max): a spin lock from a table of 16384 locks in the first 64 KiB
++ *    of the arena, picked by hashing the address.
++ *  - In FS/CS (scalar) shaders one lane per thread is elected per round: it
++ *    takes the lock for every active lane that hashes to the same lock, those
++ *    lanes apply their operations one after the other, then it releases.
++ *    Float add/min/max lanes on the same address are first combined in the
++ *    thread, so one compare-and-swap loop serves the whole thread.  Without
++ *    this, thousands of lanes spinning on one lock starve the holder (atom64
++ *    probe: GPU hang on v26y/v26z).  64-bit add/and/or/xor whose result is
++ *    unused become two 32-bit atomics (add with a carry).
++ *  - Vec4 stages (VS/TCS/TES/GS) have no ballot: lanes there take the lock
++ *    one by one.  A lock left taken by a reset GPU is broken after 2^22 tries
++ *    instead of hanging.
++ *
++ * Learned from: Mesa's nir_lower_atomics_to_ssbo / lavapipe's CAS loops for
++ * float atomics, and the lock-table emulation of 64-bit atomics in
++ * Vulkan-on-older-GPU layers (clvk / CUDA's atomicCAS idiom).
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_command_check.h"
++#include "nir/nir_builder.h"
++
++namespace {
++
++constexpr unsigned lock_count = 16384;
++constexpr uint32_t lock_spin_limit = 1u << 22;
++
++enum class Space { ssbo, shared, global };
++
++struct Access {
++   Space space;
++   nir_intrinsic_instr *in;
++   bool swap;
++
++   static bool of(nir_intrinsic_instr *in, Access *a)
++   {
++      switch (in->intrinsic) {
++      case nir_intrinsic_ssbo_atomic: *a = {Space::ssbo, in, false}; return true;
++      case nir_intrinsic_ssbo_atomic_swap: *a = {Space::ssbo, in, true}; return true;
++      case nir_intrinsic_shared_atomic: *a = {Space::shared, in, false}; return true;
++      case nir_intrinsic_shared_atomic_swap: *a = {Space::shared, in, true}; return true;
++      case nir_intrinsic_global_atomic: *a = {Space::global, in, false}; return true;
++      case nir_intrinsic_global_atomic_swap: *a = {Space::global, in, true}; return true;
++      default: return false;
++      }
++   }
++
++   unsigned data_src() const { return space == Space::ssbo ? 2 : 1; }
++   nir_def *data() const { return in->src[data_src()].ssa; }
++   nir_def *data2() const { return in->src[data_src() + 1].ssa; }
++
++   gl_access_qualifier access() const
++   {
++      unsigned a = ACCESS_COHERENT | ACCESS_VOLATILE;
++      if (nir_intrinsic_has_access(in))
++         a |= nir_intrinsic_access(in);
++      return gl_access_qualifier(a);
++   }
++
++   nir_def *load(nir_builder *b, unsigned bits) const
++   {
++      const unsigned align = bits / 8;
++      switch (space) {
++      case Space::ssbo:
++         return nir_load_ssbo(b, 1, bits, in->src[0].ssa, in->src[1].ssa,
++                              .access = access(), .align_mul = align);
++      case Space::shared:
++         return nir_load_shared(b, 1, bits, in->src[0].ssa,
++                                .base = nir_intrinsic_base(in), .align_mul = align);
++      default:
++         return nir_build_load_global(b, 1, bits, in->src[0].ssa,
++                                      .access = access(), .align_mul = align);
++      }
++   }
++
++   void store(nir_builder *b, nir_def *v) const
++   {
++      const unsigned align = v->bit_size / 8;
++      switch (space) {
++      case Space::ssbo:
++         nir_store_ssbo(b, v, in->src[0].ssa, in->src[1].ssa,
++                        .access = access(), .align_mul = align);
++         break;
++      case Space::shared:
++         nir_store_shared(b, v, in->src[0].ssa, .base = nir_intrinsic_base(in),
++                          .align_mul = align);
++         break;
++      default:
++         nir_build_store_global(b, v, in->src[0].ssa, .access = access(),
++                                .align_mul = align);
++         break;
++      }
++   }
++
++   /* 32-bit compare-and-swap on the same location */
++   nir_def *cas(nir_builder *b, nir_def *expect, nir_def *v) const
++   {
++      switch (space) {
++      case Space::ssbo:
++         return nir_ssbo_atomic_swap(b, 32, in->src[0].ssa, in->src[1].ssa, expect, v,
++                                     .access = access(), .atomic_op = nir_atomic_op_cmpxchg);
++      case Space::shared:
++         return nir_shared_atomic_swap(b, 32, in->src[0].ssa, expect, v,
++                                       .base = nir_intrinsic_base(in),
++                                       .atomic_op = nir_atomic_op_cmpxchg);
++      default:
++         return nir_global_atomic_swap(b, 32, in->src[0].ssa, expect, v,
++                                       .atomic_op = nir_atomic_op_cmpxchg);
++      }
++   }
++
++   /* A 32-bit atomic on the dword at byte offset +off from the access. */
++   nir_def *atomic32(nir_builder *b, nir_atomic_op op, nir_def *v, unsigned off) const
++   {
++      switch (space) {
++      case Space::ssbo:
++         return nir_ssbo_atomic(b, 32, in->src[0].ssa, nir_iadd_imm(b, in->src[1].ssa, off), v,
++                                .access = access(), .atomic_op = op);
++      case Space::shared:
++         return nir_shared_atomic(b, 32, in->src[0].ssa, v,
++                                  .base = nir_intrinsic_base(in) + off, .atomic_op = op);
++      default:
++         return nir_global_atomic(b, 32, nir_iadd_imm(b, in->src[0].ssa, off), v,
++                                  .atomic_op = op);
++      }
++   }
++
++   /* Two 32-bit words that name the location exactly (for grouping lanes). */
++   void where(nir_builder *b, nir_def **w0, nir_def **w1) const
++   {
++      switch (space) {
++      case Space::ssbo: {
++         nir_def *blk = in->src[0].ssa;
++         if (blk->num_components > 1)
++            blk = nir_channel(b, blk, 0);
++         *w0 = in->src[1].ssa;
++         *w1 = nir_u2u32(b, blk);
++         break;
++      }
++      case Space::shared:
++         *w0 = in->src[0].ssa;
++         *w1 = nir_imm_int(b, 0);
++         break;
++      default:
++         *w0 = nir_unpack_64_2x32_split_x(b, in->src[0].ssa);
++         *w1 = nir_unpack_64_2x32_split_y(b, in->src[0].ssa);
++         break;
++      }
++   }
++
++   /* A 32-bit key for the lock hash. */
++   nir_def *key(nir_builder *b) const
++   {
++      switch (space) {
++      case Space::ssbo: {
++         nir_def *blk = in->src[0].ssa;
++         if (blk->num_components > 1)
++            blk = nir_channel(b, blk, 0);
++         return nir_ixor(b, in->src[1].ssa, nir_imul_imm(b, nir_u2u32(b, blk), 0x9e3779b1u));
++      }
++      case Space::shared:
++         return nir_iadd_imm(b, in->src[0].ssa, nir_intrinsic_base(in));
++      default:
++         return nir_unpack_64_2x32_split_x(b, in->src[0].ssa);
++      }
++   }
++};
++
++nir_def *
++apply(nir_builder *b, nir_atomic_op op, nir_def *old, nir_def *data, nir_def *data2)
++{
++   switch (op) {
++   case nir_atomic_op_iadd: return nir_iadd(b, old, data);
++   case nir_atomic_op_imin: return nir_imin(b, old, data);
++   case nir_atomic_op_umin: return nir_umin(b, old, data);
++   case nir_atomic_op_imax: return nir_imax(b, old, data);
++   case nir_atomic_op_umax: return nir_umax(b, old, data);
++   case nir_atomic_op_iand: return nir_iand(b, old, data);
++   case nir_atomic_op_ior: return nir_ior(b, old, data);
++   case nir_atomic_op_ixor: return nir_ixor(b, old, data);
++   case nir_atomic_op_xchg: return data;
++   case nir_atomic_op_cmpxchg: return nir_bcsel(b, nir_ieq(b, old, data), data2, old);
++   case nir_atomic_op_fadd: return nir_fadd(b, old, data);
++   case nir_atomic_op_fmin: return nir_fmin(b, old, data);
++   case nir_atomic_op_fmax: return nir_fmax(b, old, data);
++   case nir_atomic_op_fcmpxchg: return nir_bcsel(b, nir_feq(b, old, data), data2, old);
++   default: return nullptr;
++   }
++}
++
++/* 32-bit float atomics: compare-and-swap loop. */
++nir_def *
++lower_float32(nir_builder *b, const Access &a, nir_atomic_op op)
++{
++   nir_function_impl *impl = b->impl;
++   nir_variable *cur = nir_local_variable_create(impl, glsl_uint_type(), "cmd_cas_cur");
++   nir_store_var(b, cur, a.load(b, 32), 1);
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *c = nir_load_var(b, cur);
++      nir_def *n = apply(b, op, c, a.data(), a.swap ? a.data2() : nullptr);
++      nir_def *prev = a.cas(b, c, n);
++      nir_push_if(b, nir_ieq(b, prev, c));
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nullptr);
++      nir_store_var(b, cur, prev, 1);
++   }
++   nir_pop_loop(b, loop);
++   return nir_load_var(b, cur);
++}
++
++/* 64-bit atomics: spin lock from the arena lock table. */
++nir_def *
++lower_locked(nir_builder *b, const Access &a, nir_atomic_op op, unsigned lock_slot)
++{
++   nir_function_impl *impl = b->impl;
++   const unsigned bits = a.in->def.bit_size;
++   nir_variable *done = nir_local_variable_create(impl, glsl_bool_type(), "cmd_lock_done");
++   nir_variable *iter = nir_local_variable_create(impl, glsl_uint_type(), "cmd_lock_iter");
++   nir_variable *res = nir_local_variable_create(impl, glsl_uintN_t_type(bits), "cmd_lock_old");
++   nir_store_var(b, done, nir_imm_false(b), 1);
++   nir_store_var(b, iter, nir_imm_int(b, 0), 1);
++   nir_store_var(b, res, nir_imm_intN_t(b, 0, bits), 1);
++
++   nir_def *lock = nir_imul_imm(b, nir_iand_imm(b, nir_ushr_imm(b, a.key(b), 3), lock_count - 1), 4);
++   nir_def *slot = nir_imm_int(b, lock_slot);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_push_if(b, nir_load_var(b, done));
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nullptr);
++
++      nir_def *i = nir_load_var(b, iter);
++      nir_def *prev = nir_ssbo_atomic_swap(b, 32, slot, lock, nir_imm_int(b, 0), nir_imm_int(b, 1),
++                                           .access = ACCESS_COHERENT,
++                                           .atomic_op = nir_atomic_op_cmpxchg);
++      nir_push_if(b, nir_ior(b, nir_ieq_imm(b, prev, 0), nir_uge_imm(b, i, lock_spin_limit)));
++      {
++         nir_def *old = a.load(b, bits);
++         nir_def *n = apply(b, op, old, a.data(), a.swap ? a.data2() : nullptr);
++         a.store(b, n);
++         nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
++                     .memory_semantics = NIR_MEMORY_ACQ_REL,
++                     .memory_modes = nir_var_mem_ssbo | nir_var_mem_global | nir_var_mem_shared);
++         nir_ssbo_atomic(b, 32, slot, lock, nir_imm_int(b, 0),
++                         .access = ACCESS_COHERENT, .atomic_op = nir_atomic_op_xchg);
++         nir_store_var(b, res, old, 1);
++         nir_store_var(b, done, nir_imm_true(b), 1);
++      }
++      nir_pop_if(b, nullptr);
++      nir_store_var(b, iter, nir_iadd_imm(b, i, 1), 1);
++   }
++   nir_pop_loop(b, loop);
++   return nir_load_var(b, res);
++}
++
++nir_def *ballot(nir_builder *b)
++{
++   return nir_ballot(b, 1, 32, nir_imm_true(b));
++}
++
++/* The lock and lane-election skeleton shared by the scalar paths:
++ *    loop {
++ *       if (done) break;
++ *       first = lowest active lane; group = lanes whose key equals first's
++ *       if (lane == first) take lock (bounded spin)
++ *       if (in group) { body(group lanes) ; done = true }
++ *       if (lane == first) { fence; release }
++ *    }
++ * body runs with all group lanes active; it gets the group's ballot.
++ */
++template <typename Body>
++void
++elected_rounds(nir_builder *b, nir_def *key, bool locked, nir_def *lock, nir_def *slot,
++               Body body)
++{
++   nir_function_impl *impl = b->impl;
++   nir_variable *done = nir_local_variable_create(impl, glsl_bool_type(), "cmd_at_done");
++   nir_store_var(b, done, nir_imm_false(b), 1);
++   nir_def *me = nir_load_subgroup_invocation(b);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_push_if(b, nir_load_var(b, done));
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nullptr);
++
++      nir_def *first = nir_find_lsb(b, ballot(b));
++      nir_def *lead_key = nir_read_invocation(b, key, first);
++      nir_def *leader = nir_ieq(b, me, first);
++      if (locked) {
++         nir_push_if(b, leader);
++         {
++            nir_variable *iter = nir_local_variable_create(impl, glsl_uint_type(), "cmd_at_iter");
++            nir_store_var(b, iter, nir_imm_int(b, 0), 1);
++            nir_loop *spin = nir_push_loop(b);
++            {
++               nir_def *prev = nir_ssbo_atomic_swap(b, 32, slot, lock, nir_imm_int(b, 0),
++                                                    nir_imm_int(b, 1), .access = ACCESS_COHERENT,
++                                                    .atomic_op = nir_atomic_op_cmpxchg);
++               nir_def *i = nir_load_var(b, iter);
++               nir_push_if(b, nir_ior(b, nir_ieq_imm(b, prev, 0), nir_uge_imm(b, i, lock_spin_limit)));
++               nir_jump(b, nir_jump_break);
++               nir_pop_if(b, nullptr);
++               nir_store_var(b, iter, nir_iadd_imm(b, i, 1), 1);
++            }
++            nir_pop_loop(b, spin);
++         }
++         nir_pop_if(b, nullptr);
++      }
++      nir_push_if(b, nir_ieq(b, key, lead_key));
++      {
++         body(ballot(b), me);
++         nir_store_var(b, done, nir_imm_true(b), 1);
++      }
++      nir_pop_if(b, nullptr);
++      if (locked) {
++         nir_push_if(b, leader);
++         nir_barrier(b, .execution_scope = SCOPE_NONE, .memory_scope = SCOPE_DEVICE,
++                     .memory_semantics = NIR_MEMORY_ACQ_REL,
++                     .memory_modes = nir_var_mem_ssbo | nir_var_mem_global | nir_var_mem_shared);
++         nir_ssbo_atomic(b, 32, slot, lock, nir_imm_int(b, 0),
++                         .access = ACCESS_COHERENT, .atomic_op = nir_atomic_op_xchg);
++         nir_pop_if(b, nullptr);
++      }
++   }
++   nir_pop_loop(b, loop);
++}
++
++/* Lanes of the group one at a time (lowest first): each loads, applies its
++ * operation and stores.  Returns this lane's old value.
++ */
++nir_def *
++serial_rmw(nir_builder *b, const Access &a, nir_atomic_op op, nir_def *group, nir_def *me,
++           nir_variable *res)
++{
++   nir_function_impl *impl = b->impl;
++   const unsigned bits = a.in->def.bit_size;
++   nir_variable *left = nir_local_variable_create(impl, glsl_uint_type(), "cmd_at_left");
++   nir_store_var(b, left, group, 1);
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *l = nir_load_var(b, left);
++      nir_push_if(b, nir_ieq_imm(b, l, 0));
++      nir_jump(b, nir_jump_break);
++      nir_pop_if(b, nullptr);
++      nir_def *k = nir_find_lsb(b, l);
++      nir_push_if(b, nir_ieq(b, me, k));
++      {
++         nir_def *old = a.load(b, bits);
++         a.store(b, apply(b, op, old, a.data(), a.swap ? a.data2() : nullptr));
++         nir_store_var(b, res, old, 1);
++      }
++      nir_pop_if(b, nullptr);
++      nir_store_var(b, left, nir_iand(b, l, nir_inot(b, nir_ishl(b, nir_imm_int(b, 1), k))), 1);
++   }
++   nir_pop_loop(b, loop);
++   return nullptr;
++}
++
++/* 64-bit atomics in scalar stages: elected lock holder per thread. */
++nir_def *
++lower_locked_scalar(nir_builder *b, const Access &a, nir_atomic_op op, unsigned lock_slot)
++{
++   const unsigned bits = a.in->def.bit_size;
++   nir_variable *res = nir_local_variable_create(b->impl, glsl_uintN_t_type(bits), "cmd_at_old");
++   nir_store_var(b, res, nir_imm_intN_t(b, 0, bits), 1);
++   nir_def *lock = nir_imul_imm(b, nir_iand_imm(b, nir_ushr_imm(b, a.key(b), 3), lock_count - 1), 4);
++   nir_def *slot = nir_imm_int(b, lock_slot);
++   elected_rounds(b, lock, true, lock, slot, [&](nir_def *group, nir_def *me) {
++      serial_rmw(b, a, op, group, me, res);
++   });
++   return nir_load_var(b, res);
++}
++
++/* Float add/min/max on 32 bits in scalar stages: the lanes of a thread on the
++ * same address are combined, then the first lane runs one CAS loop for all;
++ * each lane gets old (+) the values of the lanes before it.
++ */
++nir_def *
++lower_float32_scalar(nir_builder *b, const Access &a, nir_atomic_op op)
++{
++   nir_function_impl *impl = b->impl;
++   nir_variable *res = nir_local_variable_create(impl, glsl_uint_type(), "cmd_af_old");
++   nir_store_var(b, res, nir_imm_int(b, 0), 1);
++   nir_def *w0, *w1;
++   a.where(b, &w0, &w1);
++   /* group on the address (w1 is per-dispatch uniform for SSBO blocks) */
++   nir_def *key = nir_ixor(b, w0, nir_imul_imm(b, w1, 0x9e3779b1u));
++   elected_rounds(b, key, false, nullptr, nullptr, [&](nir_def *group, nir_def *me) {
++      /* exact match only: lanes whose (w0, w1) differ from the first's do
++       * their own loop below (hash collisions) */
++      nir_def *first = nir_find_lsb(b, group);
++      nir_def *same = nir_iand(b, nir_ieq(b, w0, nir_read_invocation(b, w0, first)),
++                               nir_ieq(b, w1, nir_read_invocation(b, w1, first)));
++      nir_def *grp = nir_ballot(b, 1, 32, same);
++      nir_def *v = a.data();
++      nir_variable *left = nir_local_variable_create(impl, glsl_uint_type(), "cmd_af_left");
++      nir_variable *total = nir_local_variable_create(impl, glsl_float_type(), "cmd_af_total");
++      nir_variable *prefix = nir_local_variable_create(impl, glsl_float_type(), "cmd_af_prefix");
++      nir_variable *has = nir_local_variable_create(impl, glsl_bool_type(), "cmd_af_has");
++      nir_store_var(b, left, grp, 1);
++      nir_store_var(b, total, nir_read_invocation(b, v, first), 1);
++      nir_store_var(b, prefix, nir_imm_float(b, 0.0f), 1);
++      nir_store_var(b, has, nir_imm_false(b), 1);
++      nir_store_var(b, left, nir_iand(b, grp, nir_inot(b, nir_ishl(b, nir_imm_int(b, 1), first))), 1);
++      /* total over the group, and each lane's prefix (lanes below it) */
++      nir_loop *loop = nir_push_loop(b);
++      {
++         nir_def *l = nir_load_var(b, left);
++         nir_push_if(b, nir_ieq_imm(b, l, 0));
++         nir_jump(b, nir_jump_break);
++         nir_pop_if(b, nullptr);
++         nir_def *k = nir_find_lsb(b, l);
++         nir_def *vk = nir_read_invocation(b, v, k);
++         nir_def *t = nir_load_var(b, total);
++         /* prefix for lane me: everything combined before lane k is added */
++         nir_push_if(b, nir_ieq(b, me, k));
++         nir_store_var(b, prefix, t, 1);
++         nir_store_var(b, has, nir_imm_true(b), 1);
++         nir_pop_if(b, nullptr);
++         nir_store_var(b, total, apply(b, op, t, vk, nullptr), 1);
++         nir_store_var(b, left, nir_iand(b, l, nir_inot(b, nir_ishl(b, nir_imm_int(b, 1), k))), 1);
++      }
++      nir_pop_loop(b, loop);
++      /* the first lane of the exact group applies the total */
++      nir_def *lead = nir_ieq(b, me, first);
++      nir_def *old = nullptr;
++      nir_push_if(b, lead);
++      {
++         nir_variable *cur = nir_local_variable_create(impl, glsl_uint_type(), "cmd_af_cur");
++         nir_store_var(b, cur, a.load(b, 32), 1);
++         nir_loop *cas = nir_push_loop(b);
++         {
++            nir_def *c = nir_load_var(b, cur);
++            nir_def *n = apply(b, op, c, nir_load_var(b, total), nullptr);
++            nir_def *prev = a.cas(b, c, n);
++            nir_push_if(b, nir_ieq(b, prev, c));
++            nir_jump(b, nir_jump_break);
++            nir_pop_if(b, nullptr);
++            nir_store_var(b, cur, prev, 1);
++         }
++         nir_pop_loop(b, cas);
++         old = nir_load_var(b, cur);
++      }
++      nir_pop_if(b, nullptr);
++      old = nir_if_phi(b, old, nir_undef(b, 1, 32));
++      old = nir_read_invocation(b, old, first);
++      nir_def *mine = nir_bcsel(b, nir_load_var(b, has),
++                                apply(b, op, old, nir_load_var(b, prefix), nullptr), old);
++      nir_push_if(b, same);
++      nir_store_var(b, res, mine, 1);
++      nir_pop_if(b, nullptr);
++      /* lanes of the hash group at another address: their own CAS loops */
++      nir_push_if(b, nir_inot(b, same));
++      nir_store_var(b, res, lower_float32(b, a, op), 1);
++      nir_pop_if(b, nullptr);
++   });
++   return nir_load_var(b, res);
++}
++
++/* 64-bit add/and/or/xor whose result is unused: two 32-bit atomics. */
++bool
++lower_split64(nir_builder *b, const Access &a, nir_atomic_op op)
++{
++   if (!nir_def_is_unused(&a.in->def) || a.swap)
++      return false;
++   if (op != nir_atomic_op_iadd && op != nir_atomic_op_iand &&
++       op != nir_atomic_op_ior && op != nir_atomic_op_ixor)
++      return false;
++   nir_def *v = a.data();
++   nir_def *lo = nir_unpack_64_2x32_split_x(b, v), *hi = nir_unpack_64_2x32_split_y(b, v);
++   nir_def *old_lo = a.atomic32(b, op, lo, 0);
++   if (op == nir_atomic_op_iadd) {
++      nir_def *carry = nir_b2i32(b, nir_ult(b, nir_iadd(b, old_lo, lo), old_lo));
++      hi = nir_iadd(b, hi, carry);
++   }
++   a.atomic32(b, op, hi, 4);
++   return true;
++}
++
++struct State {
++   int lock_slot;
++   bool scalar;
++};
++
++bool
++lower_instr(nir_builder *b, nir_intrinsic_instr *in, void *data)
++{
++   const State &st = *static_cast<State *>(data);
++   Access a;
++   if (!Access::of(in, &a))
++      return false;
++   const nir_atomic_op op = nir_intrinsic_atomic_op(in);
++   const unsigned bits = in->def.bit_size;
++   const bool is_float = op == nir_atomic_op_fadd || op == nir_atomic_op_fmin ||
++                         op == nir_atomic_op_fmax || op == nir_atomic_op_fcmpxchg;
++   b->cursor = nir_before_instr(&in->instr);
++   nir_def *v;
++   if (bits == 64) {
++      if (lower_split64(b, a, op)) {
++         nir_instr_remove(&in->instr);
++         return true;
++      }
++      if (st.lock_slot < 0)
++         return false;
++      v = st.scalar ? lower_locked_scalar(b, a, op, st.lock_slot)
++                    : lower_locked(b, a, op, st.lock_slot);
++   } else if (bits == 32 && is_float && op != nir_atomic_op_fcmpxchg) {
++      v = st.scalar ? lower_float32_scalar(b, a, op) : lower_float32(b, a, op);
++   } else if (bits == 32 && op == nir_atomic_op_fcmpxchg) {
++      v = lower_float32(b, a, op);
++   } else {
++      return false;
++   }
++   nir_def_replace(&in->def, v);
++   return true;
++}
++
++} /* namespace */
++
++extern "C" bool
++anv_command_needs_atomic_locks(const nir_shader *nir)
++{
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++            if (nir_intrinsic_has_atomic_op(in) && nir_intrinsic_infos[in->intrinsic].has_dest &&
++                in->def.bit_size == 64)
++               return true;
++         }
++      }
++   }
++   return false;
++}
++
++extern "C" bool
++anv_command_lower_atomics(nir_shader *nir, int lock_slot, bool scalar)
++{
++   State st{lock_slot, scalar};
++   bool progress = nir_shader_intrinsics_pass(nir, lower_instr, nir_metadata_none, &st);
++   if (progress)
++      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++   return progress;
++}
+diff --git a/src/intel/vulkan_hasvk/anv_command_check.cpp b/src/intel/vulkan_hasvk/anv_command_check.cpp
+new file mode 100644
+index 0000000..0fe306b
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_command_check.cpp
+@@ -0,0 +1,90 @@
++/*
++ * Command HasVK: shader capability check before lowering.
++ *
++ * Applications sometimes hand the driver SPIR-V that uses features it did not
++ * advertise (test suites run with API detection off do this on purpose).  The
++ * ELK back end has no code for some of them: cooperative-matrix NIR reaches
++ * passes that expect it lowered and crashes, and 64-bit or float-add atomics
++ * become 32-bit integer messages with 64-bit payloads that hang the GPU.  The
++ * Vulkan spec makes this invalid usage, but a crash or a hang is still a
++ * driver bug, so such pipelines fail creation with a message instead.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_command_check.h"
++
++#include <cstring>
++
++namespace {
++
++bool
++is_cmat_intrinsic(nir_intrinsic_op op)
++{
++   return strncmp(nir_intrinsic_infos[op].name, "cmat_", 5) == 0;
++}
++
++bool
++type_has_cmat(const glsl_type *t)
++{
++   t = glsl_without_array(t);
++   if (glsl_type_is_cmat(t))
++      return true;
++   if (glsl_type_is_struct_or_ifc(t)) {
++      for (unsigned i = 0; i < glsl_get_length(t); i++)
++         if (type_has_cmat(glsl_get_struct_field(t, i)))
++            return true;
++   }
++   return false;
++}
++
++} /* namespace */
++
++extern "C" const char *
++anv_command_unsupported_reason(const nir_shader *nir, uint32_t allow)
++{
++   if (!(allow & ANV_COMMAND_ALLOW_COOPERATIVE_MATRIX)) {
++      nir_foreach_variable_in_shader(var, nir) {
++         if (type_has_cmat(var->type))
++            return "cooperative matrix (VK_KHR_cooperative_matrix is not enabled)";
++      }
++   }
++
++   nir_foreach_function_impl(impl, nir) {
++      if (!(allow & ANV_COMMAND_ALLOW_COOPERATIVE_MATRIX)) {
++         nir_foreach_function_temp_variable(var, impl) {
++            if (type_has_cmat(var->type))
++               return "cooperative matrix (VK_KHR_cooperative_matrix is not enabled)";
++         }
++      }
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++            if (is_cmat_intrinsic(in->intrinsic) &&
++                !(allow & ANV_COMMAND_ALLOW_COOPERATIVE_MATRIX))
++               return "cooperative matrix (VK_KHR_cooperative_matrix is not enabled)";
++            if (!nir_intrinsic_has_atomic_op(in))
++               continue;
++            const nir_atomic_op op = nir_intrinsic_atomic_op(in);
++            const unsigned bits = nir_intrinsic_infos[in->intrinsic].has_dest ?
++                                  in->def.bit_size : 32;
++            const bool image = strstr(nir_intrinsic_infos[in->intrinsic].name, "image") != nullptr;
++            if (image && bits == 64)
++               return "64-bit image atomics (shaderImageInt64Atomics is not supported)";
++            if (image && (op == nir_atomic_op_fadd || op == nir_atomic_op_fmin ||
++                          op == nir_atomic_op_fmax))
++               return "float image atomics (shaderImageFloat32AtomicAdd is not supported)";
++            if (bits == 64 && !(allow & ANV_COMMAND_ALLOW_INT64_ATOMICS))
++               return "64-bit atomics (shaderBufferInt64Atomics is not supported)";
++            if (op == nir_atomic_op_fadd && !(allow & ANV_COMMAND_ALLOW_FLOAT_ATOMIC_ADD))
++               return "float atomic add (shaderBufferFloat32AtomicAdd is not supported)";
++            if ((op == nir_atomic_op_fmin || op == nir_atomic_op_fmax) &&
++                !(allow & ANV_COMMAND_ALLOW_FLOAT_ATOMIC_MINMAX))
++               return "float atomic min/max (VK_EXT_shader_atomic_float2 is not supported)";
++         }
++      }
++   }
++   return nullptr;
++}
+diff --git a/src/intel/vulkan_hasvk/anv_command_check.h b/src/intel/vulkan_hasvk/anv_command_check.h
+new file mode 100644
+index 0000000..be29b30
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_command_check.h
+@@ -0,0 +1,34 @@
++/* Command HasVK: refuse shaders the driver can't compile instead of crashing
++ * or hanging the GPU (anv_command_check.cpp).  SPDX-License-Identifier: MIT */
++#pragma once
++#include "nir/nir.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum anv_command_shader_allow {
++   ANV_COMMAND_ALLOW_INT64_ATOMICS     = 1 << 0,
++   ANV_COMMAND_ALLOW_FLOAT_ATOMIC_ADD  = 1 << 1,
++   ANV_COMMAND_ALLOW_FLOAT_ATOMIC_MINMAX = 1 << 2,
++   ANV_COMMAND_ALLOW_COOPERATIVE_MATRIX = 1 << 3,
++};
++
++/* Buffer/shared atomics Haswell lacks, built from 32-bit ones
++ * (anv_command_atomics.cpp); lock_slot is the arena surface's binding-table
++ * index, -1 without one (64-bit atomics are then left alone).
++ */
++bool anv_command_lower_atomics(nir_shader *nir, int lock_slot, bool scalar);
++bool anv_command_needs_atomic_locks(const nir_shader *nir);
++
++/* VK_KHR_cooperative_matrix: 16x16 matrices, one row per lane of a SIMD16
++ * subgroup (anv_command_cmat.cpp, from lavapipe).
++ */
++bool anv_command_lower_cooperative_matrix(nir_shader *shader);
++
++/* NULL if every operation the shader uses is supported, otherwise what isn't. */
++const char *anv_command_unsupported_reason(const nir_shader *nir, uint32_t allow);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/intel/vulkan_hasvk/anv_command_cmat.cpp b/src/intel/vulkan_hasvk/anv_command_cmat.cpp
+new file mode 100644
+index 0000000..25a7b3a
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_command_cmat.cpp
+@@ -0,0 +1,920 @@
++/*
++ * Command HasVK: VK_KHR_cooperative_matrix on Haswell, lowered to ordinary
++ * vector ALU and subgroup operations on the EUs.
++ *
++ * Taken from lavapipe's cooperative matrix lowering
++ * (src/gallium/frontends/lavapipe/nir/lvp_nir_lower_cooperative_matrix.c,
++ * Copyright 2025 Red Hat, MIT), as the Pi 5 lane did for v3dv.  Only the
++ * matrix width changed: lavapipe uses its SIMD width (8), HasVK forces
++ * SIMD16 subgroups for these shaders, so matrices are 16x16 with one row per
++ * lane (a vec16 per invocation).  Built as C++.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++#include "nir/nir.h"
++#include "nir/nir_builder.h"
++#include "util/hash_table.h"
++#include "anv_command_check.h"
++
++#define MAX_CMAT_LEN 16
++#define CMAT_LEN 16
++/* Command HasVK: B matrices are kept in the same lane layout as A and the
++ * accumulator (lane = column, component = row), not transposed as lavapipe
++ * does.  MulAdd then needs no subgroup reductions: lane j computes
++ * D[i][j] = C[i][j] + sum_k A[i][k] * B[k][j] with A[i][k] broadcast from
++ * lane k (a constant-lane read, one MOV on Gen7.5) and B[k][j] already in
++ * lane j.  lavapipe's reduction form made 256 subgroup reductions per MulAdd,
++ * which on Gen7.5 overflowed the 16-bit jump offsets ("Shader too large to
++ * encode its jumps").
++ */
++static constexpr bool b_transposed = false;
++
++/* This pass lowers cooperative matrix.
++ *
++ * for lavapipe we advertise 8x8 matrix.
++ * This means we can store vec8[8] and get the backend to do the right thing.
++ */
++static unsigned
++get_cmat_size(struct glsl_cmat_description matrix_desc)
++{
++   return matrix_desc.cols * matrix_desc.rows;
++}
++
++static unsigned
++get_cmat_length(struct glsl_cmat_description matrix_desc)
++{
++   return get_cmat_size(matrix_desc) / CMAT_LEN;
++}
++
++static const struct glsl_type *
++remap_matrix_type(struct hash_table *mapping, const struct glsl_type *orig)
++{
++  struct hash_entry *entry = _mesa_hash_table_search(mapping, orig);
++
++   if (entry)
++      return (const struct glsl_type *)entry->data;
++
++   const struct glsl_type *new_type = orig;
++
++   if (glsl_type_is_cmat(orig)) {
++      struct glsl_cmat_description matrix_desc =
++         *glsl_get_cmat_description(orig);
++
++      new_type = glsl_vector_type(((enum glsl_base_type)matrix_desc.element_type), get_cmat_length(matrix_desc));
++   } else if (glsl_type_is_array(orig)) {
++      const struct glsl_type *elem_type = glsl_get_array_element(orig);
++      const struct glsl_type *new_elem_type =
++         remap_matrix_type(mapping, elem_type);
++
++      if (elem_type != new_elem_type) {
++         new_type = glsl_array_type(new_elem_type, glsl_get_length(orig),
++                                    glsl_get_explicit_stride(orig));
++      }
++   }
++   _mesa_hash_table_insert(mapping, orig, (void *)new_type);
++   return new_type;
++}
++
++static nir_def *
++load_cmat_deref(nir_builder *b, nir_deref_instr *src)
++{
++   struct glsl_cmat_description matrix_desc =
++      *glsl_get_cmat_description(src->type);
++
++   return nir_build_load_deref(
++      b, get_cmat_length(matrix_desc),
++      glsl_base_type_bit_size(((enum glsl_base_type)matrix_desc.element_type)), &src->def, (enum gl_access_qualifier)0);
++}
++
++static ALWAYS_INLINE nir_def *
++load_cmat_src(nir_builder *b, nir_src src)
++{
++   return load_cmat_deref(b, nir_src_as_deref(src));
++}
++
++static ALWAYS_INLINE struct glsl_cmat_description
++cmat_src_desc(nir_src src)
++{
++   nir_deref_instr *deref = nir_src_as_deref(src);
++   return *glsl_get_cmat_description(deref->type);
++}
++
++static void
++store_cmat_deref(nir_builder *b, nir_deref_instr *dst, nir_def *val)
++{
++   ASSERTED struct glsl_cmat_description matrix_desc =
++      *glsl_get_cmat_description(dst->type);
++
++   assert(val->bit_size == glsl_base_type_bit_size(((enum glsl_base_type)matrix_desc.element_type)));
++   assert(val->num_components == get_cmat_length(matrix_desc));
++
++   nir_store_deref(b, dst, val, ~0);
++}
++
++static ALWAYS_INLINE void
++store_cmat_src(nir_builder *b, nir_src dst_src, nir_def *val)
++{
++   store_cmat_deref(b, nir_src_as_deref(dst_src), val);
++}
++
++static bool
++lower_cmat_copy(nir_builder *b, nir_intrinsic_instr *intr)
++{
++   nir_build_copy_deref(b, intr->src[0].ssa, intr->src[1].ssa);
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static nir_def *
++convert_use(nir_builder *b, nir_def *src, enum glsl_cmat_use src_use,
++            enum glsl_cmat_use dst_use)
++{
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS] = {0};
++   nir_def *out_comps[NIR_MAX_VEC_COMPONENTS] = {0};
++   unsigned num_comps = src->num_components;
++   for (unsigned i = 0; i < num_comps; i++) {
++      comps[i] = nir_channel(b, src, i);
++      out_comps[i] = nir_imm_zero(b, 1, comps[i]->bit_size);
++   }
++
++   nir_def *lane_id = nir_load_subgroup_invocation(b);
++
++   /* construct the outer row */
++   for (unsigned i = 0; i < num_comps; i++) {
++
++      for (unsigned j = 0; j < CMAT_LEN; j++) {
++         nir_def *else_val = out_comps[i];
++         nir_def *active_lane = nir_ieq(b, lane_id, nir_imm_int(b, j));
++
++         out_comps[i] = nir_read_invocation(b, comps[j], nir_imm_int(b, i));
++
++         out_comps[i] = nir_bcsel(b, active_lane, out_comps[i], else_val);
++      }
++   }
++   return nir_vec(b, out_comps, num_comps);
++}
++
++static nir_def *
++convert_base_type(nir_builder *b, nir_def *src, enum glsl_base_type src_type, enum glsl_base_type dst_type)
++{
++   if (dst_type == src_type)
++      return src;
++
++   nir_op op = nir_type_conversion_op(nir_get_nir_type_for_glsl_base_type(src_type),
++                                      nir_get_nir_type_for_glsl_base_type(dst_type), nir_rounding_mode_undef);
++
++   return nir_build_alu1(b, op, src);
++}
++
++static bool
++lower_cmat_convert(nir_builder *b,
++                   nir_intrinsic_instr *intr)
++{
++   const bool transpose = intr->intrinsic == nir_intrinsic_cmat_transpose;
++   struct glsl_cmat_description dst_desc = cmat_src_desc(intr->src[0]);
++   struct glsl_cmat_description src_desc = cmat_src_desc(intr->src[1]);
++   b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
++
++   enum glsl_base_type dst_element_type = ((enum glsl_base_type)dst_desc.element_type);
++   enum glsl_base_type src_element_type = ((enum glsl_base_type)src_desc.element_type);
++
++   enum glsl_cmat_use dst_use = (enum glsl_cmat_use)dst_desc.use;
++   enum glsl_cmat_use src_use = (enum glsl_cmat_use)src_desc.use;
++
++   nir_def *cmat = load_cmat_src(b, intr->src[1]);
++
++   if (dst_use == GLSL_CMAT_USE_ACCUMULATOR)
++      dst_use = GLSL_CMAT_USE_A;
++   if (src_use == GLSL_CMAT_USE_ACCUMULATOR)
++      src_use = GLSL_CMAT_USE_A;
++   if (!b_transposed) {
++      /* one layout for every use: only a transpose moves data */
++      if (dst_use == GLSL_CMAT_USE_B)
++         dst_use = GLSL_CMAT_USE_A;
++      if (src_use == GLSL_CMAT_USE_B)
++         src_use = GLSL_CMAT_USE_A;
++   }
++
++   if (transpose) {
++      if ((src_use == GLSL_CMAT_USE_A && dst_use == GLSL_CMAT_USE_B) ||
++          (src_use == GLSL_CMAT_USE_B && dst_use == GLSL_CMAT_USE_A))
++         src_use = dst_use;
++      else if ((src_use == GLSL_CMAT_USE_A && dst_use == GLSL_CMAT_USE_A) ||
++               (src_use == GLSL_CMAT_USE_B && dst_use == GLSL_CMAT_USE_B))
++         src_use = dst_use == GLSL_CMAT_USE_A ? GLSL_CMAT_USE_B : GLSL_CMAT_USE_A;
++   }
++
++   nir_def *ret = cmat;
++   if (dst_use != src_use) {
++      ret = convert_use(b, cmat, src_use, dst_use);
++   }
++   ret = convert_base_type(b, ret, src_element_type, dst_element_type);
++   store_cmat_src(b, intr->src[0], ret);
++   nir_instr_remove(&intr->instr);
++   b->fp_math_ctrl = nir_fp_fast_math;
++   return true;
++}
++
++static bool
++lower_cmat_load_store(nir_builder *b,
++                      struct hash_table *type_mapping,
++                      nir_intrinsic_instr *intr)
++{
++   const bool is_load = intr->intrinsic == nir_intrinsic_cmat_load;
++   const struct glsl_cmat_description desc = cmat_src_desc(intr->src[!is_load]);
++   enum glsl_matrix_layout layout = nir_intrinsic_matrix_layout(intr);
++   nir_deref_instr *cmat_deref = nir_src_as_deref(intr->src[!is_load]);
++   nir_deref_instr *deref = nir_src_as_deref(intr->src[is_load]);
++   nir_def *stride = intr->src[2].ssa;
++
++   nir_def *lane_id = nir_load_subgroup_invocation(b);
++   unsigned type_size_B = glsl_base_type_bit_size(((enum glsl_base_type)desc.element_type)) / 8;
++   const uint32_t ptr_stride = glsl_get_bit_size(deref->type) / 8 * glsl_get_vector_elements(deref->type);
++   deref = nir_build_deref_cast(b, &deref->def, deref->modes, deref->type, ptr_stride);
++   const struct glsl_type *cmat_type = remap_matrix_type(type_mapping, cmat_deref->type);
++   cmat_deref = nir_build_deref_cast(b, &cmat_deref->def, cmat_deref->modes,
++                                     cmat_type, 0);
++
++   /* store B matrix transposed */
++   if (desc.use == GLSL_CMAT_USE_B && b_transposed)
++      layout =
++         layout == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR ? GLSL_MATRIX_LAYOUT_ROW_MAJOR : GLSL_MATRIX_LAYOUT_COLUMN_MAJOR;
++
++   unsigned idx_bits = deref->def.bit_size;
++   nir_def *vars[MAX_CMAT_LEN];
++
++   if (!is_load) {
++      nir_def *src = load_cmat_src(b, intr->src[!is_load]);
++      for (unsigned i = 0; i < CMAT_LEN; i++) {
++         vars[i] = nir_channel(b, src, i);
++      }
++   }
++
++   for (unsigned i = 0; i < CMAT_LEN; i++) {
++      nir_def *col_offset = lane_id;
++      nir_def *row_offset = nir_imm_int(b, i);
++
++      if (layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR) {
++         SWAP(col_offset, row_offset);
++      }
++
++      col_offset = nir_imul(b, col_offset, stride);
++      col_offset = nir_u2uN(b, col_offset, idx_bits);
++      row_offset = nir_u2uN(b, row_offset, idx_bits);
++
++      nir_deref_instr *iter_deref = nir_build_deref_ptr_as_array(b, deref, col_offset);
++
++      iter_deref = nir_build_deref_cast(b, &iter_deref->def,
++                                        deref->modes,
++                                        glsl_scalar_type(((enum glsl_base_type)desc.element_type)),
++                                        type_size_B);
++      iter_deref = nir_build_deref_ptr_as_array(b, iter_deref, row_offset);
++
++      if (is_load) {
++         vars[i] = nir_load_deref(b, iter_deref);
++      } else {
++         nir_store_deref(b, iter_deref, vars[i], ~0);
++      }
++   }
++
++   if (is_load) {
++      nir_def *mat = nir_vec(b, vars, CMAT_LEN);
++      nir_store_deref(b, cmat_deref, mat, nir_component_mask(mat->num_components));
++   }
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static bool
++lower_cmat_construct(nir_builder *b,
++                     nir_intrinsic_instr *intr)
++{
++   nir_deref_instr *dst_deref = nir_src_as_deref(intr->src[0]);
++   struct glsl_cmat_description desc = *glsl_get_cmat_description(dst_deref->type);
++   nir_def *elem = intr->src[1].ssa;
++
++   nir_def *r = nir_replicate(b, elem, get_cmat_length(desc));
++
++   nir_store_deref(b, dst_deref, r, nir_component_mask(r->num_components));
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static bool
++lower_cmat_extract(nir_builder *b,
++                     nir_intrinsic_instr *intr)
++{
++   nir_def *mat = load_cmat_src(b, intr->src[0]);
++   nir_def *index = intr->src[1].ssa;
++   nir_def *elem = nir_vector_extract(b, mat, index);
++   nir_def_replace(&intr->def, elem);
++   return true;
++}
++
++static bool
++lower_cmat_insert(nir_builder *b,
++                  nir_intrinsic_instr *intr)
++{
++   nir_def *elem = intr->src[1].ssa;
++   nir_def *mat = load_cmat_src(b, intr->src[2]);
++   nir_def *index = intr->src[3].ssa;
++
++   nir_def *r = nir_vector_insert(b, mat, elem, index);
++   store_cmat_src(b, intr->src[0], r);
++
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static bool
++lower_cmat_binary_op(nir_builder *b,
++                     nir_intrinsic_instr *intr)
++{
++   b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
++   nir_def *src_a = load_cmat_src(b, intr->src[1]);
++   nir_def *src_b = load_cmat_src(b, intr->src[2]);
++   nir_op op = nir_intrinsic_alu_op(intr);
++
++   nir_def *ret = nir_build_alu2(b, op, src_a, src_b);
++   store_cmat_src(b, intr->src[0], ret);
++
++   nir_instr_remove(&intr->instr);
++   b->fp_math_ctrl = nir_fp_fast_math;
++   return true;
++}
++
++static bool
++lower_cmat_unary_op(nir_builder *b,
++                     nir_intrinsic_instr *intr)
++{
++   b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
++   nir_def *src = load_cmat_src(b, intr->src[1]);
++   nir_op op = nir_intrinsic_alu_op(intr);
++
++   nir_def *ret = nir_build_alu1(b, op, src);
++   store_cmat_src(b, intr->src[0], ret);
++
++   nir_instr_remove(&intr->instr);
++   b->fp_math_ctrl = nir_fp_fast_math;
++   return true;
++}
++
++static bool
++lower_cmat_scalar_op(nir_builder *b,
++                     nir_intrinsic_instr *intr)
++{
++   b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
++   nir_def *src_a = load_cmat_src(b, intr->src[1]);
++   nir_op op = nir_intrinsic_alu_op(intr);
++
++   nir_def *ret = nir_build_alu2(b, op, src_a, intr->src[2].ssa);
++   store_cmat_src(b, intr->src[0], ret);
++
++   nir_instr_remove(&intr->instr);
++   b->fp_math_ctrl = nir_fp_fast_math;
++   return true;
++}
++
++static bool
++lower_cmat_length(nir_builder *b,
++                  nir_intrinsic_instr *intr)
++{
++   nir_def_replace(&intr->def, nir_imm_int(b, CMAT_LEN));
++   return true;
++}
++
++static bool
++lower_cmat_muladd(nir_builder *b,
++                  nir_intrinsic_instr *intr)
++{
++   const struct glsl_cmat_description a_desc = cmat_src_desc(intr->src[1]);
++   const struct glsl_cmat_description b_desc = cmat_src_desc(intr->src[2]);
++   const struct glsl_cmat_description c_desc = cmat_src_desc(intr->src[3]);
++   nir_def *cmat_a = load_cmat_src(b, intr->src[1]);
++   nir_def *cmat_b = load_cmat_src(b, intr->src[2]);
++   nir_def *cmat_c = load_cmat_src(b, intr->src[3]);
++
++   unsigned a_length = get_cmat_length(a_desc);
++   unsigned b_length = get_cmat_length(b_desc);
++   unsigned c_length = get_cmat_length(c_desc);
++   nir_def *a_comps[NIR_MAX_VEC_COMPONENTS];
++   nir_def *b_comps[NIR_MAX_VEC_COMPONENTS];
++   nir_def *c_comps[NIR_MAX_VEC_COMPONENTS];
++   nir_def *d_comps[NIR_MAX_VEC_COMPONENTS];
++   const nir_cmat_signed cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr);
++
++   enum glsl_base_type c_element_type =
++      glsl_apply_signedness_to_base_type(((enum glsl_base_type)c_desc.element_type), cmat_signed_mask & NIR_CMAT_C_SIGNED);
++
++   for (unsigned i = 0; i < a_length; i++)
++      a_comps[i] = nir_channel(b, cmat_a, i);
++
++   for (unsigned i = 0; i < b_length; i++)
++      b_comps[i] = nir_channel(b, cmat_b, i);
++
++   for (unsigned i = 0; i < c_length; i++)
++      c_comps[i] = nir_channel(b, cmat_c, i);
++
++   int accum_bit_size = glsl_base_type_bit_size(((enum glsl_base_type)c_desc.element_type));
++   const bool is_int = glsl_base_type_is_integer(((enum glsl_base_type)c_desc.element_type));
++   const bool a_signed = cmat_signed_mask & NIR_CMAT_A_SIGNED;
++   const bool b_signed = cmat_signed_mask & NIR_CMAT_B_SIGNED;
++   (void)c_element_type;
++   assert(!b_transposed);
++   nir_def *bk[CMAT_LEN];
++   for (unsigned k = 0; k < CMAT_LEN; k++) {
++      bk[k] = is_int ? (b_signed ? nir_i2iN(b, b_comps[k], accum_bit_size)
++                                 : nir_u2uN(b, b_comps[k], accum_bit_size))
++                     : nir_f2fN(b, b_comps[k], accum_bit_size);
++   }
++   for (unsigned i = 0; i < CMAT_LEN; i++) {
++      nir_def *acc = c_comps[i];
++      for (unsigned k = 0; k < CMAT_LEN; k++) {
++         nir_def *a_ik = nir_read_invocation(b, a_comps[i], nir_imm_int(b, k));
++         if (is_int) {
++            a_ik = a_signed ? nir_i2iN(b, a_ik, accum_bit_size) : nir_u2uN(b, a_ik, accum_bit_size);
++            acc = nir_iadd(b, acc, nir_imul(b, a_ik, bk[k]));
++         } else {
++            a_ik = nir_f2fN(b, a_ik, accum_bit_size);
++            acc = nir_ffma(b, a_ik, bk[k], acc);
++         }
++      }
++      d_comps[i] = acc;
++   }
++   nir_def *ret = nir_vec(b, d_comps, CMAT_LEN);
++   store_cmat_src(b, intr->src[0], ret);
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static bool
++lower_cmat_bitcast(nir_builder *b, nir_intrinsic_instr *intr)
++{
++   nir_def *src1 = load_cmat_src(b, intr->src[1]);
++   nir_store_deref(b, nir_src_as_deref(intr->src[0]), src1, nir_component_mask(src1->num_components));
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static bool
++lower_cmat_get_coordinate(nir_builder *b,
++                          nir_intrinsic_instr *intr)
++{
++   struct glsl_cmat_description desc = nir_intrinsic_cmat_desc(intr);
++
++   nir_def *lane_id = nir_load_subgroup_invocation(b);
++   nir_def *comps[2];
++
++   comps[0] = intr->src[0].ssa;
++   comps[1] = lane_id;
++
++   if (desc.use == GLSL_CMAT_USE_B && b_transposed) {
++      SWAP(comps[0], comps[1]);
++   }
++   nir_def *val = nir_vec(b, comps, 2);
++   nir_def_replace(&intr->def, val);
++   return true;
++}
++
++static bool
++lower_cmat_reduce_finish_call(nir_builder *b, nir_cmat_call_instr *call)
++{
++   nir_deref_instr *dst_deref = nir_src_as_deref(call->params[0]);
++   ASSERTED nir_deref_instr *src0_deref = nir_src_as_deref(call->params[1]);
++   ASSERTED struct glsl_cmat_description src_desc = *glsl_get_cmat_description(src0_deref->type);
++   nir_function *fnptr = call->callee;
++   nir_cmat_reduce reduce = nir_cmat_call_reduce_flags(call);
++   nir_def *src0 = load_cmat_src(b, call->params[1]);
++   nir_def *src1 = load_cmat_src(b, call->params[2]);
++
++   assert(src_desc.use == GLSL_CMAT_USE_ACCUMULATOR);
++
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS] = {0};
++
++   if (reduce & NIR_CMAT_REDUCE_COLUMN) {
++      nir_variable *col_tmp = nir_local_variable_create(b->impl, glsl_get_bare_type(fnptr->params[0].type), "col_tmp");
++      /* All of the rows contains the same data, so just reduce both first rows. */
++      nir_def *row_accum0 = nir_channel(b, src0, 0);
++      nir_def *row_accum1 = nir_channel(b, src1, 0);
++
++      nir_deref_instr *col_tmp_deref = nir_build_deref_var(b, col_tmp);
++
++      nir_call(b, fnptr, &col_tmp_deref->def, row_accum0, row_accum1);
++
++      nir_def *first_col = nir_load_deref(b, col_tmp_deref);
++
++      for (unsigned i = 0; i < CMAT_LEN; i++)
++         comps[i] = first_col;
++   } else if (reduce & NIR_CMAT_REDUCE_ROW) {
++      for (unsigned i = 0; i < CMAT_LEN; ++i) {
++         nir_def *row0_accum = nir_channel(b, src0, i);
++         nir_def *row1_accum = nir_channel(b, src1, i);
++
++         nir_variable *row_tmp = nir_local_variable_create(b->impl, glsl_get_bare_type(fnptr->params[0].type), "row_tmp");
++         nir_deref_instr *row_tmp_deref = nir_build_deref_var(b, row_tmp);
++
++         nir_call(b, fnptr, &row_tmp_deref->def, row0_accum, row1_accum);
++
++         nir_def *row = nir_load_deref(b, row_tmp_deref);
++         comps[i] = row;
++      }
++   }
++   nir_def *mat = nir_vec(b, comps, CMAT_LEN);
++   nir_store_deref(b, dst_deref, mat, nir_component_mask(mat->num_components));
++   nir_instr_remove(&call->instr);
++   return true;
++}
++
++static bool
++lower_cmat_reduce_call(nir_builder *b, nir_cmat_call_instr *call)
++{
++   nir_deref_instr *dst_deref = nir_src_as_deref(call->params[0]);
++   ASSERTED nir_deref_instr *src_deref = nir_src_as_deref(call->params[1]);
++   ASSERTED struct glsl_cmat_description src_desc = *glsl_get_cmat_description(src_deref->type);
++   nir_cmat_reduce reduce = nir_cmat_call_reduce_flags(call);
++   nir_def *src = load_cmat_src(b, call->params[1]);
++   nir_function *fnptr = call->callee;
++   nir_def *lane_id = nir_load_subgroup_invocation(b);
++
++   assert(src_desc.use == GLSL_CMAT_USE_ACCUMULATOR);
++
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS] = {0};
++   for (unsigned i = 0; i < CMAT_LEN; ++i) {
++      comps[i] = nir_channel(b, src, i);
++   }
++
++   if (reduce & NIR_CMAT_REDUCE_COLUMN) {
++      nir_variable *col_tmp = nir_local_variable_create(b->impl, glsl_get_bare_type(fnptr->params[0].type), "col_tmp");
++
++      nir_deref_instr *col_tmp_deref = nir_build_deref_var(b, col_tmp);
++      nir_store_deref(b, col_tmp_deref, comps[0], 1);
++
++      for (unsigned i = 1; i < CMAT_LEN; i++) {
++         nir_def *col_accum_val = nir_load_deref(b, col_tmp_deref);
++         nir_call(b, fnptr, &col_tmp_deref->def, col_accum_val, comps[i]);
++      }
++
++      for (unsigned i = 0; i < CMAT_LEN; i++)
++         comps[i] = nir_load_deref(b, col_tmp_deref);
++   }
++
++   if (reduce & NIR_CMAT_REDUCE_ROW) {
++      for (unsigned i = 0; i < CMAT_LEN; ++i) {
++         nir_def *row_accum = comps[i];
++         nir_variable *row_tmp = nir_local_variable_create(b->impl, glsl_get_bare_type(fnptr->params[0].type), "row_tmp");
++         nir_deref_instr *row_tmp_deref = nir_build_deref_var(b, row_tmp);
++         nir_store_deref(b, row_tmp_deref, row_accum, 1);
++
++         for (unsigned j = 1; j < CMAT_LEN; j *= 2) {
++            nir_def *prev_row_accum_val = nir_load_deref(b, row_tmp_deref);
++            nir_def *this_row = nir_shuffle(b, prev_row_accum_val, nir_iadd(b, lane_id, nir_imm_int(b, j)));
++
++            nir_call(b, fnptr, &row_tmp_deref->def, prev_row_accum_val, this_row);
++         }
++         row_tmp_deref = nir_build_deref_var(b, row_tmp);
++         comps[i] = nir_load_deref(b, row_tmp_deref);
++      }
++   }
++
++   /* this should be lowered earlier */
++   assert(!(reduce & NIR_CMAT_REDUCE_2X2));
++   nir_def *mat = nir_vec(b, comps, CMAT_LEN);
++   nir_store_deref(b, dst_deref, mat, nir_component_mask(mat->num_components));
++   nir_instr_remove(&call->instr);
++   return true;
++}
++
++static bool
++lower_cmat_reduce_2x2_call(nir_builder *b, nir_cmat_call_instr *call)
++{
++   nir_deref_instr *dst_deref = nir_src_as_deref(call->params[0]);
++   ASSERTED nir_deref_instr *src_deref = nir_src_as_deref(call->params[1]);
++   ASSERTED struct glsl_cmat_description src_desc = *glsl_get_cmat_description(src_deref->type);
++   nir_function *fnptr = call->callee;
++   nir_def *lane_id = nir_load_subgroup_invocation(b);
++   assert(src_desc.use == GLSL_CMAT_USE_ACCUMULATOR);
++
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++
++   nir_def *src_components[4][NIR_MAX_VEC_COMPONENTS];
++   for (unsigned m = 0; m < 4; m++) {
++      nir_def *src = load_cmat_src(b, call->params[m + 1]);
++      for (unsigned i = 0; i < CMAT_LEN; i++) {
++         src_components[m][i] = nir_channel(b, src, i);
++      }
++   }
++   nir_variable *qd_tmp = nir_local_variable_create(b->impl, glsl_get_bare_type(fnptr->params[0].type), "qd_tmp");
++   nir_deref_instr *qd_tmp_deref = nir_build_deref_var(b, qd_tmp);
++
++   for (unsigned m = 0; m < 4; m++) {
++      for (unsigned i = 0; i < CMAT_LEN / 2; i++) {
++         nir_call(b, fnptr, &qd_tmp_deref->def, src_components[m][i * 2], src_components[m][i * 2 + 1]);
++         src_components[m][i] = nir_load_deref(b, qd_tmp_deref);
++
++         nir_def *other_col = nir_shuffle_down(b, src_components[m][i], nir_imm_int(b, 1));
++         nir_call(b, fnptr, &qd_tmp_deref->def, src_components[m][i], other_col);
++         src_components[m][i] = nir_load_deref(b, qd_tmp_deref);
++      }
++   }
++
++   nir_def *even = nir_inverse_ballot_imm(b, 0x5555555555555555, 32);
++   for (unsigned m = 0; m < 2; m++) {
++      for (unsigned i = 0; i < CMAT_LEN / 2; i++) {
++         nir_def *m0_comp = src_components[m * 2][i];
++         nir_def *m1_comp = nir_shuffle_up(b, src_components[m * 2 + 1][i], nir_imm_int(b, 1));
++
++         nir_def *combined = nir_bcsel(b, even, m0_comp, m1_comp);
++         comps[m * (CMAT_LEN / 2) + i] = combined;
++      }
++   }
++
++   nir_def *low_lane_id = nir_ilt_imm(b, lane_id, 4);
++   nir_def *new_lane_id_lo = nir_imul_imm(b, lane_id, 2);
++   nir_def *new_lane_id_hi = nir_iadd_imm(b, nir_imul_imm(b, nir_iadd_imm(b, lane_id, -4), 2), 1);
++   nir_def *new_lane_id = nir_bcsel(b, low_lane_id, new_lane_id_lo, new_lane_id_hi);
++
++   for (unsigned m = 0; m < CMAT_LEN; m++) {
++      comps[m] = nir_shuffle(b, comps[m], new_lane_id);
++   }
++   nir_def *mat = nir_vec(b, comps, CMAT_LEN);
++   nir_store_deref(b, dst_deref, mat, nir_component_mask(mat->num_components));
++   nir_instr_remove(&call->instr);
++   return true;
++}
++
++static bool
++lower_cmat_per_element_op_call(nir_builder *b, nir_cmat_call_instr *call)
++{
++   nir_def *src = load_cmat_src(b, call->params[3]);
++   nir_deref_instr *dst_deref = nir_src_as_deref(call->params[0]);
++   nir_function *fnptr = call->callee;
++   nir_def *lane_id = nir_load_subgroup_invocation(b);
++
++   struct glsl_cmat_description desc = *glsl_get_cmat_description(dst_deref->type);
++
++   nir_variable *elem_tmp = nir_local_variable_create(b->impl, glsl_get_cmat_element(dst_deref->type), "elemtmp");
++   nir_deref_instr *elem_deref = nir_build_deref_var(b, elem_tmp);
++
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++
++   for (unsigned i = 0; i < CMAT_LEN; i++) {
++      nir_def *src_elem = nir_channel(b, src, i);
++      nir_call_instr *new_call = nir_call_instr_create(b->shader, fnptr);
++
++      nir_def *row_val = nir_imm_int(b, i);
++      nir_def *col_val = lane_id;
++
++      if (desc.use == GLSL_CMAT_USE_B && b_transposed)
++         SWAP(col_val, row_val);
++
++      row_val = nir_iadd(b, call->params[1].ssa, row_val);
++      col_val = nir_iadd(b, call->params[2].ssa, col_val);
++
++      new_call->params[0] = nir_src_for_ssa(&elem_deref->def);
++      new_call->params[1] = nir_src_for_ssa(row_val);
++      new_call->params[2] = nir_src_for_ssa(col_val);
++      new_call->params[3] = nir_src_for_ssa(src_elem);
++
++      for (unsigned p = 4; p < call->num_params; p++) {
++         nir_deref_instr *deref = nir_src_as_deref(call->params[p]);
++         nir_def *def = call->params[p].ssa;
++         if (deref) {
++            if (glsl_type_is_cmat(deref->type)) {
++               def = nir_build_load_deref(b, get_cmat_length(desc),
++                                          glsl_base_type_bit_size(((enum glsl_base_type)desc.element_type)), def);
++               def = nir_channel(b, def, i);
++            }
++         }
++         new_call->params[p] = nir_src_for_ssa(def);
++      }
++      nir_builder_instr_insert(b, &new_call->instr);
++      comps[i] = nir_build_load_deref(b, 1, glsl_base_type_bit_size(((enum glsl_base_type)desc.element_type)), &elem_deref->def, (enum gl_access_qualifier)0);
++   }
++
++   nir_def *mat = nir_vec(b, comps, CMAT_LEN);
++   nir_store_deref(b, dst_deref, mat, nir_component_mask(src->num_components));
++
++   nir_instr_remove(&call->instr);
++   return true;
++}
++
++static bool
++lower_cmat_tensor_load_store(nir_builder *b, nir_cmat_call_instr *call)
++{
++   bool is_load = call->op != nir_cmat_call_op_tensor_store;
++   nir_deref_instr *cmat_deref = nir_src_as_deref(call->params[!is_load]);
++   struct glsl_cmat_description desc = *glsl_get_cmat_description(cmat_deref->type);
++
++   nir_deref_instr *deref = nir_src_as_deref(call->params[is_load]);
++
++   nir_def *local_idx = nir_load_subgroup_invocation(b);
++   nir_def *vars[16];
++   nir_def *clips[16];
++   if (is_load) {
++      nir_def *clip_src = load_cmat_src(b, call->params[4]);
++      for (unsigned i = 0; i < CMAT_LEN; ++i)
++         clips[i] = nir_channel(b, clip_src, i);
++   } else {
++      nir_def *src = load_cmat_src(b, call->params[!is_load]);
++      for (unsigned i = 0; i < CMAT_LEN; ++i)
++         vars[i] = nir_channel(b, src, i);
++   }
++
++   struct nir_calc_tensor_info info = {0};
++   nir_calc_tensor_derefs_init(b, &info, call);
++
++   if (info.decode_fnptr) {
++      if (nir_deref_mode_is_one_of(deref, nir_var_mem_ssbo)) {
++         nir_def *def = nir_load_ssbo_address(b, 1, 64, nir_trim_vector(b, &deref->def, 2),
++                                              nir_channel(b, &deref->def, 2));
++         deref = nir_build_deref_cast(b, def, nir_var_mem_global, deref->type, glsl_base_type_bit_size(((enum glsl_base_type)desc.element_type)) / 8);
++      }
++   }
++   for (unsigned i = 0; i < CMAT_LEN; ++i) {
++      nir_deref_instr *iter_deref = deref;
++      nir_def *col_offset = local_idx;
++      nir_def *row_offset = nir_imm_int(b, i);
++
++      if (desc.use == GLSL_CMAT_USE_B && b_transposed) {
++         SWAP(row_offset, col_offset);
++      }
++
++      nir_def *idx = nir_calc_tensor_derefs(b, &info, row_offset, col_offset, &iter_deref);
++      if (!info.decode_fnptr) {
++         if (is_load) {
++            if (info.clamp_value) {
++               vars[i] = nir_bcsel(b, info.do_clamp,
++                                   nir_u2uN(b, info.clamp_value, glsl_base_type_bit_size(((enum glsl_base_type)desc.element_type))),
++                                   nir_load_deref(b, iter_deref));
++            } else {
++               vars[i] = nir_load_deref(b, iter_deref);
++            }
++         } else {
++            nir_if *store_if_inner = nir_push_if(b, nir_inot(b, info.do_clamp));
++            nir_store_deref(b, iter_deref, vars[i], 1);
++            nir_pop_if(b, store_if_inner);
++         }
++      } else {
++         vars[i] = idx;
++      }
++
++      if (info.clipped_if) {
++         nir_push_else(b, info.clipped_if);
++         nir_pop_if(b, info.clipped_if);
++         if (is_load)
++            vars[i] = nir_if_phi(b, vars[i], clips[i]);
++      }
++
++   }
++
++   if (is_load) {
++      nir_def *mat = nir_vec(b, vars, CMAT_LEN);
++      nir_store_deref(b, cmat_deref, mat, nir_component_mask(mat->num_components));
++   }
++
++   nir_instr_remove(&call->instr);
++   return true;
++}
++
++static bool
++lower_impl(nir_function_impl *impl,
++           struct hash_table *type_mapping)
++{
++   bool progress = false;
++   /* Remap all cmat temp var to array of scalars */
++   nir_foreach_function_temp_variable(var, impl) {
++      const struct glsl_type *new_type =
++         remap_matrix_type(type_mapping, var->type);
++      if (new_type != var->type) {
++         var->type = new_type;
++         progress = true;
++      }
++   }
++
++   /* Iterate in reverse order so that lowering can still use the matrix types from the derefs before we change it. */
++   nir_builder b = nir_builder_create(impl);
++   nir_foreach_block_reverse_safe (block, impl) {
++      nir_foreach_instr_reverse_safe (instr, block) {
++         b.cursor = nir_before_instr(instr);
++
++         switch (instr->type) {
++         case nir_instr_type_intrinsic: {
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            switch (intr->intrinsic) {
++            case nir_intrinsic_cmat_length:
++               progress |= lower_cmat_length(&b, intr);
++               break;
++            case nir_intrinsic_cmat_construct:
++               progress |= lower_cmat_construct(&b, intr);
++               break;
++            case nir_intrinsic_cmat_extract:
++               progress |= lower_cmat_extract(&b, intr);
++               break;
++            case nir_intrinsic_cmat_insert:
++               progress |= lower_cmat_insert(&b, intr);
++               break;
++            case nir_intrinsic_cmat_load:
++            case nir_intrinsic_cmat_store:
++               progress |= lower_cmat_load_store(&b, type_mapping, intr);
++               break;
++            case nir_intrinsic_cmat_binary_op:
++               progress |= lower_cmat_binary_op(&b, intr);
++               break;
++            case nir_intrinsic_cmat_unary_op:
++               progress |= lower_cmat_unary_op(&b, intr);
++               break;
++            case nir_intrinsic_cmat_scalar_op:
++               progress |= lower_cmat_scalar_op(&b, intr);
++               break;
++            case nir_intrinsic_cmat_muladd:
++               progress |= lower_cmat_muladd(&b, intr);
++               break;
++            case nir_intrinsic_cmat_copy:
++               progress |= lower_cmat_copy(&b, intr);
++               break;
++            case nir_intrinsic_cmat_convert:
++            case nir_intrinsic_cmat_transpose:
++               progress |= lower_cmat_convert(&b, intr);
++               break;
++            case nir_intrinsic_cmat_bitcast:
++               progress |= lower_cmat_bitcast(&b, intr);
++               break;
++            case nir_intrinsic_cmat_get_coordinate:
++               progress |= lower_cmat_get_coordinate(&b, intr);
++               break;
++            default:
++               break;
++            }
++            break;
++         }
++         case nir_instr_type_deref: {
++            nir_deref_instr *deref = nir_instr_as_deref(instr);
++            const struct glsl_type *new_type =
++               remap_matrix_type(type_mapping, deref->type);
++
++            if (new_type != deref->type) {
++               deref->type = new_type;
++               progress = true;
++            }
++            break;
++         }
++         case nir_instr_type_cmat_call: {
++            nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
++            switch (call->op) {
++            case nir_cmat_call_op_reduce:
++               progress |= lower_cmat_reduce_call(&b, call);
++               break;
++            case nir_cmat_call_op_reduce_finish:
++               progress |= lower_cmat_reduce_finish_call(&b, call);
++               break;
++            case nir_cmat_call_op_reduce_2x2:
++               progress |= lower_cmat_reduce_2x2_call(&b, call);
++               break;
++            case nir_cmat_call_op_per_element_op:
++               progress |= lower_cmat_per_element_op_call(&b, call);
++               break;
++            case nir_cmat_call_op_tensor_load:
++            case nir_cmat_call_op_tensor_store:
++               progress |= lower_cmat_tensor_load_store(&b, call);
++               break;
++            default:
++               break;
++            }
++            break;
++         }
++         default:
++            break;
++         }
++      }
++   }
++   return nir_progress(progress, impl, nir_metadata_none);
++}
++
++extern "C" bool
++anv_command_lower_cooperative_matrix(nir_shader *shader)
++{
++   bool progress = false;
++
++   if (!shader->info.cs.has_cooperative_matrix)
++      return false;
++
++   struct hash_table *type_mapping = _mesa_pointer_hash_table_create(NULL);
++   /* Remap all cmat shader temp var to array of vectors */
++   nir_foreach_variable_with_modes(var, shader, nir_var_shader_temp) {
++      const struct glsl_type *new_type =
++         remap_matrix_type(type_mapping, var->type);
++
++      if (new_type != var->type) {
++         var->type = new_type;
++         progress = true;
++      }
++   }
++
++   progress |= lower_impl(nir_shader_get_entrypoint(shader), type_mapping);
++
++   _mesa_hash_table_destroy(type_mapping, NULL);
++
++   nir_foreach_function_impl(fnim, shader)
++      nir_progress(progress, fnim, (nir_metadata)0);
++   return progress;
++}
+diff --git a/src/intel/vulkan_hasvk/anv_command_images.cpp b/src/intel/vulkan_hasvk/anv_command_images.cpp
+index 8be3442..4dcbb32 100644
+--- a/src/intel/vulkan_hasvk/anv_command_images.cpp
++++ b/src/intel/vulkan_hasvk/anv_command_images.cpp
+@@ -25,6 +25,7 @@
+  */
+ 
+ #include "anv_command_images.h"
++#include "anv_command_texture.h"
+ 
+ #include "isl/isl.h"
+ #include "nir/nir_builder.h"
+@@ -45,6 +46,16 @@ struct FarImages {
+    unsigned budget;
+    /* far[set][binding] */
+    std::vector<std::vector<bool>> far;
++   /* hardware-path clones made by the hybrid, not to be lowered again */
++   std::vector<nir_instr *> clones;
++   /* the shader stores to or does atomics on images */
++   bool writes_images = false;
++   /* (set << 16 | binding) of bindings with formatless loads: their
++    * formatless stores go through the arena too, so this thread's loads see
++    * them (Haswell's typed writes are not ordered with untyped reads within
++    * a thread, even across a fence).
++    */
++   std::vector<uint32_t> formatless_loads;
+ };
+ 
+ nir_variable *
+@@ -86,15 +97,10 @@ gather_bindings(nir_shader *nir, std::vector<std::vector<bool>> &used,
+                   binding = nir_intrinsic_binding(in);
+                } else if (is_image_intrinsic(in->intrinsic)) {
+                   var = deref_var(in->src[0]);
+-                  /* Formatless loads/stores need the typed messages: keep
+-                   * such bindings in the binding table.
++                  /* Formatless loads and stores are decoded / encoded in
++                   * the shader with the descriptor's format
++                   * (lower_formatless_load / _store), so they can go far.
+                    */
+-                  if (var->data.image.format == PIPE_FORMAT_NONE &&
+-                      (in->intrinsic == nir_intrinsic_image_deref_load ||
+-                       in->intrinsic == nir_intrinsic_image_deref_store) &&
+-                      var->data.descriptor_set < pinned.size() &&
+-                      var->data.binding < pinned[var->data.descriptor_set].size())
+-                     pinned[var->data.descriptor_set][var->data.binding] = true;
+                } else {
+                   continue;
+                }
+@@ -104,6 +110,17 @@ gather_bindings(nir_shader *nir, std::vector<std::vector<bool>> &used,
+                if (i < 0)
+                   continue;
+                var = deref_var(tex->src[i].src);
++               /* Multisampled fetches stay on the hardware sampler. */
++               if ((tex->op == nir_texop_txf_ms || tex->op == nir_texop_samples_identical ||
++                    tex->op == nir_texop_txf_ms_mcs_intel || tex->op == nir_texop_fragment_fetch_amd ||
++                    tex->op == nir_texop_fragment_mask_fetch_amd ||
++                    tex->sampler_dim == GLSL_SAMPLER_DIM_MS ||
++                    tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS ||
++                    tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS ||
++                    tex->sampler_dim == GLSL_SAMPLER_DIM_EXTERNAL) &&
++                   var->data.descriptor_set < pinned.size() &&
++                   var->data.binding < pinned[var->data.descriptor_set].size())
++                  pinned[var->data.descriptor_set][var->data.binding] = true;
+             } else {
+                continue;
+             }
+@@ -142,7 +159,7 @@ choose_far(nir_shader *nir, FarImages &s)
+             continue;
+          const anv_command_binding_info &bl = s.sets[set].bindings[b];
+          surfaces += bl.surfaces;
+-         if (bl.by_address && bl.surfaces && !pinned[set][b])
++         if ((bl.by_address || bl.texture) && bl.surfaces && !pinned[set][b])
+             candidates.push_back({set, b, bl.surfaces});
+       }
+    }
+@@ -156,13 +173,26 @@ choose_far(nir_shader *nir, FarImages &s)
+                        return a.size > b.size;
+                     });
+    bool any = false;
++   std::vector<Candidate> far;
+    for (const Candidate &c : candidates) {
+       if (surfaces <= budget)
+          break;
+       s.far[c.set][c.binding] = true;
+       surfaces -= c.size;
++      far.push_back(c);
+       any = true;
+    }
++   /* The room left keeps the first entries of the far arrays on the
++    * hardware path (sampled images only: the hybrid needs a branch per
++    * access, cheap next to the shader-side sampler).
++    */
++   uint64_t room = budget - surfaces;
++   for (const Candidate &c : far) {
++      anv_command_binding_info &bl = s.sets[c.set].bindings[c.binding];
++      const uint32_t keep = bl.texture ? (uint32_t)MIN2(room, (uint64_t)c.size) : 0;
++      bl.bt_entries = keep;
++      room -= keep;
++   }
+    return any;
+ }
+ 
+@@ -335,6 +365,177 @@ oob_value(nir_builder *b, enum pipe_format fmt, unsigned comps, unsigned bit_siz
+    return nir_vec(b, c, comps);
+ }
+ 
++bool
++lower_tex(nir_builder *b, nir_tex_instr *tex, FarImages &s)
++{
++   int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++   if (ti < 0)
++      return false;
++   nir_variable *var = deref_var(tex->src[ti].src);
++   const unsigned set = var->data.descriptor_set, binding = var->data.binding;
++   if (set >= s.far.size() || binding >= s.far[set].size() || !s.far[set][binding])
++      return false;
++   const anv_command_binding_info &bl = s.sets[set].bindings[binding];
++   if (!bl.texture)
++      return false;
++   unsigned samp_off = 0;
++   int si = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
++   if (si >= 0) {
++      nir_variable *sv = deref_var(tex->src[si].src);
++      if (sv->data.descriptor_set < s.set_count &&
++          sv->data.binding < s.sets[sv->data.descriptor_set].binding_count)
++         samp_off = s.sets[sv->data.descriptor_set].bindings[sv->data.binding].samp_offset;
++   }
++   if (std::find(s.clones.begin(), s.clones.end(), &tex->instr) != s.clones.end())
++      return false;
++   nir_instr *clone = nullptr;
++   const bool progress =
++      anv_command_lower_far_tex(b, tex, bl.tex_offset, samp_off, bl.bt_entries, &clone);
++   if (clone)
++      s.clones.push_back(clone);
++   return progress;
++}
++
++/* Up to 16 bytes of a texel: 1, 2 or 4 dwords as cpp says (no reads past
++ * the texel), the first dword shifted so the texel starts at bit 0.
++ */
++void
++load_raw_texel(nir_builder *b, nir_def *addr, nir_def *cpp,
++               enum gl_access_qualifier access, nir_def *dw[4])
++{
++   nir_def *zero = nir_imm_int(b, 0);
++   nir_push_if(b, nir_ieq_imm(b, cpp, 16));
++   nir_def *v4 = nir_build_load_global(b, 4, 32, addr, .access = access, .align_mul = 16);
++   nir_push_else(b, nullptr);
++   nir_push_if(b, nir_ieq_imm(b, cpp, 8));
++   nir_def *v2 = nir_build_load_global(b, 2, 32, addr, .access = access, .align_mul = 8);
++   nir_push_else(b, nullptr);
++   nir_def *a4 = nir_iand_imm(b, addr, ~3ull);
++   nir_def *w = nir_build_load_global(b, 1, 32, a4, .access = access, .align_mul = 4);
++   w = nir_ushr(b, w, nir_ishl_imm(b, nir_u2u32(b, nir_iand_imm(b, addr, 3)), 3));
++   nir_def *w2 = nir_vec2(b, w, zero);
++   nir_pop_if(b, nullptr);
++   nir_def *v2p = nir_if_phi(b, v2, w2);
++   nir_def *v2p4 = nir_vec4(b, nir_channel(b, v2p, 0), nir_channel(b, v2p, 1), zero, zero);
++   nir_pop_if(b, nullptr);
++   nir_def *v = nir_if_phi(b, v4, v2p4);
++   for (unsigned i = 0; i < 4; i++)
++      dw[i] = nir_channel(b, v, i);
++}
++
++/* imageLoad without a format (shaderStorageImageReadWithoutFormat): Haswell's
++ * typed reads only do R32 formats, so the texel is read through the arena
++ * and decoded with the format the descriptor carries.  Images outside the
++ * arena (external / WSI memory) keep the typed read.
++ */
++bool
++lower_formatless_load(nir_builder *b, nir_intrinsic_instr *in, nir_deref_instr *deref,
++                      nir_variable *var, bool far, std::vector<nir_instr *> &clones,
++                      bool writes_images)
++{
++   b->cursor = nir_before_instr(&in->instr);
++   const enum gl_access_qualifier access = access_of(in, var);
++   const bool int_dest =
++      nir_alu_type_get_base_type(nir_intrinsic_dest_type(in)) != nir_type_float;
++   nir_def *coord = in->src[1].ssa;
++   nir_def *base = image_base(b, deref);
++
++   nir_push_if(b, nir_ine_imm(b, base, 0));
++   /* Formatless stores to this binding go through the arena too
++    * (lower_formatless_store): a typed write is not seen by a later untyped
++    * read of the same thread on Haswell, even after a committed fence
++    * (fmtless probe, v26w-v26z).
++    */
++   (void)writes_images;
++   nir_push_if(b, in_bounds(b, in, deref, coord));
++   nir_def *f = load_param(b, deref, ANV_COMMAND_IMAGE_FORMAT_OFFSET / 4, 3);
++   nir_def *fmt = nir_channel(b, f, 0);
++   nir_def *dw[4];
++   load_raw_texel(b, texel_address(b, in, deref, coord), nir_ubfe_imm(b, fmt, 9, 5),
++                  access, dw);
++   nir_def *v = anv_command_decode_texel(b, dw, fmt, nir_channel(b, f, 1),
++                                         nir_channel(b, f, 2), int_dest);
++   nir_push_else(b, nullptr);
++   nir_def *zero = nir_imm_zero(b, 4, 32);
++   nir_pop_if(b, nullptr);
++   v = nir_if_phi(b, v, zero);
++   if (in->def.bit_size == 16)
++      v = int_dest ? nir_u2u16(b, v) : nir_f2f16(b, v);
++   v = nir_trim_vector(b, v, in->def.num_components);
++   nir_push_else(b, nullptr);
++   nir_def *hw;
++   if (far) {
++      hw = nir_imm_zero(b, in->def.num_components, in->def.bit_size);
++   } else {
++      nir_instr *clone = nir_instr_clone(b->shader, &in->instr);
++      nir_builder_instr_insert(b, clone);
++      clones.push_back(clone);
++      hw = &nir_instr_as_intrinsic(clone)->def;
++   }
++   nir_pop_if(b, nullptr);
++   v = nir_if_phi(b, v, hw);
++   nir_def_replace(&in->def, v);
++   return true;
++}
++
++/* imageStore without a format through the arena, encoded with the
++ * descriptor's format; external images (no arena address) keep the typed
++ * write when near.
++ */
++bool
++lower_formatless_store(nir_builder *b, nir_intrinsic_instr *in, nir_deref_instr *deref,
++                       nir_variable *var, bool far, std::vector<nir_instr *> &clones)
++{
++   b->cursor = nir_before_instr(&in->instr);
++   const enum gl_access_qualifier access = access_of(in, var);
++   const bool int_src =
++      nir_alu_type_get_base_type(nir_intrinsic_src_type(in)) != nir_type_float;
++   nir_def *coord = in->src[1].ssa;
++   nir_def *value = in->src[3].ssa;
++   if (value->bit_size == 16)
++      value = int_src ? (nir_alu_type_get_base_type(nir_intrinsic_src_type(in)) == nir_type_int ?
++                         nir_i2i32(b, value) : nir_u2u32(b, value)) : nir_f2f32(b, value);
++   value = nir_pad_vec4(b, value);
++   nir_def *base = image_base(b, deref);
++
++   nir_push_if(b, nir_ine_imm(b, base, 0));
++   nir_push_if(b, in_bounds(b, in, deref, coord));
++   nir_def *f = load_param(b, deref, ANV_COMMAND_IMAGE_FORMAT_OFFSET / 4, 3);
++   nir_def *fmt = nir_channel(b, f, 0);
++   nir_def *dw[4];
++   anv_command_encode_texel(b, value, fmt, nir_channel(b, f, 1), nir_channel(b, f, 2),
++                            int_src, dw);
++   nir_def *addr = texel_address(b, in, deref, coord);
++   nir_def *cpp = nir_ubfe_imm(b, fmt, 9, 5);
++   nir_push_if(b, nir_ieq_imm(b, cpp, 16));
++   nir_build_store_global(b, nir_vec(b, dw, 4), addr, .access = access, .align_mul = 16);
++   nir_push_else(b, nullptr);
++   nir_push_if(b, nir_ieq_imm(b, cpp, 8));
++   nir_build_store_global(b, nir_vec2(b, dw[0], dw[1]), addr, .access = access, .align_mul = 8);
++   nir_push_else(b, nullptr);
++   nir_push_if(b, nir_ieq_imm(b, cpp, 4));
++   nir_build_store_global(b, dw[0], addr, .access = access, .align_mul = 4);
++   nir_push_else(b, nullptr);
++   nir_push_if(b, nir_ieq_imm(b, cpp, 2));
++   nir_build_store_global(b, nir_u2u16(b, dw[0]), addr, .access = access, .align_mul = 2);
++   nir_push_else(b, nullptr);
++   nir_build_store_global(b, nir_u2u8(b, dw[0]), addr, .access = access, .align_mul = 1);
++   nir_pop_if(b, nullptr);
++   nir_pop_if(b, nullptr);
++   nir_pop_if(b, nullptr);
++   nir_pop_if(b, nullptr);
++   nir_pop_if(b, nullptr);
++   nir_push_else(b, nullptr);
++   if (!far) {
++      nir_instr *clone = nir_instr_clone(b->shader, &in->instr);
++      nir_builder_instr_insert(b, clone);
++      clones.push_back(clone);
++   }
++   nir_pop_if(b, nullptr);
++   nir_instr_remove(&in->instr);
++   return true;
++}
++
+ bool
+ lower_one(nir_builder *b, nir_intrinsic_instr *in, FarImages &s)
+ {
+@@ -344,7 +545,24 @@ lower_one(nir_builder *b, nir_intrinsic_instr *in, FarImages &s)
+    nir_variable *var = nir_deref_instr_get_variable(deref);
+    const unsigned set = var->data.descriptor_set;
+    const unsigned binding = var->data.binding;
+-   if (set >= s.far.size() || binding >= s.far[set].size() || !s.far[set][binding])
++   if (set >= s.set_count || binding >= s.sets[set].binding_count)
++      return false;
++   const bool far = set < s.far.size() && binding < s.far[set].size() && s.far[set][binding];
++   if (in->intrinsic == nir_intrinsic_image_deref_load &&
++       var->data.image.format == PIPE_FORMAT_NONE &&
++       s.sets[set].bindings[binding].by_address &&
++       std::find(s.clones.begin(), s.clones.end(), &in->instr) == s.clones.end()) {
++      return lower_formatless_load(b, in, deref, var, far, s.clones, s.writes_images);
++   }
++   if (in->intrinsic == nir_intrinsic_image_deref_store &&
++       var->data.image.format == PIPE_FORMAT_NONE &&
++       s.sets[set].bindings[binding].by_address &&
++       (far || std::find(s.formatless_loads.begin(), s.formatless_loads.end(),
++                         set << 16 | binding) != s.formatless_loads.end()) &&
++       std::find(s.clones.begin(), s.clones.end(), &in->instr) == s.clones.end()) {
++      return lower_formatless_store(b, in, deref, var, far, s.clones);
++   }
++   if (!far)
+       return false;
+ 
+    b->cursor = nir_before_instr(&in->instr);
+@@ -436,14 +654,44 @@ anv_command_lower_far_images(nir_shader *nir, unsigned set_count,
+                              const struct anv_command_set_info *sets,
+                              unsigned bt_budget)
+ {
+-   FarImages s{set_count, sets, bt_budget, {}};
+-   if (!choose_far(nir, s))
++   FarImages s{set_count, sets, bt_budget, {}, {}};
++   bool formatless = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++            if (in->intrinsic == nir_intrinsic_image_deref_load &&
++                deref_var(in->src[0])->data.image.format == PIPE_FORMAT_NONE) {
++               formatless = true;
++               nir_variable *v = deref_var(in->src[0]);
++               s.formatless_loads.push_back(v->data.descriptor_set << 16 | v->data.binding);
++            }
++            if (in->intrinsic == nir_intrinsic_image_deref_store ||
++                in->intrinsic == nir_intrinsic_image_deref_atomic ||
++                in->intrinsic == nir_intrinsic_image_deref_atomic_swap)
++               s.writes_images = true;
++         }
++      }
++   }
++   if (!choose_far(nir, s) && !formatless)
+       return false;
+ 
+-   return nir_shader_intrinsics_pass(
++   bool progress = nir_shader_instructions_pass(
+       nir,
+-      [](nir_builder *b, nir_intrinsic_instr *in, void *data) {
+-         return lower_one(b, in, *static_cast<FarImages *>(data));
++      [](nir_builder *b, nir_instr *instr, void *data) {
++         FarImages &st = *static_cast<FarImages *>(data);
++         if (instr->type == nir_instr_type_tex)
++            return lower_tex(b, nir_instr_as_tex(instr), st);
++         if (instr->type == nir_instr_type_intrinsic)
++            return lower_one(b, nir_instr_as_intrinsic(instr), st);
++         return false;
+       },
+       nir_metadata_none, &s);
++   if (progress) {
++      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
++      NIR_PASS(_, nir, nir_opt_dce);
++   }
++   return progress;
+ }
+diff --git a/src/intel/vulkan_hasvk/anv_command_images.h b/src/intel/vulkan_hasvk/anv_command_images.h
+index b59e8d9..e718934 100644
+--- a/src/intel/vulkan_hasvk/anv_command_images.h
++++ b/src/intel/vulkan_hasvk/anv_command_images.h
+@@ -9,6 +9,7 @@
+ #include <stdint.h>
+ 
+ #include "nir/nir.h"
++#include "isl/isl.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -17,11 +18,18 @@ extern "C" {
+ struct anv_command_binding_info {
+    uint32_t surfaces;    /* binding-table entries the binding needs, 0 if none */
+    bool by_address;      /* storage image / texel buffer with an arena address */
++   bool texture;         /* sampled with the shader-side sampler when far */
++   uint32_t tex_offset;  /* byte offset of struct anv_command_tex_desc */
++   uint32_t samp_offset; /* byte offset of struct anv_command_sampler_desc */
++   /* out: binding-table entries kept (the first ones of the array);
++    * UINT32_MAX = all of them
++    */
++   uint32_t bt_entries;
+ };
+ 
+ struct anv_command_set_info {
+    uint32_t binding_count;
+-   const struct anv_command_binding_info *bindings;
++   struct anv_command_binding_info *bindings;
+ };
+ 
+ /* Byte offset of the arena address in a storage descriptor (after the
+@@ -29,6 +37,96 @@ struct anv_command_set_info {
+  */
+ #define ANV_COMMAND_IMAGE_ADDRESS_OFFSET (20 * 4)
+ 
++/* Texture descriptor for sampled images and uniform texel buffers past the
++ * binding table (ANV_DESCRIPTOR_COMMAND_TEXTURE), filled on the CPU so the
++ * shader-side sampler (anv_command_texture.cpp) only walks a table.
++ */
++struct anv_command_tex_desc {
++   uint32_t addr_lo, addr_hi;  /* arena address of the surface, 0 = none */
++   uint32_t fmt;               /* ANV_COMMAND_TEX_* fields below */
++   uint32_t bits;              /* channel sizes r,g,b,a (8 bits each) */
++   uint32_t shifts;            /* channel start bits r,g,b,a (8 bits each) */
++   uint32_t swizzle;           /* isl_channel_select r,g,b,a (4 bits each) */
++   uint32_t pitch;             /* row pitch, bytes */
++   uint32_t qpitch;            /* array pitch, element rows */
++   uint32_t size0;             /* width | height << 16 at the view's base level, px */
++   uint32_t size1;             /* depth | layers << 16 */
++   uint32_t levels;            /* view level count */
++   uint32_t elements;          /* texel buffers: element count */
++   uint32_t level_xy[16];      /* per view level: x | y << 16, elements, base layer */
++   uint32_t level_align[16];   /* 3D, per view level: slice step w | h << 16, elements */
++   uint32_t reserved[4];       /* [0]: view base array layer */
++};
++
++/* fmt fields */
++#define ANV_COMMAND_TEX_KIND(f)    ((f) & 0xf)         /* plain, rgb9e5, BC1..BC7 */
++#define ANV_COMMAND_TEX_TYPE(f)    (((f) >> 4) & 0xf)  /* numeric type of the channels */
++#define ANV_COMMAND_TEX_SRGB       (1u << 8)
++#define ANV_COMMAND_TEX_CPP(f)     (((f) >> 9) & 0x1f) /* bytes per block */
++#define ANV_COMMAND_TEX_TILING(f)  (((f) >> 14) & 0x3) /* linear, X, Y */
++#define ANV_COMMAND_TEX_BW_LOG2(f) (((f) >> 16) & 0x3)
++#define ANV_COMMAND_TEX_BH_LOG2(f) (((f) >> 18) & 0x3)
++#define ANV_COMMAND_TEX_BIT6       (1u << 20)
++#define ANV_COMMAND_TEX_3D         (1u << 21)
++#define ANV_COMMAND_TEX_BUFFER     (1u << 22)
++#define ANV_COMMAND_TEX_PRESENT(f) (((f) >> 24) & 0xf) /* channels with data */
++
++enum anv_command_tex_kind {
++   ANV_COMMAND_KIND_PLAIN = 0,
++   ANV_COMMAND_KIND_RGB9E5,
++   ANV_COMMAND_KIND_BC1, ANV_COMMAND_KIND_BC2, ANV_COMMAND_KIND_BC3,
++   ANV_COMMAND_KIND_BC4, ANV_COMMAND_KIND_BC5, ANV_COMMAND_KIND_BC6H,
++   ANV_COMMAND_KIND_BC7,
++   ANV_COMMAND_KIND_UNSUPPORTED = 15,
++};
++
++enum anv_command_tex_type {
++   ANV_COMMAND_TYPE_UNORM = 0, ANV_COMMAND_TYPE_SNORM, ANV_COMMAND_TYPE_UINT,
++   ANV_COMMAND_TYPE_SINT, ANV_COMMAND_TYPE_SFLOAT, ANV_COMMAND_TYPE_UFLOAT,
++   ANV_COMMAND_TYPE_USCALED, ANV_COMMAND_TYPE_SSCALED,
++};
++
++/* Sampler parameters for the shader-side sampler (ANV_DESCRIPTOR_COMMAND_SAMPLER). */
++struct anv_command_sampler_desc {
++   uint32_t mode;              /* ANV_COMMAND_SAMP_* fields */
++   float lod_bias, min_lod, max_lod;
++   uint32_t border[4];         /* float or integer bits */
++};
++
++#define ANV_COMMAND_SAMP_MAG_LINEAR   (1u << 0)
++#define ANV_COMMAND_SAMP_MIN_LINEAR   (1u << 1)
++#define ANV_COMMAND_SAMP_MIP_LINEAR   (1u << 2)
++#define ANV_COMMAND_SAMP_WRAP(m, i)   (((m) >> (3 + 3 * (i))) & 0x7) /* VkSamplerAddressMode */
++#define ANV_COMMAND_SAMP_COMPARE      (1u << 12)
++#define ANV_COMMAND_SAMP_COMPARE_OP(m) (((m) >> 13) & 0x7)            /* VkCompareOp */
++#define ANV_COMMAND_SAMP_UNNORMALIZED (1u << 16)
++#define ANV_COMMAND_SAMP_REDUCTION(m) (((m) >> 17) & 0x3)            /* VkSamplerReductionMode */
++#define ANV_COMMAND_SAMP_ANISO        (1u << 19)
++
++void anv_command_fill_tex_desc(struct anv_command_tex_desc *d,
++                               const struct isl_device *isl,
++                               const struct isl_surf *surf,
++                               const struct isl_view *view,
++                               uint64_t address);
++void anv_command_fill_buffer_tex_desc(struct anv_command_tex_desc *d,
++                                      const struct isl_device *isl,
++                                      enum isl_format format,
++                                      struct isl_swizzle swizzle,
++                                      uint64_t address, uint64_t range);
++
++struct VkSamplerCreateInfo;
++void anv_command_fill_sampler_desc(struct anv_command_sampler_desc *d,
++                                   const struct VkSamplerCreateInfo *info);
++
++/* Run-time format of a storage image / texel buffer (fmt, bits, shifts as
++ * in struct anv_command_tex_desc), after the arena address, for reads
++ * without a format.
++ */
++#define ANV_COMMAND_IMAGE_FORMAT_OFFSET (ANV_COMMAND_IMAGE_ADDRESS_OFFSET + 16)
++#define ANV_COMMAND_IMAGE_ADDRESS_SIZE 32
++
++void anv_command_describe_format(enum isl_format format, uint32_t out[3]);
++
+ bool anv_command_lower_far_images(nir_shader *nir, unsigned set_count,
+                                   const struct anv_command_set_info *sets,
+                                   unsigned bt_budget);
+diff --git a/src/intel/vulkan_hasvk/anv_command_texture.cpp b/src/intel/vulkan_hasvk/anv_command_texture.cpp
+new file mode 100644
+index 0000000..70b42cd
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_command_texture.cpp
+@@ -0,0 +1,863 @@
++/*
++ * Command HasVK: shader-side sampler for sampled images and uniform texel
++ * buffers past the binding table on Haswell.
++ *
++ * Gen7.5 samples only surfaces in the binding table (8-bit index, at most
++ * 250 entries; see STATUS.md "Proof").  Texture arrays bigger than that are
++ * sampled here, in the shader: the texture descriptor (struct
++ * anv_command_tex_desc, filled from isl's layout) gives the arena address,
++ * tiling and per-level offsets, the sampler descriptor (struct
++ * anv_command_sampler_desc) the filter, wrap, LOD and compare state.  Every
++ * tap is a global load of the texel's block, decoded by a table-driven
++ * decoder, so one shader handles every plain format at run time.
++ *
++ * Implements the Vulkan "Image Operations" chapter: LOD from derivatives,
++ * bias and clamps, nearest/linear filtering and mipmapping, the five wrap
++ * modes, border texels, depth compare, gather, offsets, texelFetch, size and
++ * level queries.  The first entries of such an array stay in the binding
++ * table and keep the hardware sampler (anv_command_images.cpp decides how
++ * many); only the rest come here.
++ *
++ * Learned from: the Vulkan specification's texel filtering formulas;
++ * llvmpipe's gallivm sampler (lp_bld_sample*.c: wrap modes, cube face
++ * selection, LOD); nir_lower_tex.c (gradient and cube helpers);
++ * nir_format_convert.c (sRGB, shared exponent).
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_command_images.h"
++#include "anv_command_texture.h"
++
++#include "nir/nir_builder.h"
++#include "nir/nir_format_convert.h"
++
++#include <vulkan/vulkan_core.h>
++
++#include <cstddef>
++
++namespace {
++
++#define HALF_X(b, v) nir_channel(b, nir_unpack_half_2x16(b, v), 0)
++
++nir_def *
++load_param(nir_builder *b, nir_deref_instr *deref, unsigned byte_offset)
++{
++   assert(byte_offset % 16 == 0);
++   nir_intrinsic_instr *load =
++      nir_intrinsic_instr_create(b->shader,
++                                 nir_intrinsic_image_deref_load_param_intel);
++   load->src[0] = nir_src_for_ssa(&deref->def);
++   nir_intrinsic_set_base(load, byte_offset / 16);
++   load->num_components = 4;
++   nir_def_init(&load->instr, &load->def, 4, 32);
++   nir_builder_instr_insert(b, &load->instr);
++   return &load->def;
++}
++
++nir_def *
++field(nir_def *row, unsigned comp, nir_builder *b)
++{
++   return nir_channel(b, row, comp);
++}
++
++/* ubfe with a run-time width that may be 32 */
++nir_def *
++bits_of(nir_builder *b, nir_def *v, nir_def *offset, nir_def *count)
++{
++   nir_def *e = nir_ubfe(b, v, offset, count);
++   return nir_bcsel(b, nir_ieq_imm(b, count, 32), nir_ushr(b, v, offset), e);
++}
++
++nir_def *
++byte_of(nir_builder *b, nir_def *word, unsigned i)
++{
++   return nir_ubfe_imm(b, word, 8 * i, 8);
++}
++
++struct Texture {
++   nir_deref_instr *deref;
++   unsigned off;
++   nir_def *row[12];
++   nir_def *addr, *fmt, *bits, *shifts, *swz, *pitch, *qpitch;
++   nir_def *w0, *h0, *d0, *layers, *levels, *elements, *base_layer;
++
++   void load(nir_builder *b)
++   {
++      for (unsigned r = 0; r < 12; r++)
++         row[r] = load_param(b, deref, off + 16 * r);
++      addr = nir_pack_64_2x32_split(b, field(row[0], 0, b), field(row[0], 1, b));
++      fmt = field(row[0], 2, b);
++      bits = field(row[0], 3, b);
++      shifts = field(row[1], 0, b);
++      swz = field(row[1], 1, b);
++      pitch = field(row[1], 2, b);
++      qpitch = field(row[1], 3, b);
++      w0 = nir_iand_imm(b, field(row[2], 0, b), 0xffff);
++      h0 = nir_ushr_imm(b, field(row[2], 0, b), 16);
++      d0 = nir_iand_imm(b, field(row[2], 1, b), 0xffff);
++      layers = nir_ushr_imm(b, field(row[2], 1, b), 16);
++      levels = field(row[2], 2, b);
++      elements = field(row[2], 3, b);
++      base_layer = field(row[11], 0, b);
++   }
++
++   nir_def *table(nir_builder *b, unsigned first_row, nir_def *index)
++   {
++      nir_def *e[16];
++      for (unsigned i = 0; i < 16; i++)
++         e[i] = nir_channel(b, row[first_row + i / 4], i % 4);
++      return nir_select_from_ssa_def_array(b, e, 16, nir_umin(b, index, nir_imm_int(b, 15)));
++   }
++
++   nir_def *fmt_bits(nir_builder *b, unsigned shift, unsigned count)
++   {
++      return nir_ubfe_imm(b, fmt, shift, count);
++   }
++
++   nir_def *is_buffer(nir_builder *b) { return nir_test_mask(b, fmt, ANV_COMMAND_TEX_BUFFER); }
++   nir_def *is_3d(nir_builder *b) { return nir_test_mask(b, fmt, ANV_COMMAND_TEX_3D); }
++   nir_def *kind(nir_builder *b) { return fmt_bits(b, 0, 4); }
++   nir_def *type(nir_builder *b) { return fmt_bits(b, 4, 4); }
++   nir_def *cpp(nir_builder *b) { return fmt_bits(b, 9, 5); }
++
++   nir_def *minify(nir_builder *b, nir_def *s, nir_def *level)
++   {
++      return nir_umax(b, nir_ushr(b, s, level), nir_imm_int(b, 1));
++   }
++};
++
++struct Sampler {
++   nir_deref_instr *deref;
++   unsigned off;
++   nir_def *mode, *bias, *min_lod, *max_lod, *border;
++
++   void load(nir_builder *b)
++   {
++      nir_def *r0 = load_param(b, deref, off);
++      border = load_param(b, deref, off + 16);
++      mode = nir_channel(b, r0, 0);
++      bias = nir_channel(b, r0, 1);
++      min_lod = nir_channel(b, r0, 2);
++      max_lod = nir_channel(b, r0, 3);
++   }
++
++   nir_def *flag(nir_builder *b, uint32_t f) { return nir_test_mask(b, mode, f); }
++   nir_def *wrap(nir_builder *b, unsigned axis) { return nir_ubfe_imm(b, mode, 3 + 3 * axis, 3); }
++};
++
++/* Byte offset of element (x_el, y_el) of a surface with the given tiling. */
++nir_def *
++tiled_offset(nir_builder *b, const Texture &t, nir_def *bx, nir_def *y)
++{
++   nir_def *tiling = nir_ubfe_imm(b, t.fmt, 14, 2);
++   nir_def *linear = nir_iadd(b, nir_imul(b, y, t.pitch), bx);
++
++   nir_def *xt = nir_iadd(b, nir_imul(b, nir_ushr_imm(b, y, 3), nir_ushr_imm(b, t.pitch, 9)),
++                          nir_ushr_imm(b, bx, 9));
++   nir_def *xo = nir_iadd(b, nir_ishl_imm(b, xt, 12),
++                          nir_iadd(b, nir_ishl_imm(b, nir_iand_imm(b, y, 7), 9),
++                                   nir_iand_imm(b, bx, 511)));
++   nir_def *xs = nir_iand_imm(b, nir_ixor(b, nir_ushr_imm(b, xo, 3), nir_ushr_imm(b, xo, 4)), 1 << 6);
++
++   nir_def *yt = nir_iadd(b, nir_imul(b, nir_ushr_imm(b, y, 5), nir_ushr_imm(b, t.pitch, 7)),
++                          nir_ushr_imm(b, bx, 7));
++   nir_def *yo = nir_iadd(b, nir_ishl_imm(b, yt, 12),
++                          nir_iadd(b, nir_ishl_imm(b, nir_ubfe_imm(b, bx, 4, 3), 9),
++                                   nir_iadd(b, nir_ishl_imm(b, nir_iand_imm(b, y, 31), 4),
++                                            nir_iand_imm(b, bx, 15))));
++   nir_def *ys = nir_iand_imm(b, nir_ushr_imm(b, yo, 3), 1 << 6);
++
++   nir_def *bit6 = nir_test_mask(b, t.fmt, ANV_COMMAND_TEX_BIT6);
++   xo = nir_bcsel(b, bit6, nir_ixor(b, xo, xs), xo);
++   yo = nir_bcsel(b, bit6, nir_ixor(b, yo, ys), yo);
++
++   return nir_bcsel(b, nir_ieq_imm(b, tiling, 0), linear,
++                    nir_bcsel(b, nir_ieq_imm(b, tiling, 1), xo, yo));
++}
++
++/* The 16 bytes at a texel's block (4 dwords) and the bit position of the
++ * block inside the first dword.
++ */
++struct Block {
++   nir_def *dw[4];
++   nir_def *bit;
++};
++
++Block
++load_block(nir_builder *b, Texture &t, nir_def *x, nir_def *y, nir_def *z,
++           nir_def *level)
++{
++   nir_def *cpp = t.cpp(b);
++   nir_def *bw = t.fmt_bits(b, 16, 2), *bh = t.fmt_bits(b, 18, 2);
++   nir_def *ex = nir_ushr(b, x, bw), *ey = nir_ushr(b, y, bh);
++
++   nir_def *lxy = t.table(b, 3, level);
++   nir_def *ex_t = nir_iadd(b, ex, nir_iand_imm(b, lxy, 0xffff));
++   nir_def *ey_t = nir_iadd(b, ey, nir_ushr_imm(b, lxy, 16));
++
++   /* 3D: slices of level l in rows of 2^l (isl's GFX4_3D layout) */
++   nir_def *al = t.table(b, 7, level);
++   nir_def *col = nir_iand(b, z, nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), level), -1));
++   nir_def *row = nir_ushr(b, z, level);
++   nir_def *ex3 = nir_iadd(b, ex_t, nir_imul(b, col, nir_iand_imm(b, al, 0xffff)));
++   nir_def *ey3 = nir_iadd(b, ey_t, nir_imul(b, row, nir_ushr_imm(b, al, 16)));
++   /* arrays: z is the layer */
++   nir_def *eya = nir_iadd(b, ey_t, nir_imul(b, nir_iadd(b, z, t.base_layer), t.qpitch));
++
++   nir_def *is3d = t.is_3d(b);
++   ex_t = nir_bcsel(b, is3d, ex3, ex_t);
++   ey_t = nir_bcsel(b, is3d, ey3, eya);
++
++   nir_def *off = tiled_offset(b, t, nir_imul(b, ex_t, cpp), ey_t);
++   off = nir_bcsel(b, t.is_buffer(b), nir_imul(b, x, cpp), off);
++
++   nir_def *a = nir_iadd(b, t.addr, nir_u2u64(b, nir_iand_imm(b, off, ~3u)));
++   nir_def *v = nir_build_load_global(b, 4, 32, a, .align_mul = 4);
++   Block blk;
++   for (unsigned i = 0; i < 4; i++)
++      blk.dw[i] = nir_channel(b, v, i);
++   blk.bit = nir_ishl_imm(b, nir_iand_imm(b, off, 3), 3);
++   return blk;
++}
++
++/* Bits [start, start + count) of a block. */
++nir_def *
++extract(nir_builder *b, const Block &blk, nir_def *start, nir_def *count)
++{
++   nir_def *pos = nir_iadd(b, blk.bit, start);
++   nir_def *w = nir_ushr_imm(b, pos, 5);
++   nir_def *bit = nir_iand_imm(b, pos, 31);
++   nir_def *words[5] = { blk.dw[0], blk.dw[1], blk.dw[2], blk.dw[3], nir_imm_int(b, 0) };
++   nir_def *lo = nir_select_from_ssa_def_array(b, words, 4, nir_umin(b, w, nir_imm_int(b, 3)));
++   nir_def *hi = nir_select_from_ssa_def_array(b, words + 1, 4, nir_umin(b, w, nir_imm_int(b, 3)));
++   nir_def *v = nir_ior(b, nir_ushr(b, lo, bit),
++                        nir_bcsel(b, nir_ieq_imm(b, bit, 0), nir_imm_int(b, 0),
++                                  nir_ishl(b, hi, nir_isub(b, nir_imm_int(b, 32), bit))));
++   return bits_of(b, v, nir_imm_int(b, 0), count);
++}
++
++/* Decode a texel to RGBA before the view swizzle: floats for float
++ * destinations, integers otherwise.
++ */
++nir_def *
++decode_fmt(nir_builder *b, nir_def *fmt, nir_def *bits, nir_def *shifts,
++           const Block &blk, bool int_dest)
++{
++   nir_def *type = nir_ubfe_imm(b, fmt, 4, 4);
++   nir_def *out[4];
++   for (unsigned c = 0; c < 4; c++) {
++      nir_def *nb = nir_ubfe_imm(b, bits, 8 * c, 8);
++      nir_def *sh = nir_ubfe_imm(b, shifts, 8 * c, 8);
++      nir_def *raw = extract(b, blk, sh, nb);
++      nir_def *present = nir_test_mask(b, fmt, 1u << (24 + c));
++      nir_def *nb1 = nir_umax(b, nb, nir_imm_int(b, 1));
++      nir_def *sx = nir_ibfe(b, raw, nir_imm_int(b, 0), nb1);
++      sx = nir_bcsel(b, nir_ieq_imm(b, nb, 32), raw, sx);
++
++      if (int_dest) {
++         nir_def *v = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_SINT), sx, raw);
++         out[c] = nir_bcsel(b, present, v, nir_imm_int(b, c == 3 ? 1 : 0));
++         continue;
++      }
++
++      nir_def *mask = nir_bcsel(b, nir_ieq_imm(b, nb, 32), nir_imm_int(b, -1),
++                                nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), nb), -1));
++      nir_def *unorm = nir_fdiv(b, nir_u2f32(b, raw), nir_u2f32(b, mask));
++      nir_def *snorm = nir_fmax(b, nir_fdiv(b, nir_i2f32(b, sx), nir_u2f32(b, nir_ushr_imm(b, mask, 1))),
++                                nir_imm_float(b, -1.0f));
++      nir_def *half = HALF_X(b, raw);
++      nir_def *sfloat = nir_bcsel(b, nir_ieq_imm(b, nb, 16), half, raw);
++      /* 10/11-bit unsigned floats: the half-float bits shifted down */
++      nir_def *ufloat = HALF_X(b,
++         nir_ishl(b, raw, nir_isub(b, nir_imm_int(b, 15), nb)));
++      nir_def *v = unorm;
++      v = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_SNORM), snorm, v);
++      v = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_SFLOAT), sfloat, v);
++      v = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_UFLOAT), ufloat, v);
++      v = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_USCALED), nir_u2f32(b, raw), v);
++      v = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_SSCALED), nir_i2f32(b, sx), v);
++      /* integer formats read as floats: the integer bits */
++      v = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_UINT), raw, v);
++      v = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_SINT), sx, v);
++      if (c < 3)
++         v = nir_bcsel(b, nir_test_mask(b, fmt, ANV_COMMAND_TEX_SRGB),
++                       nir_format_srgb_to_linear(b, v), v);
++      out[c] = nir_bcsel(b, present, v, nir_imm_float(b, c == 3 ? 1.0f : 0.0f));
++   }
++   nir_def *plain = nir_vec(b, out, 4);
++
++   if (!int_dest) {
++      nir_def *e5 = nir_format_unpack_r9g9b9e5(b, blk.dw[0]);
++      nir_def *rgb9e5 = nir_vec4(b, nir_channel(b, e5, 0), nir_channel(b, e5, 1),
++                                 nir_channel(b, e5, 2), nir_imm_float(b, 1.0f));
++      plain = nir_bcsel(b, nir_ieq_imm(b, nir_ubfe_imm(b, fmt, 0, 4), ANV_COMMAND_KIND_RGB9E5), rgb9e5, plain);
++   }
++   nir_def *zero = nir_imm_zero(b, 4, 32);
++   return nir_bcsel(b, nir_ult_imm(b, nir_ubfe_imm(b, fmt, 0, 4), ANV_COMMAND_KIND_BC1), plain, zero);
++}
++
++nir_def *
++decode(nir_builder *b, Texture &t, const Block &blk, bool int_dest)
++{
++   return decode_fmt(b, t.fmt, t.bits, t.shifts, blk, int_dest);
++}
++
++nir_def *
++swizzle(nir_builder *b, Texture &t, nir_def *v, bool int_dest)
++{
++   nir_def *one = int_dest ? nir_imm_int(b, 1) : nir_imm_float(b, 1.0f);
++   nir_def *out[4];
++   for (unsigned c = 0; c < 4; c++) {
++      nir_def *sel = nir_ubfe_imm(b, t.swz, 4 * c, 4);
++      nir_def *r = nir_imm_int(b, 0);
++      r = nir_bcsel(b, nir_ieq_imm(b, sel, ISL_CHANNEL_SELECT_ONE), one, r);
++      for (unsigned i = 0; i < 4; i++)
++         r = nir_bcsel(b, nir_ieq_imm(b, sel, ISL_CHANNEL_SELECT_RED + i), nir_channel(b, v, i), r);
++      out[c] = r;
++   }
++   return nir_vec(b, out, 4);
++}
++
++/* Integer texel coordinate after the wrap mode; *border is set for
++ * CLAMP_TO_BORDER texels outside the image.
++ */
++nir_def *
++wrap(nir_builder *b, nir_def *i, nir_def *size, nir_def *mode, nir_def **border)
++{
++   nir_def *s = size;
++   nir_def *s2 = nir_ishl_imm(b, s, 1);
++   /* i mod n for negative i too */
++   auto mod = [&](nir_def *v, nir_def *n) {
++      nir_def *r = nir_irem(b, v, n);
++      return nir_bcsel(b, nir_ilt_imm(b, r, 0), nir_iadd(b, r, n), r);
++   };
++   auto mirror = [&](nir_def *a) {
++      return nir_bcsel(b, nir_ige_imm(b, a, 0), a, nir_isub(b, nir_imm_int(b, -1), a));
++   };
++   nir_def *last = nir_iadd_imm(b, s, -1);
++   nir_def *repeat = mod(i, s);
++   nir_def *mirrored = nir_isub(b, last, mirror(nir_isub(b, mod(i, s2), s)));
++   nir_def *edge = nir_imax(b, nir_imin(b, i, last), nir_imm_int(b, 0));
++   nir_def *mirror_edge = nir_imax(b, nir_imin(b, mirror(i), last), nir_imm_int(b, 0));
++
++   nir_def *r = edge;
++   r = nir_bcsel(b, nir_ieq_imm(b, mode, VK_SAMPLER_ADDRESS_MODE_REPEAT), repeat, r);
++   r = nir_bcsel(b, nir_ieq_imm(b, mode, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT), mirrored, r);
++   r = nir_bcsel(b, nir_ieq_imm(b, mode, VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE), mirror_edge, r);
++   nir_def *is_border = nir_iand(b, nir_ieq_imm(b, mode, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER),
++                                 nir_ior(b, nir_ilt_imm(b, i, 0), nir_ige(b, i, s)));
++   *border = *border ? nir_ior(b, *border, is_border) : is_border;
++   return r;
++}
++
++nir_def *
++compare(nir_builder *b, nir_def *op, nir_def *ref, nir_def *tex)
++{
++   nir_def *r = nir_imm_false(b);
++   r = nir_bcsel(b, nir_ieq_imm(b, op, VK_COMPARE_OP_LESS), nir_flt(b, ref, tex), r);
++   r = nir_bcsel(b, nir_ieq_imm(b, op, VK_COMPARE_OP_EQUAL), nir_feq(b, ref, tex), r);
++   r = nir_bcsel(b, nir_ieq_imm(b, op, VK_COMPARE_OP_LESS_OR_EQUAL), nir_fge(b, tex, ref), r);
++   r = nir_bcsel(b, nir_ieq_imm(b, op, VK_COMPARE_OP_GREATER), nir_flt(b, tex, ref), r);
++   r = nir_bcsel(b, nir_ieq_imm(b, op, VK_COMPARE_OP_NOT_EQUAL), nir_fneu(b, ref, tex), r);
++   r = nir_bcsel(b, nir_ieq_imm(b, op, VK_COMPARE_OP_GREATER_OR_EQUAL), nir_fge(b, ref, tex), r);
++   r = nir_bcsel(b, nir_ieq_imm(b, op, VK_COMPARE_OP_ALWAYS), nir_imm_true(b), r);
++   return nir_b2f32(b, r);
++}
++
++struct Lowering {
++   nir_builder *b;
++   nir_tex_instr *tex;
++   Texture t;
++   Sampler s;
++   bool has_sampler;
++   bool int_dest;
++   unsigned dims;      /* coordinate dimensions without the layer */
++
++   nir_def *src(nir_tex_src_type type)
++   {
++      int i = nir_tex_instr_src_index(tex, type);
++      return i < 0 ? nullptr : tex->src[i].src.ssa;
++   }
++
++   nir_def *result(nir_def *v)
++   {
++      v = nir_trim_vector(b, v, tex->def.num_components);
++      if (tex->def.bit_size == 16)
++         v = int_dest ? nir_u2u16(b, v) : nir_f2f16(b, v);
++      return v;
++   }
++
++   /* Texel at integer coordinates (already wrapped), decoded, unswizzled. */
++   nir_def *texel(nir_def *x, nir_def *y, nir_def *z, nir_def *level)
++   {
++      Block blk = load_block(b, t, x, y, z, level);
++      return decode(b, t, blk, int_dest);
++   }
++
++   nir_def *lower_txf()
++   {
++      nir_def *coord = src(nir_tex_src_coord);
++      nir_def *lod = src(nir_tex_src_lod);
++      lod = lod ? nir_u2u32(b, lod) : nir_imm_int(b, 0);
++      nir_def *ok = nir_ult(b, lod, t.levels);
++      nir_def *x = nir_channel(b, coord, 0);
++      nir_def *y = nir_imm_int(b, 0), *z = nir_imm_int(b, 0);
++      if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
++         ok = nir_ult(b, x, t.elements);
++      } else {
++         ok = nir_iand(b, ok, nir_ult(b, x, t.minify(b, t.w0, lod)));
++         if (dims > 1) {
++            y = nir_channel(b, coord, 1);
++            ok = nir_iand(b, ok, nir_ult(b, y, t.minify(b, t.h0, lod)));
++         }
++         if (dims > 2) {
++            z = nir_channel(b, coord, 2);
++            ok = nir_iand(b, ok, nir_ult(b, z, t.minify(b, t.d0, lod)));
++         }
++         if (tex->is_array) {
++            z = nir_channel(b, coord, dims);
++            ok = nir_iand(b, ok, nir_ult(b, z, t.layers));
++         }
++      }
++      nir_push_if(b, ok);
++      nir_def *v = swizzle(b, t, texel(x, y, z, lod), int_dest);
++      nir_push_else(b, nullptr);
++      nir_def *zero = nir_imm_zero(b, 4, 32);
++      nir_pop_if(b, nullptr);
++      return result(nir_if_phi(b, v, zero));
++   }
++
++   nir_def *lower_txs()
++   {
++      nir_def *lod = src(nir_tex_src_lod);
++      lod = lod ? nir_u2u32(b, lod) : nir_imm_int(b, 0);
++      nir_def *c[4] = { nullptr };
++      unsigned n = 0;
++      if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF) {
++         c[n++] = t.elements;
++      } else {
++         c[n++] = t.minify(b, t.w0, lod);
++         if (dims > 1)
++            c[n++] = t.minify(b, t.h0, lod);
++         if (dims > 2 && tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)
++            c[n++] = t.minify(b, t.d0, lod);
++         if (tex->is_array)
++            c[n++] = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE ?
++                     nir_udiv_imm(b, t.layers, 6) : t.layers;
++      }
++      while (n < tex->def.num_components)
++         c[n++] = nir_imm_int(b, 0);
++      nir_def *v = nir_vec(b, c, tex->def.num_components);
++      return tex->def.bit_size == 16 ? nir_u2u16(b, v) : v;
++   }
++
++   /* Cube direction to (s, t, face): Vulkan's major-axis table. */
++   void cube_face(nir_def *dir, nir_def **st, nir_def **face)
++   {
++      nir_def *rx = nir_channel(b, dir, 0), *ry = nir_channel(b, dir, 1), *rz = nir_channel(b, dir, 2);
++      nir_def *ax = nir_fabs(b, rx), *ay = nir_fabs(b, ry), *az = nir_fabs(b, rz);
++      nir_def *zmaj = nir_iand(b, nir_fge(b, az, ax), nir_fge(b, az, ay));
++      nir_def *ymaj = nir_iand(b, nir_inot(b, zmaj), nir_fge(b, ay, ax));
++      nir_def *xpos = nir_fge_imm(b, rx, 0.0f), *ypos = nir_fge_imm(b, ry, 0.0f), *zpos = nir_fge_imm(b, rz, 0.0f);
++
++      nir_def *sc_x = nir_bcsel(b, xpos, nir_fneg(b, rz), rz);
++      nir_def *tc_x = nir_fneg(b, ry);
++      nir_def *sc_y = rx;
++      nir_def *tc_y = nir_bcsel(b, ypos, rz, nir_fneg(b, rz));
++      nir_def *sc_z = nir_bcsel(b, zpos, rx, nir_fneg(b, rx));
++      nir_def *tc_z = nir_fneg(b, ry);
++
++      nir_def *sc = nir_bcsel(b, zmaj, sc_z, nir_bcsel(b, ymaj, sc_y, sc_x));
++      nir_def *tc = nir_bcsel(b, zmaj, tc_z, nir_bcsel(b, ymaj, tc_y, tc_x));
++      nir_def *ma = nir_bcsel(b, zmaj, az, nir_bcsel(b, ymaj, ay, ax));
++      nir_def *f = nir_bcsel(b, zmaj, nir_bcsel(b, zpos, nir_imm_int(b, 4), nir_imm_int(b, 5)),
++                             nir_bcsel(b, ymaj, nir_bcsel(b, ypos, nir_imm_int(b, 2), nir_imm_int(b, 3)),
++                                       nir_bcsel(b, xpos, nir_imm_int(b, 0), nir_imm_int(b, 1))));
++      nir_def *inv = nir_frcp(b, ma);
++      *st = nir_vec2(b, nir_ffma(b, nir_fmul(b, sc, inv), nir_imm_float(b, 0.5f), nir_imm_float(b, 0.5f)),
++                     nir_ffma(b, nir_fmul(b, tc, inv), nir_imm_float(b, 0.5f), nir_imm_float(b, 0.5f)));
++      *face = f;
++   }
++
++   nir_def *lower_sample()
++   {
++      const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
++      const bool gather = tex->op == nir_texop_tg4;
++      const bool lod_query = tex->op == nir_texop_lod;
++      nir_def *coord = src(nir_tex_src_coord);
++      if (coord->bit_size == 16)
++         coord = nir_f2f32(b, coord);
++
++      /* Normalized coordinates in the face/image, and the layer. */
++      nir_def *uvw;
++      nir_def *layer = nir_imm_int(b, 0);
++      if (cube) {
++         nir_def *st, *face;
++         cube_face(nir_trim_vector(b, coord, 3), &st, &face);
++         uvw = st;
++         layer = face;
++         if (tex->is_array) {
++            nir_def *cl = nir_f2u32(b, nir_fmax(b, nir_fround_even(b, nir_channel(b, coord, 3)),
++                                                nir_imm_float(b, 0.0f)));
++            layer = nir_iadd(b, layer, nir_imul_imm(b, cl, 6));
++         }
++      } else {
++         uvw = nir_trim_vector(b, coord, dims);
++         if (tex->is_array) {
++            nir_def *l = nir_fround_even(b, nir_channel(b, coord, dims));
++            l = nir_fmin(b, nir_fmax(b, l, nir_imm_float(b, 0.0f)),
++                         nir_u2f32(b, nir_iadd_imm(b, t.layers, -1)));
++            layer = nir_f2u32(b, l);
++         }
++      }
++      const unsigned n = cube ? 2 : dims;
++
++      nir_def *unnorm = s.flag(b, ANV_COMMAND_SAMP_UNNORMALIZED);
++      nir_def *size0[3] = { nir_u2f32(b, t.w0), nir_u2f32(b, t.h0), nir_u2f32(b, t.d0) };
++
++      /* LOD (Vulkan "Scale Factor Operation, LOD Operation") */
++      nir_def *lambda;
++      nir_def *ddx = src(nir_tex_src_ddx), *ddy = src(nir_tex_src_ddy);
++      nir_def *lod = src(nir_tex_src_lod);
++      if (tex->op == nir_texop_txl) {
++         lambda = nir_f2f32(b, lod);
++      } else if (gather) {
++         lambda = nir_imm_float(b, 0.0f);
++      } else {
++         if (!ddx && b->shader->info.stage == MESA_SHADER_FRAGMENT) {
++            ddx = nir_ddx(b, uvw);
++            ddy = nir_ddy(b, uvw);
++         } else if (ddx && cube) {
++            /* gradients of the direction: project through the face */
++            nir_def *st0, *st1, *st2, *f;
++            cube_face(nir_fadd(b, nir_trim_vector(b, coord, 3), nir_f2f32(b, ddx)), &st1, &f);
++            cube_face(nir_fadd(b, nir_trim_vector(b, coord, 3), nir_f2f32(b, ddy)), &st2, &f);
++            st0 = uvw;
++            ddx = nir_fsub(b, st1, st0);
++            ddy = nir_fsub(b, st2, st0);
++         }
++         if (ddx) {
++            nir_def *rx = nir_imm_float(b, 0.0f), *ry = nir_imm_float(b, 0.0f);
++            for (unsigned i = 0; i < n; i++) {
++               nir_def *sx = nir_fmul(b, nir_channel(b, nir_f2f32(b, ddx), i), size0[i]);
++               nir_def *sy = nir_fmul(b, nir_channel(b, nir_f2f32(b, ddy), i), size0[i]);
++               rx = nir_ffma(b, sx, sx, rx);
++               ry = nir_ffma(b, sy, sy, ry);
++            }
++            /* log2(sqrt(max)) */
++            lambda = nir_fmul_imm(b, nir_flog2(b, nir_fmax(b, rx, ry)), 0.5f);
++         } else {
++            lambda = nir_imm_float(b, 0.0f);
++         }
++      }
++      nir_def *shader_bias = src(nir_tex_src_bias);
++      nir_def *bias = s.bias;
++      if (shader_bias)
++         bias = nir_fadd(b, bias, nir_f2f32(b, shader_bias));
++      if (!gather)
++         lambda = nir_fadd(b, lambda, bias);
++      lambda = nir_fmin(b, nir_fmax(b, lambda, s.min_lod), s.max_lod);
++      nir_def *min_lod = src(nir_tex_src_min_lod);
++      if (min_lod)
++         lambda = nir_fmax(b, lambda, nir_f2f32(b, min_lod));
++      lambda = nir_bcsel(b, unnorm, nir_imm_float(b, 0.0f), lambda);
++
++      nir_def *q = nir_u2f32(b, nir_iadd_imm(b, t.levels, -1));
++      nir_def *dprime = nir_fmin(b, nir_fmax(b, lambda, nir_imm_float(b, 0.0f)), q);
++      if (lod_query) {
++         nir_def *v = nir_vec2(b, dprime, lambda);
++         return tex->def.bit_size == 16 ? nir_f2f16(b, v) : v;
++      }
++
++      nir_def *mag = nir_fle_imm(b, lambda, 0.0f);
++      nir_def *linear = nir_bcsel(b, mag, s.flag(b, ANV_COMMAND_SAMP_MAG_LINEAR),
++                                  s.flag(b, ANV_COMMAND_SAMP_MIN_LINEAR));
++      if (gather)
++         linear = nir_imm_true(b);
++      nir_def *mip_linear = nir_iand(b, s.flag(b, ANV_COMMAND_SAMP_MIP_LINEAR), nir_inot(b, nir_imm_bool(b, gather)));
++      nir_def *d_hi = nir_f2u32(b, nir_ffloor(b, dprime));
++      nir_def *delta = nir_bcsel(b, mip_linear, nir_ffract(b, dprime), nir_imm_float(b, 0.0f));
++      nir_def *d_near = nir_bcsel(b, nir_fle_imm(b, dprime, 0.5f), nir_imm_int(b, 0),
++                                  nir_f2u32(b, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, dprime, 0.5f)), -1.0f)));
++      nir_def *level0 = nir_bcsel(b, mip_linear, d_hi, d_near);
++      level0 = nir_bcsel(b, nir_imm_bool(b, gather), nir_imm_int(b, 0), level0);
++      nir_def *level1 = nir_umin(b, nir_iadd_imm(b, level0, 1), nir_iadd_imm(b, t.levels, -1));
++      nir_def *two_levels = nir_fgt_imm(b, delta, 0.0f);
++
++      nir_def *offset = src(nir_tex_src_offset);
++      nir_def *comparator = src(nir_tex_src_comparator);
++      if (comparator) {
++         comparator = nir_f2f32(b, comparator);
++         comparator = nir_bcsel(b, nir_ieq_imm(b, t.type(b), ANV_COMMAND_TYPE_UNORM),
++                                nir_fsat(b, comparator), comparator);
++      }
++
++      /* Accumulate over the taps in a loop so the decoder is emitted once. */
++      nir_function_impl *impl = b->impl;
++      nir_variable *acc = nir_local_variable_create(impl, glsl_vec4_type(), "cmd_tex_acc");
++      nir_variable *gat = nir_local_variable_create(impl, glsl_vec4_type(), "cmd_tex_gather");
++      nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "cmd_tex_tap");
++      nir_store_var(b, acc, nir_imm_zero(b, 4, 32), 0xf);
++      nir_store_var(b, gat, nir_imm_zero(b, 4, 32), 0xf);
++      nir_store_var(b, idx, nir_imm_int(b, 0), 1);
++
++      const unsigned taps_per_level = 1u << n;
++      nir_def *ntaps = nir_bcsel(b, linear, nir_imm_int(b, taps_per_level), nir_imm_int(b, 1));
++      nir_def *total = nir_bcsel(b, two_levels, nir_ishl_imm(b, ntaps, 1), ntaps);
++      if (int_dest)
++         total = nir_imm_int(b, 1);
++
++      nir_loop *loop = nir_push_loop(b);
++      {
++         nir_def *i = nir_load_var(b, idx);
++         nir_push_if(b, nir_uge(b, i, total));
++         nir_jump(b, nir_jump_break);
++         nir_pop_if(b, nullptr);
++
++         nir_def *second = nir_uge(b, i, ntaps);
++         nir_def *tap = nir_bcsel(b, second, nir_isub(b, i, ntaps), i);
++         nir_def *level = nir_bcsel(b, second, level1, level0);
++         nir_def *lw = nir_iand(b, nir_inot(b, nir_imm_false(b)), nir_imm_true(b));
++         (void)lw;
++
++         nir_def *lsize[3] = { t.minify(b, t.w0, level), t.minify(b, t.h0, level), t.minify(b, t.d0, level) };
++         nir_def *border = nullptr;
++         nir_def *ic[3] = { nir_imm_int(b, 0), nir_imm_int(b, 0), nir_imm_int(b, 0) };
++         nir_def *weight = nir_imm_float(b, 1.0f);
++         for (unsigned a = 0; a < n; a++) {
++            nir_def *fs = nir_u2f32(b, lsize[a]);
++            nir_def *u = nir_bcsel(b, unnorm, nir_channel(b, uvw, a), nir_fmul(b, nir_channel(b, uvw, a), fs));
++            nir_def *ul = nir_fadd_imm(b, u, -0.5f);
++            nir_def *i0l = nir_f2i32(b, nir_ffloor(b, ul));
++            nir_def *alpha = nir_ffract(b, ul);
++            nir_def *hi = nir_test_mask(b, tap, 1u << a);
++            nir_def *il = nir_bcsel(b, hi, nir_iadd_imm(b, i0l, 1), i0l);
++            nir_def *wl = nir_bcsel(b, hi, alpha, nir_fsub(b, nir_imm_float(b, 1.0f), alpha));
++            nir_def *in = nir_f2i32(b, nir_ffloor(b, u));
++            nir_def *ii = nir_bcsel(b, linear, il, in);
++            if (offset)
++               ii = nir_iadd(b, ii, nir_i2i32(b, nir_channel(b, offset, a)));
++            weight = nir_bcsel(b, linear, nir_fmul(b, weight, wl), weight);
++            nir_def *mode = cube ? nir_imm_int(b, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) : s.wrap(b, a);
++            ic[a] = wrap(b, ii, lsize[a], mode, &border);
++         }
++         if (n < 3 || cube)
++            ic[2] = layer;
++         nir_def *lw2 = nir_bcsel(b, second, delta, nir_fsub(b, nir_imm_float(b, 1.0f), delta));
++         weight = nir_bcsel(b, two_levels, nir_fmul(b, weight, lw2), weight);
++
++         nir_push_if(b, border);
++         /* the border colour goes through the format like a texel: channels
++          * the format lacks read 0 (alpha 1), as the hardware sampler does */
++         nir_def *bc[4];
++         for (unsigned c = 0; c < 4; c++) {
++            nir_def *missing = c == 3 ? (int_dest ? nir_imm_int(b, 1) : nir_imm_float(b, 1.0f))
++                                      : nir_imm_int(b, 0);
++            bc[c] = nir_bcsel(b, nir_test_mask(b, t.fmt, 1u << (24 + c)),
++                              nir_channel(b, s.border, c), missing);
++         }
++         nir_def *bv = nir_vec(b, bc, 4);
++         nir_push_else(b, nullptr);
++         nir_def *tv = texel(ic[0], ic[1], ic[2], level);
++         nir_pop_if(b, nullptr);
++         nir_def *v = nir_if_phi(b, bv, tv);
++
++         if (comparator)
++            v = nir_vec4(b, compare(b, nir_ubfe_imm(b, s.mode, 13, 3), comparator, nir_channel(b, v, 0)),
++                         nir_imm_float(b, 0.0f), nir_imm_float(b, 0.0f), nir_imm_float(b, 1.0f));
++         if (gather) {
++            /* order: (i0,j1) (i1,j1) (i1,j0) (i0,j0) */
++            nir_def *sv = swizzle(b, t, v, int_dest);
++            nir_def *c = comparator ? nir_channel(b, v, 0) : nir_channel(b, sv, tex->component);
++            static const unsigned slot_of_tap[4] = { 3, 2, 0, 1 };
++            nir_def *g = nir_load_var(b, gat);
++            nir_def *comps[4];
++            for (unsigned k = 0; k < 4; k++)
++               comps[k] = nir_channel(b, g, k);
++            for (unsigned k = 0; k < 4; k++)
++               comps[slot_of_tap[k]] = nir_bcsel(b, nir_ieq_imm(b, tap, k), c, comps[slot_of_tap[k]]);
++            nir_store_var(b, gat, nir_vec(b, comps, 4), 0xf);
++         } else if (int_dest) {
++            nir_store_var(b, acc, v, 0xf);
++         } else {
++            nir_store_var(b, acc, nir_ffma(b, v, weight, nir_load_var(b, acc)), 0xf);
++         }
++         nir_store_var(b, idx, nir_iadd_imm(b, i, 1), 1);
++      }
++      nir_pop_loop(b, loop);
++
++      if (gather)
++         return result(nir_load_var(b, gat));
++      nir_def *r = nir_load_var(b, acc);
++      if (comparator)
++         return result(r);
++      return result(swizzle(b, t, r, int_dest));
++   }
++};
++
++} /* namespace */
++
++extern "C" nir_def *
++anv_command_decode_texel(nir_builder *b, nir_def *const dw[4], nir_def *fmt,
++                         nir_def *bits, nir_def *shifts, bool int_dest)
++{
++   Block blk;
++   for (unsigned i = 0; i < 4; i++)
++      blk.dw[i] = dw[i];
++   blk.bit = nir_imm_int(b, 0);
++   return decode_fmt(b, fmt, bits, shifts, blk, int_dest);
++}
++
++extern "C" bool
++anv_command_lower_far_tex(nir_builder *b, nir_tex_instr *tex,
++                          unsigned tex_off, unsigned samp_off,
++                          unsigned bt_entries, nir_instr **hw_clone)
++{
++   *hw_clone = nullptr;
++   int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++   if (ti < 0)
++      return false;
++   int si = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
++
++   switch (tex->op) {
++   case nir_texop_tex: case nir_texop_txb: case nir_texop_txl: case nir_texop_txd:
++   case nir_texop_lod: case nir_texop_tg4:
++      /* sampling needs a sampler (always there in Vulkan) */
++      if (si < 0)
++         return false;
++      break;
++   case nir_texop_txf: case nir_texop_txs: case nir_texop_query_levels:
++   case nir_texop_texture_samples:
++      break;
++   default:
++      return false;
++   }
++
++   Lowering l{};
++   l.b = b;
++   l.tex = tex;
++   l.t.deref = nir_src_as_deref(tex->src[ti].src);
++   l.t.off = tex_off;
++   l.has_sampler = si >= 0;
++   if (si >= 0) {
++      l.s.deref = nir_src_as_deref(tex->src[si].src);
++      l.s.off = samp_off;
++   }
++   l.int_dest = nir_alu_type_get_base_type(tex->dest_type) != nir_type_float;
++   l.dims = glsl_get_sampler_dim_coordinate_components(tex->sampler_dim);
++   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
++      l.dims = 3;
++
++   b->cursor = nir_before_instr(&tex->instr);
++
++   /* Hybrid: entries below bt_entries keep the hardware sampler.  Implicit
++    * derivatives are taken here, in uniform control flow, and given to both
++    * paths.
++    */
++   nir_def *array_index = nullptr;
++   nir_deref_instr *td = l.t.deref;
++   if (td->deref_type == nir_deref_type_array)
++      array_index = td->arr.index.ssa;
++
++   if (b->shader->info.stage == MESA_SHADER_FRAGMENT &&
++       (tex->op == nir_texop_tex || tex->op == nir_texop_txb || tex->op == nir_texop_lod) &&
++       bt_entries > 0) {
++      /* nothing: both paths compute the same LOD from these derivatives */
++   }
++
++   nir_if *nif = nullptr;
++   nir_instr *hw = nullptr;
++   if (bt_entries > 0 && array_index) {
++      nif = nir_push_if(b, nir_ult_imm(b, array_index, bt_entries));
++      hw = nir_instr_clone(b->shader, &tex->instr);
++      nir_builder_instr_insert(b, hw);
++      *hw_clone = hw;
++      nir_push_else(b, nif);
++   }
++
++   const bool queries = tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
++                        tex->op == nir_texop_texture_samples;
++
++   l.t.load(b);
++   if (l.has_sampler && !queries && tex->op != nir_texop_txf)
++      l.s.load(b);
++
++   nir_def *v;
++   switch (tex->op) {
++   case nir_texop_txf:
++      v = l.lower_txf();
++      break;
++   case nir_texop_txs:
++      v = l.lower_txs();
++      break;
++   case nir_texop_query_levels:
++      v = tex->def.bit_size == 16 ? nir_u2u16(b, l.t.levels) : l.t.levels;
++      break;
++   case nir_texop_texture_samples:
++      v = nir_imm_intN_t(b, 1, tex->def.bit_size);
++      break;
++   default:
++      v = l.lower_sample();
++      break;
++   }
++
++   if (nif) {
++      nir_pop_if(b, nif);
++      v = nir_if_phi(b, &nir_instr_as_tex(hw)->def, v);
++   }
++   nir_def_replace(&tex->def, v);
++   return true;
++}
++
++/* imageStore without a format: the inverse of decode_fmt for the storage
++ * formats (unorm, snorm, sfloat 16/32, ufloat 10/11, uint, sint).  Integers
++ * saturate as Haswell's typed writes do; floats round to nearest even.
++ */
++extern "C" void
++anv_command_encode_texel(nir_builder *b, nir_def *v, nir_def *fmt, nir_def *bits,
++                         nir_def *shifts, bool int_src, nir_def *dw[4])
++{
++   nir_def *type = nir_ubfe_imm(b, fmt, 4, 4);
++   for (unsigned i = 0; i < 4; i++)
++      dw[i] = nir_imm_int(b, 0);
++   for (unsigned c = 0; c < 4; c++) {
++      nir_def *nb = nir_ubfe_imm(b, bits, 8 * c, 8);
++      nir_def *sh = nir_ubfe_imm(b, shifts, 8 * c, 8);
++      nir_def *present = nir_test_mask(b, fmt, 1u << (24 + c));
++      nir_def *is32 = nir_ieq_imm(b, nb, 32);
++      nir_def *mask = nir_bcsel(b, is32, nir_imm_int(b, -1),
++                                nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), nb), -1));
++      nir_def *x = nir_channel(b, v, c);
++      nir_def *field;
++      if (int_src) {
++         nir_def *u = nir_umin(b, x, mask);
++         nir_def *hi = nir_ushr_imm(b, mask, 1);
++         nir_def *lo = nir_inot(b, hi);
++         nir_def *si = nir_iand(b, nir_imin(b, nir_imax(b, x, lo), hi), mask);
++         si = nir_bcsel(b, is32, x, si);
++         field = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_SINT), si, u);
++      } else {
++         nir_def *fmask = nir_u2f32(b, mask);
++         nir_def *unorm = nir_f2u32(b, nir_fround_even(b, nir_fmul(b, nir_fsat(b, x), fmask)));
++         nir_def *half_max = nir_u2f32(b, nir_ushr_imm(b, mask, 1));
++         nir_def *snorm = nir_iand(b, nir_f2i32(b, nir_fround_even(b,
++                              nir_fmul(b, nir_fmin(b, nir_fmax(b, x, nir_imm_float(b, -1.0f)),
++                                                   nir_imm_float(b, 1.0f)), half_max))), mask);
++         nir_def *h = nir_pack_half_2x16_split(b, x, nir_imm_float(b, 0.0f));
++         nir_def *sfloat = nir_bcsel(b, is32, x, nir_iand_imm(b, h, 0xffff));
++         nir_def *hp = nir_pack_half_2x16_split(b, nir_fmax(b, x, nir_imm_float(b, 0.0f)),
++                                                nir_imm_float(b, 0.0f));
++         nir_def *ufloat = nir_iand(b, nir_ushr(b, hp, nir_isub(b, nir_imm_int(b, 15), nb)), mask);
++         field = unorm;
++         field = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_SNORM), snorm, field);
++         field = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_SFLOAT), sfloat, field);
++         field = nir_bcsel(b, nir_ieq_imm(b, type, ANV_COMMAND_TYPE_UFLOAT), ufloat, field);
++      }
++      field = nir_bcsel(b, present, field, nir_imm_int(b, 0));
++      nir_def *word = nir_ushr_imm(b, sh, 5);
++      nir_def *placed = nir_ishl(b, field, nir_iand_imm(b, sh, 31));
++      for (unsigned i = 0; i < 4; i++)
++         dw[i] = nir_ior(b, dw[i], nir_bcsel(b, nir_ieq_imm(b, word, i), placed, nir_imm_int(b, 0)));
++   }
++}
+diff --git a/src/intel/vulkan_hasvk/anv_command_texture.h b/src/intel/vulkan_hasvk/anv_command_texture.h
+new file mode 100644
+index 0000000..434c9a4
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_command_texture.h
+@@ -0,0 +1,34 @@
++/* Command HasVK: shader-side sampler entry (anv_command_texture.cpp). SPDX-License-Identifier: MIT */
++#pragma once
++#include "nir/nir_builder.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Replace a texture instruction on a binding past the binding table with the
++ * shader-side sampler; array entries below bt_entries keep the hardware path.
++ * tex_off / samp_off: byte offsets of the texture / sampler parts in the
++ * texture's and the sampler's descriptors.
++ */
++bool anv_command_lower_far_tex(nir_builder *b, nir_tex_instr *tex,
++                               unsigned tex_off, unsigned samp_off,
++                               unsigned bt_entries, nir_instr **hw_clone);
++
++/* Decode a texel from 4 little-endian dwords (bit 0 = first byte) with a
++ * run-time format description (anv_command_describe_format): RGBA floats,
++ * or integers for integer destinations; missing channels (0, 0, 0, 1).
++ */
++nir_def *anv_command_decode_texel(nir_builder *b, nir_def *const dw[4], nir_def *fmt,
++                                  nir_def *bits, nir_def *shifts, bool int_dest);
++
++/* The inverse for imageStore without a format: RGBA (floats, or integers for
++ * integer sources) to the texel's dwords; channels the format lacks are
++ * dropped.
++ */
++void anv_command_encode_texel(nir_builder *b, nir_def *v, nir_def *fmt, nir_def *bits,
++                              nir_def *shifts, bool int_src, nir_def *dw[4]);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/intel/vulkan_hasvk/anv_command_texture_desc.cpp b/src/intel/vulkan_hasvk/anv_command_texture_desc.cpp
+new file mode 100644
+index 0000000..47eb56d
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_command_texture_desc.cpp
+@@ -0,0 +1,251 @@
++/*
++ * Command HasVK: CPU side of the shader-side sampler for textures past the
++ * binding table.  Fills struct anv_command_tex_desc from isl's surface layout
++ * (level and slice offsets come from isl, so the shader walks a table instead
++ * of re-deriving the Gen7 layout) and struct anv_command_sampler_desc from
++ * VkSamplerCreateInfo.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_command_images.h"
++
++#include <vulkan/vulkan_core.h>
++#include <cstring>
++
++namespace {
++
++unsigned
++log2u(unsigned v)
++{
++   unsigned r = 0;
++   while ((1u << r) < v)
++      r++;
++   return r;
++}
++
++/* Channel layout and kind of a format; returns false when the shader-side
++ * sampler can't decode it.
++ */
++bool
++describe_format(struct anv_command_tex_desc *d, enum isl_format format,
++                struct isl_swizzle swizzle, const struct isl_device *isl)
++{
++   const struct isl_format_layout *fl = isl_format_get_layout(format);
++   unsigned kind = ANV_COMMAND_KIND_PLAIN;
++   switch (fl->txc) {
++   case ISL_TXC_NONE:
++      break;
++   case ISL_TXC_DXT1: kind = ANV_COMMAND_KIND_BC1; break;
++   case ISL_TXC_DXT3: kind = ANV_COMMAND_KIND_BC2; break;
++   case ISL_TXC_DXT5: kind = ANV_COMMAND_KIND_BC3; break;
++   case ISL_TXC_RGTC1: kind = ANV_COMMAND_KIND_BC4; break;
++   case ISL_TXC_RGTC2: kind = ANV_COMMAND_KIND_BC5; break;
++   case ISL_TXC_BPTC:
++      kind = (fl->channels.r.type == ISL_UFLOAT || fl->channels.r.type == ISL_SFLOAT) ?
++             ANV_COMMAND_KIND_BC6H : ANV_COMMAND_KIND_BC7;
++      break;
++   default:
++      kind = ANV_COMMAND_KIND_UNSUPPORTED;
++      break;
++   }
++   if (format == ISL_FORMAT_R9G9B9E5_SHAREDEXP)
++      kind = ANV_COMMAND_KIND_RGB9E5;
++
++   /* Data channels r,g,b,a; luminance / intensity formats feed r,g,b (and a). */
++   const struct isl_channel_layout *ch[4] = {
++      &fl->channels.r, &fl->channels.g, &fl->channels.b, &fl->channels.a,
++   };
++   if (fl->channels.l.bits) {
++      ch[0] = ch[1] = ch[2] = &fl->channels.l;
++   } else if (fl->channels.i.bits) {
++      ch[0] = ch[1] = ch[2] = ch[3] = &fl->channels.i;
++   }
++
++   enum isl_base_type type = ISL_VOID;
++   unsigned present = 0;
++   for (unsigned c = 0; c < 4; c++) {
++      if (!ch[c]->bits || ch[c]->type == ISL_VOID || ch[c]->type == ISL_RAW)
++         continue;
++      present |= 1u << c;
++      d->bits |= (uint32_t)ch[c]->bits << (8 * c);
++      d->shifts |= (uint32_t)ch[c]->start_bit << (8 * c);
++      if (type == ISL_VOID)
++         type = ch[c]->type;
++      else if (type != ch[c]->type && kind == ANV_COMMAND_KIND_PLAIN)
++         kind = ANV_COMMAND_KIND_UNSUPPORTED;
++      if (ch[c]->bits > 32 || ch[c]->start_bit + ch[c]->bits > 128)
++         kind = ANV_COMMAND_KIND_UNSUPPORTED;
++   }
++
++   unsigned t = ANV_COMMAND_TYPE_UNORM;
++   switch (type) {
++   case ISL_UNORM: t = ANV_COMMAND_TYPE_UNORM; break;
++   case ISL_SNORM: t = ANV_COMMAND_TYPE_SNORM; break;
++   case ISL_UINT: t = ANV_COMMAND_TYPE_UINT; break;
++   case ISL_SINT: t = ANV_COMMAND_TYPE_SINT; break;
++   case ISL_SFLOAT: t = ANV_COMMAND_TYPE_SFLOAT; break;
++   case ISL_UFLOAT: t = ANV_COMMAND_TYPE_UFLOAT; break;
++   case ISL_USCALED: t = ANV_COMMAND_TYPE_USCALED; break;
++   case ISL_SSCALED: t = ANV_COMMAND_TYPE_SSCALED; break;
++   case ISL_VOID: break;
++   default:
++      kind = ANV_COMMAND_KIND_UNSUPPORTED;
++      break;
++   }
++   if (kind == ANV_COMMAND_KIND_PLAIN && fl->bpb > 128)
++      kind = ANV_COMMAND_KIND_UNSUPPORTED;
++
++   d->fmt = kind | (t << 4) |
++            (fl->colorspace == ISL_COLORSPACE_SRGB ? ANV_COMMAND_TEX_SRGB : 0) |
++            ((uint32_t)(fl->bpb / 8) << 9) |
++            (log2u(fl->bw) << 16) | (log2u(fl->bh) << 18) |
++            (present << 24);
++   d->swizzle = (uint32_t)swizzle.r | ((uint32_t)swizzle.g << 4) |
++                ((uint32_t)swizzle.b << 8) | ((uint32_t)swizzle.a << 12);
++   (void)isl;
++   return kind != ANV_COMMAND_KIND_UNSUPPORTED;
++}
++
++} /* namespace */
++
++extern "C" void
++anv_command_describe_format(enum isl_format format, uint32_t out[3])
++{
++   struct anv_command_tex_desc d;
++   memset(&d, 0, sizeof(d));
++   describe_format(&d, format, ISL_SWIZZLE_IDENTITY, nullptr);
++   out[0] = d.fmt;
++   out[1] = d.bits;
++   out[2] = d.shifts;
++}
++
++extern "C" void
++anv_command_fill_tex_desc(struct anv_command_tex_desc *d,
++                          const struct isl_device *isl,
++                          const struct isl_surf *surf,
++                          const struct isl_view *view,
++                          uint64_t address)
++{
++   memset(d, 0, sizeof(*d));
++   describe_format(d, view->format, view->swizzle, isl);
++
++   switch (surf->tiling) {
++   case ISL_TILING_LINEAR: break;
++   case ISL_TILING_X: d->fmt |= 1u << 14; break;
++   case ISL_TILING_Y0: d->fmt |= 2u << 14; break;
++   default: d->fmt = (d->fmt & ~0xfu) | ANV_COMMAND_KIND_UNSUPPORTED; break;
++   }
++   if (isl->has_bit6_swizzling && surf->tiling != ISL_TILING_LINEAR)
++      d->fmt |= ANV_COMMAND_TEX_BIT6;
++   if (surf->samples > 1)
++      d->fmt = (d->fmt & ~0xfu) | ANV_COMMAND_KIND_UNSUPPORTED;
++
++   const bool is_3d = surf->dim == ISL_SURF_DIM_3D;
++   if (is_3d)
++      d->fmt |= ANV_COMMAND_TEX_3D;
++
++   d->addr_lo = (uint32_t)address;
++   d->addr_hi = (uint32_t)(address >> 32);
++   d->pitch = surf->row_pitch_B;
++   d->qpitch = is_3d ? 0 : isl_surf_get_array_pitch_el_rows(surf);
++
++   const uint32_t base = view->base_level;
++   const uint32_t w = u_minify(surf->logical_level0_px.w, base);
++   const uint32_t h = u_minify(surf->logical_level0_px.h, base);
++   const uint32_t dep = is_3d ? u_minify(surf->logical_level0_px.d, base) : 1;
++   d->size0 = w | (h << 16);
++   d->size1 = dep | ((is_3d ? 1 : view->array_len) << 16);
++   const uint32_t levels = view->levels < 16 ? view->levels : 16;
++   d->reserved[0] = is_3d ? 0 : view->base_array_layer;
++   d->levels = levels;
++
++   const struct isl_extent3d align = isl_surf_get_image_alignment_el(surf);
++   const struct isl_format_layout *fl = isl_format_get_layout(surf->format);
++   for (uint32_t l = 0; l < levels; l++) {
++      uint32_t x = 0, y = 0, z = 0, a = 0;
++      isl_surf_get_image_offset_el(surf, base + l, 0, 0, &x, &y, &z, &a);
++      d->level_xy[l] = (x & 0xffff) | (y << 16);
++      if (is_3d) {
++         const uint32_t lw = u_minify(surf->phys_level0_sa.w, base + l);
++         const uint32_t lh = u_minify(surf->phys_level0_sa.h, base + l);
++         const uint32_t wel = (util_align_npot(lw, align.w * fl->bw) + fl->bw - 1) / fl->bw;
++         const uint32_t hel = (util_align_npot(lh, align.h * fl->bh) + fl->bh - 1) / fl->bh;
++         d->level_align[l] = (wel & 0xffff) | (hel << 16);
++      }
++   }
++}
++
++extern "C" void
++anv_command_fill_buffer_tex_desc(struct anv_command_tex_desc *d,
++                                 const struct isl_device *isl,
++                                 enum isl_format format,
++                                 struct isl_swizzle swizzle,
++                                 uint64_t address, uint64_t range)
++{
++   memset(d, 0, sizeof(*d));
++   describe_format(d, format, swizzle, isl);
++   d->fmt |= ANV_COMMAND_TEX_BUFFER;
++   d->addr_lo = (uint32_t)address;
++   d->addr_hi = (uint32_t)(address >> 32);
++   const uint32_t cpp = isl_format_get_layout(format)->bpb / 8;
++   d->elements = cpp ? (uint32_t)(range / cpp) : 0;
++   d->size0 = d->elements;
++   d->size1 = 1u << 16;
++   d->levels = 1;
++}
++
++extern "C" void
++anv_command_fill_sampler_desc(struct anv_command_sampler_desc *d,
++                              const VkSamplerCreateInfo *info)
++{
++   memset(d, 0, sizeof(*d));
++   uint32_t m = 0;
++   if (info->magFilter == VK_FILTER_LINEAR)
++      m |= ANV_COMMAND_SAMP_MAG_LINEAR;
++   if (info->minFilter == VK_FILTER_LINEAR)
++      m |= ANV_COMMAND_SAMP_MIN_LINEAR;
++   if (info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR)
++      m |= ANV_COMMAND_SAMP_MIP_LINEAR;
++   m |= ((uint32_t)info->addressModeU & 7) << 3;
++   m |= ((uint32_t)info->addressModeV & 7) << 6;
++   m |= ((uint32_t)info->addressModeW & 7) << 9;
++   if (info->compareEnable)
++      m |= ANV_COMMAND_SAMP_COMPARE | (((uint32_t)info->compareOp & 7) << 13);
++   if (info->unnormalizedCoordinates)
++      m |= ANV_COMMAND_SAMP_UNNORMALIZED;
++   if (info->anisotropyEnable && info->maxAnisotropy > 1.0f)
++      m |= ANV_COMMAND_SAMP_ANISO;
++   for (const VkBaseInStructure *s = (const VkBaseInStructure *)info->pNext; s; s = s->pNext) {
++      if (s->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO) {
++         const auto *r = (const VkSamplerReductionModeCreateInfo *)s;
++         m |= ((uint32_t)r->reductionMode & 3) << 17;
++      }
++   }
++   d->mode = m;
++   d->lod_bias = info->mipLodBias;
++   d->min_lod = info->minLod;
++   d->max_lod = info->maxLod;
++   const uint32_t one = 0x3f800000u;
++   switch (info->borderColor) {
++   case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK: d->border[3] = one; break;
++   case VK_BORDER_COLOR_INT_OPAQUE_BLACK: d->border[3] = 1; break;
++   case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE:
++      d->border[0] = d->border[1] = d->border[2] = d->border[3] = one;
++      break;
++   case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
++      d->border[0] = d->border[1] = d->border[2] = d->border[3] = 1;
++      break;
++   case VK_BORDER_COLOR_FLOAT_CUSTOM_EXT:
++   case VK_BORDER_COLOR_INT_CUSTOM_EXT:
++      for (const VkBaseInStructure *s = (const VkBaseInStructure *)info->pNext; s; s = s->pNext) {
++         if (s->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT) {
++            const auto *c = (const VkSamplerCustomBorderColorCreateInfoEXT *)s;
++            memcpy(d->border, c->customBorderColor.uint32, sizeof(d->border));
++         }
++      }
++      break;
++   default:
++      break;
++   }
++}
+diff --git a/src/intel/vulkan_hasvk/anv_descriptor_set.c b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+index 841e316..ba6c69d 100644
+--- a/src/intel/vulkan_hasvk/anv_descriptor_set.c
++++ b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+@@ -48,6 +48,8 @@ anv_descriptor_data_for_type(const struct anv_physical_device *device,
+       data = ANV_DESCRIPTOR_SAMPLER_STATE;
+       if (device->has_bindless_samplers)
+          data |= ANV_DESCRIPTOR_SAMPLED_IMAGE;
++      if (device->info.verx10 == 75)
++         data |= ANV_DESCRIPTOR_COMMAND_SAMPLER;
+       break;
+ 
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+@@ -55,11 +57,15 @@ anv_descriptor_data_for_type(const struct anv_physical_device *device,
+              ANV_DESCRIPTOR_SAMPLER_STATE;
+       if (device->has_bindless_samplers)
+          data |= ANV_DESCRIPTOR_SAMPLED_IMAGE;
++      if (device->info.verx10 == 75)
++         data |= ANV_DESCRIPTOR_COMMAND_TEXTURE | ANV_DESCRIPTOR_COMMAND_SAMPLER;
+       break;
+ 
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+       data = ANV_DESCRIPTOR_SURFACE_STATE;
++      if (device->info.verx10 == 75)
++         data |= ANV_DESCRIPTOR_COMMAND_TEXTURE;
+       break;
+ 
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+@@ -169,7 +175,14 @@ anv_descriptor_data_size(enum anv_descriptor_data data)
+       size += ISL_IMAGE_PARAM_SIZE * 4;
+ 
+    if (data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS)
+-      size += sizeof(struct anv_address_range_descriptor);
++      size += ANV_COMMAND_IMAGE_ADDRESS_SIZE;
++
++   /* load_param_intel reads these in 16-byte rows */
++   if (data & ANV_DESCRIPTOR_COMMAND_TEXTURE)
++      size = align(size, 16) + sizeof(struct anv_command_tex_desc);
++
++   if (data & ANV_DESCRIPTOR_COMMAND_SAMPLER)
++      size = align(size, 16) + sizeof(struct anv_command_sampler_desc);
+ 
+    if (data & ANV_DESCRIPTOR_ADDRESS_RANGE)
+       size += sizeof(struct anv_address_range_descriptor);
+@@ -1382,6 +1395,14 @@ anv_command_write_address(const struct anv_device *device, void *desc_map,
+    memcpy((char *)desc_map + ANV_COMMAND_IMAGE_ADDRESS_OFFSET, &desc, sizeof(desc));
+ }
+ 
++static void
++anv_command_write_format(void *desc_map, enum isl_format format)
++{
++   uint32_t f[3];
++   anv_command_describe_format(format, f);
++   memcpy((char *)desc_map + ANV_COMMAND_IMAGE_FORMAT_OFFSET, f, sizeof(f));
++}
++
+ static void
+ anv_command_write_image_address(const struct anv_device *device, void *desc_map,
+                                 const struct anv_image *image, uint32_t plane)
+@@ -1392,6 +1413,62 @@ anv_command_write_image_address(const struct anv_device *device, void *desc_map,
+                              surface->memory_range.size);
+ }
+ 
++/* Command HasVK: where the shader-side sampler's parts sit in a descriptor
++ * (after everything else, texture first).
++ */
++uint32_t
++anv_command_texture_offset(enum anv_descriptor_data data)
++{
++   return align(anv_descriptor_data_size(data & ~(ANV_DESCRIPTOR_COMMAND_TEXTURE |
++                                                  ANV_DESCRIPTOR_COMMAND_SAMPLER)), 16);
++}
++
++uint32_t
++anv_command_sampler_offset(enum anv_descriptor_data data)
++{
++   return align(anv_descriptor_data_size(data & ~ANV_DESCRIPTOR_COMMAND_SAMPLER), 16);
++}
++
++static uint64_t
++anv_command_arena_address(const struct anv_device *device, struct anv_address addr)
++{
++   return device->command_arena && addr.bo == device->command_arena ?
++          (1ull << 32) + addr.offset : 0;
++}
++
++static void
++anv_command_write_texture(const struct anv_device *device, void *desc_map,
++                          enum anv_descriptor_data data,
++                          const struct anv_image_view *image_view,
++                          const struct anv_sampler *sampler)
++{
++   if ((data & ANV_DESCRIPTOR_COMMAND_SAMPLER) && sampler)
++      memcpy((char *)desc_map + anv_command_sampler_offset(data),
++             &sampler->command_desc, sizeof(sampler->command_desc));
++
++   if (!(data & ANV_DESCRIPTOR_COMMAND_TEXTURE) || !image_view)
++      return;
++
++   const struct anv_image *image = image_view->image;
++   const VkImageAspectFlags aspect = image_view->vk.aspects;
++   const uint32_t plane = image_view->planes[0].image_plane;
++   const struct anv_surface *surface = &image->planes[plane].primary_surface;
++   /* As anv_image_fill_surface_state: stencil and linear compressed images
++    * are sampled from their shadow surface.
++    */
++   if (anv_surface_is_valid(&image->planes[plane].shadow_surface) &&
++       (aspect == VK_IMAGE_ASPECT_STENCIL_BIT ||
++        isl_format_is_compressed(image_view->planes[0].isl.format)))
++      surface = &image->planes[plane].shadow_surface;
++
++   struct anv_command_tex_desc tex;
++   anv_command_fill_tex_desc(&tex, &device->isl_dev, &surface->isl,
++                             &image_view->planes[0].isl,
++                             anv_command_arena_address(device,
++                                anv_image_address(image, &surface->memory_range)));
++   memcpy((char *)desc_map + anv_command_texture_offset(data), &tex, sizeof(tex));
++}
++
+ static void
+ anv_descriptor_set_write_image_param(uint32_t *param_desc_map,
+                                      const struct isl_image_param *param)
+@@ -1490,6 +1567,8 @@ anv_descriptor_set_write_image_view(struct anv_device *device,
+       anv_descriptor_data_for_type(device->physical, type) :
+       bind_layout->data;
+ 
++   anv_command_write_texture(device, desc_map, data, image_view, sampler);
++
+ 
+    if (data & ANV_DESCRIPTOR_SAMPLED_IMAGE) {
+       struct anv_sampled_image_descriptor desc_data[3];
+@@ -1540,9 +1619,11 @@ anv_descriptor_set_write_image_view(struct anv_device *device,
+          &image_view->planes[0].lowered_storage_image_param;
+ 
+       anv_descriptor_set_write_image_param(desc_map, image_param);
+-      if (data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS)
++      if (data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS) {
+          anv_command_write_image_address(device, desc_map,
+             image_view->image, image_view->planes[0].image_plane);
++         anv_command_write_format(desc_map, image_view->planes[0].isl.format);
++      }
+    }
+ 
+    if (data & ANV_DESCRIPTOR_TEXTURE_SWIZZLE) {
+@@ -1621,12 +1702,24 @@ anv_descriptor_set_write_buffer_view(struct anv_device *device,
+       memcpy(desc_map, &desc_data, sizeof(desc_data));
+    }
+ 
++   if (data & ANV_DESCRIPTOR_COMMAND_TEXTURE) {
++      struct anv_command_tex_desc tex;
++      anv_command_fill_buffer_tex_desc(&tex, &device->isl_dev,
++                                       buffer_view->command_format,
++                                       buffer_view->command_swizzle,
++                                       anv_command_arena_address(device, buffer_view->address),
++                                       buffer_view->range);
++      memcpy((char *)desc_map + anv_command_texture_offset(data), &tex, sizeof(tex));
++   }
++
+    if (data & ANV_DESCRIPTOR_IMAGE_PARAM) {
+       anv_descriptor_set_write_image_param(desc_map,
+          &buffer_view->lowered_storage_image_param);
+-      if (data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS)
++      if (data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS) {
+          anv_command_write_address(device, desc_map, buffer_view->address,
+                                    buffer_view->range);
++         anv_command_write_format(desc_map, buffer_view->command_format);
++      }
+    }
+ }
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 036eefd..f5e861d 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -330,6 +330,9 @@ get_device_extensions(const struct anv_physical_device *device,
+       .EXT_scalar_block_layout               = true,
+       .EXT_separate_stencil_usage            = true,
+       .EXT_shader_atomic_float               = true,
++      .EXT_shader_atomic_float2              = device->info.verx10 == 75,
++      .KHR_shader_atomic_int64               = device->info.verx10 == 75,
++      .KHR_cooperative_matrix                = device->info.verx10 == 75,
+       .EXT_shader_demote_to_helper_invocation = true,
+       .EXT_shader_module_identifier          = true,
+       .EXT_shader_replicated_composites      = true,
+@@ -405,7 +408,7 @@ get_features(const struct anv_physical_device *pdevice,
+       .shaderImageGatherExtended                = true,
+       .shaderStorageImageExtendedFormats        = true,
+       .shaderStorageImageMultisample            = false,
+-      .shaderStorageImageReadWithoutFormat      = false,
++      .shaderStorageImageReadWithoutFormat      = pdevice->info.verx10 == 75,
+       .shaderStorageImageWriteWithoutFormat     = true,
+       .shaderUniformBufferArrayDynamicIndexing  = true,
+       .shaderSampledImageArrayDynamicIndexing   = true,
+@@ -442,8 +445,9 @@ get_features(const struct anv_physical_device *pdevice,
+       .storageBuffer8BitAccess             = pdevice->info.verx10 >= 75,
+       .uniformAndStorageBuffer8BitAccess   = pdevice->info.verx10 >= 75,
+       .storagePushConstant8                = pdevice->info.verx10 >= 75,
+-      .shaderBufferInt64Atomics            = false,
+-      .shaderSharedInt64Atomics            = false,
++      /* Command HasVK: emulated on Haswell (anv_command_atomics.cpp) */
++      .shaderBufferInt64Atomics            = pdevice->info.verx10 == 75,
++      .shaderSharedInt64Atomics            = pdevice->info.verx10 == 75,
+       .shaderFloat16                       = (pdevice->info.ver >= 8 || pdevice->info.platform == INTEL_PLATFORM_HSW) &&
+                                              !pdevice->instance->drirc.performance.no_16bit,
+       .shaderInt8                          = pdevice->info.verx10 >= 75,
+@@ -598,14 +602,24 @@ get_features(const struct anv_physical_device *pdevice,
+ 
+       /* VK_EXT_shader_atomic_float */
+       .shaderBufferFloat32Atomics =    true,
+-      .shaderBufferFloat32AtomicAdd =  pdevice->info.has_lsc,
++      .shaderBufferFloat32AtomicAdd =  pdevice->info.has_lsc || pdevice->info.verx10 == 75,
+       .shaderBufferFloat64Atomics =
+-         pdevice->info.has_64bit_float && pdevice->info.has_lsc,
+-      .shaderBufferFloat64AtomicAdd =  false,
++         (pdevice->info.has_64bit_float && pdevice->info.has_lsc) || pdevice->info.verx10 == 75,
++      .shaderBufferFloat64AtomicAdd =  pdevice->info.verx10 == 75,
+       .shaderSharedFloat32Atomics =    true,
+-      .shaderSharedFloat32AtomicAdd =  false,
+-      .shaderSharedFloat64Atomics =    false,
+-      .shaderSharedFloat64AtomicAdd =  false,
++      .shaderSharedFloat32AtomicAdd =  pdevice->info.verx10 == 75,
++      .shaderSharedFloat64Atomics =    pdevice->info.verx10 == 75,
++      .shaderSharedFloat64AtomicAdd =  pdevice->info.verx10 == 75,
++
++      /* VK_KHR_cooperative_matrix (Command HasVK: anv_command_cmat.cpp) */
++      .cooperativeMatrix = pdevice->info.verx10 == 75,
++      .cooperativeMatrixRobustBufferAccess = false,
++
++      /* VK_EXT_shader_atomic_float2 (Command HasVK, Haswell emulation) */
++      .shaderBufferFloat32AtomicMinMax = pdevice->info.verx10 == 75,
++      .shaderSharedFloat32AtomicMinMax = pdevice->info.verx10 == 75,
++      .shaderBufferFloat64AtomicMinMax = pdevice->info.verx10 == 75,
++      .shaderSharedFloat64AtomicMinMax = pdevice->info.verx10 == 75,
+       .shaderImageFloat32Atomics =     true,
+       .shaderImageFloat32AtomicAdd =   false,
+       .sparseImageFloat32Atomics =     false,
+@@ -924,7 +938,11 @@ get_properties_1_2(const struct anv_physical_device *pdevice,
+        * arena exists whenever an update-after-bind feature is enabled.
+        */
+       p->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 1u << 20;
+-      p->maxPerStageDescriptorUpdateAfterBindSampledImages  = 200;
++      /* Sampled images past the binding table are sampled in the shader
++       * from their arena address (anv_command_texture.cpp); the first table
++       * entries keep the hardware sampler.
++       */
++      p->maxPerStageDescriptorUpdateAfterBindSampledImages  = 1u << 20;
+       /* Storage images and texel buffers past the binding table use their
+        * arena address too (anv_command_images.cpp).
+        */
+@@ -932,7 +950,7 @@ get_properties_1_2(const struct anv_physical_device *pdevice,
+       p->maxPerStageUpdateAfterBindResources                = 1u << 20;
+       p->maxDescriptorSetUpdateAfterBindSamplers            = uab_samplers;
+       p->maxDescriptorSetUpdateAfterBindStorageBuffers      = 1u << 20;
+-      p->maxDescriptorSetUpdateAfterBindSampledImages       = 9 * 200;
++      p->maxDescriptorSetUpdateAfterBindSampledImages       = 1u << 20;
+       p->maxDescriptorSetUpdateAfterBindStorageImages       = 1u << 20;
+    }
+ 
+@@ -1360,6 +1378,10 @@ get_properties(const struct anv_physical_device *pdevice,
+       props->maxCustomBorderColorSamplers = MAX_CUSTOM_BORDER_COLORS;
+    }
+ 
++   /* VK_KHR_cooperative_matrix */
++   props->cooperativeMatrixSupportedStages =
++      pdevice->info.verx10 == 75 ? VK_SHADER_STAGE_COMPUTE_BIT : 0;
++
+    /* VK_EXT_external_memory_host */
+    {
+       /* Userptr needs page aligned memory. */
+@@ -2891,13 +2913,22 @@ VkResult anv_CreateDevice(
+         ef->descriptorBindingUpdateUnusedWhilePending ||
+         ef->descriptorBindingVariableDescriptorCount ||
+         ef->descriptorBindingPartiallyBound ||
+-        ef->shaderStorageBufferArrayNonUniformIndexing)) {
++        ef->shaderStorageBufferArrayNonUniformIndexing ||
++        ef->shaderStorageImageReadWithoutFormat ||
++        ef->shaderBufferInt64Atomics || ef->shaderSharedInt64Atomics ||
++        ef->shaderBufferFloat32AtomicAdd || ef->shaderSharedFloat32AtomicAdd ||
++        ef->shaderBufferFloat64AtomicAdd || ef->shaderSharedFloat64AtomicAdd ||
++        ef->shaderBufferFloat32AtomicMinMax || ef->shaderSharedFloat32AtomicMinMax ||
++        ef->shaderBufferFloat64AtomicMinMax || ef->shaderSharedFloat64AtomicMinMax)) {
+       uint64_t heap_size = physical_device->memory.heaps[0].size;
+       result = anv_device_alloc_bo(device, "command-arena", heap_size,
+                                    0, 0, &device->command_arena);
+       if (result != VK_SUCCESS)
+          goto fail_binding_table_pool;
+-      util_vma_heap_init(&device->command_heap, 65536, heap_size);
++      /* The first 64 KiB hold the atomic lock table (anv_command_atomics.cpp);
++       * the kernel hands the BO out zeroed.
++       */
++      util_vma_heap_init(&device->command_heap, 2 * 65536, heap_size - 65536);
+       device->command_heap.alloc_high = false;
+    }
+ 
+@@ -4175,6 +4206,42 @@ void anv_DestroySampler(
+    vk_object_free(&device->vk, pAllocator, sampler);
+ }
+ 
++/* Command HasVK: VK_KHR_cooperative_matrix, 16x16x16 per subgroup
++ * (anv_command_cmat.cpp); lavapipe's component types plus 32-bit float.
++ */
++VkResult anv_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
++    VkPhysicalDevice                            physicalDevice,
++    uint32_t*                                   pPropertyCount,
++    VkCooperativeMatrixPropertiesKHR*           pProperties)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR, out, pProperties, pPropertyCount);
++   static const VkComponentTypeKHR types[][4] = {
++      { VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR,
++        VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR },
++      { VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
++        VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR },
++      { VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
++        VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR },
++      { VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
++        VK_COMPONENT_TYPE_UINT32_KHR, VK_COMPONENT_TYPE_UINT32_KHR },
++      { VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
++        VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR },
++   };
++   for (unsigned i = 0; i < ARRAY_SIZE(types); i++) {
++      vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
++         *p = (VkCooperativeMatrixPropertiesKHR) {
++            .sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
++            .MSize = 16, .NSize = 16, .KSize = 16,
++            .AType = types[i][0], .BType = types[i][1],
++            .CType = types[i][2], .ResultType = types[i][3],
++            .saturatingAccumulation = false,
++            .scope = VK_SCOPE_SUBGROUP_KHR,
++         };
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
+ void anv_GetPhysicalDeviceMultisamplePropertiesEXT(
+     VkPhysicalDevice                            physicalDevice,
+     VkSampleCountFlagBits                       samples,
+diff --git a/src/intel/vulkan_hasvk/anv_formats.c b/src/intel/vulkan_hasvk/anv_formats.c
+index d2ffd73..b36427b 100644
+--- a/src/intel/vulkan_hasvk/anv_formats.c
++++ b/src/intel/vulkan_hasvk/anv_formats.c
+@@ -645,7 +645,12 @@ anv_get_image_format_features2(const struct intel_device_info *devinfo,
+    /* Load/store is determined based on base format.  This prevents RGB
+     * formats from showing up as load/store capable.
+     */
+-   if (isl_format_supports_typed_reads(devinfo, base_isl_format))
++   /* Command HasVK: Haswell reads typed formats without a format in the
++    * shader through the arena (anv_command_images.cpp).
++    */
++   if (isl_format_supports_typed_reads(devinfo, base_isl_format) ||
++       (devinfo->verx10 == 75 &&
++        isl_format_supports_typed_writes(devinfo, base_isl_format)))
+       flags |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+    if (isl_format_supports_typed_writes(devinfo, base_isl_format))
+       flags |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+@@ -837,7 +842,8 @@ get_buffer_format_features2(const struct intel_device_info *devinfo,
+    if (isl_format == ISL_FORMAT_R32_SINT || isl_format == ISL_FORMAT_R32_UINT)
+       flags |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
+ 
+-   if (isl_format_supports_typed_reads(devinfo, isl_format))
++   if (isl_format_supports_typed_reads(devinfo, isl_format) ||
++       (devinfo->verx10 == 75 && isl_format_supports_typed_writes(devinfo, isl_format)))
+       flags |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+    if (isl_format_supports_typed_writes(devinfo, isl_format))
+       flags |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
+index 8e033b3..ea0cbbd 100644
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -2511,6 +2511,13 @@ anv_CreateImageView(VkDevice _device,
+                                                     format.isl_format));
+             iview->planes[vplane].lowered_storage_surface_state.state =
+                device->null_surface_state;
++            /* Command HasVK: reads without a format on Haswell address the
++             * texels through the image param.
++             */
++            isl_surf_fill_image_param(&device->isl_dev,
++                                      &iview->planes[vplane].lowered_storage_image_param,
++                                      &image->planes[iview->planes[vplane].image_plane].primary_surface.isl,
++                                      &iview->planes[vplane].isl);
+          }
+       }
+    }
+@@ -2584,6 +2591,8 @@ anv_CreateBufferView(VkDevice _device,
+    format = anv_get_format_plane(device->info, pCreateInfo->format,
+                                  0, VK_IMAGE_TILING_LINEAR);
+ 
++   view->command_format = format.isl_format;
++   view->command_swizzle = format.swizzle;
+    const uint32_t format_bs = isl_format_get_layout(format.isl_format)->bpb / 8;
+    view->range = vk_buffer_range(&buffer->vk, pCreateInfo->offset,
+                                               pCreateInfo->range);
+diff --git a/src/intel/vulkan_hasvk/anv_nir.h b/src/intel/vulkan_hasvk/anv_nir.h
+index 2ab8c87..ce95224 100644
+--- a/src/intel/vulkan_hasvk/anv_nir.h
++++ b/src/intel/vulkan_hasvk/anv_nir.h
+@@ -87,6 +87,7 @@ bool anv_nir_apply_pipeline_layout(nir_shader *shader,
+                                    bool arena_buffers,
+                                    enum elk_robustness_flags robust_flags,
+                                    const struct anv_pipeline_layout *layout,
++                                   const uint32_t *const *bt_limits,
+                                    struct anv_pipeline_bind_map *map);
+ 
+ bool anv_nir_compute_push_layout(nir_shader *nir,
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 684a341..f8603ea 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "anv_nir.h"
++#include "anv_command_check.h"
+ #include "nir/nir_builder.h"
+ #include "compiler/elk/elk_nir.h"
+ #include "util/mesa-blake3.h"
+@@ -121,6 +122,19 @@ add_tex_src_binding(struct apply_pipeline_layout_state *state,
+    if (deref_src_idx < 0)
+       return;
+ 
++   {
++      /* Command HasVK: a texture or sampler the shader really uses keeps
++       * its binding-table entries (bindings only read through
++       * load_param_intel need none).
++       */
++      nir_variable *var =
++         nir_deref_instr_get_variable(nir_src_as_deref(tex->src[deref_src_idx].src));
++      uint8_t *n = &state->set[var->data.descriptor_set]
++                      .surface_use_count[var->data.binding];
++      if (*n < UINT8_MAX)
++         (*n)++;
++   }
++
+    add_deref_src_binding(state, tex->src[deref_src_idx].src);
+ }
+ 
+@@ -1260,6 +1274,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+                               bool arena_buffers,
+                               enum elk_robustness_flags robust_flags,
+                               const struct anv_pipeline_layout *layout,
++                              const uint32_t *const *bt_limits,
+                               struct anv_pipeline_bind_map *map)
+ {
+    void *mem_ctx = ralloc_context(NULL);
+@@ -1361,7 +1376,14 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       const struct anv_descriptor_set_binding_layout *binding =
+             &layout->set[set].layout->binding[b];
+ 
+-      const uint32_t array_size = binding->array_size;
++      uint32_t array_size = binding->array_size;
++      /* Command HasVK: arrays partly past the binding table keep only their
++       * first entries in it (anv_command_images.cpp).
++       */
++      const bool limited = bt_limits && bt_limits[set] &&
++                           bt_limits[set][b] < array_size;
++      if (limited)
++         array_size = bt_limits[set][b];
+ 
+       if (binding->dynamic_offset_index >= 0)
+          state.has_dynamic_buffers = true;
+@@ -1373,8 +1395,9 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       if (arena_buffers && (binding->data & ANV_DESCRIPTOR_ADDRESS_RANGE) &&
+           map->surface_count + array_size > MAX_BINDING_TABLE_SIZE - 2) {
+          state.set[set].surface_offsets[b] = BINDLESS_OFFSET;
+-      } else if ((binding->data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS) &&
+-                 state.set[set].surface_use_count[b] == 0) {
++      } else if ((binding->data & (ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS |
++                                   ANV_DESCRIPTOR_COMMAND_TEXTURE)) &&
++                 (state.set[set].surface_use_count[b] == 0 || array_size == 0)) {
+          /* Command HasVK: storage images and texel buffers reached by their
+           * address (anv_command_lower_far_images) need no surfaces.
+           */
+@@ -1385,7 +1408,8 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+          state.set[set].surface_offsets[b] = map->surface_count;
+          if (binding->dynamic_offset_index < 0) {
+             struct anv_sampler **samplers = binding->immutable_samplers;
+-            for (unsigned i = 0; i < binding->array_size; i++) {
++            /* array_size: only the table part of a limited binding */
++            for (unsigned i = 0; i < array_size; i++) {
+                uint8_t planes = samplers ? samplers[i]->n_planes : 1;
+                for (uint8_t p = 0; p < planes; p++) {
+                   map->surface_to_descriptor[map->surface_count++] =
+@@ -1429,7 +1453,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+          } else {
+             state.set[set].sampler_offsets[b] = map->sampler_count;
+             struct anv_sampler **samplers = binding->immutable_samplers;
+-            for (unsigned i = 0; i < binding->array_size; i++) {
++            for (unsigned i = 0; i < array_size; i++) {
+                uint8_t planes = samplers ? samplers[i]->n_planes : 1;
+                for (uint8_t p = 0; p < planes; p++) {
+                   map->sampler_to_descriptor[map->sampler_count++] =
+@@ -1518,7 +1542,8 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+    if (pdevice->info.platform == INTEL_PLATFORM_HSW &&
+        map->surface_count + 2 <= MAX_BINDING_TABLE_SIZE &&
+        (anv_command_lower_addresses(shader, map->surface_count) ||
+-        (arena_buffers && shader->info.num_ssbos > 0))) {
++        (arena_buffers && shader->info.num_ssbos > 0) ||
++        (arena_buffers && anv_command_needs_atomic_locks(shader)))) {
+       for (unsigned i = 0; i < 2; ++i)
+          map->surface_to_descriptor[map->surface_count++] =
+             (struct anv_pipeline_binding) { .set = ANV_DESCRIPTOR_SET_COMMAND_ARENA,
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index d1a5198..a325eed 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -34,6 +34,7 @@
+ #include "common/intel_sample_positions.h"
+ #include "compiler/elk/elk_disasm.h"
+ #include "anv_private.h"
++#include "anv_command_check.h"
+ #include "compiler/elk/elk_nir.h"
+ #include "compiler/intel_nir.h"
+ #include "anv_nir.h"
+@@ -86,6 +87,27 @@ anv_shader_stage_to_nir(struct anv_device *device,
+    if (result != VK_SUCCESS)
+       return NULL;
+ 
++   /* Command HasVK: cooperative matrices become vectors and subgroup
++    * operations, one matrix row per lane of a 16-wide subgroup.
++    */
++   if (stage == MESA_SHADER_COMPUTE && nir->info.cs.has_cooperative_matrix &&
++       pdevice->info.verx10 == 75) {
++      nir->info.api_subgroup_size = 16;
++      nir->info.min_subgroup_size = 16;
++      nir->info.max_subgroup_size = 16;
++      bool progress = false;
++      NIR_PASS(progress, nir, anv_command_lower_cooperative_matrix);
++      if (progress) {
++         NIR_PASS(_, nir, nir_opt_dce);
++         NIR_PASS(_, nir, nir_inline_functions);
++         nir_remove_non_entrypoints(nir);
++         NIR_PASS(_, nir, nir_opt_copy_prop_vars);
++         NIR_PASS(_, nir, nir_opt_copy_prop);
++         NIR_PASS(_, nir, nir_opt_deref);
++         NIR_PASS(_, nir, nir_opt_dce);
++      }
++   }
++
+    if (INTEL_DEBUG(intel_debug_flag_for_shader_stage(stage))) {
+       fprintf(stderr, "NIR (from SPIR-V) for %s shader:\n",
+               mesa_shader_stage_name(stage));
+@@ -511,10 +533,10 @@ shared_type_info(const struct glsl_type *type, unsigned *size, unsigned *align)
+  */
+ static void
+ anv_pipeline_lower_far_images(nir_shader *nir,
+-                              const struct anv_pipeline_layout *layout)
++                              const struct anv_pipeline_layout *layout,
++                              void *mem, uint32_t **bt_limits)
+ {
+    struct anv_command_set_info sets[MAX_SETS] = { 0 };
+-   void *mem = ralloc_context(NULL);
+    for (unsigned s = 0; s < layout->num_sets; s++) {
+       const struct anv_descriptor_set_layout *sl = layout->set[s].layout;
+       if (!sl)
+@@ -528,6 +550,13 @@ anv_pipeline_lower_far_images(nir_shader *nir,
+              !(bl->data & ANV_DESCRIPTOR_ADDRESS_RANGE))
+             info[b].surfaces = bl->array_size * MAX2(1, bl->max_plane_count);
+          info[b].by_address = (bl->data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS) != 0;
++         /* YCbCr and mutable bindings stay on the hardware sampler. */
++         info[b].texture = (bl->data & ANV_DESCRIPTOR_COMMAND_TEXTURE) &&
++                           bl->max_plane_count <= 1 &&
++                           bl->type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
++         info[b].tex_offset = anv_command_texture_offset(bl->data);
++         info[b].samp_offset = anv_command_sampler_offset(bl->data);
++         info[b].bt_entries = UINT32_MAX;
+       }
+       sets[s].binding_count = sl->binding_count;
+       sets[s].bindings = info;
+@@ -538,10 +567,41 @@ anv_pipeline_lower_far_images(nir_shader *nir,
+    const unsigned reserve = MAX_RTS + MAX_SETS + 4;
+    NIR_PASS(_, nir, anv_command_lower_far_images, layout->num_sets, sets,
+             MAX_BINDING_TABLE_SIZE - reserve);
+-   ralloc_free(mem);
++   for (unsigned s = 0; s < layout->num_sets; s++) {
++      bt_limits[s] = NULL;
++      if (!sets[s].binding_count)
++         continue;
++      bt_limits[s] = ralloc_array(mem, uint32_t, sets[s].binding_count);
++      for (unsigned b = 0; b < sets[s].binding_count; b++)
++         bt_limits[s][b] = sets[s].bindings[b].bt_entries;
++   }
+ }
+ 
+-static void
++/* Command HasVK: every descriptor the shader declares must exist in the
++ * pipeline layout; a missing one is invalid usage that would otherwise crash
++ * anv_nir_apply_pipeline_layout.
++ */
++static const char *
++anv_pipeline_check_layout(const nir_shader *nir,
++                          const struct anv_pipeline_layout *layout)
++{
++   nir_foreach_variable_with_modes(var, nir, nir_var_uniform | nir_var_image |
++                                   nir_var_mem_ubo | nir_var_mem_ssbo) {
++      const struct glsl_type *t = glsl_without_array(var->type);
++      if (var->data.mode == nir_var_uniform &&
++          !glsl_type_is_sampler(t) && !glsl_type_is_texture(t) && !glsl_type_is_image(t))
++         continue;
++      const unsigned set = var->data.descriptor_set, b = var->data.binding;
++      if (set >= layout->num_sets || !layout->set[set].layout)
++         return "a descriptor set missing from the pipeline layout";
++      const struct anv_descriptor_set_layout *sl = layout->set[set].layout;
++      if (b >= sl->binding_count || sl->binding[b].array_size == 0)
++         return "a binding missing from the pipeline layout";
++   }
++   return NULL;
++}
++
++static VkResult
+ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+                        void *mem_ctx,
+                        struct anv_pipeline_stage *stage,
+@@ -553,6 +613,25 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+    struct elk_stage_prog_data *prog_data = &stage->prog_data.base;
+    nir_shader *nir = stage->nir;
+ 
++   {
++      uint32_t allow = 0;
++      /* Buffer/shared 64-bit and float atomics are emulated through the
++       * arena lock table (anv_command_atomics.cpp).
++       */
++      if (pdevice->info.verx10 == 75 && anv_device_arena_buffers(pipeline->device))
++         allow |= ANV_COMMAND_ALLOW_INT64_ATOMICS | ANV_COMMAND_ALLOW_FLOAT_ATOMIC_ADD |
++                  ANV_COMMAND_ALLOW_FLOAT_ATOMIC_MINMAX;
++      const char *why = anv_command_unsupported_reason(nir, allow);
++      if (!why)
++         why = anv_pipeline_check_layout(nir, layout);
++      if (why) {
++         mesa_loge("hasvk: %s shader uses %s; pipeline not created",
++                   _mesa_shader_stage_to_abbrev(nir->info.stage), why);
++         return vk_errorf(pipeline->device, VK_ERROR_UNKNOWN,
++                          "shader uses %s", why);
++      }
++   }
++
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       NIR_PASS(_, nir, nir_lower_wpos_center);
+       NIR_PASS(_, nir, nir_lower_input_attachments,
+@@ -579,8 +658,9 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+     * their memory (anv_command_images.cpp), before any of the image
+     * lowering below.
+     */
++   uint32_t *bt_limits[MAX_SETS] = { NULL };
+    if (anv_device_arena_buffers(pipeline->device) && pdevice->info.verx10 == 75)
+-      anv_pipeline_lower_far_images(nir, layout);
++      anv_pipeline_lower_far_images(nir, layout, mem_ctx, bt_limits);
+ 
+    if (!pdevice->has_a64_buffer_access) {
+       const enum nir_lower_non_uniform_access_type image_types =
+@@ -611,7 +691,7 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+    const bool arena_buffers = anv_device_arena_buffers(pipeline->device);
+    NIR_PASS(_, nir, anv_nir_apply_pipeline_layout,
+               pdevice, arena_buffers, stage->key.base.robust_flags,
+-              layout, &stage->bind_map);
++              layout, (const uint32_t *const *)bt_limits, &stage->bind_map);
+ 
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
+             anv_nir_ubo_addr_format(pdevice, stage->key.base.robust_flags));
+@@ -695,12 +775,26 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+       }
+    }
+ 
++   if (pdevice->info.verx10 == 75) {
++      int lock_slot = -1;
++      for (uint32_t i = 0; i < stage->bind_map.surface_count; i++) {
++         if (stage->bind_map.surface_to_descriptor[i].set == ANV_DESCRIPTOR_SET_COMMAND_ARENA &&
++             stage->bind_map.surface_to_descriptor[i].index == 0) {
++            lock_slot = i;
++            break;
++         }
++      }
++      NIR_PASS(_, nir, anv_command_lower_atomics, lock_slot,
++               compiler->scalar_stage[nir->info.stage]);
++   }
++
+    if (mesa_shader_stage_is_compute(nir->info.stage)) {
+       NIR_PASS(_, nir, elk_nir_lower_cs_intrinsics, compiler->devinfo,
+                &stage->prog_data.cs);
+    }
+ 
+    stage->nir = nir;
++   return VK_SUCCESS;
+ }
+ 
+ static void
+@@ -1433,7 +1527,11 @@ anv_graphics_pipeline_compile(struct anv_graphics_pipeline *pipeline,
+ 
+       void *stage_ctx = ralloc_context(NULL);
+ 
+-      anv_pipeline_lower_nir(&pipeline->base, stage_ctx, &stages[s], layout);
++      result = anv_pipeline_lower_nir(&pipeline->base, stage_ctx, &stages[s], layout);
++      if (result != VK_SUCCESS) {
++         ralloc_free(stage_ctx);
++         goto fail;
++      }
+ 
+       if (prev_stage && s < MESA_SHADER_FRAGMENT) {
+          prev_stage->nir->info.outputs_written |= stages[s].nir->info.inputs_read &
+@@ -1629,7 +1727,11 @@ anv_pipeline_compile_cs(struct anv_compute_pipeline *pipeline,
+          return vk_error(pipeline, VK_ERROR_UNKNOWN);
+       }
+ 
+-      anv_pipeline_lower_nir(&pipeline->base, mem_ctx, &stage, layout);
++      VkResult result = anv_pipeline_lower_nir(&pipeline->base, mem_ctx, &stage, layout);
++      if (result != VK_SUCCESS) {
++         ralloc_free(mem_ctx);
++         return result;
++      }
+ 
+       unsigned local_size = stage.nir->info.workgroup_size[0] *
+                             stage.nir->info.workgroup_size[1] *
+@@ -1663,6 +1765,9 @@ anv_pipeline_compile_cs(struct anv_compute_pipeline *pipeline,
+ 
+       stage.code = elk_compile_cs(compiler, &params);
+       if (stage.code == NULL) {
++         /* Command HasVK: say why, so a failed compile is diagnosable. */
++         mesa_loge("hasvk: compute shader compile failed: %s",
++                   params.base.error_str ? params.base.error_str : "(no message)");
+          ralloc_free(mem_ctx);
+          return vk_error(pipeline, VK_ERROR_OUT_OF_HOST_MEMORY);
+       }
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 8480024..bf99f99 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -113,6 +113,7 @@ struct intel_perf_query_result;
+ #include <vulkan/vk_icd.h>
+ 
+ #include "anv_android.h"
++#include "anv_command_images.h"
+ #include "anv_entrypoints.h"
+ #include "isl/isl.h"
+ 
+@@ -1597,8 +1598,16 @@ enum anv_descriptor_data {
+     *  param), for arrays past the binding table.
+     */
+    ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS = (1 << 9),
++   /** Command HasVK: struct anv_command_tex_desc for the shader-side sampler */
++   ANV_DESCRIPTOR_COMMAND_TEXTURE = (1 << 10),
++   /** Command HasVK: struct anv_command_sampler_desc */
++   ANV_DESCRIPTOR_COMMAND_SAMPLER = (1 << 11),
+ };
+ 
++/* Command HasVK: offsets of the shader-side sampler's parts in a descriptor */
++uint32_t anv_command_texture_offset(enum anv_descriptor_data data);
++uint32_t anv_command_sampler_offset(enum anv_descriptor_data data);
++
+ struct anv_descriptor_set_binding_layout {
+    /* The type of the descriptors in this binding */
+    VkDescriptorType type;
+@@ -1764,6 +1773,10 @@ struct anv_buffer_view {
+    struct anv_state lowered_storage_surface_state;
+ 
+    struct isl_image_param lowered_storage_image_param;
++
++   /* Command HasVK: format of the view, for the shader-side sampler */
++   enum isl_format command_format;
++   struct isl_swizzle command_swizzle;
+ };
+ 
+ struct anv_push_descriptor_set {
+@@ -3629,6 +3642,9 @@ struct anv_sampler {
+    struct anv_state             bindless_state;
+ 
+    struct anv_state             custom_border_color;
++
++   /* Command HasVK: parameters for the shader-side sampler */
++   struct anv_command_sampler_desc command_desc;
+ };
+ 
+ #define ANV_PIPELINE_STATISTICS_MASK 0x000007ff
+diff --git a/src/intel/vulkan_hasvk/genX_state.c b/src/intel/vulkan_hasvk/genX_state.c
+index 9f4c974..6d7f84f 100644
+--- a/src/intel/vulkan_hasvk/genX_state.c
++++ b/src/intel/vulkan_hasvk/genX_state.c
+@@ -395,6 +395,9 @@ VkResult genX(CreateSampler)(
+    if (!sampler)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   /* Command HasVK: parameters for the shader-side sampler */
++   anv_command_fill_sampler_desc(&sampler->command_desc, pCreateInfo);
++
+    sampler->n_planes = 1;
+ 
+    uint32_t border_color_stride = GFX_VERx10 == 75 ? 512 : 64;
+diff --git a/src/intel/vulkan_hasvk/meson.build b/src/intel/vulkan_hasvk/meson.build
+index 1f1576d..99aef49 100644
+--- a/src/intel/vulkan_hasvk/meson.build
++++ b/src/intel/vulkan_hasvk/meson.build
+@@ -143,6 +143,11 @@ libanv_files = files(
+   'anv_pipeline.c',
+   'anv_command_nir.cpp',
+   'anv_command_images.cpp',
++  'anv_command_texture_desc.cpp',
++  'anv_command_texture.cpp',
++  'anv_command_check.cpp',
++  'anv_command_atomics.cpp',
++  'anv_command_cmat.cpp',
+   'anv_hsw_shader.cpp',
+   'anv_hsw_fp16.cpp',
+   'anv_pipeline_cache.c',

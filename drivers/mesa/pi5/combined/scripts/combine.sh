@@ -122,6 +122,19 @@ grep -E 'RENDERER|VERSION' "$log/combined.caps" | head -6 || :
 # keep the built libraries
 mkdir "$log/out"; cp "$libpath" "$vkpath" "$log/out/"
 cp mc-build-pf/src/egl/libEGL_mesa.so.0.0.0 mc-build-pf/src/gbm/libgbm.so.1.0.0 "$log/out/" 2>/dev/null || :
+# --- PREFIX=1: a full install prefix, same layout as /opt/command-os/mesa-command
+if test "${PREFIX:-0}" = 1; then
+ nice -n15 ninja -C mc-build-pf -j6 > "$log/prefix-build.log" 2>&1 || { grep -E 'FAILED|error:' "$log/prefix-build.log"|head -8; exit 3; }
+ DESTDIR="$log/prefix" nice -n15 meson install -C mc-build-pf --no-rebuild > "$log/prefix-install.log" 2>&1 || { tail -8 "$log/prefix-install.log"; exit 3; }
+ # V3DV needs libdisplay-info.so.2; Command OS has only .so.3, so bundle 0.2.0 as mesa-command does
+ pl=$(dirname "$(find "$log/prefix" -name libvulkan_broadcom.so | head -1)")
+ cp -a "$orig/sdk/usr/lib/aarch64-linux-gnu/libdisplay-info.so.0.2.0" "$pl/"; ln -sf libdisplay-info.so.0.2.0 "$pl/libdisplay-info.so.2"
+ echo "f0eb42a867019d823099d5f50b943c54e47a06dfe0729ebc83ead2271ffbc49d  $pl/libdisplay-info.so.0.2.0" | sha256sum -c -
+ (cd "$log/prefix" && find . \( -type f -o -type l \) | sort > "$log/prefix.files")
+ bad=0; for f in $(find "$log/prefix" -name '*.so*' -type f); do nm -D --undefined-only "$f" 2>/dev/null | grep -q 'XML_.*64$' && { echo "PREFIX_NEEDS_EXPAT29 $f"; bad=1; }; done
+ test $bad = 0 && echo PREFIX_EXPAT_OK
+ (cd "$log/prefix" && tar --zstd -cf "$log/prefix.tar.zst" . && sha256sum "$log/prefix.tar.zst") >&3
+fi
 if test -e "$R/tests.sh"; then source "$R/tests.sh"; fi
 echo DONE
 IN

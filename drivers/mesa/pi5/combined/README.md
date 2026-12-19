@@ -40,7 +40,7 @@ The build log has one more compiler warning than `Pi5.patch`'s: a narrowing conv
   - `compact`: `nir_lower_io_indirect_loads.c`.
   - `select`: `dispatch.cpp`.
   - `shortids` and `lit`: `binary32_nir.hpp`.
-  
+
   `lit` is the speed branch's lead change. A partial stack would be an untested mix, so the speed branch needs a proper merge and its own timing tests.
 - **Unfinished work from Dec 17–18**:
   - `patchio46` `clip`, `mask` and `debug`: clip-distance addressing; two of the three are diagnostic patches.

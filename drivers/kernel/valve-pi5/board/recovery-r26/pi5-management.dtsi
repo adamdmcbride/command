@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+// BCM2712 AVS calibration and fan curve from Raspberry Pi Linux 6.18.65.
+// Firmware fills wifi0's permanent address and enables the optional active cooler.
+/ {
+    aliases {
+        wifi0 = &wifi;
+        bluetooth0 = &bluetooth;
+    };
+
+    thermal-zones {
+        cpu-thermal {
+            polling-delay-passive = <1000>;
+            polling-delay = <1000>;
+            coefficients = <(-550) 450000>;
+            thermal-sensors = <&command_thermal>;
+            trips {
+                cpu_crit: critical { temperature = <110000>; hysteresis = <0>; type = "critical"; };
+                fan0: fan0 { temperature = <50000>; hysteresis = <5000>; type = "active"; };
+                fan1: fan1 { temperature = <60000>; hysteresis = <5000>; type = "active"; };
+                fan2: fan2 { temperature = <67500>; hysteresis = <5000>; type = "active"; };
+                fan3: fan3 { temperature = <75000>; hysteresis = <5000>; type = "active"; };
+            };
+            cooling-maps {
+                map0 { trip = <&fan0>; cooling-device = <&fan 1 1>; };
+                map1 { trip = <&fan1>; cooling-device = <&fan 2 2>; };
+                map2 { trip = <&fan2>; cooling-device = <&fan 3 3>; };
+                map3 { trip = <&fan3>; cooling-device = <&fan 4 4>; };
+            };
+        };
+    };
+    fan: cooling_fan {
+        compatible = "pwm-fan";
+        #cooling-cells = <2>;
+        pwms = <&command_pwm1 3 41566 1>;
+        cooling-levels = <0 75 125 175 250>;
+        status = "disabled";
+    };
+    __overrides__ {
+        wifiaddr = <&wifi>,"local-mac-address[";
+        cooling_fan = <&fan>,"status", <&command_pwm1>,"status";
+    };
+};
+&wifi { local-mac-address = [00 00 00 00 00 00]; };
+&cpu0 { clocks = <&firmware_clocks 3>; };
+&cpu1 { clocks = <&firmware_clocks 3>; };
+&cpu2 { clocks = <&firmware_clocks 3>; };
+&cpu3 { clocks = <&firmware_clocks 3>; };
+
+&soc {
+    avs-monitor@7d542000 {
+        compatible = "brcm,bcm2711-avs-monitor", "syscon", "simple-mfd";
+        reg = <0x7d542000 0xf00>;
+        command_thermal: thermal {
+            compatible = "brcm,bcm2711-thermal";
+            #thermal-sensor-cells = <0>;
+        };
+    };
+};
+&rp1_gpio {
+    command_fan_pin: fan-pwm-state {
+        function = "pwm1";
+        groups = "gpio45";
+        bias-pull-down;
+    };
+};
+&pci_ep_bus {
+    command_pwm1: pwm@4009c000 {
+        compatible = "raspberrypi,rp1-pwm";
+        reg = <0x0 0x4009c000 0x0 0x100>;
+        #pwm-cells = <3>;
+        clocks = <&rp1_clocks RP1_CLK_PWM1>;
+        assigned-clocks = <&rp1_clocks RP1_CLK_PWM1>;
+        assigned-clock-rates = <50000000>;
+        pinctrl-0 = <&command_fan_pin>;
+        pinctrl-names = "default";
+        status = "disabled";
+    };
+};
+
+
+// r5: no CMA override here (r3 device tree). The pool is sized on the command line
+// (cma=64M@0-1G, the same 64 MiB the working Pi kernel uses). Panic and oops records
+// survive a warm reset in the same ramoops region the Pi OS ramoops overlay uses
+// (0x0b000000; r8d: 256 KiB, 16 KiB records, 128 KiB console. Pi OS needs dtoverlay=ramoops-pi5,total-size=0x40000,console-size=0x20000), so Pi OS can read them.
+/ {
+    reserved-memory {
+        ramoops@b000000 {
+            compatible = "ramoops";
+            reg = <0x0 0x0b000000 0x0 0x40000>;
+            record-size = <0x4000>;
+            console-size = <0x20000>;
+            no-map;
+        };
+    };
+};

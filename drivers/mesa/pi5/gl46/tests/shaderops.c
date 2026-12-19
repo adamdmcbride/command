@@ -21,6 +21,16 @@
 //            stream 1 words 4-7 of each 8-word record (KHR-GL46.transform_feedback3
 //            .multiple_streams), and one stream with leading, middle and trailing skips over
 //            a sentinel-filled buffer. Skipped words must keep their old contents.
+//   fbogodot framebuffer completeness of every attachment set Godot's GL Compatibility renderer
+//            makes in a desktop core context (2D render target, 3D internal, back and glow
+//            buffers, MSAA): RGBA8 / RGB10_A2 / RGBA16F / R11F_G11F_B10F colour textures with
+//            and without a DEPTH24_STENCIL8 texture on GL_DEPTH_STENCIL_ATTACHMENT, plus
+//            renderbuffer and multisample variants. Every set must be complete (36054 =
+//            GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT was Godot's failure on desktop GL 4.0).
+//   samp32   32 samplers in one fragment shader (V3D has no sampler slot table; the driver
+//            reports 32 per stage): GL_MAX_TEXTURE_IMAGE_UNITS and the vertex/geometry/compute
+//            counts must be 32, and an FS summing one texel from each of 32 1x1 R32UI
+//            textures holding 1<<i must write 0xffffffff (every unit reached, none aliased).
 //   vpswz    NV_viewport_swizzle: a strip over x in [-1, -0.5] drawn with x negated must
 //            cover x in [0.5, 1]; with x and y exchanged it must cover the bottom quarter
 //            instead; a third draw through viewport 1 (gl_ViewportIndex from a GS) gets
@@ -89,6 +99,9 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
 
 static int cases, failed;
 
@@ -2387,6 +2400,220 @@ out:
     eglDestroyContext(dpy, es);
 }
 
+static GLuint fg_tex(GLenum ifmt, GLenum fmt, GLenum type, int w, int h)
+{
+    GLuint t;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexImage2D(GL_TEXTURE_2D, 0, ifmt, w, h, 0, fmt, type, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return t;
+}
+
+static void samp32(int nogpu)
+{
+    static const GLenum q[] = {GL_MAX_TEXTURE_IMAGE_UNITS, GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS,
+                               GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS, GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS,
+                               GL_MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS};
+    static const char *qn[] = {"fs", "vs", "gs", "cs", "tes"};
+    int bad = 0;
+    for (int i = 0; i < 5; i++) {
+        GLint v = 0;
+        glGetIntegerv(q[i], &v);
+        if (v < 32) {
+            printf("  samp32 %s units %d (want 32)\n", qn[i], v);
+            bad++;
+        }
+    }
+    static const char *vs = "#version 460\nvoid main(){vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1)*4.0-1.0;gl_Position=vec4(p,0,1);}\n";
+    static const char *fs = "#version 460\nuniform usampler2D t[32];\nlayout(location=0) out uvec4 o;\n"
+                            "void main(){uint s=0u;for(int i=0;i<32;i++)s|=texelFetch(t[i],ivec2(0),0).r;o=uvec4(s);}\n";
+    GLuint p = program2(vs, fs);
+    if (!p) {
+        printf("  samp32 program did not build\n");
+        bad++;
+    } else {
+        GLuint tex[32], rt, fbo, vao;
+        glGenTextures(32, tex);
+        glUseProgram(p);
+        for (int i = 0; i < 32; i++) {
+            GLuint v = 1u << i;
+            glActiveTexture(GL_TEXTURE0 + i);
+            glBindTexture(GL_TEXTURE_2D, tex[i]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_R32UI, 1, 1, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, &v);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            char n[16];
+            snprintf(n, sizeof n, "t[%d]", i);
+            glUniform1i(glGetUniformLocation(p, n), i);
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glGenTextures(1, &rt);
+        glBindTexture(GL_TEXTURE_2D, rt);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 4, 4);
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt, 0);
+        glViewport(0, 0, 4, 4);
+        glGenVertexArrays(1, &vao);
+        glBindVertexArray(vao);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        GLuint px[16] = {0};
+        glReadPixels(0, 0, 4, 4, GL_RED_INTEGER, GL_UNSIGNED_INT, px);
+        GLenum err = glGetError();
+        if (err) {
+            printf("  samp32 GL error 0x%x\n", err);
+            bad++;
+        } else if (!nogpu) {
+            int wrong = 0;
+            for (int i = 0; i < 16; i++)
+                wrong += px[i] != 0xffffffffu;
+            if (wrong) {
+                printf("  samp32 %d of 16 pixels wrong (first 0x%08x)\n", wrong, px[0]);
+                bad++;
+            }
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDeleteFramebuffers(1, &fbo);
+        glDeleteTextures(1, &rt);
+        glDeleteTextures(32, tex);
+        glDeleteVertexArrays(1, &vao);
+        glDeleteProgram(p);
+    }
+    cases++;
+    if (bad)
+        failed++;
+    printf("CASE samp32 %s%s\n", bad ? "FAIL" : "pass", nogpu ? " (built and drawn, pixels not checked)" : "");
+}
+
+static void so_segv(int sig)
+{
+    void *f[48];
+    int n = backtrace(f, 48);
+    backtrace_symbols_fd(f, n, 2);
+    _exit(128 + sig);
+}
+
+static void fbogodot(int nogpu)
+{
+    (void)nogpu;
+    static const struct { const char *n; GLenum ifmt, fmt, type; } col[] = {
+        {"none", 0, 0, 0},
+        {"rgba8", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE},
+        {"rgb10a2", GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV},
+        {"rgba16f", GL_RGBA16F, GL_RGBA, GL_FLOAT},
+        {"r11g11b10f", GL_R11F_G11F_B10F, GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV},
+        {"rgba16f_half", GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT},
+    };
+    enum { D_NONE, D_TEX_DS, D_TEX_D24, D_TEX_D32F, D_RB_DS, D_COUNT };
+    static const char *dn[D_COUNT] = {"none", "tex_d24s8@DS", "tex_d24@D", "tex_d32f@D", "rb_d24s8@DS"};
+    int bad = 0, n = 0;
+    /* Godot's own internal size; this many textures also reaches util_throttle_memory_usage,
+     * whose fence wait crashed before 0080 when no sync file could be exported (the shim). */
+    const int small = getenv("FBOGODOT_SMALL") != NULL; /* stays under the throttle */
+    const int w = small ? 261 : 1043, h = small ? 135 : 540;
+    const int trace = getenv("FBOGODOT_TRACE") != NULL;
+    if (trace)
+        signal(SIGSEGV, so_segv);
+    while (glGetError() != GL_NO_ERROR) {}
+    for (unsigned c = 0; c < sizeof(col) / sizeof(col[0]); c++)
+        for (int d = 0; d < D_COUNT; d++) {
+            if (c == 0 && d == D_NONE)
+                continue;
+            GLuint fbo, ct = 0, dt = 0, rb = 0;
+            if (trace)
+                fprintf(stderr, "  fbogodot try %s + %s\n", col[c].n, dn[d]);
+            glGenFramebuffers(1, &fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            if (col[c].ifmt) {
+                ct = fg_tex(col[c].ifmt, col[c].fmt, col[c].type, w, h);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ct, 0);
+            } else {
+                glDrawBuffer(GL_NONE);
+                glReadBuffer(GL_NONE);
+            }
+            switch (d) {
+            case D_TEX_DS:
+                dt = fg_tex(GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, w, h);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, dt, 0);
+                break;
+            case D_TEX_D24:
+                dt = fg_tex(GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, w, h);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, dt, 0);
+                break;
+            case D_TEX_D32F:
+                dt = fg_tex(GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, w, h);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, dt, 0);
+                break;
+            case D_RB_DS:
+                glGenRenderbuffers(1, &rb);
+                glBindRenderbuffer(GL_RENDERBUFFER, rb);
+                glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb);
+                break;
+            }
+            GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            GLenum err = glGetError();
+            n++;
+            if (st != GL_FRAMEBUFFER_COMPLETE || err) {
+                bad++;
+                printf("  fbogodot %s + %s: status 0x%x (%u) error 0x%x\n", col[c].n, dn[d], st, st, err);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(1, &fbo);
+            glDeleteTextures(1, &ct);
+            glDeleteTextures(1, &dt);
+            glDeleteRenderbuffers(1, &rb);
+        }
+    /* MSAA: Godot's 3D msaa buffers are 4x renderbuffers (colour + D24S8) or 2D multisample textures. */
+    for (unsigned c = 1; c < 5; c++)
+        for (int tex = 0; tex < 2; tex++) {
+            GLuint fbo, o[2];
+            if (trace)
+                fprintf(stderr, "  fbogodot try msaa4 %s %s\n", tex ? "tex" : "rb", col[c].n);
+            glGenFramebuffers(1, &fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            if (tex) {
+                glGenTextures(2, o);
+                glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, o[0]);
+                glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, col[c].ifmt, w, h, GL_TRUE);
+                glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, o[1]);
+                glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_DEPTH24_STENCIL8, w, h, GL_TRUE);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, o[0], 0);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, o[1], 0);
+            } else {
+                glGenRenderbuffers(2, o);
+                glBindRenderbuffer(GL_RENDERBUFFER, o[0]);
+                glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, col[c].ifmt, w, h);
+                glBindRenderbuffer(GL_RENDERBUFFER, o[1]);
+                glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_DEPTH24_STENCIL8, w, h);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, o[0]);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, o[1]);
+            }
+            GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            GLenum err = glGetError();
+            n++;
+            if (st != GL_FRAMEBUFFER_COMPLETE || err) {
+                bad++;
+                printf("  fbogodot msaa4 %s %s + d24s8: status 0x%x (%u) error 0x%x\n", tex ? "tex" : "rb",
+                       col[c].n, st, st, err);
+            }
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(1, &fbo);
+            if (tex)
+                glDeleteTextures(2, o);
+            else
+                glDeleteRenderbuffers(2, o);
+        }
+    cases++;
+    if (bad)
+        failed++;
+    printf("CASE fbogodot %s (%d of %d incomplete)\n", bad ? "FAIL" : "pass", bad, n);
+}
+
 int main(int argc, char **argv)
 {
     PFNEGLGETPLATFORMDISPLAYEXTPROC gpd =
@@ -2398,6 +2625,13 @@ int main(int argc, char **argv)
     EGLint attr[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 6,
                      EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
     EGLContext ctx = eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attr);
+    if (ctx == EGL_NO_CONTEXT) {
+        /* Older kits (Pi5-next alone: GL 4.0): 3.3 core, the version Godot asks for, so the
+         * desktop-only cases (fbogodot) still run; 4.6 cases fail on their own checks. */
+        attr[1] = 3;
+        attr[3] = 3;
+        ctx = eglCreateContext(dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attr);
+    }
     if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
         return 2;
     printf("CONTEXT %s | %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
@@ -2415,6 +2649,10 @@ int main(int argc, char **argv)
         septf(nogpu);
     if (!strcmp(want, "all") || strstr(want, "tfgap"))
         tfgap(nogpu);
+    if (!strcmp(want, "all") || strstr(want, "fbogodot"))
+        fbogodot(nogpu);
+    if (!strcmp(want, "all") || strstr(want, "samp32"))
+        samp32(nogpu);
     if (!strcmp(want, "all") || strstr(want, "vpswz"))
         vpswz(nogpu);
     if (!strcmp(want, "all") || strstr(want, "teslayer"))

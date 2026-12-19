@@ -1,0 +1,45 @@
+#version 460
+// 64-bit integer and float atomics on buffers and shared memory (Haswell emulation)
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_EXT_shader_atomic_float2 : require
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer B {
+   uint64_t c[8];
+   int64_t s[4];
+   float f[4];
+   double d[4];
+   uint64_t ret[4096];
+   uint64_t ret2[4096];
+   uint64_t ret3[4096];
+};
+shared uint64_t sh;
+shared float shf;
+shared double shd;
+layout(push_constant) uniform P { uint m; };
+void main()
+{
+   uint g = gl_GlobalInvocationID.x;
+   if (gl_LocalInvocationIndex == 0) { sh = 0; shf = 0; shd = 0; }
+   barrier();
+   if ((m & 4096u) != 0) atomicAdd(ret3[g], 5ul);   // no contention
+   if ((m & 1u) != 0) atomicAdd(c[0], uint64_t(g) + (1ul << 33));
+   if ((m & 2u) != 0) { atomicMin(s[0], int64_t(g) - 5000000000l); atomicMax(s[1], int64_t(g) << 20); }
+   if ((m & 4u) != 0) { atomicXor(c[1], 1ul << (g % 61)); atomicOr(c[2], 1ul << (g % 64)); atomicAnd(c[3], ~(1ul << (g % 64))); }
+   if ((m & 8u) != 0) ret[g] = atomicAdd(c[4], 1ul);
+   if ((m & 16u) != 0) ret2[g] = atomicCompSwap(c[5], 0ul, uint64_t(g) + 1);
+   if ((m & 32u) != 0) ret3[g] = atomicExchange(c[6], uint64_t(g) + 100);
+   if ((m & 64u) != 0) atomicAdd(f[0], 1.0);
+   if ((m & 128u) != 0) atomicAdd(d[0], 0.5lf);
+   if ((m & 256u) != 0) { atomicMin(f[1], float(g)); atomicMax(d[1], double(g)); }
+   if ((m & 512u) != 0) atomicAdd(sh, uint64_t(g));
+   if ((m & 1024u) != 0) atomicAdd(shf, 1.0);
+   if ((m & 2048u) != 0) atomicAdd(shd, 0.25lf);
+   barrier();
+   if (gl_LocalInvocationIndex == 0) {
+      if ((m & 512u) != 0) atomicAdd(c[7], sh);
+      if ((m & 1024u) != 0) atomicAdd(f[2], shf);
+      if ((m & 2048u) != 0) atomicAdd(d[2], shd);
+   }
+}

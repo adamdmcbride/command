@@ -1,0 +1,93 @@
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 6e6e6b1..81402aa 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -3996,7 +3996,7 @@ v3dv_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
+ 
+          if (descriptor_state->dynamic_offsets[idx] != pDynamicOffsets[dyn_index]) {
+             descriptor_state->dynamic_offsets[idx] = pDynamicOffsets[dyn_index];
+-            dirty_stages |= set->layout->shader_stages;
++            dirty_stages |= set->layout->dynamic_offset_stages[j];
+             descriptor_state_changed = true;
+          }
+       }
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.c b/src/broadcom/vulkan/v3dv_descriptor_set.c
+index e24f2d8..92df755 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -326,6 +326,8 @@ static void
+ blake3_update_descriptor_set_layout(blake3_hasher *ctx,
+                                   const struct v3dv_descriptor_set_layout *layout)
+ {
++   for (uint32_t i = 0; i < layout->dynamic_offset_count; i++)
++      BLAKE3_UPDATE_VALUE(ctx, layout->dynamic_offset_stages[i]);
+    BLAKE3_UPDATE_VALUE(ctx, layout->flags);
+    BLAKE3_UPDATE_VALUE(ctx, layout->binding_count);
+    BLAKE3_UPDATE_VALUE(ctx, layout->shader_stages);
+@@ -657,6 +659,7 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+ 
+    uint32_t num_bindings = 0;
+    uint32_t immutable_sampler_count = 0;
++   uint32_t dynamic_descriptor_count = 0;
+ 
+    /* for immutable descriptors, the plane stride is the largest plane
+     * count of all combined image samplers. For mutable descriptors
+@@ -679,6 +682,9 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+        * have one of the right descriptor types.
+        */
+       VkDescriptorType desc_type = pCreateInfo->pBindings[j].descriptorType;
++      if (desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
++          desc_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
++         dynamic_descriptor_count += pCreateInfo->pBindings[j].descriptorCount;
+       if ((desc_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+            desc_type == VK_DESCRIPTOR_TYPE_SAMPLER) &&
+            pCreateInfo->pBindings[j].pImmutableSamplers) {
+@@ -701,8 +707,10 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+    uint32_t samplers_offset =
+       offsetof(struct v3dv_descriptor_set_layout, binding[num_bindings]);
+ 
+-   uint32_t size = samplers_offset +
+-      immutable_sampler_count * sizeof(struct v3dv_sampler);
++   size_t stages_offset = samplers_offset +
++      (size_t) immutable_sampler_count * sizeof(struct v3dv_sampler);
++   size_t size = stages_offset +
++      (size_t) dynamic_descriptor_count * sizeof(VkShaderStageFlags);
+ 
+    /* Descriptor set layouts are reference counted and therefore can survive
+     * vkDestroyPipelineSetLayout, so they need to be allocated with a device
+@@ -713,6 +721,9 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+    if (!set_layout)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   set_layout->dynamic_offset_stages =
++      (VkShaderStageFlags *) ((uint8_t *) set_layout + stages_offset);
++
+    vk_object_base_init(&device->vk, &set_layout->base,
+                        VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+ 
+@@ -788,6 +799,11 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+       }
+ 
+       set_layout->shader_stages |= binding->stageFlags;
++      if (set_layout->binding[binding_number].dynamic_offset_count) {
++         for (uint32_t i = 0; i < binding->descriptorCount; i++)
++            set_layout->dynamic_offset_stages[dynamic_offset_count + i] =
++               binding->stageFlags;
++      }
+ 
+       if (binding->descriptorType != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+          dynamic_offset_count += binding->descriptorCount *
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.h b/src/broadcom/vulkan/v3dv_descriptor_set.h
+index 388451e..cc474c8 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.h
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.h
+@@ -170,6 +170,9 @@ struct v3dv_descriptor_set_layout {
+    /* Number of dynamic offsets used by this descriptor set */
+    uint16_t dynamic_offset_count;
+ 
++   /* Stage visibility for each dynamic offset, in descriptor binding order. */
++   VkShaderStageFlags *dynamic_offset_stages;
++
+    /* Number of descriptors in this descriptor set */
+    uint32_t descriptor_count;
+ 

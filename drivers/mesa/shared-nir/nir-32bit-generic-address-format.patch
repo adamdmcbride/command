@@ -1,0 +1,167 @@
+diff --git a/src/compiler/nir/nir_defines.h b/src/compiler/nir/nir_defines.h
+index bbe95d5..715e920 100644
+--- a/src/compiler/nir/nir_defines.h
++++ b/src/compiler/nir/nir_defines.h
+@@ -268,6 +268,18 @@ typedef enum {
+     */
+    nir_address_format_62bit_generic,
+ 
++   /**
++    * A 32-bit generic pointer format for devices whose global addresses fit
++    * in 31 bits (Intel Gfx7/7.5: a 2 GiB GTT).  Bits 31:30 hold the mode:
++    *
++    *  - 0x0, 0x1: Global memory (the whole value is the address)
++    *  - 0x2: Shared memory (bits 29:0 are the shared offset)
++    *  - 0x3: Scratch memory (bits 29:0 are the scratch offset)
++    *
++    * NULL is 0, as for global memory.
++    */
++   nir_address_format_32bit_generic,
++
+    /**
+     * An address format which is a simple 32-bit offset.
+     */
+diff --git a/src/compiler/nir/nir_lower_explicit_io.c b/src/compiler/nir/nir_lower_explicit_io.c
+index 0a8aa0d..3adc462 100644
+--- a/src/compiler/nir/nir_lower_explicit_io.c
++++ b/src/compiler/nir/nir_lower_explicit_io.c
+@@ -228,6 +228,25 @@ build_addr_for_var(nir_builder *b, nir_variable *var,
+          UNREACHABLE("Unsupported variable mode");
+       }
+ 
++   case nir_address_format_32bit_generic:
++      switch (var->data.mode) {
++      case nir_var_shader_temp:
++      case nir_var_function_temp:
++         assert(var->data.driver_location < (1u << 30));
++         return nir_imm_int(b, var->data.driver_location | 3u << 30);
++
++      case nir_var_mem_shared:
++         assert(var->data.driver_location < (1u << 30));
++         return nir_imm_int(b, var->data.driver_location | 2u << 30);
++
++      case nir_var_mem_global:
++         return nir_iadd_imm(b, nir_load_global_base_ptr(b, num_comps, bit_size),
++                             var->data.driver_location);
++
++      default:
++         UNREACHABLE("Unsupported variable mode");
++      }
++
+    default:
+       UNREACHABLE("Unsupported address format");
+    }
+@@ -261,6 +280,26 @@ build_runtime_addr_mode_check(nir_builder *b, nir_def *addr,
+       }
+    }
+ 
++   case nir_address_format_32bit_generic: {
++      assert(addr->num_components == 1);
++      assert(addr->bit_size == 32);
++      nir_def *mode_enum = nir_ushr_imm(b, addr, 30);
++      switch (mode) {
++      case nir_var_function_temp:
++      case nir_var_shader_temp:
++         return nir_ieq_imm(b, mode_enum, 0x3);
++
++      case nir_var_mem_shared:
++         return nir_ieq_imm(b, mode_enum, 0x2);
++
++      case nir_var_mem_global:
++         return nir_ult_imm(b, mode_enum, 0x2);
++
++      default:
++         UNREACHABLE("Invalid mode check intrinsic");
++      }
++   }
++
+    default:
+       UNREACHABLE("Unsupported address mode");
+    }
+@@ -288,6 +327,8 @@ nir_address_format_bit_size(nir_address_format addr_format)
+       return 32;
+    case nir_address_format_62bit_generic:
+       return 64;
++   case nir_address_format_32bit_generic:
++      return 32;
+    case nir_address_format_32bit_offset:
+       return 32;
+    case nir_address_format_32bit_offset_as_64bit:
+@@ -320,6 +361,8 @@ nir_address_format_num_components(nir_address_format addr_format)
+       return 3;
+    case nir_address_format_62bit_generic:
+       return 1;
++   case nir_address_format_32bit_generic:
++      return 1;
+    case nir_address_format_32bit_offset:
+       return 1;
+    case nir_address_format_32bit_offset_as_64bit:
+@@ -366,6 +409,8 @@ addr_to_offset(nir_builder *b, nir_def *addr,
+    case nir_address_format_32bit_offset_as_64bit:
+    case nir_address_format_62bit_generic:
+       return nir_u2u32(b, addr);
++   case nir_address_format_32bit_generic:
++      return nir_iand_imm(b, addr, (1u << 30) - 1);
+    default:
+       UNREACHABLE("Invalid address format");
+    }
+@@ -376,7 +421,8 @@ static bool
+ addr_format_is_global(nir_address_format addr_format,
+                       nir_variable_mode mode)
+ {
+-   if (addr_format == nir_address_format_62bit_generic)
++   if (addr_format == nir_address_format_62bit_generic ||
++       addr_format == nir_address_format_32bit_generic)
+       return mode == nir_var_mem_global;
+ 
+    return addr_format == nir_address_format_32bit_global ||
+@@ -390,7 +436,8 @@ static bool
+ addr_format_is_offset(nir_address_format addr_format,
+                       nir_variable_mode mode)
+ {
+-   if (addr_format == nir_address_format_62bit_generic)
++   if (addr_format == nir_address_format_62bit_generic ||
++       addr_format == nir_address_format_32bit_generic)
+       return mode != nir_var_mem_global;
+ 
+    return addr_format == nir_address_format_32bit_offset ||
+@@ -405,6 +452,7 @@ addr_to_global(nir_builder *b, nir_def *addr,
+    case nir_address_format_32bit_global:
+    case nir_address_format_64bit_global:
+    case nir_address_format_62bit_generic:
++   case nir_address_format_32bit_generic:
+       assert(addr->num_components == 1);
+       return addr;
+ 
+@@ -2323,6 +2371,7 @@ nir_address_format_null_value(nir_address_format addr_format)
+       [nir_address_format_32bit_offset] = { { .u32 = ~0 } },
+       [nir_address_format_32bit_offset_as_64bit] = { { .u64 = ~0ull } },
+       [nir_address_format_62bit_generic] = { { .u64 = 0 } },
++      [nir_address_format_32bit_generic] = { { .u32 = 0 } },
+       [nir_address_format_logical] = { { .u32 = ~0 } },
+    };
+ 
+@@ -2343,6 +2392,7 @@ nir_build_addr_ieq(nir_builder *b, nir_def *addr0, nir_def *addr1,
+    case nir_address_format_vec2_index_32bit_offset:
+    case nir_address_format_32bit_offset:
+    case nir_address_format_62bit_generic:
++   case nir_address_format_32bit_generic:
+       return nir_ball_iequal(b, addr0, addr1);
+ 
+    case nir_address_format_64bit_global_32bit_offset:
+@@ -2374,6 +2424,7 @@ nir_build_addr_isub(nir_builder *b, nir_def *addr0, nir_def *addr1,
+    case nir_address_format_32bit_offset:
+    case nir_address_format_32bit_index_offset_pack64:
+    case nir_address_format_62bit_generic:
++   case nir_address_format_32bit_generic:
+       assert(addr0->num_components == 1);
+       assert(addr1->num_components == 1);
+       return nir_isub(b, addr0, addr1);
+@@ -2423,6 +2474,7 @@ nir_build_addr_iadd(nir_builder *b, nir_def *addr,
+    case nir_address_format_32bit_global:
+    case nir_address_format_64bit_global:
+    case nir_address_format_32bit_offset:
++   case nir_address_format_32bit_generic:
+       assert(addr->bit_size == offset->bit_size);
+       assert(addr->num_components == 1);
+       return nir_iadd(b, addr, offset);

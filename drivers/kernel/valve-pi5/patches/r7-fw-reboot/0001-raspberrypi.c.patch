@@ -1,0 +1,61 @@
+--- a/drivers/firmware/raspberrypi.c	2026-12-10 15:26:57.840488018 -0500
++++ b/drivers/firmware/raspberrypi.c	2026-12-10 15:26:57.848488053 -0500
+@@ -13,6 +13,8 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
++#include <linux/reboot.h>
++#include <linux/string.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+ #include <soc/bcm2835/raspberrypi-firmware.h>
+@@ -273,6 +275,31 @@
+ 	rpi_firmware_put(fw);
+ }
+ 
++static struct platform_device *rpi_fw_pdev;
++
++/* Raspberry Pi downstream: `reboot "0 tryboot"` sets the firmware's one-shot flag so the
++ * next boot reads tryboot.txt instead of config.txt (automatic fallback to a good image). */
++static int rpi_firmware_notify_reboot(struct notifier_block *nb,
++				      unsigned long action, void *data)
++{
++	struct platform_device *pdev = READ_ONCE(rpi_fw_pdev);
++	struct rpi_firmware *fw = pdev ? platform_get_drvdata(pdev) : NULL;
++	u32 reboot_flags = 0;
++
++	if (!fw)
++		return 0;
++	if (data && strstr(data, " tryboot"))
++		reboot_flags |= 0x1;
++	if (reboot_flags)
++		(void)rpi_firmware_property(fw, RPI_FIRMWARE_SET_REBOOT_FLAGS,
++					    &reboot_flags, sizeof(reboot_flags));
++	return 0;
++}
++
++static struct notifier_block rpi_firmware_reboot_notifier = {
++	.notifier_call = rpi_firmware_notify_reboot,
++};
++
+ static int rpi_firmware_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -301,6 +328,8 @@
+ 	kref_init(&fw->consumers);
+ 
+ 	platform_set_drvdata(pdev, fw);
++	WRITE_ONCE(rpi_fw_pdev, pdev);
++	register_reboot_notifier(&rpi_firmware_reboot_notifier);
+ 
+ 	rpi_firmware_print_firmware_revision(fw);
+ 	rpi_register_hwmon_driver(dev, fw);
+@@ -321,6 +350,8 @@
+ 
+ static void rpi_firmware_remove(struct platform_device *pdev)
+ {
++	unregister_reboot_notifier(&rpi_firmware_reboot_notifier);
++	WRITE_ONCE(rpi_fw_pdev, NULL);
+ 	struct rpi_firmware *fw = platform_get_drvdata(pdev);
+ 
+ 	platform_device_unregister(rpi_hwmon);

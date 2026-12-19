@@ -1,0 +1,1013 @@
+--- a/src/intel/vulkan_hasvk/anv_blorp.c
++++ b/src/intel/vulkan_hasvk/anv_blorp.c
+@@ -22,6 +22,8 @@
+  */
+ 
+ #include "anv_private.h"
++#include "anv_command_texcompress.h"
++#include "util/stack_array.h"
+ 
+ static bool
+ lookup_blorp_shader(struct blorp_batch *batch,
+@@ -438,6 +440,30 @@
+    }
+ 
+    anv_blorp_batch_finish(&batch);
++
++   /* Command HasVK: decode the blocks copied into ETC2/ASTC images. */
++   if (dst_image->emu_plane_format != VK_FORMAT_UNDEFINED) {
++      STACK_ARRAY(struct anv_command_texcompress_region, regions,
++                  pCopyImageInfo->regionCount);
++      for (unsigned r = 0; r < pCopyImageInfo->regionCount; r++) {
++         const VkImageCopy2 *region = &pCopyImageInfo->pRegions[r];
++         /* The extent is in source texels: carry it over in blocks. */
++         const VkExtent3D blocks =
++            vk_image_extent_to_elements(&src_image->vk, region->extent);
++         regions[r] = (struct anv_command_texcompress_region) {
++            .sub = region->dstSubresource,
++            .offset = region->dstOffset,
++            .extent = {
++               blocks.width * vk_format_get_blockwidth(dst_image->vk.format),
++               blocks.height * vk_format_get_blockheight(dst_image->vk.format),
++               region->extent.depth,
++            },
++         };
++      }
++      anv_command_texcompress_decode(&cmd_buffer->vk, pCopyImageInfo->dstImage,
++                                     pCopyImageInfo->regionCount, regions);
++      STACK_ARRAY_FINISH(regions);
++   }
+ }
+ 
+ static enum isl_format
+@@ -596,6 +622,24 @@
+    }
+ 
+    anv_blorp_batch_finish(&batch);
++
++   /* Command HasVK: decode the blocks copied into ETC2/ASTC images. */
++   if (dst_image->emu_plane_format != VK_FORMAT_UNDEFINED) {
++      STACK_ARRAY(struct anv_command_texcompress_region, regions,
++                  pCopyBufferToImageInfo->regionCount);
++      for (unsigned r = 0; r < pCopyBufferToImageInfo->regionCount; r++) {
++         const VkBufferImageCopy2 *region = &pCopyBufferToImageInfo->pRegions[r];
++         regions[r] = (struct anv_command_texcompress_region) {
++            .sub = region->imageSubresource,
++            .offset = region->imageOffset,
++            .extent = region->imageExtent,
++         };
++      }
++      anv_command_texcompress_decode(&cmd_buffer->vk,
++                                     pCopyBufferToImageInfo->dstImage,
++                                     pCopyBufferToImageInfo->regionCount, regions);
++      STACK_ARRAY_FINISH(regions);
++   }
+ }
+ 
+ void anv_CmdCopyImageToBuffer2(
+@@ -680,9 +724,24 @@
+                                    dst_image, 1U << aspect_bit,
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                    dst_image_layout, ISL_AUX_USAGE_NONE, &dst);
++
++      /* Command HasVK: ETC2/ASTC images blit from their decoded plane. */
++      const VkFormat src_vk_format =
++         src_image->emu_plane_format != VK_FORMAT_UNDEFINED ?
++         src_image->emu_plane_format : src_image->vk.format;
++      if (src_image->emu_plane_format != VK_FORMAT_UNDEFINED) {
++         const struct anv_surface *surface =
++            &src_image->planes[src_image->n_planes].primary_surface;
++         const struct anv_address address =
++            anv_image_address(src_image, &surface->memory_range);
++         src.surf = &surface->isl;
++         src.addr.buffer = address.bo;
++         src.addr.offset = address.offset;
++         src.aux_usage = ISL_AUX_USAGE_NONE;
++      }
+ 
+       struct anv_format_plane src_format =
+-         anv_get_format_aspect(cmd_buffer->device->info, src_image->vk.format,
++         anv_get_format_aspect(cmd_buffer->device->info, src_vk_format,
+                                1U << aspect_bit, src_image->vk.tiling);
+       struct anv_format_plane dst_format =
+          anv_get_format_aspect(cmd_buffer->device->info, dst_image->vk.format,
+--- a/src/intel/vulkan_hasvk/anv_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/anv_cmd_buffer.c
+@@ -29,6 +29,7 @@
+ 
+ #include "anv_private.h"
+ #include "anv_command_check.h"
++#include "anv_command_texcompress.h"
+ #include "anv_measure.h"
+ 
+ #include "vk_util.h"
+@@ -76,6 +77,11 @@
+    hsw_free_variants(anv_device_to_handle(cmd_buffer->device), state->gfx.objects.variants);
+    anv_cmd_pipeline_state_finish(cmd_buffer, &state->gfx.base);
+    anv_cmd_pipeline_state_finish(cmd_buffer, &state->compute.base);
++   if (state->texcompress_push_set) {
++      anv_descriptor_set_layout_unref(cmd_buffer->device,
++                                      state->texcompress_push_set->set.layout);
++      vk_free(&cmd_buffer->vk.pool->alloc, state->texcompress_push_set);
++   }
+ }
+ 
+ static void
+@@ -1292,4 +1298,47 @@
+ {
+    struct anv_cmd_buffer *cmd = container_of(vk_cmd, struct anv_cmd_buffer, vk);
+    util_dynarray_append(&cmd->command_tmp_mem, mem);
++}
++
++/* Command HasVK: C glue for anv_command_texcompress.cpp.  The decode kernels
++ * push their descriptors into a set of the command buffer's own, which
++ * stands in for the application's compute push set 0 while they run.
++ */
++struct anv_command_texcompress *
++anv_command_texcompress_get(struct vk_device *vk)
++{
++   return container_of(vk, struct anv_device, vk)->command_texcompress;
+ }
++
++struct anv_command_saved_texcompress {
++   struct anv_command_saved_compute compute;
++   struct anv_descriptor_set *set0;
++   struct anv_push_descriptor_set *push0;
++};
++static_assert(sizeof(struct anv_command_saved_texcompress) <= ANV_COMMAND_SAVED_TEXCOMPRESS_SIZE,
++              "ANV_COMMAND_SAVED_TEXCOMPRESS_SIZE too small");
++
++void
++anv_command_texcompress_begin(struct vk_command_buffer *vk_cmd, void *saved)
++{
++   struct anv_cmd_buffer *cmd = container_of(vk_cmd, struct anv_cmd_buffer, vk);
++   struct anv_command_saved_texcompress *s = saved;
++   struct anv_cmd_pipeline_state *pipe = &cmd->state.compute.base;
++   anv_command_save_compute(vk_cmd, &s->compute);
++   s->set0 = pipe->descriptors[0];
++   s->push0 = pipe->push_descriptors[0];
++   pipe->push_descriptors[0] = cmd->state.texcompress_push_set;
++}
++
++void
++anv_command_texcompress_end(struct vk_command_buffer *vk_cmd, const void *saved)
++{
++   struct anv_cmd_buffer *cmd = container_of(vk_cmd, struct anv_cmd_buffer, vk);
++   const struct anv_command_saved_texcompress *s = saved;
++   struct anv_cmd_pipeline_state *pipe = &cmd->state.compute.base;
++   cmd->state.texcompress_push_set = pipe->push_descriptors[0];
++   pipe->push_descriptors[0] = s->push0;
++   pipe->descriptors[0] = s->set0;
++   cmd->state.descriptors_dirty |= VK_SHADER_STAGE_COMPUTE_BIT;
++   anv_command_restore_compute(vk_cmd, &s->compute);
++}
+--- a/src/intel/vulkan_hasvk/anv_command_host_copy.cpp
++++ b/src/intel/vulkan_hasvk/anv_command_host_copy.cpp
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "anv_command_host_copy.h"
++#include "anv_command_texcompress.h"
+ 
+ #include "isl/isl.h"
+ #include "util/macros.h"
+@@ -130,6 +131,35 @@
+             memset(d + x * dst_bs + n, 0, dst_bs - n);
+       }
+    }
++}
++
++/* Decoded ETC2/ASTC plane: decode the blocks of box b (elements of the
++ * compressed surface), just written, into it on the CPU. */
++void
++emu_update(const anv_command_host_plane &p, uint32_t level, uint32_t layer_or_z, box b)
++{
++   if (!p.emu || b.w == 0 || b.h == 0)
++      return;
++   const isl_format_layout *fl = isl_format_get_layout(p.surf->format);
++   const uint32_t bs = fl->bpb / 8;
++   std::vector<uint8_t> blocks(size_t(b.w) * b.h * bs);
++   const uint64_t bpitch = uint64_t(b.w) * bs;
++   slice_copy(p.surf, p.map, p.swizzle, level, layer_or_z, b, blocks.data(), bpitch, false);
++
++   const uint32_t lw = u_minify(p.surf->logical_level0_px.w, level);
++   const uint32_t lh = u_minify(p.surf->logical_level0_px.h, level);
++   const uint32_t x = b.x * fl->bw, y = b.y * fl->bh;
++   if (x >= lw || y >= lh)
++      return;
++   const uint32_t w = std::min(b.w * fl->bw, lw - x), h = std::min(b.h * fl->bh, lh - y);
++   const uint32_t ebs = surf_block_B(p.emu);
++   const uint64_t epitch = uint64_t(w) * ebs;
++   std::vector<uint8_t> texels(epitch * h);
++   if (!anv_command_texcompress_decode_cpu(p.emu_src_format, blocks.data(), uint32_t(bpitch),
++                                           texels.data(), uint32_t(epitch), w, h))
++      return;
++   slice_copy(p.emu, p.emu_map, p.swizzle, level, layer_or_z, { x, y, w, h }, texels.data(),
++              epitch, true);
+ }
+ 
+ /* One slice between host memory (mem, rows of the API block size) and a
+@@ -153,6 +183,8 @@
+    slice_copy(p.surf, p.map, p.swizzle, level, layer_or_z, b, lin, pitch, to_image);
+    if (to_image && p.shadow)
+       slice_copy(p.shadow, p.shadow_map, p.swizzle, level, layer_or_z, b, lin, pitch, true);
++   if (to_image)
++      emu_update(p, level, layer_or_z, b);
+ 
+    if (convert && !to_image)
+       repack(lin, pitch, bs, mem, mem_pitch, p.api_block_B, b.w, b.h);
+@@ -230,6 +262,7 @@
+                   slice_copy(p.shadow, p.shadow_map, p.swizzle, level, first + s, b,
+                              lin.data(), uint64_t(b.w) * fl->bpb / 8, true);
+                }
++               emu_update(p, level, first + s, b);
+             } else {
+                memcpy(mem, p.map + start, end - start);
+             }
+@@ -307,7 +340,7 @@
+             const uint32_t dl = ds->dim == ISL_SURF_DIM_3D ? rg.dstOffset.z + s
+                                                            : rg.dstSubresource.baseArrayLayer + s;
+             uint64_t s0, s1, d0, d1;
+-            if (use_memcpy && !dst.p.shadow &&
++            if (use_memcpy && !dst.p.shadow && !dst.p.emu &&
+                 unique_tiles(ss, rg.srcSubresource.mipLevel, sl, &s0, &s1) &&
+                 unique_tiles(ds, rg.dstSubresource.mipLevel, dl, &d0, &d1) &&
+                 s1 - s0 == d1 - d0) {
+@@ -323,6 +356,7 @@
+             if (dst.p.shadow)
+                slice_copy(dst.p.shadow, dst.p.shadow_map, dst.p.swizzle,
+                           rg.dstSubresource.mipLevel, dl, db, lin.data(), pitch, true);
++            emu_update(dst.p, rg.dstSubresource.mipLevel, dl, db);
+          }
+       }
+    }
+--- a/src/intel/vulkan_hasvk/anv_command_host_copy.h
++++ b/src/intel/vulkan_hasvk/anv_command_host_copy.h
+@@ -19,6 +19,9 @@
+    uint8_t *map;                  /* surface start, CPU mapped */
+    const struct isl_surf *shadow; /* sampled copy kept in step, or NULL */
+    uint8_t *shadow_map;
++   const struct isl_surf *emu;    /* decoded plane of ETC2/ASTC on Haswell, or NULL */
++   uint8_t *emu_map;
++   VkFormat emu_src_format;       /* the image's compressed format */
+    uint32_t api_block_B;          /* texel block size of the API format */
+    bool swizzle;                  /* bit-6 swizzling (Gen7) */
+    void *mapping;                 /* whole-BO mapping to unmap */
+--- a/src/intel/vulkan_hasvk/anv_descriptor_set.c
++++ b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+@@ -1451,7 +1451,14 @@
+ 
+    const struct anv_image *image = image_view->image;
+    const VkImageAspectFlags aspect = image_view->vk.aspects;
+-   const uint32_t plane = image_view->planes[0].image_plane;
++   uint32_t plane = image_view->planes[0].image_plane;
++   /* As anv_image_fill_surface_state: decoded ETC2/ASTC images sample their
++    * hidden plane unless the view is the size of a block.
++    */
++   if (image->emu_plane_format != VK_FORMAT_UNDEFINED &&
++       isl_format_get_layout(image_view->planes[0].isl.format)->bpb !=
++       isl_format_get_layout(image->planes[plane].primary_surface.isl.format)->bpb)
++      plane = image->n_planes;
+    const struct anv_surface *surface = &image->planes[plane].primary_surface;
+    /* As anv_image_fill_surface_state: stencil and linear compressed images
+     * are sampled from their shadow surface.
+@@ -1620,8 +1627,11 @@
+ 
+       anv_descriptor_set_write_image_param(desc_map, image_param);
+       if (data & ANV_DESCRIPTOR_COMMAND_IMAGE_ADDRESS) {
++         /* Storage views of decoded ETC2/ASTC images are the hidden plane. */
+          anv_command_write_image_address(device, desc_map,
+-            image_view->image, image_view->planes[0].image_plane);
++            image_view->image,
++            image_view->image->emu_plane_format != VK_FORMAT_UNDEFINED ?
++            image_view->image->n_planes : image_view->planes[0].image_plane);
+          anv_command_write_format(desc_map, image_view->planes[0].isl.format);
+       }
+    }
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -63,6 +63,7 @@
+ #include "common/intel_uuid.h"
+ #include "perf/intel_perf.h"
+ 
++#include "anv_command_texcompress.h"
+ #include "genxml/gen70_pack.h"
+ #include "genxml/genX_bits.h"
+ 
+@@ -433,9 +434,14 @@
+       .alphaToOne                               = true,
+       .multiViewport                            = true,
+       .samplerAnisotropy                        = true,
++      /* Command HasVK: Haswell decodes ETC2/EAC and ASTC LDR on the EUs
++       * into a hidden plane (anv_command_texcompress.cpp).
++       */
+       .textureCompressionETC2                   = pdevice->info.ver >= 8 ||
+-                                                  pdevice->info.platform == INTEL_PLATFORM_BYT,
+-      .textureCompressionASTC_LDR               = has_astc_ldr,
++                                                  pdevice->info.platform == INTEL_PLATFORM_BYT ||
++                                                  pdevice->info.verx10 == 75,
++      .textureCompressionASTC_LDR               = has_astc_ldr ||
++                                                  pdevice->info.verx10 == 75,
+       .textureCompressionBC                     = true,
+       .occlusionQueryPrecise                    = true,
+       .pipelineStatisticsQuery                  = true,
+@@ -3174,6 +3180,20 @@
+       }
+    }
+ 
++   /* Command HasVK: ETC2/EAC and ASTC LDR decode kernels (Haswell). */
++   device->command_texcompress = NULL;
++   if (device->info->verx10 == 75) {
++      result = anv_command_texcompress_create(&device->vk,
++                                              device->physical->compiler->nir_options[MESA_SHADER_COMPUTE],
++                                              &device->command_texcompress);
++      if (result != VK_SUCCESS) {
++         anv_command_meta_destroy(&device->vk, device->command_meta);
++         anv_device_utrace_finish(device);
++         anv_device_finish_blorp(device);
++         goto fail_default_pipeline_cache;
++      }
++   }
++
+    *pDevice = anv_device_to_handle(device);
+ 
+    return VK_SUCCESS;
+@@ -3241,6 +3261,7 @@
+    if (!device)
+       return;
+ 
++   anv_command_texcompress_destroy(&device->vk, device->command_texcompress);
+    anv_command_meta_destroy(&device->vk, device->command_meta);
+ 
+    anv_device_utrace_finish(device);
+--- a/src/intel/vulkan_hasvk/anv_formats.c
++++ b/src/intel/vulkan_hasvk/anv_formats.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "anv_private.h"
++#include "anv_command_texcompress.h"
+ #include "anv_hsw_video.h"
+ #include "drm-uapi/drm_fourcc.h"
+ #include "vk_android.h"
+@@ -648,6 +649,23 @@
+       return 0;
+ 
+    enum isl_format base_isl_format = base_plane_format.isl_format;
++
++   /* Command HasVK: ETC2/EAC and ASTC LDR on Haswell are decoded on the EUs
++    * into a hidden plane (anv_command_texcompress.cpp): sampled and blitted
++    * from there, copied as blocks.  Linear images only take copies.
++    */
++   if (anv_command_texcompress_emu_format(devinfo, vk_format) != VK_FORMAT_UNDEFINED) {
++      if (vk_tiling == VK_IMAGE_TILING_OPTIMAL)
++         return VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
++                VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
++                VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
++                VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
++                VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
++      if (vk_tiling == VK_IMAGE_TILING_LINEAR)
++         return VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
++                VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
++      return 0;
++   }
+ 
+    if (isl_format_supports_sampling(devinfo, plane_format.isl_format)) {
+       /* ASTC textures must be in Y-tiled memory, and we reject compressed
+@@ -1155,6 +1173,20 @@
+        goto unsupported;
+    }
+ 
++   /* Command HasVK: images of decoded formats are 2D (the decode kernels
++    * write 2D-array slices), and gain no usage from compatible view formats
++    * that would bypass the decode: no storage, no attachments.
++    */
++   if (anv_command_texcompress_emu_format(devinfo, info->format) != VK_FORMAT_UNDEFINED &&
++       (info->type != VK_IMAGE_TYPE_2D ||
++        (info->flags & (VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_ALIAS_BIT |
++                        VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) ||
++        (image_usage & ~(VK_IMAGE_USAGE_SAMPLED_BIT |
++                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                         VK_IMAGE_USAGE_HOST_TRANSFER_BIT))))
++      goto unsupported;
++
+    if (info->tiling == VK_IMAGE_TILING_OPTIMAL &&
+        info->type == VK_IMAGE_TYPE_2D &&
+        (format_feature_flags & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -31,6 +31,7 @@
+ 
+ #include "anv_command_host_copy.h"
+ #include "anv_private.h"
++#include "anv_command_texcompress.h"
+ #include "anv_hsw_video.h"
+ #include "util/u_debug.h"
+ #include "vk_util.h"
+@@ -347,9 +348,13 @@
+                                      VkImageCreateFlags vk_create_flags,
+                                      isl_tiling_flags_t *inout_primary_tiling_flags)
+ {
++   /* Command HasVK: formats the sampler can't read (ETC2/ASTC on Haswell)
++    * are already linear and sampled from their decoded plane.
++    */
+    if (devinfo->ver <= 8 &&
+        (vk_create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) &&
+-       vk_tiling == VK_IMAGE_TILING_OPTIMAL) {
++       vk_tiling == VK_IMAGE_TILING_OPTIMAL &&
++       isl_format_supports_sampling(devinfo, plane_format.isl_format)) {
+       /* We must fallback to a linear surface because we may not be able to
+        * correctly handle the offsets if tiled. (On gfx9,
+        * RENDER_SURFACE_STATE::X/Y Offset are sufficient). To prevent garbage
+@@ -1246,9 +1251,22 @@
+        image->vk.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+       create_info->isl_extra_usage_flags |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
+ 
+-   const isl_tiling_flags_t isl_tiling_flags =
++   isl_tiling_flags_t isl_tiling_flags =
+       choose_isl_tiling_flags(device->info, create_info, isl_mod_info,
+                               image->vk.wsi_legacy_scanout);
++
++   /* Command HasVK: ETC2/EAC and ASTC LDR on Haswell keep their blocks in a
++    * linear plane (Gen7 views one level/layer of a linear compressed surface
++    * as uncompressed integers for the decode kernels) plus a hidden decoded
++    * plane, added below (anv_command_texcompress.cpp).
++    */
++   image->emu_plane_format = VK_FORMAT_UNDEFINED;
++   if (image->vk.tiling == VK_IMAGE_TILING_OPTIMAL && !mod_explicit_info) {
++      image->emu_plane_format =
++         anv_command_texcompress_emu_format(device->info, image->vk.format);
++      if (image->emu_plane_format != VK_FORMAT_UNDEFINED)
++         isl_tiling_flags = ISL_TILING_LINEAR_BIT;
++   }
+ 
+    const VkImageFormatListCreateInfo *fmt_list =
+       vk_find_struct_const(pCreateInfo->pNext,
+@@ -1266,6 +1284,22 @@
+ 
+    if (r != VK_SUCCESS)
+       goto fail;
++
++   if (image->emu_plane_format != VK_FORMAT_UNDEFINED) {
++      const struct anv_format_plane emu_format =
++         anv_get_format_plane(device->info, image->emu_plane_format, 0,
++                              image->vk.tiling);
++      const isl_surf_usage_flags_t emu_usage =
++         ISL_SURF_USAGE_TEXTURE_BIT | ISL_SURF_USAGE_STORAGE_BIT |
++         ((image->vk.create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) ?
++          ISL_SURF_USAGE_CUBE_BIT : 0);
++      assert(image->n_planes < ARRAY_SIZE(image->planes));
++      r = add_primary_surface(device, image, image->n_planes, emu_format,
++                              ANV_OFFSET_IMPLICIT, 0,
++                              ISL_TILING_Y0_BIT | ISL_TILING_X_BIT, emu_usage);
++      if (r != VK_SUCCESS)
++         goto fail;
++   }
+ 
+    /* Command HasVK: per-layer direct MV buffer for MFX H.264 decode. DPB
+     * and output coincide on Haswell, so either usage can be a reference.
+@@ -1930,6 +1964,14 @@
+       out->shadow = &shadow->isl;
+       out->shadow_map = map + saddr.offset + shadow->memory_range.offset;
+    }
++   if (image->emu_plane_format != VK_FORMAT_UNDEFINED) {
++      const struct anv_surface *emu = &image->planes[image->n_planes].primary_surface;
++      assert(image->bindings[emu->memory_range.binding].address.bo == addr.bo);
++      out->emu = &emu->isl;
++      out->emu_map = map + image->bindings[emu->memory_range.binding].address.offset +
++                     emu->memory_range.offset;
++      out->emu_src_format = image->vk.format;
++   }
+ 
+    VkFormat format = image->vk.format;
+    if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT || aspect == VK_IMAGE_ASPECT_STENCIL_BIT)
+@@ -2292,7 +2334,24 @@
+                              struct anv_surface_state *state_inout,
+                              struct isl_image_param *image_param_out)
+ {
+-   const uint32_t plane = anv_image_aspect_to_plane(image, aspect);
++   uint32_t plane = anv_image_aspect_to_plane(image, aspect);
++
++   /* Command HasVK: decoded ETC2/ASTC images.  Views in the decoded format
++    * (sampled views of the compressed format) and storage views read or write
++    * the hidden plane; views the size of a block read the blocks.
++    */
++   if (image->emu_plane_format != VK_FORMAT_UNDEFINED) {
++      const uint16_t view_bpb = isl_format_get_layout(view_in->format)->bpb;
++      const uint16_t plane_bpb = isl_format_get_layout(
++         image->planes[plane].primary_surface.isl.format)->bpb;
++      if (isl_format_is_compressed(view_in->format) ||
++          (view_usage & ISL_SURF_USAGE_STORAGE_BIT) ||
++          view_bpb != plane_bpb) {
++         plane = image->n_planes;
++         assert(isl_format_get_layout(
++                   image->planes[plane].primary_surface.isl.format)->bpb == view_bpb);
++      }
++   }
+ 
+    const struct anv_surface *surface = &image->planes[plane].primary_surface,
+       *aux_surface = &image->planes[plane].aux_surface;
+@@ -2517,7 +2576,17 @@
+       const uint32_t vplane =
+          anv_aspect_to_plane(iview->vk.aspects, 1UL << iaspect_bit);
+       struct anv_format_plane format;
+-      format = anv_get_format_plane(device->info, iview->vk.view_format,
++      /* Command HasVK: compressed views of decoded ETC2/ASTC images sample
++       * the hidden plane in its format.
++       */
++      VkFormat view_format = iview->vk.view_format;
++      if (image->emu_plane_format != VK_FORMAT_UNDEFINED) {
++         const VkFormat emu =
++            anv_command_texcompress_emu_format(device->info, view_format);
++         if (emu != VK_FORMAT_UNDEFINED)
++            view_format = emu;
++      }
++      format = anv_get_format_plane(device->info, view_format,
+                                     vplane, image->vk.tiling);
+ 
+       iview->planes[vplane].image_plane = iplane;
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -992,6 +992,9 @@
+ 
+     /* Command HasVK internal compute kernels (copy_memory_indirect). */
+     struct anv_command_meta *                   command_meta;
++
++    /* Command HasVK: ETC2/EAC/ASTC decode kernels (anv_command_texcompress.cpp). */
++    struct anv_command_texcompress *            command_texcompress;
+ 
+     struct anv_physical_device *                physical;
+     const struct intel_device_info *            info;
+@@ -2491,6 +2494,11 @@
+ struct anv_cmd_state {
+    /* PIPELINE_SELECT.PipelineSelection */
+    uint32_t                                     current_pipeline;
++
++   /* Command HasVK: push descriptor set of the ETC2/ASTC decode kernels,
++    * kept apart from the application's compute set 0.
++    */
++   struct anv_push_descriptor_set *             texcompress_push_set;
+    const struct intel_l3_config *               current_l3_config;
+ 
+    struct anv_cmd_graphics_state                gfx;
+@@ -3203,6 +3211,13 @@
+ 
+    uint32_t n_planes;
+ 
++   /* Command HasVK: ETC2/EAC/ASTC LDR on Haswell.  The compressed blocks stay
++    * in plane 0 (linear); planes[n_planes] is a hidden decoded copy in this
++    * format, filled on the EUs after every write (anv_command_texcompress.cpp)
++    * and used for sampling and blits.  VK_FORMAT_UNDEFINED otherwise.
++    */
++   VkFormat emu_plane_format;
++
+    /**
+     * Image has multi-planar format and was created with
+     * VK_IMAGE_CREATE_DISJOINT_BIT.
+--- a/src/intel/vulkan_hasvk/meson.build
++++ b/src/intel/vulkan_hasvk/meson.build
+@@ -150,6 +150,7 @@
+   'anv_command_host_copy.cpp',
+   'anv_command_fsr.cpp',
+   'anv_command_copy_indirect.cpp',
++  'anv_command_texcompress.cpp',
+   'anv_command_check.cpp',
+   'anv_command_atomics.cpp',
+   'anv_command_cmat.cpp',
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_command_texcompress.cpp
+@@ -0,0 +1,368 @@
++/*
++ * Command HasVK: textureCompressionETC2 and textureCompressionASTC_LDR on
++ * Haswell (Gen7.5), whose sampler reads neither ETC2/EAC nor ASTC (both
++ * arrived in hardware with Bay Trail/Broadwell and Skylake).
++ *
++ * An image of such a format keeps the application's compressed blocks in
++ * its main plane, laid out linearly so that Gen7 can view one level/layer of
++ * it as an uncompressed R32G32[B32A32]_UINT surface, and gets a hidden tiled
++ * plane in the decoded format (RGBA8 UNORM/sRGB, R16/RG16 UNORM/SNORM for
++ * EAC).  After every write of the compressed plane (buffer->image and
++ * image->image copies, indirect copies, which end in a buffer->image copy)
++ * a compute kernel on the EUs decodes the written blocks into the hidden
++ * plane; host image copies decode on the CPU.  Sampling, sampled views and
++ * blits read the hidden plane; copies out of the image and uncompressed
++ * views read the compressed blocks unchanged.
++ *
++ * The decode kernels are Mesa's common ones: vk_texcompress_etc2 (NIR) and
++ * vk_texcompress_astc (GLSL compiled to SPIR-V with glslang at build time,
++ * lookup tables in texel buffers).  They take a push descriptor set 0; it
++ * goes into a set of the command buffer's own, so the application's compute
++ * pipeline, push constants and set 0 are untouched.
++ *
++ * Learned from (rewritten in C++ for HasVK): anv's anv_astc_emu.c and its
++ * hidden-plane redirects (anv_image.c, anv_image_view.c, anv_blorp.c), radv's
++ * radv_meta_etc_decode.c, lavapipe's CPU decode for host copies
++ * (util/texcompress_etc.c, util/texcompress_astc.cpp).
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "anv_command_texcompress.h"
++#include "anv_command_check.h"
++
++#include "dev/intel_device_info.h"
++#include "isl/isl.h"
++#include "util/format/u_format.h"
++#include "util/simple_mtx.h"
++#include "util/texcompress_astc.h"
++extern "C" {
++#include "util/texcompress_etc.h"
++}
++#include "util/u_math.h"
++#include "vk_alloc.h"
++#include "vk_command_buffer.h"
++#include "vk_device.h"
++#include "vk_format.h"
++#include "vk_image.h"
++#include "vk_meta.h"
++#include "vk_device.h"
++/* vk_texcompress_astc.h has no C++ guard of its own. */
++extern "C" {
++#include "vk_texcompress_astc.h"
++}
++#include "vk_texcompress_etc2.h"
++
++#include <algorithm>
++#include <cstring>
++
++struct anv_command_texcompress {
++   vk_meta_device meta;
++   vk_texcompress_etc2_state etc2;
++   simple_mtx_t astc_mtx;
++   vk_texcompress_astc_state *astc;
++   bool astc_failed;
++};
++
++namespace {
++
++bool
++is_astc_ldr(VkFormat f)
++{
++   return vk_texcompress_astc_emulation_format(f) != VK_FORMAT_UNDEFINED;
++}
++
++VkResult
++astc_state(vk_device *device, anv_command_texcompress *t, vk_texcompress_astc_state **out)
++{
++   simple_mtx_lock(&t->astc_mtx);
++   VkResult r = VK_SUCCESS;
++   if (!t->astc && !t->astc_failed) {
++      vk_texcompress_astc_params params = vk_texcompress_astc_default_params(device);
++      r = vk_texcompress_astc_init(device, &device->alloc, VK_NULL_HANDLE, &t->astc, params);
++      if (r != VK_SUCCESS) {
++         t->astc = nullptr;
++         t->astc_failed = true;
++      }
++   } else if (!t->astc) {
++      r = VK_ERROR_INITIALIZATION_FAILED;
++   }
++   *out = t->astc;
++   simple_mtx_unlock(&t->astc_mtx);
++   return r;
++}
++
++void
++barrier(vk_device *device, VkCommandBuffer cmd, VkPipelineStageFlags2 src_stage,
++        VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access)
++{
++   VkMemoryBarrier2 mb = {};
++   mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
++   mb.srcStageMask = src_stage;
++   mb.srcAccessMask = src_access;
++   mb.dstStageMask = dst_stage;
++   mb.dstAccessMask = dst_access;
++   VkDependencyInfo dep = {};
++   dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++   dep.memoryBarrierCount = 1;
++   dep.pMemoryBarriers = &mb;
++   device->dispatch_table.CmdPipelineBarrier2(cmd, &dep);
++}
++
++/* A single-level, single-layer 2D-array view: the compressed blocks as
++ * integers (sampled) or the hidden plane (storage). */
++VkImageView
++slice_view(vk_command_buffer *cmd, anv_command_texcompress *t, VkImage image,
++           VkFormat format, uint32_t level, uint32_t layer, bool storage)
++{
++   VkImageViewUsageCreateInfo usage = {};
++   usage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
++   usage.usage = storage ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
++   VkImageViewCreateInfo info = {};
++   info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
++   info.pNext = &usage;
++   info.flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA;
++   info.image = image;
++   info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
++   info.format = format;
++   info.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, level, 1, layer, 1 };
++   VkImageView view = VK_NULL_HANDLE;
++   if (vk_meta_create_image_view(cmd, &t->meta, &info, &view) != VK_SUCCESS)
++      return VK_NULL_HANDLE;
++   return view;
++}
++
++void
++push_set(vk_device *device, VkCommandBuffer cmd, VkPipelineLayout layout, uint32_t count,
++         const VkWriteDescriptorSet *writes)
++{
++   VkPushDescriptorSetInfo info = {};
++   info.sType = VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_INFO;
++   info.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++   info.layout = layout;
++   info.set = 0;
++   info.descriptorWriteCount = count;
++   info.pDescriptorWrites = writes;
++   device->dispatch_table.CmdPushDescriptorSet2(cmd, &info);
++}
++
++void
++push_constants(vk_device *device, VkCommandBuffer cmd, VkPipelineLayout layout,
++               uint32_t size, const void *data)
++{
++   device->dispatch_table.CmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
++                                           size, data);
++}
++
++/* One slice of ETC2/EAC: 8x8 texels per workgroup. */
++void
++decode_etc2_slice(vk_command_buffer *cmd, anv_command_texcompress *t, VkImage image,
++                  VkFormat format, uint32_t level, uint32_t layer, VkOffset2D off,
++                  VkExtent2D ext)
++{
++   vk_device *device = cmd->base.device;
++   VkCommandBuffer h = vk_command_buffer_to_handle(cmd);
++   VkImageView src = slice_view(cmd, t, image, vk_texcompress_etc2_load_format(format),
++                                level, layer, false);
++   VkImageView dst = slice_view(cmd, t, image, vk_texcompress_etc2_store_format(format),
++                                level, layer, true);
++   if (!src || !dst) {
++      vk_command_buffer_set_error(cmd, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return;
++   }
++
++   VkDescriptorImageInfo src_info = { VK_NULL_HANDLE, src, VK_IMAGE_LAYOUT_GENERAL };
++   VkDescriptorImageInfo dst_info = { VK_NULL_HANDLE, dst, VK_IMAGE_LAYOUT_GENERAL };
++   VkWriteDescriptorSet w[2] = {};
++   for (uint32_t i = 0; i < 2; i++) {
++      w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++      w[i].dstBinding = i;
++      w[i].descriptorCount = 1;
++   }
++   w[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++   w[0].pImageInfo = &src_info;
++   w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++   w[1].pImageInfo = &dst_info;
++   push_set(device, h, t->etc2.pipeline_layout, 2, w);
++
++   const int32_t pc[5] = { off.x, off.y, 0, int32_t(format), int32_t(VK_IMAGE_TYPE_2D) };
++   push_constants(device, h, t->etc2.pipeline_layout, sizeof(pc), pc);
++   device->dispatch_table.CmdDispatch(h, DIV_ROUND_UP(ext.width, 8), DIV_ROUND_UP(ext.height, 8), 1);
++}
++
++/* One slice of ASTC: 2x2 blocks per workgroup (offset and extent in blocks). */
++void
++decode_astc_slice(vk_command_buffer *cmd, anv_command_texcompress *t,
++                  vk_texcompress_astc_state *astc, VkImage image, VkFormat format,
++                  uint32_t level, uint32_t layer, VkOffset2D blk_off, VkExtent2D blk_ext)
++{
++   vk_device *device = cmd->base.device;
++   VkCommandBuffer h = vk_command_buffer_to_handle(cmd);
++   VkImageView src = slice_view(cmd, t, image, VK_FORMAT_R32G32B32A32_UINT, level, layer, false);
++   VkImageView dst = slice_view(cmd, t, image, VK_FORMAT_R8G8B8A8_UINT, level, layer, true);
++   if (!src || !dst) {
++      vk_command_buffer_set_error(cmd, VK_ERROR_OUT_OF_HOST_MEMORY);
++      return;
++   }
++
++   vk_texcompress_astc_write_descriptor_set writes;
++   vk_texcompress_astc_fill_write_descriptor_sets(astc, &writes, src, VK_IMAGE_LAYOUT_GENERAL,
++                                                  dst, format);
++   push_set(device, h, astc->p_layout, ARRAY_SIZE(writes.descriptor_set), writes.descriptor_set);
++
++   const uint32_t pc[5] = {
++      uint32_t(blk_off.x), uint32_t(blk_off.y),
++      (blk_off.x + blk_ext.width) * vk_format_get_blockwidth(format),
++      (blk_off.y + blk_ext.height) * vk_format_get_blockheight(format),
++      0, /* 2D */
++   };
++   push_constants(device, h, astc->p_layout, sizeof(pc), pc);
++   device->dispatch_table.CmdDispatch(h, DIV_ROUND_UP(blk_ext.width, 2),
++                                      DIV_ROUND_UP(blk_ext.height, 2), 1);
++}
++
++} /* namespace */
++
++extern "C" VkFormat
++anv_command_texcompress_emu_format(const intel_device_info *devinfo, VkFormat format)
++{
++   if (devinfo->verx10 != 75)
++      return VK_FORMAT_UNDEFINED;
++   VkFormat emu = vk_texcompress_etc2_emulation_format(format);
++   if (emu == VK_FORMAT_UNDEFINED)
++      emu = vk_texcompress_astc_emulation_format(format);
++   return emu;
++}
++
++extern "C" VkResult
++anv_command_texcompress_create(vk_device *device, const nir_shader_compiler_options *cs_options,
++                               anv_command_texcompress **out)
++{
++   auto *t = static_cast<anv_command_texcompress *>(
++      vk_zalloc(&device->alloc, sizeof(anv_command_texcompress), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
++   if (!t)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   VkResult r = vk_meta_device_init(device, &t->meta);
++   if (r != VK_SUCCESS) {
++      vk_free(&device->alloc, t);
++      return r;
++   }
++   t->etc2.allocator = &device->alloc;
++   t->etc2.nir_options = cs_options;
++   t->etc2.pipeline_cache = VK_NULL_HANDLE;
++   vk_texcompress_etc2_init(device, &t->etc2);
++   simple_mtx_init(&t->astc_mtx, mtx_plain);
++   *out = t;
++   return VK_SUCCESS;
++}
++
++extern "C" void
++anv_command_texcompress_destroy(vk_device *device, anv_command_texcompress *t)
++{
++   if (!t)
++      return;
++   if (t->astc)
++      vk_texcompress_astc_finish(device, &device->alloc, t->astc);
++   simple_mtx_destroy(&t->astc_mtx);
++   vk_texcompress_etc2_finish(device, &t->etc2);
++   vk_meta_device_finish(device, &t->meta);
++   vk_free(&device->alloc, t);
++}
++
++extern "C" void
++anv_command_texcompress_decode(vk_command_buffer *cmd, VkImage image_h, uint32_t count,
++                               const anv_command_texcompress_region *regions)
++{
++   VK_FROM_HANDLE(vk_image, image, image_h);
++   vk_device *device = cmd->base.device;
++   anv_command_texcompress *t = anv_command_texcompress_get(device);
++   const VkFormat format = image->format;
++   if (count == 0)
++      return;
++   if (!t) {
++      vk_command_buffer_set_error(cmd, VK_ERROR_FEATURE_NOT_PRESENT);
++      return;
++   }
++
++   const bool astc = is_astc_ldr(format);
++   VkPipeline pipeline = VK_NULL_HANDLE;
++   vk_texcompress_astc_state *astc_st = nullptr;
++   if (astc) {
++      VkResult r = astc_state(device, t, &astc_st);
++      if (r == VK_SUCCESS)
++         pipeline = vk_texcompress_astc_get_decode_pipeline(device, &device->alloc, astc_st,
++                                                            VK_NULL_HANDLE, format);
++   } else if (vk_texcompress_etc2_late_init(device, false, &t->etc2) == VK_SUCCESS) {
++      pipeline = t->etc2.pipeline;
++   }
++   if (pipeline == VK_NULL_HANDLE) {
++      vk_command_buffer_set_error(cmd, VK_ERROR_INITIALIZATION_FAILED);
++      return;
++   }
++
++   VkCommandBuffer h = vk_command_buffer_to_handle(cmd);
++   /* After the copy into the compressed plane (blorp's render writes), and
++    * after earlier reads of the hidden plane. */
++   barrier(device, h, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++           VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT,
++           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++           VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
++
++   alignas(16) uint8_t saved[ANV_COMMAND_SAVED_TEXCOMPRESS_SIZE];
++   anv_command_texcompress_begin(cmd, saved);
++   device->dispatch_table.CmdBindPipeline(h, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
++
++   const uint32_t bw = vk_format_get_blockwidth(format);
++   const uint32_t bh = vk_format_get_blockheight(format);
++   for (uint32_t i = 0; i < count; i++) {
++      const anv_command_texcompress_region &rg = regions[i];
++      const uint32_t level = rg.sub.mipLevel;
++      const VkOffset3D off = vk_image_sanitize_offset(image, rg.offset);
++      const VkExtent3D ext = vk_image_sanitize_extent(image, rg.extent);
++      const uint32_t lw = u_minify(image->extent.width, level);
++      const uint32_t lh = u_minify(image->extent.height, level);
++      if (ext.width == 0 || ext.height == 0 || uint32_t(off.x) >= lw || uint32_t(off.y) >= lh)
++         continue;
++      /* Whole blocks: the region's offset is block-aligned; its far edge is
++       * too unless it is the level's edge. */
++      const uint32_t x0 = uint32_t(off.x) / bw * bw, y0 = uint32_t(off.y) / bh * bh;
++      const uint32_t x1 = std::min(align(uint32_t(off.x) + ext.width, bw), align(lw, bw));
++      const uint32_t y1 = std::min(align(uint32_t(off.y) + ext.height, bh), align(lh, bh));
++      const uint32_t layers = vk_image_subresource_layer_count(image, &rg.sub);
++      for (uint32_t l = 0; l < layers; l++) {
++         const uint32_t layer = rg.sub.baseArrayLayer + l;
++         if (astc)
++            decode_astc_slice(cmd, t, astc_st, image_h, format, level, layer,
++                              { int32_t(x0 / bw), int32_t(y0 / bh) },
++                              { (x1 - x0) / bw, (y1 - y0) / bh });
++         else
++            decode_etc2_slice(cmd, t, image_h, format, level, layer,
++                              { int32_t(x0), int32_t(y0) }, { x1 - x0, y1 - y0 });
++      }
++   }
++
++   anv_command_texcompress_end(cmd, saved);
++
++   /* The decoded texels go out through the data port: make them visible to
++    * the sampler, blits and copies that follow. */
++   barrier(device, h, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
++           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
++}
++
++extern "C" bool
++anv_command_texcompress_decode_cpu(VkFormat format, const uint8_t *src, uint32_t src_pitch,
++                                   uint8_t *dst, uint32_t dst_pitch, uint32_t w, uint32_t h)
++{
++   const enum pipe_format pf = vk_format_to_pipe_format(format);
++   if (is_astc_ldr(format)) {
++      _mesa_unpack_astc_2d_ldr(dst, dst_pitch, src, src_pitch, w, h, pf);
++      return true;
++   }
++   if (vk_texcompress_etc2_emulation_format(format) != VK_FORMAT_UNDEFINED) {
++      _mesa_unpack_etc2_format(dst, dst_pitch, src, src_pitch, w, h, pf, false);
++      return true;
++   }
++   return false;
++}
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_command_texcompress.h
+@@ -0,0 +1,62 @@
++/* Command HasVK: ETC2/EAC and ASTC LDR textures on Haswell, decoded on the
++ * EUs (anv_command_texcompress.cpp).  SPDX-License-Identifier: MIT */
++#ifndef ANV_COMMAND_TEXCOMPRESS_H
++#define ANV_COMMAND_TEXCOMPRESS_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <vulkan/vulkan_core.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct intel_device_info;
++struct nir_shader_compiler_options;
++struct vk_device;
++struct vk_command_buffer;
++struct anv_command_texcompress;
++
++/* The uncompressed format the hidden plane of an image of this format
++ * holds when the sampler can't read the format itself (ETC2/EAC and ASTC
++ * LDR on Haswell), else VK_FORMAT_UNDEFINED. */
++VkFormat anv_command_texcompress_emu_format(const struct intel_device_info *devinfo,
++                                            VkFormat format);
++
++VkResult anv_command_texcompress_create(struct vk_device *device,
++                                        const struct nir_shader_compiler_options *cs_options,
++                                        struct anv_command_texcompress **out);
++void anv_command_texcompress_destroy(struct vk_device *device,
++                                     struct anv_command_texcompress *t);
++
++/* One region just written to an image's compressed plane: offset and extent
++ * in texels, as the copy command gave them. */
++struct anv_command_texcompress_region {
++   VkImageSubresourceLayers sub;
++   VkOffset3D offset;
++   VkExtent3D extent;
++};
++
++/* Decode the regions of the compressed plane into the hidden plane, with the
++ * barriers that order it after the copy and before later reads. */
++void anv_command_texcompress_decode(struct vk_command_buffer *cmd, VkImage image,
++                                    uint32_t count,
++                                    const struct anv_command_texcompress_region *regions);
++
++/* CPU decode (host image copies): w x h texels from whole blocks at src
++ * (rows src_pitch bytes apart) into the hidden plane's format at dst. */
++bool anv_command_texcompress_decode_cpu(VkFormat format, const uint8_t *src,
++                                        uint32_t src_pitch, uint8_t *dst,
++                                        uint32_t dst_pitch, uint32_t w, uint32_t h);
++
++/* C glue in anv_cmd_buffer.c. */
++#define ANV_COMMAND_SAVED_TEXCOMPRESS_SIZE 1408
++struct anv_command_texcompress *anv_command_texcompress_get(struct vk_device *device);
++void anv_command_texcompress_begin(struct vk_command_buffer *cmd, void *saved);
++void anv_command_texcompress_end(struct vk_command_buffer *cmd, const void *saved);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif

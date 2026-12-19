@@ -1,0 +1,79 @@
+From 096de85440f705a1e10f625f819c3214286f3a31 Mon Sep 17 00:00:00 2001
+From: Yuanfu Xie <yuanfuxie@stu.pku.edu.cn>
+Date: Fri, 11 Dec 2026 20:25:26 +0800
+Subject: [PATCH 06/10] drm/v3d: initialize the core count before the IRQs are
+ armed
+
+v3d_platform_drm_probe() registers the interrupt handlers before the
+device is powered, so a shared interrupt delivered while the GPU is
+still off runs the handler on unpowered hardware.  Moving the request
+after pm_runtime_resume_and_get() is not enough: the first
+v3d_irq_enable(), executed from v3d_power_resume(), runs with
+v3d->cores still zero because the field is only assigned from
+V3D_HUB_IDENT1 later in the probe.  Core interrupts are therefore
+neither cleared nor enabled, and a latched core interrupt can reach
+v3d_irq() and dereference queue->active_job once the handler is
+registered.  Under CONFIG_PM=n the error paths also leave the
+manually resumed GPU powered while the MMU page tables are freed.
+
+The crash seen when the interrupt arrives during the window:
+
+ BUG: KASAN: null-ptr-deref in v3d_irq+0x22e/0x670 [v3d]
+ Read of size 8 at addr 0000000000000128 by task insmod/79
+ Call Trace:
+  <IRQ>
+  v3d_irq+0x22e/0x670 [v3d]
+  __handle_irq_event_percpu+0x115/0x430
+  handle_irq_event+0x59/0xc0
+
+Read the identification registers before arming the IRQs, run
+v3d_irq_enable() again with the real core count, and suspend the GPU
+on the error path when runtime PM is disabled.
+
+Fixes: ffd7371ed417 ("drm/v3d: Allocate all resources before enabling the clock")
+Cc: stable@vger.kernel.org
+Signed-off-by: Yuanfu Xie <yuanfuxie@stu.pku.edu.cn>
+---
+ drivers/gpu/drm/v3d/v3d_drv.c | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/v3d/v3d_drv.c b/drivers/gpu/drm/v3d/v3d_drv.c
+index b790be8a7fa..c2a55088925 100644
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -371,10 +371,6 @@ static int v3d_platform_drm_probe(struct platform_device *pdev)
+ 	if (IS_ERR(v3d->clk))
+ 		return dev_err_probe(dev, PTR_ERR(v3d->clk), "Failed to get V3D clock\n");
+ 
+-	ret = v3d_irq_init(v3d);
+-	if (ret)
+-		return ret;
+-
+ 	v3d_perfmon_init(v3d);
+ 
+ 	v3d->mmu_scratch = dma_alloc_wc(dev, 4096, &v3d->mmu_scratch_paddr,
+@@ -439,6 +435,12 @@ static int v3d_platform_drm_probe(struct platform_device *pdev)
+ 	ident3 = V3D_READ(V3D_HUB_IDENT3);
+ 	v3d->rev = V3D_GET_FIELD(ident3, V3D_HUB_IDENT3_IPREV);
+ 
++	v3d_irq_enable(v3d);
++
++	ret = v3d_irq_init(v3d);
++	if (ret)
++		goto runtime_pm_put;
++
+ 	pm_runtime_set_autosuspend_delay(dev, 50);
+ 	pm_runtime_use_autosuspend(dev);
+ 
+@@ -459,6 +461,8 @@ static int v3d_platform_drm_probe(struct platform_device *pdev)
+ 	drm_dev_unregister(drm);
+ runtime_pm_put:
+ 	pm_runtime_put_sync_suspend(dev);
++	if (!IS_ENABLED(CONFIG_PM))
++		v3d_power_suspend(dev);
+ gem_destroy:
+ 	v3d_gem_destroy(drm);
+ dma_free:
+-- 
+2.54.0 (Apple Git-157)
+

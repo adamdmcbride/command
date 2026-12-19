@@ -1,0 +1,39 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D picture;
+layout(binding = 1, rgba8) uniform writeonly image2D shownImage;
+layout(push_constant) uniform P { vec2 pixel; vec2 outSize; float sharpness; } pc;
+#define pixel pc.pixel
+#define sharpness pc.sharpness
+vec2 UV; vec4 COLOR;
+vec3 shown(vec3 c) { return c; }
+vec3 stored(vec3 c) { return c; }
+vec3 at(vec2 uv) { return textureLod(picture, uv, 0.0).rgb; }
+float bright(vec3 c) { return dot(c, vec3(0.3, 0.6, 0.1)); }
+void fragment_() {
+	vec3 c = at(UV);
+	float l = bright(at(UV - vec2(pixel.x, 0.0)));
+	float r = bright(at(UV + vec2(pixel.x, 0.0)));
+	float u = bright(at(UV - vec2(0.0, pixel.y)));
+	float d = bright(at(UV + vec2(0.0, pixel.y)));
+	vec2 along = vec2(u - d, r - l);
+	float size = abs(along.x) + abs(along.y);
+	if (size > 0.06) {
+		along = along / max(abs(along.x), abs(along.y)) * pixel * 0.6;
+		c = mix(c, (at(UV + along) + at(UV - along)) * 0.5, 0.7);
+	}
+	float middle = (l + r + u + d) * 0.25;
+	float b = bright(c);
+	float low = min(min(l, r), min(u, d));
+	float high = max(max(l, r), max(u, d));
+	c += clamp((b - middle) * sharpness, min(low - b, 0.0), max(high - b, 0.0));
+	COLOR = vec4(stored(clamp(c, 0.0, 1.0)), 1.0);
+}
+
+void main() {
+	uvec2 g = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(g, uvec2(pc.outSize)))) return;
+	UV = (vec2(g) + 0.5) / pc.outSize;
+	fragment_();
+	imageStore(shownImage, ivec2(g), COLOR);
+}

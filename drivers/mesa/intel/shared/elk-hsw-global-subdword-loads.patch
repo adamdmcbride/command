@@ -1,0 +1,98 @@
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index cad226a..3463dc4 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -1813,6 +1813,7 @@ elk_postprocess_nir(nir_shader *nir, const struct elk_compiler *compiler,
+    OPT(elk_nir_lower_global_stateless, devinfo);
+ 
+    elk_vectorize_lower_mem_access(nir, compiler, robust_flags);
++   OPT(elk_nir_lower_hsw_global_subdword_loads, devinfo);
+ 
+    if (OPT(nir_lower_int64))
+       elk_nir_optimize(nir, is_scalar, devinfo);
+diff --git a/src/intel/compiler/elk/elk_nir.h b/src/intel/compiler/elk/elk_nir.h
+index c51799a..e15d980 100644
+--- a/src/intel/compiler/elk/elk_nir.h
++++ b/src/intel/compiler/elk/elk_nir.h
+@@ -203,6 +203,8 @@ struct elk_nir_lower_storage_image_opts {
+ 
+ bool elk_nir_lower_global_stateless(nir_shader *nir,
+                                     const struct intel_device_info *devinfo);
++bool elk_nir_lower_hsw_global_subdword_loads(nir_shader *nir,
++                                             const struct intel_device_info *devinfo);
+ 
+ bool elk_nir_lower_storage_image(nir_shader *nir,
+                                  const struct elk_nir_lower_storage_image_opts *opts);
+diff --git a/src/intel/compiler/elk/elk_nir_lower_global_stateless.cpp b/src/intel/compiler/elk/elk_nir_lower_global_stateless.cpp
+index 0919d63..7221d34 100644
+--- a/src/intel/compiler/elk/elk_nir_lower_global_stateless.cpp
++++ b/src/intel/compiler/elk/elk_nir_lower_global_stateless.cpp
+@@ -138,3 +138,68 @@ elk_nir_lower_global_stateless(nir_shader *nir,
+    return nir_shader_intrinsics_pass(nir, lower_global,
+                                      nir_metadata_control_flow, &bti);
+ }
++
++namespace {
++
++/* Sub-dword global loads on Haswell read the dwords that hold them with
++ * untyped surface reads and shift the bytes out, instead of using the
++ * stateless byte-scattered read.  On the Iris 5100 the stateless (BTI 255)
++ * byte-scattered read returned 0 for some channels of partially filled
++ * SIMD8/16 threads (small work-groups), while untyped dword reads of the same
++ * buffers in the same dispatches were always right (clprobe vec3race and
++ * vec3conv).  Reading the containing dwords cannot fault: HSW global memory is
++ * GTT-mapped at page granularity.  32-bit and wider loads are unchanged.
++ * Runs after nir_lower_mem_access_bit_sizes, so each load is at most 4 bytes.
++ */
++bool
++lower_subdword_load(nir_builder *b, nir_intrinsic_instr *intrin, void *)
++{
++   if (intrin->intrinsic != nir_intrinsic_load_ssbo ||
++       intrin->def.bit_size >= 32 ||
++       !nir_src_is_const(intrin->src[0]) ||
++       nir_src_as_uint(intrin->src[0]) != HSW_BTI_STATELESS_GLOBALLY_COHERENT)
++      return false;
++
++   const unsigned bit_size = intrin->def.bit_size;
++   const unsigned bytes = intrin->def.num_components * bit_size / 8;
++   if (bytes > 4)
++      return false;
++   const uint32_t align = nir_combined_align(nir_intrinsic_align_mul(intrin),
++                                             nir_intrinsic_align_offset(intrin));
++
++   b->cursor = nir_before_instr(&intrin->instr);
++   nir_def *addr = intrin->src[1].ssa;
++   nir_def *base = nir_iand_imm(b, addr, ~3u);
++   nir_def *shift = nir_ishl_imm(b, nir_iand_imm(b, addr, 3), 3);
++
++   /* One dword holds the value when it cannot straddle a dword boundary. */
++   const bool one = bytes <= MIN2(align, 4u);
++   nir_def *words = nir_load_ssbo(b, one ? 1 : 2, 32, intrin->src[0].ssa, base,
++                                  .access = nir_intrinsic_access(intrin),
++                                  .align_mul = 4, .align_offset = 0);
++   nir_def *lo = nir_channel(b, words, 0);
++   nir_def *val = nir_ushr(b, lo, shift);
++   if (!one) {
++      nir_def *hi = nir_channel(b, words, 1);
++      nir_def *carry = nir_ishl(b, hi, nir_isub_imm(b, 32, shift));
++      val = nir_bcsel(b, nir_ieq_imm(b, shift, 0), lo, nir_ior(b, val, carry));
++   }
++
++   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned i = 0; i < intrin->def.num_components; i++)
++      comps[i] = nir_u2uN(b, nir_ushr_imm(b, val, i * bit_size), bit_size);
++   nir_def_replace(&intrin->def, nir_vec(b, comps, intrin->def.num_components));
++   return true;
++}
++
++} /* namespace */
++
++bool
++elk_nir_lower_hsw_global_subdword_loads(nir_shader *nir,
++                                        const struct intel_device_info *devinfo)
++{
++   if (devinfo->verx10 != 75)
++      return false;
++   return nir_shader_intrinsics_pass(nir, lower_subdword_load,
++                                     nir_metadata_control_flow, nullptr);
++}

@@ -1,0 +1,56 @@
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -1010,6 +1010,8 @@
+ 
+    VkSampleCountFlags sample_counts =
+       isl_device_get_sample_counts(&pdevice->isl_dev);
++   const VkSampleCountFlags ds_counts = devinfo->platform == INTEL_PLATFORM_HSW ?
++      (sample_counts & ~VK_SAMPLE_COUNT_8_BIT) : sample_counts;
+ 
+    const struct vk_features *f = &pdevice->vk.supported_features;
+    const bool hsw13 = devinfo->platform == INTEL_PLATFORM_HSW &&
+@@ -1081,7 +1083,7 @@
+       .maxImageDimension1D                      = (1 << 14),
+       /* Gfx7 doesn't support 8xMSAA with depth/stencil images when their width
+        * is greater than 8192 pixels. */
+-      .maxImageDimension2D                      = devinfo->ver == 7 ? (1 << 13) : (1 << 14),
++      .maxImageDimension2D                      = devinfo->ver == 7 && devinfo->platform != INTEL_PLATFORM_HSW ? (1 << 13) : (1 << 14),
+       .maxImageDimension3D                      = (1 << 11),
+       .maxImageDimensionCube                    = (1 << 14),
+       .maxImageArrayLayers                      = (1 << 11),
+@@ -1180,15 +1182,15 @@
+       .maxFramebufferHeight                     = (1 << 14),
+       .maxFramebufferLayers                     = (1 << 11),
+       .framebufferColorSampleCounts             = sample_counts,
+-      .framebufferDepthSampleCounts             = sample_counts,
+-      .framebufferStencilSampleCounts           = sample_counts,
++      .framebufferDepthSampleCounts             = ds_counts,
++      .framebufferStencilSampleCounts           = ds_counts,
+       .framebufferNoAttachmentsSampleCounts     = sample_counts,
+       .maxColorAttachments                      = MAX_RTS,
+       .sampledImageColorSampleCounts            = sample_counts,
+       /* Multisampling with SINT formats is not supported on gfx7 */
+       .sampledImageIntegerSampleCounts          = devinfo->ver == 7 ? VK_SAMPLE_COUNT_1_BIT : sample_counts,
+-      .sampledImageDepthSampleCounts            = sample_counts,
+-      .sampledImageStencilSampleCounts          = sample_counts,
++      .sampledImageDepthSampleCounts            = ds_counts,
++      .sampledImageStencilSampleCounts          = ds_counts,
+       .storageImageSampleCounts                 = VK_SAMPLE_COUNT_1_BIT,
+       .maxSampleMaskWords                       = 1,
+       .timestampComputeAndGraphics              = true,
+--- a/src/intel/vulkan_hasvk/anv_formats.c
++++ b/src/intel/vulkan_hasvk/anv_formats.c
+@@ -1147,7 +1147,12 @@
+        * is greater than 8192 pixels. */
+       if (devinfo->ver == 7 &&
+          (format_feature_flags & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+-         maxExtent.width = 8192;
++         /* Private compute build. Keep full 2D resolution, excluding
++          * the conflicting depth/stencil MSAA sample count at every size. */
++         if (devinfo->platform == INTEL_PLATFORM_HSW)
++            sampleCounts &= ~VK_SAMPLE_COUNT_8_BIT;
++         else
++            maxExtent.width = 8192;
+       }
+    }
+ 

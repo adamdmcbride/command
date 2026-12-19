@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Export the graphics drivers and libraries we built into one public folder (R-0702).
 
-They live in Command OS (one source: its main branch and its driver lane branches) and in
-~/Developer/haswell-graphics. This copies the publishable parts into OUT (the public studio
+They live in Command OS (its main branch, where the driver lanes are merged), in Command Engine
+(the Mac and Windows Mesa forks, Pi driver tools) and in ~/Developer/haswell-graphics. This copies the publishable parts into OUT (the public studio
 repository's drivers/ folder), read-only: no branch is changed. It leaves out what must not be
 published: receipts and results (screenshots, host logs), ssh and network files, Valve's Steam
 runtime material, old patch versions (pending/), agents' status notes. Machine paths become ~.
@@ -22,31 +22,38 @@ PARTS = [
     ("Mesa notices", "main", "components/mesa/notices", "mesa/notices"),
     ("Mesa tests", "main", "components/mesa/tests", "mesa/tests"),
     ("Ray queries for V3DV, NVK and Lavapipe; Vulkan compute layer", "main", "components/mesa/ray-query", "mesa/ray-query"),
+    ("Shared NIR and SPIR-V patches", "main", "components/mesa/shared-nir", "mesa/shared-nir"),
+    ("Shared Mesa core patches (64 samplers)", "main", "components/mesa/shared", "mesa/shared"),
+    ("VideoCore VII (Pi 5 GPU) half-float extract", "main", "components/mesa/videocore-vii", "mesa/videocore-vii"),
+    ("Mesa experiments (Iris ray queries, HasVK)", "main", "components/mesa/experiments", "mesa/experiments"),
+    ("Pi 5 default Mesa installer", "main", "components/mesa/pi5-default", "mesa/pi5-default"),
+    ("Pi 5 Mesa lanes: base, combined, Vulkan 1.4, performance, standards, OpenGL 4.6, Vulkan video, OpenCL, hardware, Khronos, FP16, the M5 pi-driver branch", "main", "components/mesa/pi5", "mesa/pi5"),
+    ("Intel Haswell Mesa: OpenGL (crocus, rusticl), Vulkan (HasVK), performance, shared, iris16 trials", "main", "components/intel/mesa", "mesa/intel"),
+    ("Intel MacBook upscale work (HasVK global loads, i915 panel-fitter filter)", "main", "components/intel/macbookpro11/upscale", "intel/macbookpro11-upscale"),
+    ("Pi 5 kernel: V3D backports, syncobj timeline, the r26 board patch", "main", "components/pi5/kernel", "kernel/pi5"),
     ("V3D GPU virtual memory (kernel and Mesa)", "main", "components/pi5/v3d-gpuvm", "kernel/v3d-gpuvm"),
+    ("Valve kernel display patches for the Pi 5 (vc4/HVS, clocks, async)", "main", "components/valve-kernel/patches", "kernel/valve-pi5/patches"),
+    ("Valve kernel Pi 5 board files", "main", "components/valve-kernel/board", "kernel/valve-pi5/board"),
     ("External GPU on the Pi 5 (NVK WSI, TTM, selector)", "main", "components/pi5/egpu", "pi5/egpu"),
     ("Pi 5 display memory", "main", "components/pi5/display-memory", "pi5/display-memory"),
-    ("Gamescope patches", "main", "components/performance/graphics/gamescope", "gamescope"),
-    ("Pi 5 Mesa base series (shared by the lanes)", "claude/pi5-vk14", "components/mesa/pi5/base", "mesa/pi5/base"),
-    ("Pi 5 combined series", "claude/pi5-vk14", "components/mesa/pi5/combined", "mesa/pi5/combined"),
-    ("Pi 5 Vulkan 1.4 (V3DV)", "claude/pi5-vk14", "components/mesa/pi5/vk14", "mesa/pi5/vk14"),
-    ("Pi 5 performance", "claude/pi5-perf", "components/mesa/pi5/perf", "mesa/pi5/perf"),
-    ("Pi 5 standards (texture formats, KWin and swapchain patches)", "claude/pi5-standards", "components/mesa/pi5/standards", "mesa/pi5/standards"),
-    ("Pi 5 OpenGL 4.6 on V3D", "claude/pi5-gl46", "components/mesa/pi5/gl46", "mesa/pi5/gl46"),
-    ("Pi 5 Vulkan video", "claude/pi5-vkvideo", "components/mesa/pi5/vkvideo", "mesa/pi5/vkvideo"),
-    ("Pi 5 OpenCL (rusticl)", "claude/pi5-opencl", "components/mesa/pi5/opencl", "mesa/pi5/opencl"),
-    ("Pi 5 hardware lane", "claude/pi5-hw", "components/mesa/pi5/hw", "mesa/pi5/hw"),
-    ("Pi 5 Khronos (OpenVX)", "claude/pi5-khronos", "components/mesa/pi5/khronos", "mesa/pi5/khronos"),
-    ("Intel Haswell OpenGL (crocus, rusticl)", "claude/intel-gl", "components/intel/mesa/gl", "mesa/intel/gl"),
-    ("Intel Haswell Vulkan (HasVK)", "claude/intel-vk", "components/intel/mesa/vulkan", "mesa/intel/vulkan"),
-    ("Intel Haswell performance", "claude/intel-perf", "components/intel/mesa/perf", "mesa/intel/perf"),
-    ("Intel shared patches", "claude/intel-vk", "components/intel/mesa/shared", "mesa/intel/shared"),
+    ("Pi GPU selection", "main", "components/gaming/pi-gpu", "pi5/pi-gpu"),
+    ("Gamescope patches (performance)", "main", "components/performance/graphics/gamescope", "gamescope"),
+    ("Gamescope patches for the Pi 5 seat (scan-out, Wayland buffers, linear fallback)", "main", "components/gaming/pi5/gamescope", "gamescope/pi5"),
+    ("KWin display scaler (zero-copy presentation, plane scaling, swapchain trims)", "main", "components/performance/display-scaler", "kwin/display-scaler"),
+    ("FEX and Xwayland GLX compatibility patches", "main", "components/gaming/pi5/compat", "compat/pi5"),
+]
+# (what, Command Engine folder, place in OUT, git bundles allowed)
+ENGINE_PARTS = [
+    ("Mesa forks for Mac and Windows: KosmicKrisp command-layer and command-layer-rt (Metal hand-off, ray tracing), Dozen and glvk (under-1); git bundles on upstream Mesa", "patches/mesa", "mesa/mac-windows-forks", True),
+    ("Pi V3DV driver experiments and tools", "tools/pi_driver", "mesa/pi5-v3dv-experiments", False),
+    ("Direct presentation policy", "docs/render-plan/direct-present", "present/direct-present", False),
 ]
 
 # never published: logs and pictures of runs, old versions, notes, keys, Valve's runtime
 LEAVE = re.compile(r"(^|/)(receipts|results[^/]*|pending|ssh|captures?|screens?|shots?)(/|$)|(^|/)(STATUS|CODEX_|CLAUDE_)[^/]*$"
                    r"|\.(png|jpe?g|webp|log|bin|zst|xz|gz|tar|zip|dylib|so|exe|dll|bundle|pem|key|p12|cer|mobileprovision)$"
                    r"|(^|/)(probe-kit[^/]*|physical-progress\.json|source-check\.log|host-packages\.tsv|.*\.nmconnection|ssh\.service)$", re.I)
-PRIVATE = [(re.compile(r"/Users/adam/"), "~/"), (re.compile(r"/home/adam[a-z]*/"), "~/"), (re.compile(r"C:\\\\?Users\\\\?adamd\\\\?"), "%USERPROFILE%\\\\"),
+PRIVATE = [(re.compile(r"/Users/adam/"), "~/"), (re.compile(r"/home/adam[a-z]*/"), "~/"), (re.compile(r"/home/deck/"), "~/"), (re.compile(r"C:\\\\?Users\\\\?adamd\\\\?"), "%USERPROFILE%\\\\"),
            (re.compile(r"\b100\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"), "<host>"), (re.compile(r"\badam[a-z]*@"), "user@")]
 NO = re.compile(r"BEGIN [A-Z ]*PRIVATE KEY|gh[pousr]_[A-Za-z0-9]{20,}|sk-ant-|AKIA[0-9A-Z]{16}")
 
@@ -56,13 +63,19 @@ def git(repo, *args, raw=False):
     return out.stdout if raw else out.stdout.decode().strip()
 
 
-def copy_tree(repo, ref, folder, to, kept, left):
+def copy_tree(repo, ref, folder, to, kept, left, bundles=False):
     data = git(repo, "archive", "--format=tar", ref, *([folder] if folder else []), raw=True)
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         for one in tar.getmembers():
             if not one.isfile():
                 continue
             inside = one.name[len(folder):].lstrip("/") if folder else one.name
+            if bundles and inside.endswith(".bundle"):
+                path = to / inside
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(tar.extractfile(one).read())
+                kept.append(str(path))
+                continue
             if LEAVE.search(inside):
                 left.append(f"{folder}/{inside}")
                 continue
@@ -90,6 +103,7 @@ def main():
     ask.add_argument("out")
     ask.add_argument("--os", default=str(Path.home() / "Developer/Command-OS"))
     ask.add_argument("--haswell", default=str(Path.home() / "Developer/haswell-graphics"))
+    ask.add_argument("--engine", default=str(Path(__file__).resolve().parent.parent))
     a = ask.parse_args()
     out, repo = Path(a.out), Path(a.os)
     out.mkdir(parents=True, exist_ok=True)
@@ -101,6 +115,13 @@ def main():
         manifest["parts"].append({"what": what, "branch": ref, "commit": commit, "from": folder, "to": place, "files": len(kept)})
         manifest["left_out"] += left
         print(f"{place}: {len(kept)} files from {ref} {commit[:9]}")
+    engine = Path(a.engine)
+    for what, folder, place, bundles in ENGINE_PARTS:
+        kept, left = [], []
+        copy_tree(engine, "HEAD", folder, out / place, kept, left, bundles)
+        manifest["parts"].append({"what": what, "repo": "Command Engine", "commit": git(engine, "rev-parse", "HEAD"), "from": folder, "to": place, "files": len(kept)})
+        manifest["left_out"] += left
+        print(f"{place}: {len(kept)} files from Command Engine")
     haswell = Path(a.haswell)
     if (haswell / ".git").exists():
         kept, left = [], []

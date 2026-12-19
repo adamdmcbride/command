@@ -1,0 +1,63 @@
+diff -uNr ../iris59/cg/src/intel/compiler/elk/elk_compiler.h ch/src/intel/compiler/elk/elk_compiler.h
+--- ../iris59/cg/src/intel/compiler/elk/elk_compiler.h	2026-12-17 17:23:56
++++ ch/src/intel/compiler/elk/elk_compiler.h	2026-12-17 17:48:59
+@@ -1218,6 +1218,8 @@
+    unsigned control_data_format;
+ 
+    bool include_primitive_id;
++   /* Post-lowering EmitStreamVertex targets, including uncaptured streams. */
++   uint8_t active_stream_mask;
+ 
+    /**
+     * The number of vertices emitted, if constant - otherwise -1.
+diff -uNr ../iris59/cg/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp ch/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp
+--- ../iris59/cg/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp	2026-12-17 17:23:56
++++ ch/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp	2026-12-17 17:48:59
+@@ -612,6 +612,7 @@
+       BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID);
+ 
+    prog_data->invocations = nir->info.gs.invocations;
++   prog_data->active_stream_mask = nir->info.gs.active_stream_mask;
+ 
+    if (compiler->devinfo->ver >= 8)
+       nir_gs_count_vertices_and_primitives(
+diff -uNr ../iris59/cg/src/intel/vulkan_hasvk/genX_pipeline.c ch/src/intel/vulkan_hasvk/genX_pipeline.c
+--- ../iris59/cg/src/intel/vulkan_hasvk/genX_pipeline.c	2026-12-17 17:24:31
++++ ch/src/intel/vulkan_hasvk/genX_pipeline.c	2026-12-17 17:48:59
+@@ -1123,12 +1123,13 @@
+     * change the shader's transform feedback metadata or any user binding.
+     */
+    nir_xfb_info empty_xfb = {0};
+-   bool stream_ids = false;
++   unsigned active_streams = 0;
+    if (anv_pipeline_has_stage(pipeline, MESA_SHADER_GEOMETRY)) {
+       const struct elk_gs_prog_data *gs = get_gs_prog_data(pipeline);
+-      stream_ids = gs->control_data_header_size_hwords &&
+-                   gs->output_topology == _3DPRIM_POINTLIST;
+-      if (stream_ids && !xfb_info)
++      if (gs->control_data_header_size_hwords &&
++          gs->output_topology == _3DPRIM_POINTLIST)
++         active_streams = gs->active_stream_mask & ~1u;
++      if (active_streams && !xfb_info)
+          xfb_info = &empty_xfb;
+    }
+ #endif
+@@ -1210,14 +1211,15 @@
+       }
+ 
+ #if GFX_VERx10 == 75
+-      if (stream_ids) {
+-         /* Give each uncaptured stream a hole in an unused slot. A hole
++      if (active_streams) {
++         /* An inactive stream must not consume a slot needed by a higher
++          * numbered stream. Give emitted, uncaptured streams a hole. A hole
+           * carries no vertex data. Its SOBufferEnable stays clear below.
+           * Keep all actual destination selections and strides intact.
+           */
+          unsigned spare = BITFIELD_MASK(MAX_XFB_BUFFERS) & ~xfb_info->buffers_written;
+          for (unsigned s = 1; s < MAX_XFB_STREAMS && spare; ++s) {
+-            if (decls[s])
++            if (!(active_streams & (1u << s)) || decls[s])
+                continue;
+             unsigned b = u_bit_scan(&spare);
+             sbs[s] = 1u << b;

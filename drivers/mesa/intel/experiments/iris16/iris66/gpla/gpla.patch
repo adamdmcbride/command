@@ -1,0 +1,353 @@
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -180,6 +180,119 @@
+    vk_object_base_finish(&pipeline->base);
+ }
+ 
++/* Haswell keeps immutable library inputs until the complete stage graph is
++ * available. The ELK compiler links adjacent stages and allocates URB slots
++ * together. There is no independent machine-code fast-link path here. */
++struct anv_hsw_gpl_stage {
++   VkPipelineShaderStageCreateInfo info;
++   VkShaderModuleCreateInfo code;
++   VkSpecializationInfo spec;
++   VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup;
++   VkPipelineRobustnessCreateInfo robustness;
++};
++
++struct anv_hsw_library {
++   struct anv_graphics_pipeline pipeline;
++   struct vk_graphics_pipeline_state state;
++   void *storage;
++   unsigned stage_count;
++   struct anv_hsw_gpl_stage stages[ANV_GRAPHICS_SHADER_STAGE_COUNT];
++   unsigned set_count;
++   struct anv_descriptor_set_layout *sets[MAX_SETS];
++};
++
++static void
++hsw_library_finish(struct anv_device *device, struct anv_hsw_library *lib,
++                   const VkAllocationCallbacks *alloc)
++{
++   for (unsigned i = 0; i < lib->stage_count; i++) {
++      struct anv_hsw_gpl_stage *s = &lib->stages[i];
++      vk_free2(&device->vk.alloc, alloc, (void *)s->code.pCode);
++      vk_free2(&device->vk.alloc, alloc, (void *)s->info.pName);
++      vk_free2(&device->vk.alloc, alloc, (void *)s->spec.pMapEntries);
++      vk_free2(&device->vk.alloc, alloc, (void *)s->spec.pData);
++   }
++   for (unsigned i = 0; i < lib->set_count; i++)
++      if (lib->sets[i])
++         anv_descriptor_set_layout_unref(device, lib->sets[i]);
++   vk_free2(&device->vk.alloc, alloc, lib->storage);
++}
++
++static void *
++hsw_library_dup(struct anv_device *device, const VkAllocationCallbacks *alloc,
++                const void *src, size_t n)
++{
++   if (!n || !src)
++      return NULL;
++   void *copy = vk_alloc2(&device->vk.alloc, alloc, n, 8,
++                          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (copy)
++      memcpy(copy, src, n);
++   return copy;
++}
++
++static VkResult
++hsw_library_stage(struct anv_device *device, const VkAllocationCallbacks *alloc,
++                  struct anv_hsw_gpl_stage *dst,
++                  const VkPipelineShaderStageCreateInfo *src)
++{
++   VK_FROM_HANDLE(vk_shader_module, module, src->module);
++   const VkShaderModuleCreateInfo *inline_info =
++      vk_find_struct_const(src->pNext, SHADER_MODULE_CREATE_INFO);
++   if (vk_pipeline_shader_stage_has_identifier(src))
++      return VK_PIPELINE_COMPILE_REQUIRED;
++   if ((!module && !inline_info) || (module && module->nir))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const void *spirv = module ? (const void *)module->data : inline_info->pCode;
++   const size_t len = module ? module->size : inline_info->codeSize;
++   dst->code = (VkShaderModuleCreateInfo) {
++      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
++      .codeSize = len,
++      .pCode = hsw_library_dup(device, alloc, spirv, len),
++   };
++   dst->info = (VkPipelineShaderStageCreateInfo) {
++      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
++      .pNext = &dst->code,
++      .flags = src->flags,
++      .stage = src->stage,
++      .pName = hsw_library_dup(device, alloc, src->pName, strlen(src->pName) + 1),
++   };
++   if (!dst->code.pCode || !dst->info.pName)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   const VkSpecializationInfo *spec = src->pSpecializationInfo;
++   if (spec && spec->mapEntryCount) {
++      size_t bytes;
++      if (__builtin_mul_overflow(spec->mapEntryCount, sizeof(VkSpecializationMapEntry), &bytes))
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      dst->spec = (VkSpecializationInfo) {
++         .mapEntryCount = spec->mapEntryCount,
++         .pMapEntries = hsw_library_dup(device, alloc, spec->pMapEntries, bytes),
++         .dataSize = spec->dataSize,
++         .pData = hsw_library_dup(device, alloc, spec->pData, spec->dataSize),
++      };
++      if (!dst->spec.pMapEntries || (spec->dataSize && !dst->spec.pData))
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      dst->info.pSpecializationInfo = &dst->spec;
++   }
++   const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *sub =
++      vk_find_struct_const(src->pNext, PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO);
++   if (sub) {
++      dst->subgroup = *sub;
++      dst->subgroup.pNext = dst->info.pNext;
++      dst->info.pNext = &dst->subgroup;
++   }
++   const VkPipelineRobustnessCreateInfo *rob =
++      vk_find_struct_const(src->pNext, PIPELINE_ROBUSTNESS_CREATE_INFO);
++   if (rob) {
++      dst->robustness = *rob;
++      dst->robustness.pNext = dst->info.pNext;
++      dst->info.pNext = &dst->robustness;
++   }
++   return VK_SUCCESS;
++}
++
+ void anv_DestroyPipeline(
+     VkDevice                                    _device,
+     VkPipeline                                  _pipeline,
+@@ -195,6 +308,8 @@
+    case ANV_PIPELINE_GRAPHICS: {
+       struct anv_graphics_pipeline *gfx_pipeline =
+          anv_pipeline_to_graphics(pipeline);
++      if (pipeline->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)
++         hsw_library_finish(device, (struct anv_hsw_library *)pipeline, pAllocator);
+ 
+       for (unsigned s = 0; s < ARRAY_SIZE(gfx_pipeline->shaders); s++) {
+          if (gfx_pipeline->shaders[s])
+@@ -1502,7 +1617,7 @@
+       *create_feedback->pPipelineCreationFeedback = pipeline_feedback;
+ 
+       uint32_t stage_count = create_feedback->pipelineStageCreationFeedbackCount;
+-      assert(stage_count == 0 || info->stageCount == stage_count);
++      assert(stage_count <= info->stageCount);
+       for (uint32_t i = 0; i < stage_count; i++) {
+          mesa_shader_stage s = vk_to_mesa_shader_stage(info->pStages[i].stage);
+          create_feedback->pPipelineStageCreationFeedbacks[i] = stages[s].feedback;
+@@ -1896,8 +2011,172 @@
+    if (state->cb != NULL) {
+       for (unsigned i = 0; i < state->cb->attachment_count; i++)
+          pipeline->color_comp_writes[i] = state->cb->attachments[i].write_mask;
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++hsw_link_graphics(struct anv_device *device, struct vk_pipeline_cache *cache,
++                  const VkGraphicsPipelineCreateInfo *info,
++                  const VkAllocationCallbacks *alloc, VkPipeline *out)
++{
++   const VkPipelineCreateFlags2KHR flags = vk_graphics_pipeline_create_flags(info);
++   const bool partial = flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR;
++   const VkPipelineLibraryCreateInfoKHR *links =
++      vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
++   const VkGraphicsPipelineLibraryCreateInfoEXT *parts =
++      vk_find_struct_const(info->pNext, GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT);
++   const uint32_t subsets = parts ? parts->flags : 0;
++   const bool pre = subsets & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
++   const bool frag = subsets & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
++   struct vk_graphics_pipeline_state state = {0};
++   struct vk_graphics_pipeline_all_state all;
++   VkPipelineShaderStageCreateInfo stages[ANV_GRAPHICS_SHADER_STAGE_COUNT];
++   VkDescriptorSetLayout sets[MAX_SETS] = {0};
++   unsigned count = 0, set_count = 0;
++   VkShaderStageFlags used = 0;
++   const uint64_t start = os_time_get_nano();
++
++   /* Keep direct stages first for the creation feedback array. Ignore
++    * shader fields outside the contributing library partitions. */
++   VkGraphicsPipelineCreateInfo local = *info;
++   if (pre || frag) {
++      for (unsigned i = 0; i < info->stageCount; i++) {
++         VkShaderStageFlagBits bit = info->pStages[i].stage;
++         if (bit == VK_SHADER_STAGE_FRAGMENT_BIT ? !frag : !pre)
++            continue;
++         if (count >= ARRAY_SIZE(stages) || (used & bit))
++            return VK_ERROR_INITIALIZATION_FAILED;
++         used |= bit;
++         stages[count++] = info->pStages[i];
++      }
++      ANV_FROM_HANDLE(anv_pipeline_layout, layout, info->layout);
++      if (layout) {
++         set_count = layout->num_sets;
++         for (unsigned i = 0; i < set_count; i++)
++            if (layout->set[i].layout)
++               sets[i] = anv_descriptor_set_layout_to_handle(layout->set[i].layout);
++      }
++   }
++   local.stageCount = count;
++   local.pStages = stages;
++   if (links) {
++      for (unsigned i = 0; i < links->libraryCount; i++) {
++         ANV_FROM_HANDLE(anv_pipeline, pipeline, links->pLibraries[i]);
++         if (!pipeline || pipeline->type != ANV_PIPELINE_GRAPHICS ||
++             !(pipeline->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR))
++            return VK_ERROR_INITIALIZATION_FAILED;
++         const struct anv_hsw_library *lib = (const struct anv_hsw_library *)pipeline;
++         vk_graphics_pipeline_state_merge(&state, &lib->state);
++         for (unsigned j = 0; j < lib->stage_count; j++) {
++            const VkPipelineShaderStageCreateInfo *s = &lib->stages[j].info;
++            if (count >= ARRAY_SIZE(stages) || (used & s->stage))
++               return VK_ERROR_INITIALIZATION_FAILED;
++            used |= s->stage;
++            stages[count++] = *s;
++         }
++         set_count = MAX2(set_count, lib->set_count);
++         for (unsigned j = 0; j < lib->set_count; j++)
++            if (!sets[j] && lib->sets[j])
++               sets[j] = anv_descriptor_set_layout_to_handle(lib->sets[j]);
++      }
++   }
++
++   VkResult result = vk_graphics_pipeline_state_fill(&device->vk, &state,
++                                                      &local, NULL, NULL, 0,
++                                                      &all, NULL, 0, NULL);
++   if (result != VK_SUCCESS)
++      return result;
++   if (partial) {
++      struct anv_hsw_library *lib =
++         vk_zalloc2(&device->vk.alloc, alloc, sizeof(*lib), 8,
++                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++      if (!lib)
++         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++      result = anv_pipeline_init(&lib->pipeline.base, device, ANV_PIPELINE_GRAPHICS,
++                                 flags, alloc);
++      if (result != VK_SUCCESS) {
++         vk_free2(&device->vk.alloc, alloc, lib);
++         return result;
++      }
++      result = vk_graphics_pipeline_state_copy(&device->vk, &lib->state, &state,
++                                               alloc, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
++                                               &lib->storage);
++      if (result != VK_SUCCESS)
++         goto fail_lib;
++      lib->set_count = set_count;
++      for (unsigned i = 0; i < set_count; i++) {
++         ANV_FROM_HANDLE(anv_descriptor_set_layout, set, sets[i]);
++         if (set) {
++            anv_descriptor_set_layout_ref(set);
++            lib->sets[i] = set;
++         }
++      }
++      for (unsigned i = 0; i < count; i++) {
++         struct anv_hsw_gpl_stage *s = &lib->stages[lib->stage_count++];
++         result = hsw_library_stage(device, alloc, s, &stages[i]);
++         if (result != VK_SUCCESS)
++            goto fail_lib;
++      }
++      const VkPipelineCreationFeedbackCreateInfo *feedback =
++         vk_find_struct_const(info->pNext, PIPELINE_CREATION_FEEDBACK_CREATE_INFO);
++      if (feedback) {
++         *feedback->pPipelineCreationFeedback = (VkPipelineCreationFeedback) {
++            .flags = VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT,
++            .duration = os_time_get_nano() - start,
++         };
++         for (unsigned i = 0; i < feedback->pipelineStageCreationFeedbackCount; i++)
++            feedback->pPipelineStageCreationFeedbacks[i] = (VkPipelineCreationFeedback){0};
++      }
++      *out = anv_pipeline_to_handle(&lib->pipeline.base);
++      return VK_SUCCESS;
++fail_lib:
++      hsw_library_finish(device, lib, alloc);
++      anv_pipeline_finish(&lib->pipeline.base, device, alloc);
++      vk_free2(&device->vk.alloc, alloc, lib);
++      return result;
+    }
+ 
++   if (!state.rs || !state.mv || !(used & VK_SHADER_STAGE_VERTEX_BIT) ||
++       (!state.vi && !BITSET_TEST(state.dynamic, MESA_VK_DYNAMIC_VI)))
++      return VK_ERROR_INITIALIZATION_FAILED;
++   struct anv_graphics_pipeline *pipeline =
++      vk_zalloc2(&device->vk.alloc, alloc, sizeof(*pipeline), 8,
++                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!pipeline)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   VkPipelineLayout fallback = VK_NULL_HANDLE;
++   local.stageCount = count;
++   if (!local.layout && set_count) {
++      VkPipelineLayoutCreateInfo ci = {
++         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
++         .flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT,
++         .setLayoutCount = set_count,
++         .pSetLayouts = sets,
++      };
++      result = anv_CreatePipelineLayout(anv_device_to_handle(device), &ci, alloc, &fallback);
++      if (result != VK_SUCCESS) {
++         vk_free2(&device->vk.alloc, alloc, pipeline);
++         return result;
++      }
++      local.layout = fallback;
++   }
++   result = anv_graphics_pipeline_init(pipeline, device, cache, &local, &state, alloc);
++   if (fallback)
++      anv_DestroyPipelineLayout(anv_device_to_handle(device), fallback, alloc);
++   if (result != VK_SUCCESS) {
++      vk_free2(&device->vk.alloc, alloc, pipeline);
++      return result;
++   }
++   anv_genX(device->info, graphics_pipeline_emit)(pipeline, &state);
++   VkPipeline handle = anv_pipeline_to_handle(&pipeline->base);
++   result = pipeline->base.batch.status;
++   if (result != VK_SUCCESS) {
++      anv_DestroyPipeline(anv_device_to_handle(device), handle, alloc);
++      return result;
++   }
++   *out = handle;
+    return VK_SUCCESS;
+ }
+ 
+@@ -1912,6 +2191,11 @@
+    VkResult result;
+ 
+    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
++   const VkPipelineLibraryCreateInfoKHR *links =
++      vk_find_struct_const(pCreateInfo->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR);
++   if ((vk_graphics_pipeline_create_flags(pCreateInfo) & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) ||
++       (links && links->libraryCount))
++      return hsw_link_graphics(device, cache, pCreateInfo, pAllocator, pPipeline);
+ 
+    pipeline = vk_zalloc2(&device->vk.alloc, pAllocator, sizeof(*pipeline), 8,
+                          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -322,6 +322,8 @@
+       .EXT_tooling_info                      = true,
+       .EXT_transform_feedback                = true,
+       .EXT_vertex_input_dynamic_state        = device->info.platform == INTEL_PLATFORM_HSW,
++      .EXT_graphics_pipeline_library = device->info.platform == INTEL_PLATFORM_HSW,
++      .KHR_pipeline_library = device->info.platform == INTEL_PLATFORM_HSW,
+       .EXT_shader_object = device->info.platform == INTEL_PLATFORM_HSW,
+       .EXT_vertex_attribute_divisor          = true,
+       .EXT_ycbcr_image_arrays                = true,
+@@ -623,6 +625,7 @@
+ 
+       /* VK_EXT_vertex_attribute_divisor */
+       .vertexInputDynamicState = pdevice->info.platform == INTEL_PLATFORM_HSW,
++      .graphicsPipelineLibrary = pdevice->info.platform == INTEL_PLATFORM_HSW,
+       .shaderObject = pdevice->info.platform == INTEL_PLATFORM_HSW,
+       .vertexAttributeInstanceRateDivisor = true,
+       .vertexAttributeInstanceRateZeroDivisor = true,
+@@ -1077,6 +1080,8 @@
+       .deviceID = pdevice->info.pci_device_id,
+       .deviceType = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+ 
++      .graphicsPipelineLibraryFastLinking = false,
++      .graphicsPipelineLibraryIndependentInterpolationDecoration = false,
+       /* Limits: */
+       .maxImageDimension1D                      = (1 << 14),
+       /* Gfx7 doesn't support 8xMSAA with depth/stencil images when their width

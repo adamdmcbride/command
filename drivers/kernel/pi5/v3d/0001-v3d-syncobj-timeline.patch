@@ -1,0 +1,307 @@
+From: Claude (Pi 5 Vulkan Video lane) <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 00:00:00 +0000
+Subject: [PATCH] drm/v3d: expose DRIVER_SYNCOBJ_TIMELINE and timeline points in
+ the multisync extension
+
+Base: Linux 292ac9b693fa0ccb541abb54c60a8507507ce364 (7.4-rc6) + command-r26.patch
+(7.4.0-rc6-command-pi5-r26) + the perf lane's v3d series 0001-0010 (claude/pi5-perf,
+components/pi5/kernel/v3d/patches, commit 9fb4c7f: 0010 is the per-submission priority
+redesign, which does not touch the sync paths). Apply it after 0010. command-r26.patch
+does not touch drivers/gpu/drm/v3d or include/uapi/drm/v3d_drm.h. Owner approval: R-0677
+(Pi kernel r28).
+- Interaction with the series: 0009 adds v3d_job_add_syncobj_dep(), which waits on a
+  syncobj and keeps its fence for error propagation. Both of its lookups
+  (drm_sched_job_add_syncobj_dependency and drm_syncobj_find_fence) now take the point,
+  so error propagation also follows timeline waits. 0007 calls
+  v3d_submit_put_post_deps() when extension parsing fails. That function now also frees
+  unused chain nodes, so 0007's path frees them too.
+- standalone/0001-v3d-syncobj-timeline-r26.patch is the same change for plain r26
+  without the series. 0009's helper makes the two orders conflict in
+  v3d_job_add_syncobjs(), so this file has to come after the series.
+
+What it changes
+- v3d_drv.c: driver_features gains DRIVER_SYNCOBJ_TIMELINE. That enables the
+  generic timeline syncobj ioctls (TIMELINE_WAIT, QUERY, TRANSFER,
+  TIMELINE_SIGNAL) and makes DRM_CAP_SYNCOBJ_TIMELINE report 1. Those ioctls live
+  entirely in drm_syncobj.c and call no driver hook.
+- DRM_V3D_EXT_ID_MULTI_SYNC: struct drm_v3d_sem has carried a reserved u64 point
+  "for timeline sem support" since the extension was added, and the kernel ignored
+  it. Now:
+  - in_syncs: drm_sched_job_add_syncobj_dependency() gets in.point instead of 0.
+    For point 0 this is the old call. For a timeline point, drm_syncobj_find_fence()
+    resolves the point's fence through the dma_fence_chain, as in panfrost and msm.
+    As in those drivers, a point that has not been submitted yet fails the submit
+    (-EINVAL from drm_syncobj_find_fence(); no WAIT_FOR_SUBMIT). Userspace has to
+    submit the signalling work first. Mesa's common runtime does this for DRM
+    timelines: they lack VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL, so vk_queue waits for
+    every point to be submitted before calling the driver.
+  - out_syncs: a non-zero point is signalled with drm_syncobj_add_point() and the
+    last job's done fence. The dma_fence_chain node is allocated while the
+    extension is parsed, before any job is armed. The signal after
+    drm_sched_entity_push_job() therefore cannot fail, as in msm_parse_post_deps()
+    / msm_process_post_deps() and panthor's sync ops. Point 0 keeps
+    drm_syncobj_replace_fence().
+  - Unused chain nodes are freed on every error path:
+    v3d_get_multisync_post_deps() unwinding and v3d_submit_put_post_deps(), which
+    all submit ioctls call when submission fails.
+- uapi comment for drm_v3d_sem updated. No uapi struct, size, ioctl or param
+  changes. Userspace can tell that points are honoured from DRM_CAP_SYNCOBJ_TIMELINE,
+  because this patch brings the flag and the point support together.
+
+Every submit path was checked
+All five submit ioctls take their waits through v3d_job_add_syncobjs() and their
+signals through v3d_submit_jobs() -> v3d_submit_process_post_deps(), or through
+v3d_submit_put_post_deps() on failure:
+- CL (v3d_submit_cl_ioctl): bin job (in_sync_bcl / multisync wait_stage V3D_BIN) and
+  render job (in_sync_rcl / V3D_RENDER). Signals go on the last job (render, or the
+  cache-clean job when there is one).
+- TFU (v3d_submit_tfu_ioctl), CSD (v3d_submit_csd_ioctl via
+  v3d_setup_csd_jobs_and_bos(); the CSD job waits, the cache-clean job signals).
+- CPU jobs (v3d_submit_cpu_ioctl; waits on the CPU job with wait_stage V3D_CPU). For
+  indirect CSD the appended CSD job gets se = NULL, so it has no waits of its own and
+  is ordered after the CPU job by v3d_submit_jobs(), as before.
+- The legacy single in_sync/out_sync fields of every ioctl stay binary (point 0).
+  On a timeline syncobj, in_sync waits for its latest fence and out_sync replaces its
+  fence, which is the same meaning as in the other drivers' legacy fields.
+- CPU-job query syncobjs (timestamp and performance query availability:
+  drm_v3d_timestamp_query, reset/copy query extensions) are u32 handle arrays with
+  no point field. They keep binary replace_fence/fence_get semantics. v3dv uses
+  binary syncobjs for them.
+
+Why it is safe
+- Without points, nothing changes: every call gets point 0, the same as before.
+- Mesa zero-fills drm_v3d_sem (v3d_submit_util.c allocates in/out arrays with
+  zalloc), so existing userspace never sets point. Userspace that left garbage in
+  point would now get -EINVAL for a wait on a binary syncobj
+  (dma_fence_chain_find_seqno() on a non-chain fence) instead of having it
+  ignored. No known userspace does that. flags and mbz are still not checked, as
+  before, so nothing that worked is rejected for them.
+- The timeline ioctls are generic DRM code (drm_syncobj.c) used the same way by
+  amdgpu, i915/xe, msm, panfrost, panthor, nouveau, radeon and others. v3d adds no
+  callback. Syncobjs created by userspace are the same objects for binary and
+  timeline use. The scheduler (drm_sched) waits on whatever fence the syncobj
+  resolves to, so timeline fences go through the dependency path already used for
+  binary syncobjs.
+- The out-sync signal happens after drm_sched_entity_push_job() and cannot fail,
+  so a submitted job never leaves an unsignalled point because of an allocation
+  failure.
+
+Which userspace paths start using it (components/mesa/pi5/vkvideo/patches/timeline.patch)
+- v3dv: when DRM_CAP_SYNCOBJ_TIMELINE is 1, the device keeps the runtime's
+  drm_syncobj sync type with VK_SYNC_FEATURE_TIMELINE instead of vk_sync_timeline
+  (the CPU-emulated timeline). timeline.patch does not depend on the multisync
+  point change. It uses the generic ioctls: each timeline wait becomes a temporary
+  binary syncobj filled by DRM_IOCTL_SYNCOBJ_TRANSFER, and timeline signals are
+  transferred from one merged binary syncobj. Today, without
+  DRIVER_SYNCOBJ_TIMELINE, the TRANSFER ioctl returns -EOPNOTSUPP and v3dv falls
+  back to the emulation. Effects on the Pi:
+  - Timeline semaphores become exportable as opaque fds (exportable timelines need
+    a real DRM timeline syncobj). v3dv_CreateSemaphore's fallback, which currently
+    makes exportable timelines unexportable, stops applying.
+  - Waiting on a timeline no longer runs through the runtime's emulation, which
+    could cost a CPU wait per submit.
+- FFmpeg -hwaccel vulkan (hwcontext_vulkan): AVVkFrame semaphores are timeline
+  semaphores created exportable (opaque fd) for interop. On r26 export fails
+  (FFmpeg then avoids interop). With this patch, FFmpeg's Vulkan decode
+  (h265 via this lane's decode queue) and the libplacebo/mpv and GStreamer vulkan
+  paths share frames through exported timeline semaphores.
+- Follow-up (no Mesa change yet): with points in multisync, v3dv could pass
+  timeline waits and signals to the submit ioctls directly, without the temporary
+  syncobj and transfer ioctls per submit. That is a later Mesa patch. It needs this
+  kernel patch, which it detects through DRM_CAP_SYNCOBJ_TIMELINE.
+
+Tests to run on the r28 Pi kernel (Pi lane; the M5 only compile-checks):
+- dEQP-VK.synchronization.timeline_semaphore.*, synchronization2.timeline_semaphore.*,
+  api.external.semaphore.*, synchronization.basic.* with kit + timeline.patch
+  (expect timeline semaphores exportable as opaque fds).
+- The binary paths unchanged: the same groups with a kit without timeline.patch.
+- igt v3d_submit_cl / v3d_submit_csd / v3d_job_submission and syncobj_timeline
+  (generic syncobj ioctls on the v3d node) if igt is available.
+
+Ordering with the perf lane's v3d series: this patch touches only
+v3d_drv.c (driver_features), v3d_drv.h (struct v3d_submit_outsync), the multisync
+helpers in v3d_submit.c and a comment in uapi v3d_drm.h. It should apply before or
+after a series that does not edit those same lines.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/drivers/gpu/drm/v3d/v3d_drv.c b/drivers/gpu/drm/v3d/v3d_drv.c
+index 779ebbf..155b0cc 100644
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -288,7 +288,8 @@ static const struct drm_ioctl_desc v3d_drm_ioctls[] = {
+ static const struct drm_driver v3d_drm_driver = {
+ 	.driver_features = (DRIVER_GEM |
+ 			    DRIVER_RENDER |
+-			    DRIVER_SYNCOBJ),
++			    DRIVER_SYNCOBJ |
++			    DRIVER_SYNCOBJ_TIMELINE),
+ 
+ 	.open = v3d_open,
+ 	.postclose = v3d_postclose,
+diff --git a/drivers/gpu/drm/v3d/v3d_drv.h b/drivers/gpu/drm/v3d/v3d_drv.h
+index f672028..b422520 100644
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -574,6 +574,10 @@ typedef void (*v3d_cpu_job_fn)(struct v3d_cpu_job *);
+ 
+ struct v3d_submit_outsync {
+ 	struct drm_syncobj *syncobj;
++	/* Timeline point to signal; 0 for a binary syncobj */
++	u64 point;
++	/* Preallocated chain node for a timeline point, NULL otherwise */
++	struct dma_fence_chain *chain;
+ };
+ 
+ struct v3d_submit_ext {
+diff --git a/drivers/gpu/drm/v3d/v3d_submit.c b/drivers/gpu/drm/v3d/v3d_submit.c
+index 1967414..a5aa933 100644
+--- a/drivers/gpu/drm/v3d/v3d_submit.c
++++ b/drivers/gpu/drm/v3d/v3d_submit.c
+@@ -4,6 +4,7 @@
+  * Copyright (C) 2023 Raspberry Pi
+  */
+ 
++#include <linux/dma-fence-chain.h>
+ #include <linux/dma-fence-unwrap.h>
+ #include <linux/overflow.h>
+ 
+@@ -214,16 +215,18 @@ void v3d_job_put(struct v3d_job *job)
+ }
+ 
+ /* Remember the fence a syncobj dependency waits on, so that run_job() can
+- * tell whether the work this job depends on failed.
++ * tell whether the work this job depends on failed. A non-zero point waits
++ * for that point of a timeline syncobj.
+  */
+ static int
+ v3d_job_add_syncobj_dep(struct v3d_job *job, struct drm_file *file_priv,
+-			u32 handle, u32 max_deps)
++			u32 handle, u64 point, u32 max_deps)
+ {
+ 	struct dma_fence *fence = NULL;
+ 	int ret;
+ 
+-	ret = drm_sched_job_add_syncobj_dependency(&job->base, file_priv, handle, 0);
++	ret = drm_sched_job_add_syncobj_dependency(&job->base, file_priv, handle,
++						   point);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -235,7 +238,7 @@ v3d_job_add_syncobj_dep(struct v3d_job *job, struct drm_file *file_priv,
+ 	}
+ 
+ 	if (job->dep_count < max_deps &&
+-	    !drm_syncobj_find_fence(file_priv, handle, 0, 0, &fence) && fence)
++	    !drm_syncobj_find_fence(file_priv, handle, point, 0, &fence) && fence)
+ 		job->dep_fences[job->dep_count++] = fence;
+ 
+ 	return 0;
+@@ -279,7 +282,7 @@ v3d_job_add_syncobjs(struct v3d_job *job, struct drm_file *file_priv,
+ 	if (!has_multisync) {
+ 		/* Ignore syncobj if its handle is zero */
+ 		if (in_sync)
+-			ret = v3d_job_add_syncobj_dep(job, file_priv, in_sync, 1);
++			ret = v3d_job_add_syncobj_dep(job, file_priv, in_sync, 0, 1);
+ 		return ret;
+ 	}
+ 
+@@ -297,7 +300,7 @@ v3d_job_add_syncobjs(struct v3d_job *job, struct drm_file *file_priv,
+ 			/* Ignore syncobj if its handle is zero */
+ 			if (in.handle) {
+ 				ret = v3d_job_add_syncobj_dep(job, file_priv, in.handle,
+-							      se->in_sync_count);
++							      in.point, se->in_sync_count);
+ 				if (ret)
+ 					return ret;
+ 			}
+@@ -542,9 +545,18 @@ v3d_submit_process_post_deps(struct v3d_submit *submit, struct drm_syncobj *sync
+ 	/* If multiple semaphores extension is supported */
+ 	if (se->out_sync_count) {
+ 		for (int i = 0; i < se->out_sync_count; i++) {
+-			drm_syncobj_replace_fence(se->out_syncs[i].syncobj,
+-						  last_job->done_fence);
+-			drm_syncobj_put(se->out_syncs[i].syncobj);
++			struct v3d_submit_outsync *out = &se->out_syncs[i];
++
++			if (out->chain) {
++				/* drm_syncobj_add_point() takes over the chain node */
++				drm_syncobj_add_point(out->syncobj, out->chain,
++						      last_job->done_fence, out->point);
++				out->chain = NULL;
++			} else {
++				drm_syncobj_replace_fence(out->syncobj,
++							  last_job->done_fence);
++			}
++			drm_syncobj_put(out->syncobj);
+ 		}
+ 		kvfree(se->out_syncs);
+ 	}
+@@ -656,8 +668,10 @@ v3d_submit_put_post_deps(struct drm_syncobj *sync_out, struct v3d_submit_ext *se
+ 	if (!(se && se->out_sync_count))
+ 		return;
+ 
+-	for (i = 0; i < se->out_sync_count; i++)
++	for (i = 0; i < se->out_sync_count; i++) {
++		dma_fence_chain_free(se->out_syncs[i].chain);
+ 		drm_syncobj_put(se->out_syncs[i].syncobj);
++	}
+ 	kvfree(se->out_syncs);
+ }
+ 
+@@ -690,20 +704,36 @@ v3d_get_multisync_post_deps(struct drm_file *file_priv,
+ 			goto fail;
+ 		}
+ 
++		se->out_syncs[i].point = out.point;
++		se->out_syncs[i].chain = NULL;
+ 		se->out_syncs[i].syncobj = drm_syncobj_find(file_priv,
+ 							    out.handle);
+ 		if (!se->out_syncs[i].syncobj) {
+ 			ret = -EINVAL;
+ 			goto fail;
+ 		}
++
++		/* A timeline point needs a chain node. Allocate it now, so
++		 * that signalling after the jobs are queued cannot fail.
++		 */
++		if (out.point) {
++			se->out_syncs[i].chain = dma_fence_chain_alloc();
++			if (!se->out_syncs[i].chain) {
++				drm_syncobj_put(se->out_syncs[i].syncobj);
++				ret = -ENOMEM;
++				goto fail;
++			}
++		}
+ 	}
+ 	se->out_sync_count = count;
+ 
+ 	return 0;
+ 
+ fail:
+-	for (i--; i >= 0; i--)
++	for (i--; i >= 0; i--) {
++		dma_fence_chain_free(se->out_syncs[i].chain);
+ 		drm_syncobj_put(se->out_syncs[i].syncobj);
++	}
+ 	kvfree(se->out_syncs);
+ 
+ 	return ret;
+diff --git a/include/uapi/drm/v3d_drm.h b/include/uapi/drm/v3d_drm.h
+index 2c66d93..bd33396 100644
+--- a/include/uapi/drm/v3d_drm.h
++++ b/include/uapi/drm/v3d_drm.h
+@@ -89,8 +89,11 @@ struct drm_v3d_extension {
+ 
+ /* struct drm_v3d_sem - wait/signal semaphore
+  *
+- * If binary semaphore, it only takes syncobj handle and ignores flags and
+- * point fields. Point is defined for timeline syncobj feature.
++ * For a binary syncobj, set point to 0; only the handle is used. When the
++ * device reports DRM_CAP_SYNCOBJ_TIMELINE, a non-zero point names a point
++ * of a timeline syncobj: an in_sync waits for that point, an out_sync adds
++ * that point, signalled when the job completes. Kernels without
++ * DRM_CAP_SYNCOBJ_TIMELINE ignore point. flags and mbz are reserved.
+  */
+ struct drm_v3d_sem {
+ 	__u32 handle; /* syncobj */

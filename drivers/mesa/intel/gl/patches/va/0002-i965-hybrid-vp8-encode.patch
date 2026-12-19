@@ -1,0 +1,473 @@
+Subject: i965: hybrid VP8 encode on Haswell through intel-hybrid-driver (wrapped config/context, ID translation)
+
+Also compile the driver's C++ files with the C flags (-DPTHREADS, -DHAVE_MESON_CONFIG_H): without
+-DPTHREADS the C++ side saw a different object_heap layout and every heap lookup failed.
+diff --git a/src/i965_drv_video.c b/src/i965_drv_video.c
+index 93a231fb..1c09af36 100644
+--- a/src/i965_drv_video.c
++++ b/src/i965_drv_video.c
+@@ -47,6 +47,7 @@
+ #include "i965_defines.h"
+ #include "i965_drv_video.h"
+ #include "i965_planar_image.h"
++#include "i965_hybrid_vp8.h"
+ #include "i965_decoder.h"
+ #include "i965_encoder.h"
+ 
+@@ -544,6 +545,12 @@ i965_surface_wrapper(VADriverContextP ctx, VASurfaceID surface)
+ 
+ }
+ 
++VAStatus
++i965_hybrid_surface_wrapper(VADriverContextP ctx, VASurfaceID surface)
++{
++	return i965_surface_wrapper(ctx, surface);
++}
++
+ VAStatus
+ i965_QueryConfigProfiles(VADriverContextP ctx,
+ 						 VAProfile *profile_list,       /* out */
+@@ -1663,9 +1670,12 @@ i965_CreateConfig(VADriverContextP ctx,
+ 	}
+ 
+ 	if ((vaStatus == VA_STATUS_SUCCESS) &&
+-		(profile == VAProfileVP9Profile0) &&
+-		(entrypoint == VAEntrypointVLD) &&
+-		!HAS_VP9_DECODING(i965)) {
++		(((profile == VAProfileVP9Profile0) &&
++		  (entrypoint == VAEntrypointVLD) &&
++		  !HAS_VP9_DECODING(i965)) ||
++		 ((profile == VAProfileVP8Version0_3) &&
++		  (entrypoint == VAEntrypointEncSlice) &&
++		  !HAS_VP8_ENCODING(i965) && i965->intel.hybrid_vp8))) {
+ 
+ 		if (i965->wrapper_pdrvctx) {
+ 			VAGenericID wrapper_config;
+@@ -3272,6 +3282,9 @@ i965_DestroyContext(VADriverContextP ctx, VAContextID context)
+ 	if (i965->current_context_id == context)
+ 		i965->current_context_id = VA_INVALID_ID;
+ 
++	if (i965_hybrid_vp8_context(obj_context))
++		i965_hybrid_vp8_destroy(ctx, obj_context);
++
+ 	if ((obj_context->wrapper_context != VA_INVALID_ID) &&
+ 		i965->wrapper_pdrvctx) {
+ 		CALL_VTABLE(i965->wrapper_pdrvctx, va_status,
+@@ -3387,7 +3400,8 @@ i965_create_buffer_internal(VADriverContextP ctx,
+ 
+ 	if (obj_context &&
+ 		(obj_context->wrapper_context != VA_INVALID_ID) &&
+-		i965->wrapper_pdrvctx) {
++		i965->wrapper_pdrvctx &&
++		!i965_hybrid_vp8_own_buffer(obj_context, type)) {
+ 		VAGenericID wrapper_buffer;
+ 		VAStatus vaStatus = VA_STATUS_ERROR_UNKNOWN;
+ 		VADriverContextP pdrvctx = i965->wrapper_pdrvctx;
+@@ -3820,6 +3834,9 @@ i965_BeginPicture(VADriverContextP ctx,
+ 	if (is_surface_busy(i965, obj_surface))
+ 		return VA_STATUS_ERROR_SURFACE_BUSY;
+ 
++	if (i965_hybrid_vp8_context(obj_context))
++		return i965_hybrid_vp8_begin_picture(ctx, obj_context, render_target);
++
+ 	if (obj_context->codec_type == CODEC_PROC) {
+ 		obj_context->codec_state.proc.current_render_target = render_target;
+ 	} else if (obj_context->codec_type == CODEC_ENC) {
+@@ -4544,6 +4561,9 @@ i965_RenderPicture(VADriverContextP ctx,
+ 	obj_config = obj_context->obj_config;
+ 	ASSERT_RET(obj_config, VA_STATUS_ERROR_INVALID_CONFIG);
+ 
++	if (i965_hybrid_vp8_context(obj_context))
++		return i965_hybrid_vp8_render_picture(ctx, obj_context, buffers, num_buffers);
++
+ 	if (VAEntrypointVideoProc == obj_config->entrypoint) {
+ 		vaStatus = i965_proc_render_picture(ctx, context, buffers, num_buffers);
+ 	} else if ((VAEntrypointEncSlice == obj_config->entrypoint) ||
+@@ -4571,6 +4591,9 @@ i965_EndPicture(VADriverContextP ctx, VAContextID context)
+ 	obj_config = obj_context->obj_config;
+ 	ASSERT_RET(obj_config, VA_STATUS_ERROR_INVALID_CONFIG);
+ 
++	if (i965_hybrid_vp8_context(obj_context))
++		return i965_hybrid_vp8_end_picture(ctx, obj_context);
++
+ 	if (obj_context->codec_type == CODEC_PROC) {
+ 		ASSERT_RET(VAEntrypointVideoProc == obj_config->entrypoint, VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
+ 	} else if (obj_context->codec_type == CODEC_ENC) {
+diff --git a/src/meson.build b/src/meson.build
+index 316da1fb..f25b6b89 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -68,6 +68,7 @@ sources = [
+   'i965_device_info.c',
+   'i965_drv_video.c',
+   'i965_planar_image.cpp',
++  'i965_hybrid_vp8.cpp',
+   'i965_encoder.c',
+   'i965_encoder_utils.c',
+   'i965_encoder_vp8.c',
+@@ -295,6 +296,7 @@ shared_sources = [
+ libi965_drv_video = static_library(
+   'i965_drv_video',
+   c_args : cflags,
++  cpp_args : cflags,
+   sources : shared_sources,
+   dependencies : shared_deps)
+ 
+diff --git a/src/i965_hybrid_vp8.cpp b/src/i965_hybrid_vp8.cpp
+new file mode 100644
+index 0000000..3e94070
+--- /dev/null
++++ b/src/i965_hybrid_vp8.cpp
+@@ -0,0 +1,323 @@
++/*
++ * Hybrid VP8 encode on Haswell (Command OS).
++ *
++ * Haswell's MFX has no VP8 encoder; intel-hybrid-driver encodes VP8 with media
++ * kernels on the EUs (media_drv_encoder_vp8_g7/g75) and i965 loads it as its
++ * "wrapper" driver.  Upstream i965 only ever routed VP9 decode to the wrapper; the
++ * irql fork exposed VP8 encode entry points (I965_VP8_ENCODE=1) but created no
++ * wrapped config, so the context fell through to i965's own encoder and asserted in
++ * gen75_vme_context_init.  This forwards a VP8 encode context to the wrapper the way
++ * the VP9 decode path does: wrapped config and context (i965_drv_video.c), wrapped
++ * surfaces (dma-buf, zero copy) and buffers, and the surface and coded-buffer IDs in
++ * the sequence and picture parameters translated to the wrapper's IDs.
++ *
++ * MIT licence, as the rest of intel-vaapi-driver.
++ */
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <string>
++
++extern "C" {
++#include "i965_drv_video.h"
++#include "i965_hybrid_vp8.h"
++}
++
++namespace {
++
++#define CALL(drv, fn, ...) ((drv)->vtable->fn((drv), __VA_ARGS__))
++
++/* I965_HYBRID_VP8_DEBUG=1: one stderr line per forwarded call */
++bool debug()
++{
++	static const bool on = getenv("I965_HYBRID_VP8_DEBUG") != nullptr;
++	return on;
++}
++#define TRACE(...) do { if (debug()) fprintf(stderr, "i965 hybrid vp8: " __VA_ARGS__); } while (0)
++
++/* Per encode context: the surface the hybrid kernels write their per-MB output into (it takes
++ * pic_param->coded_buf as a surface), and the client's i965 coded buffer for this frame. */
++struct Vp8State {
++	VASurfaceID mb_surface = VA_INVALID_SURFACE;   /* i965 surface; the wrapper sees its dma-buf */
++	VABufferID coded = VA_INVALID_ID;               /* i965 coded buffer of the current frame */
++	unsigned frame = 0;
++	/* client-side copies of the frame's parameters (surface ids not translated), for the packer */
++	VAEncSequenceParameterBufferVP8 seq {};
++	VAEncPictureParameterBufferVP8 pic {};
++	VAQMatrixBufferVP8 q {};
++	bool have_q = false;
++};
++std::map<VAContextID, Vp8State> states;
++
++/* Size the kernels need (media_alloc_resource_mbenc in intel-hybrid-driver, BRC offset included):
++ * per MB 204 dwords of MB code (aligned to 32 bytes) and 16 MVs of 4 bytes, plus one record. */
++size_t mb_data_size(int width, int height)
++{
++	size_t mbs = size_t((width + 15) / 16) * ((height + 15) / 16);
++	return 896 + mbs * (832 + 64) + 4096;
++}
++
++VAStatus ensure_mb_surface(VADriverContextP ctx, struct object_context *c, Vp8State &st)
++{
++	if (st.mb_surface != VA_INVALID_SURFACE)
++		return VA_STATUS_SUCCESS;
++	/* an NV12 surface 1024 wide with enough rows: 1.5 bytes per pixel */
++	size_t need = mb_data_size(c->picture_width, c->picture_height);
++	int h = int((need + 1024 * 3 / 2 - 1) / (1024 * 3 / 2) + 15) & ~15;
++	VAStatus r = ctx->vtable->vaCreateSurfaces(ctx, 1024, h, VA_RT_FORMAT_YUV420, 1, &st.mb_surface);
++	TRACE("MB data surface %#x 1024x%d for %zu bytes, status %d\n", st.mb_surface, h, need, r);
++	return r;
++}
++
++/* The wrapper's ID for an i965 surface, wrapping it on first use. */
++VAStatus wrapped_surface(VADriverContextP ctx, VASurfaceID *id)
++{
++	struct i965_driver_data *i965 = i965_driver_data(ctx);
++	if (*id == VA_INVALID_SURFACE)
++		return VA_STATUS_SUCCESS;
++	object_surface *s = (object_surface *)object_heap_lookup(&i965->surface_heap, *id);
++	if (!s) {
++		/* unused reference slots (FFmpeg leaves the sequence's reference_frames 0) */
++		TRACE("surface %#x unknown: passed on as VA_INVALID_SURFACE\n", *id);
++		*id = VA_INVALID_SURFACE;
++		return VA_STATUS_SUCCESS;
++	}
++	if (s->wrapper_surface == VA_INVALID_ID) {
++		VAStatus st = i965_hybrid_surface_wrapper(ctx, *id);
++		TRACE("wrap surface %#x fourcc %#x -> %#x status %d\n", *id, s->fourcc, s->wrapper_surface, st);
++		if (st != VA_STATUS_SUCCESS)
++			return st;
++	}
++	*id = s->wrapper_surface;
++	return VA_STATUS_SUCCESS;
++}
++
++template <typename Fn>
++VAStatus edit_wrapped(VADriverContextP ctx, object_buffer *b, Fn fn)
++{
++	VADriverContextP w = i965_driver_data(ctx)->wrapper_pdrvctx;
++	void *p = nullptr;
++	VAStatus st = CALL(w, vaMapBuffer, b->wrapper_buffer, &p);
++	if (st != VA_STATUS_SUCCESS)
++		return st;
++	VAStatus st2 = fn(p);
++	st = CALL(w, vaUnmapBuffer, b->wrapper_buffer);
++	return st2 != VA_STATUS_SUCCESS ? st2 : st;
++}
++
++} // namespace
++
++extern "C" bool
++i965_hybrid_vp8_context(struct object_context *obj_context)
++{
++	bool yes = obj_context && obj_context->obj_config &&
++	           obj_context->wrapper_context != VA_INVALID_ID &&
++	           obj_context->obj_config->profile == VAProfileVP8Version0_3 &&
++	           obj_context->obj_config->entrypoint == VAEntrypointEncSlice;
++	if (!yes && obj_context && obj_context->obj_config &&
++	    obj_context->obj_config->profile == VAProfileVP8Version0_3)
++		TRACE("VP8 context not forwarded (wrapper context %#x, entrypoint %d)\n",
++		      obj_context->wrapper_context, obj_context->obj_config->entrypoint);
++	return yes;
++}
++
++extern "C" VAStatus
++i965_hybrid_vp8_begin_picture(VADriverContextP ctx, struct object_context *obj_context,
++                              VASurfaceID render_target)
++{
++	VASurfaceID id = render_target;
++	VAStatus st = wrapped_surface(ctx, &id);
++	if (st != VA_STATUS_SUCCESS) {
++		TRACE("begin: surface %#x not wrapped, status %d\n", render_target, st);
++		return st;
++	}
++	VADriverContextP w = i965_driver_data(ctx)->wrapper_pdrvctx;
++	st = CALL(w, vaBeginPicture, obj_context->wrapper_context, id);
++	TRACE("begin context %#x surface %#x -> %#x status %d\n", obj_context->wrapper_context, render_target, id, st);
++	return st;
++}
++
++extern "C" VAStatus
++i965_hybrid_vp8_render_picture(VADriverContextP ctx, struct object_context *obj_context,
++                               VABufferID *buffers, int num_buffers)
++{
++	struct i965_driver_data *i965 = i965_driver_data(ctx);
++	VADriverContextP w = i965->wrapper_pdrvctx;
++	TRACE("render %d buffers\n", num_buffers);
++
++	for (int i = 0; i < num_buffers; i++) {
++		object_buffer *b = (object_buffer *)object_heap_lookup(&i965->buffer_heap, buffers[i]);
++		if (!b || b->wrapper_buffer == VA_INVALID_ID) {
++			TRACE("render buffer %#x has no wrapped buffer\n", buffers[i]);
++			return VA_STATUS_ERROR_INVALID_BUFFER;
++		}
++
++		VAStatus st = VA_STATUS_SUCCESS;
++		{
++			Vp8State &vs = states[obj_context->base.id];
++			st = edit_wrapped(ctx, b, [&](void *p) {
++				if (b->type == VAEncSequenceParameterBufferType)
++					vs.seq = *(VAEncSequenceParameterBufferVP8 *)p;
++				else if (b->type == VAEncPictureParameterBufferType) {
++					auto *pic = (VAEncPictureParameterBufferVP8 *)p;
++					/* a re-rendered buffer is already translated (coded_buf is then the MB surface):
++					 * keep only the client's copy */
++					object_buffer *c = (object_buffer *)object_heap_lookup(
++						&i965_driver_data(ctx)->buffer_heap, pic->coded_buf);
++					if (c && c->type == VAEncCodedBufferType)
++						vs.pic = *pic;
++				} else if (b->type == VAQMatrixBufferType) {
++					vs.q = *(VAQMatrixBufferVP8 *)p;
++					vs.have_q = true;
++				}
++				return VA_STATUS_SUCCESS;
++			});
++			if (st != VA_STATUS_SUCCESS)
++				return st;
++		}
++		if (b->type == VAEncSequenceParameterBufferType) {
++			st = edit_wrapped(ctx, b, [&](void *p) {
++				auto *seq = (VAEncSequenceParameterBufferVP8 *)p;
++				for (VASurfaceID &r : seq->reference_frames) {
++					VAStatus s = wrapped_surface(ctx, &r);
++					if (s != VA_STATUS_SUCCESS)
++						return s;
++				}
++				return VA_STATUS_SUCCESS;
++			});
++		} else if (b->type == VAEncPictureParameterBufferType) {
++			st = edit_wrapped(ctx, b, [&](void *p) {
++				auto *pic = (VAEncPictureParameterBufferVP8 *)p;
++				VASurfaceID *s[] = { &pic->reconstructed_frame, &pic->ref_last_frame,
++				                     &pic->ref_gf_frame, &pic->ref_arf_frame };
++				for (VASurfaceID *r : s) {
++					VAStatus e = wrapped_surface(ctx, r);
++					if (e != VA_STATUS_SUCCESS)
++						return e;
++				}
++				/* the client's coded buffer stays ours; the kernels get the MB data surface */
++				Vp8State &vs = states[obj_context->base.id];
++				if (vs.mb_surface != VA_INVALID_SURFACE) {
++					object_surface *m = (object_surface *)object_heap_lookup(&i965->surface_heap, vs.mb_surface);
++					if (m && m->wrapper_surface != VA_INVALID_ID && pic->coded_buf == m->wrapper_surface)
++						return VA_STATUS_SUCCESS;   /* already translated (buffer rendered again) */
++				}
++				object_buffer *coded = (object_buffer *)
++					object_heap_lookup(&i965->buffer_heap, pic->coded_buf);
++				if (!coded || coded->type != VAEncCodedBufferType)
++					return VA_STATUS_ERROR_INVALID_BUFFER;
++				vs.coded = pic->coded_buf;
++				VAStatus e = ensure_mb_surface(ctx, obj_context, vs);
++				if (e != VA_STATUS_SUCCESS)
++					return e;
++				VASurfaceID mb = vs.mb_surface;
++				e = wrapped_surface(ctx, &mb);
++				if (e != VA_STATUS_SUCCESS || mb == VA_INVALID_SURFACE)
++					return e != VA_STATUS_SUCCESS ? e : VA_STATUS_ERROR_INVALID_SURFACE;
++				pic->coded_buf = mb;
++				return VA_STATUS_SUCCESS;
++			});
++		}
++		if (st != VA_STATUS_SUCCESS) {
++			TRACE("render buffer %#x type %d: translation failed, status %d\n", buffers[i], b->type, st);
++			return st;
++		}
++
++		st = CALL(w, vaRenderPicture, obj_context->wrapper_context, &b->wrapper_buffer, 1);
++		TRACE("render buffer %#x type %d -> %#x status %d\n", buffers[i], b->type, b->wrapper_buffer, st);
++		if (st != VA_STATUS_SUCCESS)
++			return st;
++	}
++	return VA_STATUS_SUCCESS;
++}
++
++extern "C" VAStatus
++i965_hybrid_vp8_end_picture(VADriverContextP ctx, struct object_context *obj_context)
++{
++	VADriverContextP w = i965_driver_data(ctx)->wrapper_pdrvctx;
++	VAStatus st = w->vtable->vaEndPicture(w, obj_context->wrapper_context);
++	TRACE("end context %#x status %d\n", obj_context->wrapper_context, st);
++	if (st != VA_STATUS_SUCCESS)
++		return st;
++	return i965_hybrid_vp8_pack(ctx, obj_context);
++}
++
++/* After the kernels: read their per-MB output and write the VP8 frame into the client's coded
++ * buffer.  I965_HYBRID_VP8_DUMP=dir writes each frame's MB data as dir/mb-NNNN.bin. */
++extern "C" VAStatus
++i965_hybrid_vp8_pack(VADriverContextP ctx, struct object_context *obj_context)
++{
++	struct i965_driver_data *i965 = i965_driver_data(ctx);
++	Vp8State &vs = states[obj_context->base.id];
++	object_surface *mb = (object_surface *)object_heap_lookup(&i965->surface_heap, vs.mb_surface);
++	object_buffer *coded = (object_buffer *)object_heap_lookup(&i965->buffer_heap, vs.coded);
++	if (!mb || !mb->bo || !coded || !coded->buffer_store || !coded->buffer_store->bo)
++		return VA_STATUS_ERROR_INVALID_BUFFER;
++
++	drm_intel_bo_wait_rendering(mb->bo);
++	size_t need = mb_data_size(obj_context->picture_width, obj_context->picture_height);
++	if (const char *dir = getenv("I965_HYBRID_VP8_DUMP")) {
++		/* raw (linear) bytes the kernels wrote; get_subdata avoids bo->virtual (a C++ keyword) */
++		size_t n = need < mb->bo->size ? need : mb->bo->size;
++		std::string data(n, '\0');
++		drm_intel_bo_get_subdata(mb->bo, 0, n, &data[0]);
++		char name[512];
++		snprintf(name, sizeof name, "%s/mb-%04u.bin", dir, vs.frame);
++		if (FILE *f = fopen(name, "wb")) {
++			fwrite(data.data(), 1, n, f);
++			fclose(f);
++		}
++		/* parameters: seq, pic, quant as the client sent them */
++		snprintf(name, sizeof name, "%s/par-%04u.bin", dir, vs.frame);
++		if (FILE *f = fopen(name, "wb")) {
++			fwrite(&vs.seq, sizeof vs.seq, 1, f);
++			fwrite(&vs.pic, sizeof vs.pic, 1, f);
++			fwrite(&vs.q, sizeof vs.q, 1, f);
++			fclose(f);
++		}
++		/* reconstructed frame (what a decoder of the packed frame must output), NV12 */
++		VAImage img {};
++		if (ctx->vtable->vaDeriveImage(ctx, vs.pic.reconstructed_frame, &img) == VA_STATUS_SUCCESS) {
++			void *p = nullptr;
++			if (ctx->vtable->vaMapBuffer(ctx, img.buf, &p) == VA_STATUS_SUCCESS) {
++				snprintf(name, sizeof name, "%s/rec-%04u.nv12", dir, vs.frame);
++				if (FILE *f = fopen(name, "wb")) {
++					const uint8_t *b8 = (const uint8_t *)p;
++					for (unsigned y = 0; y < img.height; y++)
++						fwrite(b8 + img.offsets[0] + (size_t)y * img.pitches[0], 1, img.width, f);
++					for (unsigned y = 0; y < (img.height + 1) / 2u; y++)
++						fwrite(b8 + img.offsets[1] + (size_t)y * img.pitches[1], 1, img.width, f);
++					fclose(f);
++				}
++				ctx->vtable->vaUnmapBuffer(ctx, img.buf);
++			}
++			ctx->vtable->vaDestroyImage(ctx, img.image_id);
++		}
++	}
++
++	struct i965_coded_buffer_segment seg {};
++	seg.base.size = 0;            /* the bitstream packer comes next */
++	seg.codec = CODEC_VP8;
++	drm_intel_bo_subdata(coded->buffer_store->bo, 0, sizeof seg, &seg);
++	TRACE("frame %u: MB data %zu bytes, coded %#x\n", vs.frame, need, vs.coded);
++	vs.frame++;
++	return VA_STATUS_SUCCESS;
++}
++
++extern "C" bool
++i965_hybrid_vp8_own_buffer(struct object_context *obj_context, VABufferType type)
++{
++	return type == VAEncCodedBufferType && i965_hybrid_vp8_context(obj_context);
++}
++
++extern "C" void
++i965_hybrid_vp8_destroy(VADriverContextP ctx, struct object_context *obj_context)
++{
++	auto it = states.find(obj_context->base.id);
++	if (it == states.end())
++		return;
++	if (it->second.mb_surface != VA_INVALID_SURFACE)
++		ctx->vtable->vaDestroySurfaces(ctx, &it->second.mb_surface, 1);
++	states.erase(it);
++}
+diff --git a/src/i965_hybrid_vp8.h b/src/i965_hybrid_vp8.h
+new file mode 100644
+index 00000000..41c5b1a3
+--- /dev/null
++++ b/src/i965_hybrid_vp8.h
+@@ -0,0 +1,23 @@
++#ifndef I965_HYBRID_VP8_H
++#define I965_HYBRID_VP8_H
++
++#include <stdbool.h>
++#include <va/va_backend.h>
++
++struct object_context;
++
++/* i965_drv_video.c: wrap an i965 surface for the hybrid (wrapper) driver */
++VAStatus i965_hybrid_surface_wrapper(VADriverContextP ctx, VASurfaceID surface);
++
++bool i965_hybrid_vp8_context(struct object_context *obj_context);
++VAStatus i965_hybrid_vp8_begin_picture(VADriverContextP ctx, struct object_context *obj_context,
++                                       VASurfaceID render_target);
++VAStatus i965_hybrid_vp8_render_picture(VADriverContextP ctx, struct object_context *obj_context,
++                                        VABufferID *buffers, int num_buffers);
++VAStatus i965_hybrid_vp8_end_picture(VADriverContextP ctx, struct object_context *obj_context);
++/* VP8 coded buffers stay i965 buffers: the hybrid kernels write MB data, not a bitstream */
++VAStatus i965_hybrid_vp8_pack(VADriverContextP ctx, struct object_context *obj_context);
++bool i965_hybrid_vp8_own_buffer(struct object_context *obj_context, VABufferType type);
++void i965_hybrid_vp8_destroy(VADriverContextP ctx, struct object_context *obj_context);
++
++#endif

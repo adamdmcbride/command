@@ -1,0 +1,82 @@
+diff --git a/compute/layer.cpp b/compute/layer.cpp
+index 5bdee5ada57be4460704e90195e5451ffc681341..1e1e11cb36868756196333475c99acdd4b947e18 100644
+--- a/compute/layer.cpp
++++ b/compute/layer.cpp
+@@ -22,6 +22,7 @@
+ #include <unordered_map>
+ #include <vector>
+ #include "lower.h"
++#include "spirv_raise.h"
+ #ifdef COMMAND_DESCRIPTOR_PAGES
+ #include "page_layout.h"
+ #include "thermal_pacing.h"
+@@ -1039,6 +1040,11 @@ PROC(CreateShaderModule)(VkDevice d,const VkShaderModuleCreateInfo *ci,const VkA
+ #endif
+         std::vector<uint32_t> folded;
+         auto adjusted=*ci;
++        const auto raised=spirv_raise::to15(ci->pCode,ci->codeSize/4);
++        if(!raised.empty()){
++            record("raise_spirv from=0x%x bytes=%zu output=%zu",ci->pCode[1],ci->codeSize,raised.size()*4);
++            adjusted.pCode=raised.data();adjusted.codeSize=raised.size()*4;ci=&adjusted;
++        }
+         // Page translation inserts subgroup ballots to resolve descriptors.
+         // Inspect the application's original launch semantics before that pass.
+         std::vector<uint32_t> coherent;
+diff --git a/compute/spirv_raise.h b/compute/spirv_raise.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..13fb1309d5e79f1c31b8709de009588029a892ba
+--- /dev/null
++++ b/compute/spirv_raise.h
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: MIT
++// Ray-query lowering emits SPIR-V 1.5 (physical storage buffers, descriptor pages). Applications built for
++// Vulkan 1.1 (Godot: SPIR-V 1.3) hand older modules in. Raise them: from 1.4 on, an entry point lists every
++// module-scope variable it uses, not only Input and Output, so each entry point gets every global variable.
++#pragma once
++#include <cstdint>
++#include <set>
++#include <vector>
++
++namespace spirv_raise {
++
++inline std::vector<uint32_t> to15(const uint32_t *w, size_t n) {
++    constexpr uint32_t OpCapability = 17, OpEntryPoint = 15, OpVariable = 59, OpFunction = 54, RayQuery = 4472;
++    constexpr uint32_t Function = 7;
++    if (n < 5 || w[0] != 0x07230203 || w[1] >= 0x10500) return {};
++    bool query = false;
++    std::vector<uint32_t> globals;
++    for (size_t i = 5; i < n;) {
++        uint32_t len = w[i] >> 16, op = w[i] & 0xffff;
++        if (!len || i + len > n) return {};
++        if (op == OpCapability && w[i + 1] == RayQuery) query = true;
++        if (op == OpFunction) break;
++        if (op == OpVariable && len >= 4 && w[i + 3] != Function) globals.push_back(w[i + 2]);
++        i += len;
++    }
++    if (!query) return {};
++    std::vector<uint32_t> out(w, w + 5);
++    out[1] = 0x10500;
++    for (size_t i = 5; i < n;) {
++        uint32_t len = w[i] >> 16, op = w[i] & 0xffff;
++        if (op != OpEntryPoint) {
++            out.insert(out.end(), w + i, w + i + len);
++            i += len;
++            continue;
++        }
++        size_t name = i + 3, end = name; // model, function id, then the name: a nul-ended, word-padded string
++        while (end < i + len) {
++            uint32_t x = w[end++];
++            if (!(x & 0xff000000u) || !(x & 0xff0000u) || !(x & 0xff00u) || !(x & 0xffu)) break;
++        }
++        std::set<uint32_t> listed(w + end, w + i + len);
++        std::vector<uint32_t> e(w + i, w + i + len);
++        for (uint32_t g : globals)
++            if (listed.insert(g).second) e.push_back(g);
++        e[0] = uint32_t(e.size()) << 16 | OpEntryPoint;
++        out.insert(out.end(), e.begin(), e.end());
++        i += len;
++    }
++    return out;
++}
++
++} // namespace spirv_raise

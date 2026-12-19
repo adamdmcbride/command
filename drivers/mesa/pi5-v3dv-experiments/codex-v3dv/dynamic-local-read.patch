@@ -1,0 +1,92 @@
+--- a/tile.c
++++ b/tile.c
+@@ -73,7 +73,7 @@
+     VkShaderModule out;VKCALL(vkCreateShaderModule(dev,&info,NULL,&out));free(data);return out;
+ }
+ static void initialize(void) {
+-    VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.pApplicationName="Command Pi tile comparison",.apiVersion=VK_API_VERSION_1_1};
++    VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.pApplicationName="Command Pi tile comparison",.apiVersion=VK_API_VERSION_1_3};
+     VkInstanceCreateInfo info={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&app};
+     VKCALL(vkCreateInstance(&info,NULL,&instance));
+     VkPhysicalDevice gpus[16];uint32_t count=16;
+@@ -93,7 +93,10 @@
+     const float pri=1.0;
+     VkDeviceQueueCreateInfo qi={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=family,.queueCount=1,.pQueuePriorities=&pri};
+     VkPhysicalDeviceFeatures enable={.independentBlend=VK_TRUE};
+-    VkDeviceCreateInfo di={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&qi,.pEnabledFeatures=&enable};
++    const char *ext=VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
++    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,.dynamicRenderingLocalRead=VK_TRUE};
++    VkPhysicalDeviceDynamicRenderingFeatures dynamic={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,.pNext=&local,.dynamicRendering=VK_TRUE};
++    VkDeviceCreateInfo di={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&qi,.pEnabledFeatures=&enable,.pNext=&dynamic,.enabledExtensionCount=1,.ppEnabledExtensionNames=&ext};
+     VKCALL(vkCreateDevice(gpu,&di,NULL,&dev));vkGetDeviceQueue(dev,family,0,&queue);
+     VkCommandPoolCreateInfo pi={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=family};
+     VKCALL(vkCreateCommandPool(dev,&pi,NULL,&command_pool));
+@@ -151,7 +154,7 @@
+           .mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST,.addressModeU=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,.addressModeV=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+         VKCALL(vkCreateSampler(dev,&sm,NULL,&p->sampler));
+     }
+-    VkDescriptorImageInfo img={p->sampler,p->scene.view,p->tile?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++    VkDescriptorImageInfo img={p->sampler,p->scene.view,p->tile?VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+     VkWriteDescriptorSet w={.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.dstSet=p->set,.dstBinding=0,.descriptorCount=1,.descriptorType=type,.pImageInfo=&img};
+     vkUpdateDescriptorSets(dev,1,&w,0,NULL);
+ }
+@@ -170,6 +173,12 @@
+     VkGraphicsPipelineCreateInfo ci={.sType=VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,.stageCount=2,.pStages=stages,.pVertexInputState=&vi,.pInputAssemblyState=&ia,
+         .pViewportState=&vs,.pRasterizationState=&rs,.pMultisampleState=&ms,.pColorBlendState=&blend,.layout=p->pipeline_layout,
+         .renderPass=(p->tile || scene)?p->scene_target.pass:p->compose_target.pass,.subpass=0};
++    VkFormat formats[2]={color_format,final_format};
++    uint32_t locations[2]={0,1},inputs[2]={0,VK_ATTACHMENT_UNUSED};
++    VkRenderingInputAttachmentIndexInfoKHR input_indices={.sType=VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR,.colorAttachmentCount=2,.pColorAttachmentInputIndices=inputs};
++    VkRenderingAttachmentLocationInfoKHR output_locations={.sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,.pNext=&input_indices,.colorAttachmentCount=2,.pColorAttachmentLocations=locations};
++    VkPipelineRenderingCreateInfo rendering={.sType=VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,.pNext=&output_locations,.colorAttachmentCount=2,.pColorAttachmentFormats=formats};
++    if(p->tile){ci.renderPass=VK_NULL_HANDLE;ci.pNext=&rendering;}
+     VkPipeline result;VKCALL(vkCreateGraphicsPipelines(dev,VK_NULL_HANDLE,1,&ci,NULL,&result));return result;
+ }
+ static VkCommandBuffer begin_cmd(void) {
+@@ -181,14 +190,31 @@
+     VkRenderPassBeginInfo ri={.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,.renderPass=target.pass,.framebuffer=target.fb,.renderArea={{0,0},{width,height}}};
+     vkCmdBeginRenderPass(cb,&ri,VK_SUBPASS_CONTENTS_INLINE);
+ }
++static void image_transition(VkCommandBuffer cb, VkImage image,VkImageLayout old_layout,VkImageLayout new_layout,VkPipelineStageFlags src,VkPipelineStageFlags dst,VkAccessFlags src_access,VkAccessFlags dst_access){
++    VkImageMemoryBarrier ib={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,.srcAccessMask=src_access,.dstAccessMask=dst_access,.oldLayout=old_layout,.newLayout=new_layout,
++        .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=image,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
++    vkCmdPipelineBarrier(cb,src,dst,0,0,NULL,0,NULL,1,&ib);
++}
++static void begin_local_rendering(VkCommandBuffer cb,Path *p){
++    VkImageLayout local=VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
++    image_transition(cb,p->scene.image,VK_IMAGE_LAYOUT_UNDEFINED,local,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,0,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
++    image_transition(cb,p->output.image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,0,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
++    VkRenderingAttachmentInfo a[2]={{.sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,.imageView=p->scene.view,.imageLayout=local,.loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,.storeOp=VK_ATTACHMENT_STORE_OP_DONT_CARE},
++        {.sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,.imageView=p->output.view,.imageLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,.loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE,.storeOp=VK_ATTACHMENT_STORE_OP_STORE}};
++    VkRenderingInfo rendering={.sType=VK_STRUCTURE_TYPE_RENDERING_INFO,.renderArea={{0,0},{width,height}},.layerCount=1,.colorAttachmentCount=2,.pColorAttachments=a};
++    vkCmdBeginRendering(cb,&rendering);
++    uint32_t inputs[2]={0,VK_ATTACHMENT_UNUSED};
++    VkRenderingInputAttachmentIndexInfoKHR remap={.sType=VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR,.colorAttachmentCount=2,.pColorAttachmentInputIndices=inputs};
++    PFN_vkCmdSetRenderingInputAttachmentIndicesKHR set_indices=(void*)vkGetDeviceProcAddr(dev,"vkCmdSetRenderingInputAttachmentIndicesKHR");NEED(set_indices,"no local read command");set_indices(cb,&remap);
++}
+ static Path make_path(int tile) {
+     Path p={.tile=tile};
+     p.scene=make_image(color_format,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|(tile?VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT:VK_IMAGE_USAGE_SAMPLED_BIT));
+     p.output=make_image(final_format,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+-    p.scene_target=make_target(&p,1);if(!tile)p.compose_target=make_target(&p,0);
++    if(!tile){p.scene_target=make_target(&p,1);p.compose_target=make_target(&p,0);}
+     p.vert=module("scene.vert.spv");p.scene_shader=module("scene.frag.spv");p.compose_shader=module(tile?"local.frag.spv":"sampled.frag.spv");
+     descriptors(&p);p.scene_pipeline=pipeline(&p,1);p.compose_pipeline=pipeline(&p,0);
+-    VkCommandBuffer cb=begin_cmd();begin_pass(cb,p.scene_target);vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,p.scene_pipeline);vkCmdDraw(cb,3,1,0,0);
++    VkCommandBuffer cb=begin_cmd();if(tile)begin_local_rendering(cb,&p);else begin_pass(cb,p.scene_target);vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,p.scene_pipeline);vkCmdDraw(cb,3,1,0,0);
+     if(tile) {
+         VkMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=local_dependency.srcAccessMask,.dstAccessMask=local_dependency.dstAccessMask};
+         vkCmdPipelineBarrier(cb,local_dependency.srcStageMask,local_dependency.dstStageMask,local_dependency.dependencyFlags,1,&barrier,0,NULL,0,NULL);
+@@ -197,7 +223,11 @@
+     }
+     vkCmdBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,p.compose_pipeline);
+     vkCmdBindDescriptorSets(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,p.pipeline_layout,0,1,&p.set,0,NULL);vkCmdDraw(cb,3,1,0,0);
+-    vkCmdEndRenderPass(cb);VKCALL(vkEndCommandBuffer(cb));p.commands=cb;return p;
++    if(tile){
++        vkCmdEndRendering(cb);
++        image_transition(cb,p.output.image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT);
++    }else{vkCmdEndRenderPass(cb);}
++    VKCALL(vkEndCommandBuffer(cb));p.commands=cb;return p;
+ }
+ static void submit(VkCommandBuffer cb) {
+     VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cb};

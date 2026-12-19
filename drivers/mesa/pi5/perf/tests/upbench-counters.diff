@@ -1,0 +1,61 @@
+--- upbench-orig.cpp	2026-12-19 04:18:16
++++ upbench.cpp	2026-12-19 04:18:16
+@@ -241,8 +241,21 @@
+ 	VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES}; f11.storageBuffer16BitAccess = VK_TRUE; f11.pNext = &f12;
+ 	VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR}; pe.pipelineExecutableInfo = VK_TRUE; pe.pNext = &f11;
+ 	VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2}; f2.features.shaderInt16 = VK_TRUE; f2.pNext = &pe;
+-	const char *exts[] = {"VK_KHR_pipeline_executable_properties"};
+-	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.pNext = &f2; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci; dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = exts;
++	const char *exts[] = {"VK_KHR_pipeline_executable_properties", "VK_KHR_performance_query"};
++	// claude-perf addition: UPB_COUNTERS=list|name,name,... adds a V3D performance-counter pass after the timing.
++	const char *want = getenv("UPB_COUNTERS"); std::vector<uint32_t> cidx; std::vector<std::string> cname;
++	VkPhysicalDevicePerformanceQueryFeaturesKHR pqf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PERFORMANCE_QUERY_FEATURES_KHR}; pqf.performanceCounterQueryPools = VK_TRUE;
++	if (want) {
++		pqf.pNext = f2.pNext; f2.pNext = &pqf;
++		auto pEnum = (PFN_vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR)gipa(v.inst, "vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR");
++		uint32_t nc = 0; pEnum(v.phys, 0, &nc, nullptr, nullptr);
++		std::vector<VkPerformanceCounterKHR> cs(nc, {VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_KHR}); std::vector<VkPerformanceCounterDescriptionKHR> dsc(nc, {VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_DESCRIPTION_KHR});
++		pEnum(v.phys, 0, &nc, cs.data(), dsc.data()); std::string w = std::string(",") + want + ",";
++		for (uint32_t i = 0; i < nc; i++) { if (!strcmp(want, "list")) printf("COUNTER %u %s\n", i, dsc[i].name);
++			else if (w.find("," + std::string(dsc[i].name) + ",") != std::string::npos) { cidx.push_back(i); cname.push_back(dsc[i].name); } }
++		if (!strcmp(want, "list")) exit(0);
++	}
++	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; dci.pNext = &f2; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci; dci.enabledExtensionCount = want ? 2 : 1; dci.ppEnabledExtensionNames = exts;
+ 	CHECK(vkCreateDevice(v.phys, &dci, nullptr, &v.dev)); vkGetDeviceQueue(v.dev, 0, 0, &v.q);
+ 	VkDevice d = v.dev;
+ 
+@@ -365,6 +378,34 @@
+ 	std::sort(all.begin(), all.end());
+ 	auto at = [&](double f) { return all[std::min(all.size() - 1, size_t(f * all.size()))]; };
+ 	printf("GPU_MS median=%.4f p10=%.4f p90=%.4f min=%.4f n=%zu dispatch=%ux%u out=%ux%u in=%ux%u\n", at(0.5), at(0.1), at(0.9), all.front(), all.size(), gx, gy, ow, oh, in.w, in.h);
++	if (!cidx.empty()) {
++		VkQueryPoolPerformanceCreateInfoKHR pci{VK_STRUCTURE_TYPE_QUERY_POOL_PERFORMANCE_CREATE_INFO_KHR}; pci.queueFamilyIndex = 0; pci.counterIndexCount = uint32_t(cidx.size()); pci.pCounterIndices = cidx.data();
++		VkQueryPoolCreateInfo pq{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; pq.pNext = &pci; pq.queryType = VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR; pq.queryCount = 1;
++		VkQueryPool ppool; CHECK(vkCreateQueryPool(d, &pq, nullptr, &ppool));
++		auto pPasses = (PFN_vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR)gipa(v.inst, "vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR");
++		auto pAcq = (PFN_vkAcquireProfilingLockKHR)gipa(v.inst, "vkAcquireProfilingLockKHR");
++		auto pBeginQ = (PFN_vkCmdBeginQuery)gipa(v.inst, "vkCmdBeginQuery"); auto pEndQ = (PFN_vkCmdEndQuery)gipa(v.inst, "vkCmdEndQuery");
++		uint32_t passes = 1; pPasses(v.phys, &pci, &passes);
++		VkAcquireProfilingLockInfoKHR li{VK_STRUCTURE_TYPE_ACQUIRE_PROFILING_LOCK_INFO_KHR}; li.timeout = UINT64_MAX; if (pAcq) pAcq(d, &li);
++		for (uint32_t ps = 0; ps < passes; ++ps) {
++			begin(); vkCmdResetQueryPool(cb, ppool, 0, 1); CHECK(vkEndCommandBuffer(cb));
++			{ VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cb; CHECK(vkQueueSubmit(v.q, 1, &si, fence)); CHECK(vkWaitForFences(d, 1, &fence, VK_TRUE, UINT64_MAX)); CHECK(vkResetFences(d, 1, &fence)); CHECK(vkResetCommandBuffer(cb, 0)); }
++			begin(); pBeginQ(cb, ppool, 0, 0);
++			vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
++			vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 2, ds, 0, nullptr);
++			vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &pc);
++			for (int i = 0; i < iters; ++i) { vkCmdDispatch(cb, gx, gy, 1);
++				VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++				vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr); }
++			pEndQ(cb, ppool, 0); CHECK(vkEndCommandBuffer(cb));
++			VkPerformanceQuerySubmitInfoKHR pqs{VK_STRUCTURE_TYPE_PERFORMANCE_QUERY_SUBMIT_INFO_KHR}; pqs.counterPassIndex = ps;
++			VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.pNext = &pqs; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
++			CHECK(vkQueueSubmit(v.q, 1, &si, fence)); CHECK(vkWaitForFences(d, 1, &fence, VK_TRUE, UINT64_MAX)); CHECK(vkResetFences(d, 1, &fence)); CHECK(vkResetCommandBuffer(cb, 0));
++		}
++		std::vector<VkPerformanceCounterResultKHR> res(cidx.size());
++		CHECK(vkGetQueryPoolResults(d, ppool, 0, 1, res.size() * sizeof(res[0]), res.data(), res.size() * sizeof(res[0]), VK_QUERY_RESULT_WAIT_BIT));
++		printf("COUNTERS per_dispatch passes=%u", passes); for (size_t i = 0; i < res.size(); ++i) printf(" %s=%llu", cname[i].c_str(), (unsigned long long)(res[i].uint64 / iters)); printf("\n");
++	}
+ 
+ 	begin();
+ 	barrier(dst, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);

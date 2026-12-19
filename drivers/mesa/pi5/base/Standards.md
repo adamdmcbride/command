@@ -165,4 +165,3 @@ The [independent GL reader](verify/pass.log) matched 288 recorded resource bindi
 | 3 | Finish general 16K texture and renderbuffer support plus shader precision. Validate each GL level through 4.6 without forcing version strings. | 🟡 In progress |
 | 4 | Check desktop presentation, recovery, memory stability and performance against stock on a single release candidate. | 🟡 Pending |
 | 5 | Run the applicable Vulkan, GL and ES suites from the beginning on the final pinned builds. | ⚪ Deferred |
-

@@ -1,0 +1,54 @@
+diff -ru a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+--- a/src/intel/compiler/elk/elk_fs.cpp	2026-12-18 21:32:31
++++ b/src/intel/compiler/elk/elk_fs.cpp	2026-12-18 21:32:31
+@@ -7015,7 +7015,11 @@
+       if (first >= 0)
+          v[simd]->import_uniforms(v[first].get());
+ 
+-      const bool allow_spilling = first < 0 || nir->info.workgroup_size_variable;
++      /* Command: let SIMD16 spill on Haswell, so elk_simd_select can weigh it against SIMD8 (see there). */
++      const char *command_wide = getenv("COMMAND_SIMD_WIDE");
++      const bool allow_spilling = first < 0 || nir->info.workgroup_size_variable ||
++         (simd == 1 && compiler->devinfo->platform == INTEL_PLATFORM_HSW &&
++          (!command_wide || atoi(command_wide) != 0));
+ 
+       if (v[simd]->run_cs(allow_spilling)) {
+          cs_fill_push_const_info(compiler->devinfo, prog_data);
+diff -ru a/src/intel/compiler/elk/elk_simd_selection.cpp b/src/intel/compiler/elk/elk_simd_selection.cpp
+--- a/src/intel/compiler/elk/elk_simd_selection.cpp	2026-12-18 21:31:58
++++ b/src/intel/compiler/elk/elk_simd_selection.cpp	2026-12-18 21:32:07
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <stdlib.h>
+ #include "elk_private.h"
+ #include "compiler/shader_info.h"
+ #include "intel/dev/intel_debug.h"
+@@ -145,9 +146,26 @@
+    }
+ }
+ 
++/* Command: on Haswell a SIMD16 compute shader that spills a little still beats its SIMD8 twin when the
++ * shader is latency bound (measured: the ray-query walker, 28:46 spills:fills, 20% faster than SIMD8 with no
++ * spills). COMMAND_SIMD_WIDE=0 restores the upstream choice for comparison.
++ */
++static bool
++command_prefer_wide(void)
++{
++   static const int wide = [] {
++      const char *v = getenv("COMMAND_SIMD_WIDE");
++      return v ? atoi(v) : 1;
++   }();
++   return wide != 0;
++}
++
+ int
+ elk_simd_select(const struct elk_simd_selection_state &state)
+ {
++   if (command_prefer_wide() && state.devinfo && state.devinfo->platform == INTEL_PLATFORM_HSW &&
++       state.compiled[1] && !state.spilled[0])
++      return 1;
+    for (int i = SIMD_COUNT - 1; i >= 0; i--) {
+       if (state.compiled[i] && !state.spilled[i])
+          return i;

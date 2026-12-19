@@ -1,0 +1,172 @@
+KWin v6.6.2 + 0001-0005: release a DRM plane's old framebuffers (backport of upstream 12cb69bf,
+"backends/drm: make framebuffer caching less aggressive", KDE bug 513538).
+
+DrmPlane::setCurrentBuffer kept the last four *distinct* framebuffers per plane in
+m_lastBuffers and never dropped them, also after the plane was turned off. A framebuffer
+holds its GEM object, so every swapchain KWin replaced and every client buffer it scanned
+out stayed allocated until four newer distinct buffers came by on that same plane. On the
+Raspberry Pi 5 those are vc4 CMA buffers. The fix keeps the framebuffers of the last four
+page flips and none once the plane is disabled. mockDrmTest gains testFramebufferRelease.
+Apply after 0005: git apply 0006-drm-plane-framebuffer-release.patch
+
+diff --git a/autotests/drm/mockDrmTest.cpp b/autotests/drm/mockDrmTest.cpp
+index ab0e699..6a509fa 100644
+--- a/autotests/drm/mockDrmTest.cpp
++++ b/autotests/drm/mockDrmTest.cpp
+@@ -16,6 +16,7 @@
+ #include "core/outputlayer.h"
+ #include "core/session.h"
+ #include "drm_backend.h"
++#include "drm_buffer.h"
+ #include "drm_connector.h"
+ #include "drm_crtc.h"
+ #include "drm_egl_backend.h"
+@@ -28,6 +29,7 @@
+ 
+ #include <drm_fourcc.h>
+ #include <fcntl.h>
++#include <sys/eventfd.h>
+ #include <sys/utsname.h>
+ 
+ using namespace KWin;
+@@ -87,6 +89,7 @@ private Q_SLOTS:
+     void testModeset_data();
+     void testModeset();
+     void testVrrChange();
++    void testFramebufferRelease();
+ };
+ 
+ static void verifyCleanup(MockGpu *mockGpu)
+@@ -488,5 +491,89 @@ void DrmTest::testVrrChange()
+     QVERIFY(output->capabilities() & BackendOutput::Capability::Vrr);
+ }
+ 
++void DrmTest::testFramebufferRelease()
++{
++    // A plane keeps the framebuffers of its last four page flips, so that a buffer the
++    // hardware may still read is not removed under it. It must not keep more: stock 6.6.2
++    // kept the last four *distinct* framebuffers per plane until they were replaced, also
++    // after the plane was turned off. That held a whole old swapchain, or a closed
++    // fullscreen client's scanned-out buffers, forever (CMA on the Raspberry Pi 5).
++    const auto session = Session::create(Session::Type::Noop);
++    const auto backend = std::make_unique<DrmBackend>(session.get());
++    const auto mockGpu = findPrimaryDevice(0);
++    if (!mockGpu) {
++        QSKIP("no DRM primary node to mock");
++    }
++    mockGpu->planes << std::make_shared<MockPlane>(mockGpu.get(), PlaneType::Primary, 0);
++    auto gpu = std::make_unique<DrmGpu>(backend.get(), mockGpu->fd, DrmDevice::open(mockGpu->devNode));
++    QVERIFY(gpu->atomicModeSetting());
++    auto plane = std::make_unique<DrmPlane>(gpu.get(), mockGpu->planes.front()->id);
++    const qsizetype baseline = mockGpu->fbs.size();
++
++    const auto makeFramebuffer = [&]() {
++        const uint32_t handles[4] = {1, 0, 0, 0};
++        const uint32_t pitches[4] = {1920 * 4, 0, 0, 0};
++        const uint32_t offsets[4] = {0, 0, 0, 0};
++        uint32_t id = 0;
++        drmModeAddFB2(mockGpu->fd, 1920, 1080, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &id, 0);
++        // a valid read fence, so the framebuffer does not ask a (missing) dma-buf for one
++        return std::make_shared<DrmFramebuffer>(std::make_shared<DrmFramebufferData>(gpu.get(), id, nullptr), nullptr, FileDescriptor{eventfd(0, EFD_CLOEXEC)});
++    };
++    const auto live = [&]() {
++        return mockGpu->fbs.size() - baseline;
++    };
++
++    // a double-buffered swapchain flipping on the plane: both buffers stay
++    {
++        auto a = makeFramebuffer();
++        auto b = makeFramebuffer();
++        for (int i = 0; i < 4; i++) {
++            plane->setCurrentBuffer(i % 2 ? b : a);
++        }
++        a.reset();
++        b.reset();
++        QCOMPARE(live(), 2);
++    }
++
++    // a new swapchain replaces it: the old one is gone after four flips of the new one
++    {
++        auto c = makeFramebuffer();
++        auto d = makeFramebuffer();
++        for (int i = 0; i < 4; i++) {
++            plane->setCurrentBuffer(i % 2 ? d : c);
++        }
++        c.reset();
++        d.reset();
++        QCOMPARE(live(), 2);
++    }
++
++    // direct scanout of a client's buffers, then back to the compositor's buffers: the
++    // client's buffers are released four flips later
++    {
++        auto e = makeFramebuffer();
++        auto f = makeFramebuffer();
++        auto g = makeFramebuffer();
++        auto h = makeFramebuffer();
++        plane->setCurrentBuffer(e);
++        plane->setCurrentBuffer(f);
++        e.reset();
++        f.reset();
++        for (int i = 0; i < 4; i++) {
++            plane->setCurrentBuffer(i % 2 ? h : g);
++        }
++        g.reset();
++        h.reset();
++        QCOMPARE(live(), 2);
++    }
++
++    // turning the plane off releases everything it kept
++    plane->setCurrentBuffer(nullptr);
++    QCOMPARE(live(), 0);
++
++    plane.reset();
++    gpu.reset();
++    verifyCleanup(mockGpu.get());
++}
++
+ QTEST_GUILESS_MAIN(DrmTest)
+ #include "mockDrmTest.moc"
+diff --git a/src/backends/drm/drm_plane.cpp b/src/backends/drm/drm_plane.cpp
+index 41e5f98..647b2e6 100644
+--- a/src/backends/drm/drm_plane.cpp
++++ b/src/backends/drm/drm_plane.cpp
+@@ -247,9 +247,15 @@ void DrmPlane::setCurrentBuffer(const std::shared_ptr<DrmFramebuffer> &b)
+     }
+ 
+     m_current = b;
+-    if (b && !m_lastBuffers.contains(b->data())) {
+-        m_lastBuffers.prepend(b->data());
++    // Keep the framebuffers of the last four page flips alive, not the last four distinct
++    // ones, and none once the plane is off. Holding four distinct buffers per plane forever
++    // kept a whole old swapchain, or a closed fullscreen client's scanned-out buffers, on
++    // every plane KWin ever used (upstream 12cb69bf, KDE bug 513538).
++    if (b) {
++        m_lastBuffers.push_front(b->data());
+         m_lastBuffers.resize(4);
++    } else {
++        m_lastBuffers.clear();
+     }
+ }
+ 
+diff --git a/src/backends/drm/drm_plane.h b/src/backends/drm/drm_plane.h
+index 036e661..248db40 100644
+--- a/src/backends/drm/drm_plane.h
++++ b/src/backends/drm/drm_plane.h
+@@ -16,6 +16,7 @@
+ #include <QMap>
+ #include <QPoint>
+ #include <QSize>
++#include <deque>
+ #include <memory>
+ #include <qobjectdefs.h>
+ 
+@@ -110,7 +111,7 @@ public:
+ 
+ private:
+     std::shared_ptr<DrmFramebuffer> m_current;
+-    QList<std::shared_ptr<DrmFramebufferData>> m_lastBuffers;
++    std::deque<std::shared_ptr<DrmFramebufferData>> m_lastBuffers;
+ 
+     QHash<uint32_t, QList<uint64_t>> m_supportedFormats;
+     QHash<uint32_t, QList<uint64_t>> m_lowBandwidthFormats;

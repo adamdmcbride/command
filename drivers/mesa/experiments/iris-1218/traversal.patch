@@ -1,0 +1,514 @@
+diff --git a/command_bvh_shader.cpp b/command_bvh_shader.cpp
+index 737fab41d7c933f6f83c26ab6eb07bce693f9b75..b7bb3648163ebf9b185120eec30deb1647b7d852 100644
+--- a/command_bvh_shader.cpp
++++ b/command_bvh_shader.cpp
+@@ -274,8 +274,9 @@ shared uint visibility[128];
+       // Also invalidate when an ordered allocation is rebuilt without sorting.
+       dst.w[12]=0;
+ #endif
+-#ifdef COMMAND_COMPACT_BVH
++#if defined(COMMAND_COMPACT_BVH) || defined(COMMAND_QUAD_BVH)
+       // A rebuild can replace a previously ordered BLAS in the same allocation.
++      // Stale sidecar fields would send traversal past the new tree.
+       dst.w[10]=0; dst.w[11]=0;
+ #endif
+    }
+diff --git a/compute/CMakeLists.txt b/compute/CMakeLists.txt
+index bd79c2d30f47cd48aa80438d8ae9b2e74bb250f4..db271652dd070fc5b09c385cfe6739ca4d703b5a 100644
+--- a/compute/CMakeLists.txt
++++ b/compute/CMakeLists.txt
+@@ -39,6 +39,9 @@ if(COMMAND_QUERY_VULKAN_REPLAY)
+     target_compile_definitions(device-query-probe PRIVATE COMMAND_COMPACT_BVH)
+     target_compile_definitions(vulkan-queries PRIVATE COMMAND_COMPACT_BVH)
+   endif()
++  if(COMMAND_QUERY_QUAD)
++    target_compile_definitions(vulkan-queries PRIVATE COMMAND_QUAD_BVH)
++  endif()
+   target_link_libraries(device-query-probe PRIVATE Vulkan::Vulkan)
+ endif()
+ option(COMMAND_QUERY_SNAPSHOT "Diagnostic readback of a single frame of ray queries" OFF)
+@@ -65,6 +68,10 @@ if(COMMAND_QUERY_TEMPORAL)
+ endif()
+ option(COMMAND_QUERY_STEP_TRAVERSAL "Rejoin traversal lanes after each internal node and reuse sibling links" OFF)
+ option(COMMAND_QUERY_MASKED_STEP "Use integer child masks and one loop rejoin for step traversal" OFF)
++set(COMMAND_QUERY_LEAN "0" CACHE STRING "Measurement only: constant hit fields")
++option(COMMAND_QUERY_STUB "Measurement only: no traversal" OFF)
++option(COMMAND_QUERY_QUAD_WALK "Experiment: let traversal read the quad sidecar" ON)
++option(COMMAND_QUERY_QUAD "Experiment: 64-byte quantized grandchild sidecar (replay builds it on the CPU)" OFF)
+ option(COMMAND_QUERY_PRUNE "Skip a deferred interior branch behind a closer hit" OFF)
+ option(COMMAND_QUERY_NODE_METRICS "Collect sampled node and subgroup counts in proof shaders" OFF)
+ if(COMMAND_QUERY_NODE_METRICS)
+@@ -221,7 +228,7 @@ if(NOT PREPARED)
+   endif()
+   add_custom_command(OUTPUT ${headers}
+     COMMAND "${CMAKE_COMMAND}" -DCOMPACT_BVH=${COMMAND_QUERY_COMPACT_BVH} -DRELAY=${COMMAND_QUERY_RELAY} -DSNAPSHOT=${COMMAND_QUERY_SNAPSHOT} -DOPEN_AXIAL_ORIGIN=${COMMAND_QUERY_OPEN_AXIAL_ORIGIN}
+-      -DPRUNE=${COMMAND_QUERY_PRUNE} -DNODE_METRICS=${COMMAND_QUERY_NODE_METRICS} -DCOMMIT_PRUNE=${COMMAND_QUERY_COMMIT_PRUNE}
++      -DSTUB=${COMMAND_QUERY_STUB} -DQUAD=${COMMAND_QUERY_QUAD} -DQUAD_WALK=${COMMAND_QUERY_QUAD_WALK} -DLEAN=${COMMAND_QUERY_LEAN} -DPRUNE=${COMMAND_QUERY_PRUNE} -DNODE_METRICS=${COMMAND_QUERY_NODE_METRICS} -DCOMMIT_PRUNE=${COMMAND_QUERY_COMMIT_PRUNE}
+       -DTEMPORAL=${COMMAND_QUERY_TEMPORAL} -DSTEP_TRAVERSAL=${COMMAND_QUERY_STEP_TRAVERSAL} -DMASKED_STEP=${COMMAND_QUERY_MASKED_STEP} -DPROJECTED_DEPTH=${COMMAND_QUERY_PROJECTED_DEPTH} -DSELECT_TRAVERSAL=${COMMAND_QUERY_SELECT} -DSAH_BINS=${COMMAND_QUERY_SAH_BINS}
+       -DSINGLETON_LEAVES=${COMMAND_QUERY_SINGLETON_LEAVES} -DSAH_LEVELS=${COMMAND_QUERY_SAH_LEVELS} -DMSB_STACK=${COMMAND_QUERY_MSB_STACK} -DPAIR_SLAB=${COMMAND_QUERY_PAIR_SLAB} -DQUERY=$<TARGET_FILE:emit-query> -DBUILDER=$<TARGET_FILE:emit-builder>
+       -DORDER=$<TARGET_FILE:emit-order> -DEMBED=$<TARGET_FILE:embed> -DGLSLANG=${GLSLANG}
+@@ -466,6 +473,9 @@ if(COMMAND_QUERY_DEVICE_BUILD)
+   target_compile_definitions(command_compute PRIVATE COMMAND_DEVICE_BUILD)
+ endif()
+ target_compile_definitions(command_compute PRIVATE COMMAND_AUXILIARY COMMAND_WIDE COMMAND_MESA_ORDER_KERNEL)
++if(COMMAND_QUERY_QUAD)
++  target_compile_definitions(command_compute PRIVATE COMMAND_QUAD_BVH)
++endif()
+ target_include_directories(command_compute PRIVATE "${out}" "${PREPARED}" "${here}" "${here}/.." "${VULKAN_HEADERS}")
+ if(TARGET headers)
+   add_dependencies(command_compute headers)
+diff --git a/compute/generate.cmake b/compute/generate.cmake
+index e548e1d70dd6c3645276902a0b6c9e2adce43187..2c05ea6b70a7a31ca849b3f239aed2a9c3317428 100644
+--- a/compute/generate.cmake
++++ b/compute/generate.cmake
+@@ -15,6 +15,9 @@ foreach(mode IN LISTS variants)
+   if(COMPACT_BVH)
+     list(APPEND flag -DCOMMAND_COMPACT_BVH)
+   endif()
++  if(QUAD AND NOT QUAD_WALK STREQUAL "OFF")
++    list(APPEND flag -DCOMMAND_QUAD_BVH)
++  endif()
+   if(PAIR_SLAB)
+     list(APPEND flag -DCOMMAND_PAIR_SLAB)
+   endif()
+@@ -24,6 +27,14 @@ foreach(mode IN LISTS variants)
+   if(MASKED_STEP)
+     list(APPEND flag -DCOMMAND_MASKED_STEP)
+   endif()
++  if(LEAN STREQUAL "1")
++    list(APPEND flag -DCOMMAND_LEAN_TEST)
++  elseif(LEAN STREQUAL "2")
++    list(APPEND flag -DCOMMAND_LEAN_TEST2)
++  endif()
++  if(STUB)
++    list(APPEND flag -DCOMMAND_STUB_TRAVERSAL)
++  endif()
+   if(PRUNE)
+     list(APPEND flag -DCOMMAND_PRUNE)
+   endif()
+@@ -63,6 +74,9 @@ foreach(mode IN LISTS variants)
+ endforeach()
+ foreach(kernel BUILDER ORDER)
+   set(flag -DCOMMAND_WIDE)
++  if(QUAD)
++    list(APPEND flag -DCOMMAND_QUAD_BVH)
++  endif()
+   if(TEMPORAL)
+     list(APPEND flag -DCOMMAND_TEMPORAL)
+   endif()
+diff --git a/compute/order_steps.h b/compute/order_steps.h
+index e2c57adea7cbef423ffbda8806ac367eecf3c5d8..bf958e59f9c3ae0bfc5356070046493e49ea5dc2 100644
+--- a/compute/order_steps.h
++++ b/compute/order_steps.h
+@@ -66,5 +66,12 @@ inline void schedule(Pass &pass, VkBuildAccelerationStructureFlagsKHR flags, Run
+         run(pass.level);
+         if(pass.level<=128)break;
+     }
++#ifdef COMMAND_QUAD_BVH
++    // Experiment: grandchild records are read from the finished tree.
++    // Invocation 0 also writes the header words, so run it for every BLAS.
++    pass.level=pass.capacity+4;
++    run(pass.capacity/4>1?pass.capacity/4:1);
++    pass.level=0;
++#endif
+ }
+ }
+diff --git a/compute/quad_reference.h b/compute/quad_reference.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b7d64f97a4331786323473955b8ece8cc0f933f
+--- /dev/null
++++ b/compute/quad_reference.h
+@@ -0,0 +1,93 @@
++// SPDX-License-Identifier: MIT
++// Experiment: reference encoder for the 64-byte quantized grandchild sidecar,
++// built on the CPU for offline replays of trusted CQR captures.
++#pragma once
++#include "query_stream.h"
++#include <cmath>
++#include <cstring>
++#include <limits>
++#ifndef QUAD_MIN_CAP
++#define QUAD_MIN_CAP 512u
++#endif
++#ifndef QUAD_LIMIT_DIV
++#define QUAD_LIMIT_DIV 4u
++#endif
++namespace cq::quad_reference {
++using namespace std;
++
++// Record i (16 words) describes the four grandchildren 4i..4i+3 of node i:
++// words 0-2 FP32 base per axis, word 3 biased exponents (8 bits per axis)
++// and a 4-bit valid mask at bit 24, words 4-15 hold 24 16-bit offsets
++// (per child: lo.x lo.y lo.z hi.x hi.y hi.z, two per word, low half first).
++// Every decoded box encloses its exact box under FP32 evaluation of
++// base + float(q) * 2^e, which is exact in the product and rounds once.
++inline size_t words(const Stream::Tree& tree) {
++    return !tree.top && tree.p[9]/64u>=QUAD_MIN_CAP ? size_t(tree.p[9]/64u)*4 : 0;
++}
++inline U append(const Stream::Tree& tree, U* dst, size_t* rejected = nullptr) {
++    dst[10]=dst[11]=0;
++    if(!words(tree))return 0;
++    const U start=(tree.size+3u)&~3u;
++    const U cap=tree.p[9]/64u, limit=QUAD_LIMIT_DIV ? cap/QUAD_LIMIT_DIV : 0u;
++    dst[10]=start/4u;
++    dst[11]=limit;
++    U used=0;
++    for(U i=0;i<limit;++i){
++        U *out=dst+start+16*i;
++        fill_n(out,16,0u);
++        if(i==0)continue;
++        const U *n=tree.p+16*i;
++        float lo[4][3]{},hi[4][3]{};
++        U valid=0; bool ok=true;
++        for(U c=0;c<2&&ok;++c){
++            U link=n[12+c],mask=n[14+c];
++            if(!mask)continue;
++            if(mask!=255||link!=(((16u*(2*i+c))<<2)|1u)){ok=false;break;}
++            const U *m=tree.p+16*(2*i+c);
++            for(U k=0;k<2;++k){
++                U gl=m[12+k],gm=m[14+k],gi=4*i+2*c+k;
++                if(!gm)continue;
++                if(gm!=255||gl!=(((16u*gi)<<2)|1u)){ok=false;break;}
++                memcpy(lo[2*c+k],m+6*k,12);
++                memcpy(hi[2*c+k],m+6*k+3,12);
++                valid|=1u<<(2*c+k);
++            }
++        }
++        if(!ok||!valid){if(rejected&&!ok)++*rejected;continue;}
++        float base[3]; U eb[3]; U qv[4][6]{};
++        for(int a=0;a<3&&ok;++a){
++            float l=numeric_limits<float>::infinity(),h=-l;
++            for(U k=0;k<4;++k)if(valid>>k&1){
++                if(!isfinite(lo[k][a])||!isfinite(hi[k][a])||lo[k][a]>hi[k][a]){ok=false;break;}
++                l=min(l,lo[k][a]);h=max(h,hi[k][a]);
++            }
++            if(!ok)break;
++            base[a]=l;
++            double span=double(h)-double(l);
++            int e=span==0?-126:max(-126,ilogb(span)-15);
++            auto at=[&](U x){return base[a]+float(x)*ldexpf(1.f,e);};
++            while(e<=127 && (ldexp(65535.,e)<span || at(65535)<h))++e;
++            if(e>127){ok=false;break;}
++            eb[a]=U(e+127);
++            for(U k=0;k<4;++k)if(valid>>k&1){
++                double g0=ldexp(double(lo[k][a])-l,-e),g1=ldexp(double(hi[k][a])-l,-e);
++                U ql=U(min(65535.,max(0.,floor(g0))));
++                while(ql&&at(ql)>lo[k][a])--ql;
++                U qh=U(min(65535.,max(0.,ceil(g1))));
++                while(qh<65535&&at(qh)<hi[k][a])++qh;
++                if(at(ql)>lo[k][a]||at(qh)<hi[k][a]||!isfinite(at(qh))){ok=false;break;}
++                qv[k][a]=ql;qv[k][3+a]=qh;
++            }
++        }
++        if(!ok){if(rejected)++*rejected;continue;}
++        memcpy(out,base,12);
++        out[3]=eb[0]|eb[1]<<8|eb[2]<<16|valid<<24;
++        for(U k=0;k<4;++k)for(U v=0;v<6;++v){
++            U idx=6*k+v;
++            out[4+idx/2]|=qv[k][v]<<(16*(idx&1));
++        }
++        ++used;
++    }
++    return used;
++}
++} // namespace cq::quad_reference
+diff --git a/compute/spatial.cpp b/compute/spatial.cpp
+index 36ba9af5c49cdf13f8e76b1b6f7a9a9e8187f387..c75a05467c1e834ed805c545ea4b905df72679dd 100644
+--- a/compute/spatial.cpp
++++ b/compute/spatial.cpp
+@@ -222,6 +222,72 @@ void main(){
+          uvec2 x=tile[2*lane],y=tile[2*lane+1];
+          b.w[a]=x.x;b.w[a+1]=x.y;b.w[a+2]=y.x;b.w[a+3]=y.y;
+       }
++   } else if(p.level==p.cap+4) {
++#ifdef COMMAND_QUAD_BVH
++      // Experiment: after the whole tree is final, record the four
++      // grandchild boxes of node i at 16 bits per endpoint in retired
++      // leaf-bounds scratch. The walker reads one 64-byte record instead of
++      // two nodes. Any unsupported link, mask or coordinate leaves valid=0.
++      uint quadBase=temp+6u*p.cap, limit=(!boxes&&p.cap>=512u)?p.cap/4u:0u;
++      if(i==0u){b.w[10]=limit!=0u?quadBase/4u:0u;b.w[11]=limit;}
++      if(i>=limit)return;
++      uint rec=quadBase+16u*i;
++      b.w[rec+3]=0u;
++      if(i==0u)return;
++      uint off=boxWord(i),valid=0u;
++      vec3 glo[4],ghi[4];
++      for(uint c=0u;c<2u;c++){
++         uint link=b.w[off+12u+c],mask=b.w[off+14u+c];
++         glo[2u*c]=glo[2u*c+1u]=vec3(0);ghi[2u*c]=ghi[2u*c+1u]=vec3(0);
++         if(mask==0u)continue;
++         if(mask!=255u||link!=((boxWord(2u*i+c)*4u)|1u))return;
++         uint m=boxWord(2u*i+c);
++         for(uint k=0u;k<2u;k++){
++            uint gl=b.w[m+12u+k],gm=b.w[m+14u+k],g=4u*i+2u*c+k;
++            if(gm==0u)continue;
++            if(gm!=255u||gl!=((boxWord(g)*4u)|1u))return;
++            glo[2u*c+k]=read3(b,m+6u*k);ghi[2u*c+k]=read3(b,m+6u*k+3u);
++            valid|=1u<<(2u*c+k);
++         }
++      }
++      if(valid==0u)return;
++      vec3 base=vec3(BIG),top=vec3(-BIG);
++      for(uint k=0u;k<4u;k++)if(((valid>>k)&1u)!=0u){
++         if(any(isnan(glo[k]))||any(isnan(ghi[k]))||any(isinf(glo[k]))||any(isinf(ghi[k]))||
++            any(greaterThan(glo[k],ghi[k])))return;
++         base=min(base,glo[k]);top=max(top,ghi[k]);
++      }
++      uvec3 eb;vec3 step;
++      for(uint a=0u;a<3u;a++){
++         float span=top[a]-base[a];
++         uint e=span>0.0?max(floatBitsToUint(span)>>23,16u)-15u:1u;
++         for(uint t=0u;t<4u&&e<254u&&(uintBitsToFloat(e<<23)*65535.0<span||base[a]+65535.0*uintBitsToFloat(e<<23)<top[a]);t++)e++;
++         float st=uintBitsToFloat(e<<23);
++         if(e>=254u||st*65535.0<span||base[a]+65535.0*st<top[a])return;
++         eb[a]=e;step[a]=st;
++      }
++      uint packed[12]=uint[12](0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u);
++      for(uint k=0u;k<4u;k++)for(uint v=0u;v<6u;v++){
++         uint a=v%3u; bool upper=v>=3u;
++         float x=upper?ghi[k][a]:glo[k][a];
++         uint qv=0u;
++         if(((valid>>k)&1u)!=0u){
++            float guess=clamp(upper?ceil((x-base[a])/step[a]):floor((x-base[a])/step[a]),0.0,65535.0);
++            qv=uint(guess);
++            for(uint t=0u;t<3u;t++){
++               if(!upper&&qv>0u&&base[a]+float(qv)*step[a]>x)qv--;
++               if(upper&&qv<65535u&&base[a]+float(qv)*step[a]<x)qv++;
++            }
++            float back=base[a]+float(qv)*step[a];
++            if(upper?back<x:back>x)return;
++         }
++         uint idx=6u*k+v;
++         packed[idx/2u]|=qv<<(16u*(idx&1u));
++      }
++      put3(b,rec,base);
++      for(uint w=0u;w<12u;w++)b.w[rec+4u+w]=packed[w];
++      b.w[rec+3u]=eb.x|(eb.y<<8)|(eb.z<<16)|(valid<<24);
++#endif
+    } else if(p.level==p.cap+3) {
+       if(i>=p.cap/4)return;
+       uint pos=temp+i*8;
+diff --git a/compute/vulkan_queries.cpp b/compute/vulkan_queries.cpp
+index f76f1ede21998a5c0692942b3cafa3b3860d4bc8..e07ed1ce038f63f77289b1794f04aa8a6fa6c1b8 100644
+--- a/compute/vulkan_queries.cpp
++++ b/compute/vulkan_queries.cpp
+@@ -1,3 +1,6 @@
++#include <chrono>
++#include <algorithm>
++#include <cstdlib>
+ // SPDX-License-Identifier: MIT
+ // Run the offline-lowered replay_query kernel on a single physical Vulkan GPU.
+ // Only local, validated CQR captures and the matching trusted shader are inputs.
+@@ -5,6 +8,9 @@
+ #ifdef COMMAND_COMPACT_BVH
+ #include "compact_reference.h"
+ #endif
++#ifdef COMMAND_QUAD_BVH
++#include "quad_reference.h"
++#endif
+ #include "relay_layout.h"
+ #include <vulkan/vulkan.h>
+ #include <charconv>
+@@ -263,6 +269,8 @@ static Data execute(const Stream &s, Context &c,Data *trail=nullptr) {
+         offsets.push_back(total);
+ #ifdef COMMAND_COMPACT_BVH
+         total += rounded(4ull * (t.size + 3ull + compact_reference::words(t)));
++#elif defined(COMMAND_QUAD_BVH)
++        total += rounded(4ull * (t.size + 3ull + quad_reference::words(t)));
+ #else
+         total += rounded(4ull * t.size);
+ #endif
+@@ -282,6 +290,9 @@ static Data execute(const Stream &s, Context &c,Data *trail=nullptr) {
+ #ifdef COMMAND_COMPACT_BVH
+     size_t paired = 0;
+ #endif
++#ifdef COMMAND_QUAD_BVH
++    size_t quads = 0, quadRejected = 0;
++#endif
+ #ifdef COMMAND_TEMPORAL
+     // Old captures predate the eligibility bits. Reconstruct them using
+     // the validated leaves, independently of the live build pass.
+@@ -305,6 +316,8 @@ static Data execute(const Stream &s, Context &c,Data *trail=nullptr) {
+         std::copy_n(src, size, out);
+ #ifdef COMMAND_COMPACT_BVH
+         paired += compact_reference::append(s.trees[i],out);
++#elif defined(COMMAND_QUAD_BVH)
++        quads += quad_reference::append(s.trees[i],out,&quadRejected);
+ #else
+         // Never treat padding copied from a legacy capture as a sidecar.
+         out[10]=out[11]=0;
+@@ -331,6 +344,9 @@ static Data execute(const Stream &s, Context &c,Data *trail=nullptr) {
+     }
+ #ifdef COMMAND_COMPACT_BVH
+     std::cout << "replay_packed_pairs=" << paired << "\n";
++#endif
++#ifdef COMMAND_QUAD_BVH
++    std::cout << "replay_quad_records=" << quads << " rejected=" << quadRejected << "\n";
+ #endif
+     VkDescriptorBufferInfo buffers[2] = {{c.buf, 0, rayBytes}, {c.buf, hitOffset, hitBytes}};
+     VkWriteDescriptorSet writes[2]{};
+@@ -436,6 +452,33 @@ static Data execute(const Stream &s, Context &c,Data *trail=nullptr) {
+             trail->insert(trail->end(),h+8,h+8+16*n);
+         }
+     }
++    // Measurement: COMMAND_REPLAY_TIMING=N repeats every batch N times and
++    // reports the GPU time from fence to fence, excluding host ray copies.
++    if(auto t=getenv("COMMAND_REPLAY_TIMING")){
++        int reps=std::max(1,atoi(t));
++        std::vector<double> totals;
++        for(int rep=0;rep<reps;++rep){
++            double sum=0;
++            for (U first = 0; first < s.n; first += chunk) {
++                const U countValid = std::min(chunk, s.n - first);
++                for (U i = 0; i < chunk; ++i) {
++                    auto dest = c.map + 12 * i;
++                    auto src = s.ray(first + std::min(i, countValid - 1));
++                    std::copy_n(src, 12, dest);
++                    put(dest + 10, src[10]);
++                }
++                VK(vkResetFences(dev, 1, &c.done));
++                auto t0=std::chrono::steady_clock::now();
++                VK(vkQueueSubmit(c.queue, 1, &submit, c.done));
++                VK(vkWaitForFences(dev, 1, &c.done, VK_TRUE, 10000000000ull));
++                sum+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
++            }
++            totals.push_back(sum);
++        }
++        auto sorted=totals; std::sort(sorted.begin(),sorted.end());
++        std::cout<<"replay_timing rays="<<s.n<<" batches="<<(s.n+chunk-1)/chunk<<" reps="<<reps
++                 <<" median_ms="<<sorted[sorted.size()/2]<<" min_ms="<<sorted.front()<<" max_ms="<<sorted.back()<<"\n";
++    }
+ #ifdef COMMAND_TEMPORAL
+     if(c.temporal){
+         auto h=c.history.map;
+diff --git a/compute/walker.cpp b/compute/walker.cpp
+index c380eb31686a501c66e99a020099e56def4a6a5d..f6a443bf02e8c04398dae5d02aa76a0b42340475 100644
+--- a/compute/walker.cpp
++++ b/compute/walker.cpp
+@@ -32,6 +32,9 @@ struct Query {
+ #ifdef COMMAND_COMPACT_BVH
+    uvec2 compact;
+ #endif
++#ifdef COMMAND_QUAD_BVH
++   uvec2 quad;
++#endif
+ #ifdef SNAPSHOT
+    uint rec;
+ #endif
+@@ -164,6 +167,9 @@ void cqStart(inout Query q) {
+ #ifdef COMMAND_COMPACT_BVH
+    q.compact=uvec2(0);
+ #endif
++#ifdef COMMAND_QUAD_BVH
++   q.quad=uvec2(0);
++#endif
+ #ifdef COMMAND_PAIR_SLAB
+    q.node=uint(q.mask!=0u && any(notEqual(q.root,uvec2(0))));
+ #else
+@@ -321,6 +327,10 @@ bool finishTree(inout Query q) {
+ }
+ #endif
+ bool cqProceed(inout Query q) {
++#ifdef COMMAND_STUB_TRAVERSAL
++   // Measurement only: drop traversal so the compiler reports the game's own register needs.
++   return false;
++#endif
+ #ifdef RELAY
+    if(q.rec!=0){
+       Words relay=Words(uvec2(0xf88ab123u,0xf88ab124u));
+@@ -366,6 +376,9 @@ bool cqProceed(inout Query q) {
+ #ifdef COMMAND_COMPACT_BVH
+          q.compact=uvec2(0);
+ #endif
++#ifdef COMMAND_QUAD_BVH
++         q.quad=uvec2(0);
++#endif
+ #ifdef COMMAND_PAIR_SLAB
+          // Identity instances keep the original ray and reciprocal.
+          if((q.instFlags&0x01000000u)==0) {
+@@ -404,6 +417,57 @@ bool cqProceed(inout Query q) {
+          uint live=subgroupBallotBitCount(subgroupBallot(true));
+          Words visitStats=Words(uvec2(0xf88ab123u,0xf88ab124u));
+          if(q.sampled)atomicAdd(visitStats.w[4u+live],1u);
++#endif
++#ifdef COMMAND_QUAD_BVH
++         // Experiment: a 64-byte sidecar holds the four grandchild boxes of
++         // this node at 16 bits per endpoint. One load replaces two node
++         // loads and takes two binary levels in one step. Only interior
++         // grandchildren with full masks are recorded; anything else uses
++         // the exact binary node below. Order follows the binary rule
++         // (nearer child, then nearer grandchild); closest hits are exact.
++         if(q.node<q.quad.y){
++            uint at=q.quad.x+q.node*4u;
++            uvec4 h=Links(q.base).entries[at];
++            uint valid=(h.w>>24)&15u;
++            if(valid!=0u){
++               uvec4 w0=Links(q.base).entries[at+1u],w1=Links(q.base).entries[at+2u],w2=Links(q.base).entries[at+3u];
++               vec3 qb=uintBitsToFloat(h.xyz);
++               vec3 qs=uintBitsToFloat(((h.www>>uvec3(0,8,16))&255u)<<23);
++#ifdef COMMAND_TEMPORAL
++               float qend=min(q.committed.t,q.ceiling);
++#else
++               float qend=q.committed.t;
++#endif
++               vec4 tin,tout;
++#define CQ_QBOX(K,A,B,C) { vec3 lo=qb+vec3(uvec3(A&65535u,A>>16,B&65535u))*qs; vec3 hi=qb+vec3(uvec3(B>>16,C&65535u,C>>16))*qs; vec3 t0=(lo-q.o)*q.inv,t1=(hi-q.o)*q.inv; tin[K]=max(max(min(t0.x,t1.x),min(t0.y,t1.y)),max(min(t0.z,t1.z),q.tmin)); tout[K]=min(min(max(t0.x,t1.x),max(t0.y,t1.y)),min(max(t0.z,t1.z),qend)); }
++               CQ_QBOX(0,w0.x,w0.y,w0.z)
++               CQ_QBOX(1,w0.w,w1.x,w1.y)
++               CQ_QBOX(2,w1.z,w1.w,w2.x)
++               CQ_QBOX(3,w2.y,w2.z,w2.w)
++#undef CQ_QBOX
++               uvec4 acc=uvec4(lessThanEqual(tin,tout))&((uvec4(valid)>>uvec4(0,1,2,3))&1u);
++               if((acc.x|acc.y|acc.z|acc.w)==0u){
++                  // Bit 31 may be the far child of the binary pair just
++                  // taken; that child can be a leaf and needs its link.
++                  uint qskip=uint(31-findMSB(q.todo|1u));
++                  q.link=(q.todo>>31)!=0u?sibling:1u;
++                  q.node=q.todo==0u?0u:((q.node>>qskip)^1u);
++                  q.todo=(q.todo<<qskip)&0x7fffffffu;
++                  continue;
++               }
++               vec4 e=mix(vec4(FAR),tin,bvec4(acc));
++               uint qside=uint(min(e.z,e.w)<min(e.x,e.y));
++               uint a0=qside==0u?acc.x:acc.z,a1=qside==0u?acc.y:acc.w;
++               float e0=qside==0u?e.x:e.z,e1=qside==0u?e.y:e.w;
++               uint g=uint(a0==0u)|(a1&uint(e1<e0));
++               uint other=qside==0u?(acc.z|acc.w):(acc.x|acc.y);
++               q.node=q.node*4u+qside*2u+g;
++               q.todo=(q.todo>>2)|(other<<30)|((a0&a1)<<31);
++               // Everything pushed here is a recorded interior node.
++               q.link=1u; sibling=1u;
++               continue;
++            }
++         }
+ #endif
+          uint j=q.node*4;
+ #ifdef COMMAND_COMPACT_BVH
+@@ -590,6 +654,9 @@ bool cqProceed(inout Query q) {
+ #endif
+ #ifdef COMMAND_COMPACT_BVH
+          q.compact=Links(q.base).entries[2].zw;
++#endif
++#ifdef COMMAND_QUAD_BVH
++         q.quad=Links(q.base).entries[2].zw;
+ #endif
+          if((header.w&0x01000000u)!=0)continue;
+          vec3 offset=uintBitsToFloat(uvec3(b.w[off+7],b.w[off+11],b.w[off+15]));
+@@ -676,8 +743,16 @@ bool cqProceed(inout Query q) {
+ #ifdef COMMAND_TEMPORAL
+       if(t>q.ceiling)continue;
+ #endif
++#if defined(COMMAND_LEAN_TEST2)
++      q.candidate=Hit(uint(kind!=0),t,0,q.instance,0u,
++                      int(geom&0x7fffffffu),int(tail.z),uv,false,true
++#elif defined(COMMAND_LEAN_TEST)
++      q.candidate=Hit(uint(kind!=0),t,0,q.instance,0u,
++                      int(geom&0x7fffffffu),int(tail.z),uv,front,opaque
++#else
+       q.candidate=Hit(uint(kind!=0),t,int(q.meta&0xffffffu),q.instance,q.instFlags&0xffffffu,
+                       int(geom&0x7fffffffu),int(tail.z),uv,front,opaque
++#endif
+ #ifdef TRANSFORMS
+                       ,q.base,off
+ #endif

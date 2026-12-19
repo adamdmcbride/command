@@ -4,7 +4,7 @@
 #   pi-p030.sh OUT NAME=KIT|PREFIX ...      (kit: libEGL_mesa/libgallium/libgbm; prefix: .../lib)
 set -u
 here=$(dirname "$(readlink -f "$0")"); out=$1; shift; mkdir -p "$out"
-S=$HOME/claude-standards; K=$S/kit-va; F=$S/va-out/test-3840x2160-main10-60-120.mkv
+S=$HOME/claude-standards; K=$S/kit-va; F=${P030FILE:-$S/va-out/test-3840x2160-main10-60-120.mkv}
 gs(){ cat /sys/class/drm/card*/device/gpu_stats 2>/dev/null | awk 'NR>1{printf "%s=%s ", $1, $3}'; }
 for nv in "$@"; do n=${nv%%=*}; k=$(cd "${nv#*=}" && pwd); [ -e "$k/libgallium-27.0.0-devel.so" ] || k=$k/lib
   t=$(mktemp -d /tmp/cperf-p030-XXXX)

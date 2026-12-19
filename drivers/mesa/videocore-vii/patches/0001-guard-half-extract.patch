@@ -1,0 +1,45 @@
+--- a/src/broadcom/compiler/vir_opt_alu.c
++++ b/src/broadcom/compiler/vir_opt_alu.c
+@@ -74,23 +74,31 @@
+                 if (!has_unpack_l(inst, i))
+                         continue;
+ 
+-                /* Find producer of src and check is SHR with constant 16 */
+-               struct qinst *shr_inst = c->defs[inst->src[i].index];
+-               if (!shr_inst || shr_inst->qpu.alu.add.op != V3D_QPU_A_SHR)
++                struct qinst *shift = c->defs[inst->src[i].index];
++                if (!shift || !vir_is_add(shift) ||
++                    shift->qpu.alu.add.op != V3D_QPU_A_SHR)
+                         continue;
+ 
+-               if (shr_inst->src[1].file != QFILE_TEMP)
++                /* Only forward an unmodified SSA value. A small immediate
++                 * would also need its signal moved to the new instruction.
++                 */
++                if (shift->src[0].file != QFILE_TEMP ||
++                    !c->defs[shift->src[0].index] ||
++                    shift->src[1].file != QFILE_TEMP ||
++                    vir_get_cond(shift) != V3D_QPU_COND_NONE ||
++                    shift->qpu.alu.add.a.unpack != V3D_QPU_UNPACK_NONE ||
++                    shift->qpu.alu.add.b.unpack != V3D_QPU_UNPACK_NONE ||
++                    shift->qpu.alu.add.output_pack != V3D_QPU_PACK_NONE)
+                         continue;
+ 
+-               struct qinst *unif_inst = c->defs[shr_inst->src[1].index];
+-               if (!unif_inst->qpu.sig.ldunif)
++                /* For a dynamic uniform, data is an index, not a value. */
++                struct qinst *amount = c->defs[shift->src[1].index];
++                if (!amount || !amount->qpu.sig.ldunif ||
++                    c->uniform_contents[amount->uniform] != QUNIFORM_CONSTANT ||
++                    c->uniform_data[amount->uniform] != 16)
+                         continue;
+ 
+-                if (c->uniform_data[unif_inst->uniform] != 0x10)
+-                        continue;
+-
+-                /* Transform instruction so we can hopefully DCE the SHR  */
+-                inst->src[i] = shr_inst->src[0];
++                inst->src[i] = shift->src[0];
+                 vir_set_unpack(inst, i, V3D_QPU_UNPACK_H);
+                 progress = true;
+         }

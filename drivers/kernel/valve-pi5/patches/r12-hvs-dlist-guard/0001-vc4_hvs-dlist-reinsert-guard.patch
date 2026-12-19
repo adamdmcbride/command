@@ -1,0 +1,24 @@
+--- a/drivers/gpu/drm/vc4/vc4_hvs.c	2026-12-10 15:52:54.761437406 -0500
++++ b/drivers/gpu/drm/vc4/vc4_hvs.c	2026-12-10 15:52:54.765437437 -0500
+@@ -821,11 +821,20 @@
+ 	drm_dbg_driver(dev, "[CRTC:%d:%s] Allocating DLIST block with size: %u\n",
+ 		       crtc->base.id, crtc->name, dlist_count);
+ 	spin_lock_irqsave(&vc4->hvs->mm_lock, flags);
++	/*
++	 * atomic_check can run more than once on the same CRTC state (modeset
++	 * retries, test-only commits). Inserting a node that is already in the
++	 * drm_mm links it twice and corrupts the hole list, so release the
++	 * previous allocation of this state first. A node scanned out by the HVS
++	 * belongs to the old (current) state, never to a state being checked.
++	 */
++	if (drm_mm_node_allocated(&vc4_state->mm))
++		drm_mm_remove_node(&vc4_state->mm);
+ 	ret = drm_mm_insert_node(&vc4->hvs->dlist_mm, &vc4_state->mm,
+ 				 dlist_count);
+ 	spin_unlock_irqrestore(&vc4->hvs->mm_lock, flags);
+ 	if (ret) {
+-		drm_err(dev, "Failed to allocate DLIST entry: %d\n", ret);
++		drm_err(dev, "Failed to allocate DLIST entry: %d (size %u)\n", ret, dlist_count);
+ 		return ret;
+ 	}
+ 

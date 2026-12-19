@@ -1,0 +1,56 @@
+--- a/src/vulkan/runtime/vk_semaphore.c
++++ b/src/vulkan/runtime/vk_semaphore.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "vk_semaphore.h"
++#include <stdio.h>
+ 
+ #include "util/os_time.h"
+ #include "util/perf/cpu_trace.h"
+@@ -366,6 +367,45 @@
+ 
+    VkResult result = vk_sync_wait_many(device, wait_count, waits,
+                                        wait_flags, abs_timeout_ns);
++
++   /* A completed host timeline wait must have reached the requested point.
++    * Verify the signalled value, not the last submitted point. Re-wait only
++    * for an actual shortfall, retaining the original absolute deadline and
++    * WAIT_ANY semantics. This does not drain either queue.
++    */
++   if (device->physical->properties.vendorID == 0x8086 &&
++       device->physical->properties.deviceID == 0x0a2e &&
++       device->timeline_mode == VK_DEVICE_TIMELINE_MODE_ASSISTED) {
++      const bool any = (wait_flags & VK_SYNC_WAIT_ANY) != 0;
++      unsigned retries = 0;
++      while (result == VK_SUCCESS) {
++         bool reached = !any;
++         for (uint32_t i = 0; i < wait_count; ++i) {
++            uint64_t value = 0;
++            if (waits[i].wait_value != 0) {
++               result = vk_sync_get_value(device, waits[i].sync, &value);
++               if (result != VK_SUCCESS)
++                  break;
++            }
++            const bool ready = value >= waits[i].wait_value;
++            if (ready == any) {
++               reached = ready;
++               break;
++            }
++         }
++         if (result != VK_SUCCESS || reached)
++            break;
++         if (retries++ == 0)
++            fprintf(stderr, "HSW timeline shortfall after completed wait (count=%u any=%u)\n",
++                    wait_count, (unsigned)any);
++         if (timeout == 0 || (uint64_t)os_time_get_nano() >= abs_timeout_ns) {
++            result = VK_TIMEOUT;
++            break;
++         }
++         result = vk_sync_wait_many(device, wait_count, waits, wait_flags,
++                                    abs_timeout_ns);
++      }
++   }
+ 
+    STACK_ARRAY_FINISH(waits);
+ 

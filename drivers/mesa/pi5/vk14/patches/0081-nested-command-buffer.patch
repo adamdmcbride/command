@@ -1,0 +1,163 @@
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index a085a7b..fb22a57 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -79,6 +79,7 @@ libv3dv_files = files(
+   'v3dv_userptr.cpp',
+   'v3dv_query_stats_secondary.cpp',
+   'v3dv_descriptor_mutable.cpp',
++  'v3dv_cmd_buffer_nested.cpp',
+   'v3dv_video_priv.h',
+   'v3dv_version_dispatch.h',
+   'v3dv_wsi.c',
+diff --git a/src/broadcom/vulkan/v3dv_bo.c b/src/broadcom/vulkan/v3dv_bo.c
+index bfc3f2d..e51484b 100644
+--- a/src/broadcom/vulkan/v3dv_bo.c
++++ b/src/broadcom/vulkan/v3dv_bo.c
+@@ -251,6 +251,8 @@ v3dv_bo_alloc(struct v3dv_device *device,
+          bo->report_obj_type = obj_type;
+          bo->report_obj_handle = obj_handle;
+          bo->report_id = (report_id << 32) | bo->handle;
++         /* a recycled CL BO must not keep its old chain offset */
++         bo->cl_branch_offset = 0xffffffff;
+          vk_device_memory_report_emit(&device->vk, VK_SUCCESS,
+                                       true, /* is_alloc */
+                                       false, /* is_import */
+diff --git a/src/broadcom/vulkan/v3dv_cl.c b/src/broadcom/vulkan/v3dv_cl.c
+index bfce725..05df180 100644
+--- a/src/broadcom/vulkan/v3dv_cl.c
++++ b/src/broadcom/vulkan/v3dv_cl.c
+@@ -137,6 +137,8 @@ cl_alloc_bo(struct v3dv_cl *cl, uint32_t space, enum
+          cl->size += cl_packet_length(RETURN_FROM_SUB_LIST);
+          assert(cl->size + cle_readahead <= cl->bo->size);
+          cl_emit(cl, RETURN_FROM_SUB_LIST, ret);
++         /* end of the sub-list BO, for nested secondaries */
++         cl->bo->cl_branch_offset = v3dv_cl_offset(cl);
+          FALLTHROUGH;
+       case V3D_CL_BO_CHAIN_NONE:
+          v3dv_job_add_bo_unchecked(cl->job, bo);
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index abaf93d..cf7b2e1 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -1075,6 +1075,8 @@ job_get_cmd_buffer_vk_handle(struct v3dv_job *job)
+      vk_object_to_u64_handle(&job->cmd_buffer->vk.base) : 0;
+ }
+ 
++bool v3dv_cl_inline_sub_list(struct v3dv_cl *dst, struct v3dv_job *src);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer_nested.cpp b/src/broadcom/vulkan/v3dv_cmd_buffer_nested.cpp
+new file mode 100644
+index 0000000..3e36836
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer_nested.cpp
+@@ -0,0 +1,52 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/* VK_EXT_nested_command_buffer.
++ *
++ * A secondary recorded inside a render pass is a sub-list: each BO of its
++ * BCL ends with RETURN_FROM_SUB_LIST and a primary branches to it with
++ * BRANCH_TO_SUB_LIST. The CLE keeps a single return address, so a sub-list
++ * cannot branch to another. When a secondary executes a secondary inside a
++ * render pass, the inner BCL is copied into the outer one without its
++ * RETURN_FROM_SUB_LIST packets instead, at any nesting depth. Outside a
++ * render pass, secondaries hold complete jobs that are cloned into the
++ * executing command buffer's job list, which nests as it is.
++ */
++
++/* v3dv_bo.h has no C++ guard */
++extern "C" {
++#include "v3dv_bo.h"
++}
++#include "v3dv_cmd_buffer.h"
++#include "v3dv_device.h"
++
++#include <cstring>
++
++/* Copies the BCL of a render pass secondary job ("src", ending with
++ * RETURN_FROM_SUB_LIST) into "dst" without the RETURN_FROM_SUB_LIST packets
++ * that end each of its BOs. Every BO is copied in one piece, so no packet
++ * is split. Returns false on OOM.
++ */
++extern "C" bool
++v3dv_cl_inline_sub_list(struct v3dv_cl *dst, struct v3dv_job *src)
++{
++   const uint32_t ret = 1; /* cl_packet_length(RETURN_FROM_SUB_LIST) */
++   list_for_each_entry(struct v3dv_bo, bo, &src->bcl.bo_list, list_link) {
++      const bool last =
++         bo == list_last_entry(&src->bcl.bo_list, struct v3dv_bo, list_link);
++      /* v3dv_cl.c records where a sub-list BO's RETURN_FROM_SUB_LIST ends */
++      const uint32_t end = last ? v3dv_cl_offset(&src->bcl) : bo->cl_branch_offset;
++      assert(end != 0xffffffff && end >= ret);
++      const uint32_t size = end - ret;
++      if (size == 0)
++         continue;
++      v3dv_cl_ensure_space_with_branch(dst, size);
++      if (dst->job->cmd_buffer && dst->job->cmd_buffer->state.oom)
++         return false;
++      memcpy(cl_start(dst), bo->map, size);
++      cl_advance_and_end(dst, size);
++   }
++   return true;
++}
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index d55a3bd..f56b2ce 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -398,6 +398,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .EXT_primitive_topology_list_restart  = true,
+       .EXT_primitives_generated_query       = true,
+       .EXT_mutable_descriptor_type          = true,
++      .EXT_nested_command_buffer            = true,
+       .EXT_private_data                     = true,
+       .EXT_provoking_vertex                 = true,
+       .EXT_queue_family_foreign             = true,
+@@ -847,6 +848,11 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* VK_EXT_mutable_descriptor_type (v3dv_descriptor_mutable.cpp) */
+       .mutableDescriptorType = true,
+ 
++      /* VK_EXT_nested_command_buffer (v3dv_cmd_buffer_nested.cpp) */
++      .nestedCommandBuffer = true,
++      .nestedCommandBufferRendering = true,
++      .nestedCommandBufferSimultaneousUse = true,
++
+       /* VK_EXT_primitives_generated_query (on the statistics counters) */
+       .primitivesGeneratedQuery = true,
+       .primitivesGeneratedQueryWithRasterizerDiscard = true,
+@@ -1889,6 +1895,11 @@ get_device_properties(const struct v3dv_physical_device *device,
+       .maxCombinedImageSamplerDescriptorCount = V3DV_MAX_PLANE_COUNT,
+       .fragmentShadingRateClampCombinerInputs = false,
+ 
++      /* VK_EXT_nested_command_buffer: inner render pass secondaries are
++       * copied in, so any depth works (v3dv_cmd_buffer_nested.cpp).
++       */
++      .maxCommandBufferNestingLevel = UINT32_MAX,
++
+       /* VK_KHR_maintenance7 */
+       .robustFragmentShadingRateAttachmentAccess = false,
+       .separateDepthStencilAttachmentAccess = false,
+diff --git a/src/broadcom/vulkan/v3dvx_cmd_buffer.c b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+index bdd9099..2180eb5 100644
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -2465,6 +2465,13 @@ v3dX(cmd_buffer_execute_inside_pass)(struct v3dv_cmd_buffer *primary,
+                v3dv_job_add_bo(primary_job, bo);
+             }
+ 
++            /* A secondary executing a secondary is itself a sub-list:
++             * copy the inner BCL in (v3dv_cmd_buffer_nested.cpp).
++             */
++            if (primary->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
++               if (!v3dv_cl_inline_sub_list(&primary_job->bcl, secondary_job))
++                  return;
++            } else
+             /* Emit required branch instructions. We expect each of these
+              * to end with a corresponding 'return from sub list' item.
+              */

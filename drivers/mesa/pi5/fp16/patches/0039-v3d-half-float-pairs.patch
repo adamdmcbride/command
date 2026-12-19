@@ -1,0 +1,360 @@
+diff --git a/src/broadcom/compiler/meson.build b/src/broadcom/compiler/meson.build
+index 23b4616..da40724 100644
+--- a/src/broadcom/compiler/meson.build
++++ b/src/broadcom/compiler/meson.build
+@@ -23,6 +23,7 @@ libbroadcom_compiler_files = files(
+   'v3d_nir_lower_io.c',
+   'v3d_viewport.cpp',
+   'v3d_packed.cpp',
++  'v3d_half.cpp',
+   'v3d_nir_lower_image_load_store.c',
+   'v3d_nir_lower_bindless_size.c',
+   'v3d_nir_lower_line_smooth.c',
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index 534b0c7..e3006ae 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -32,6 +32,7 @@
+ #include "compiler/nir/nir_builder.h"
+ #include "common/v3d_device_info.h"
+ #include "v3d_compiler.h"
++#include "v3d_half.h"
+ 
+ /* We don't do any address packing. */
+ #define __gen_user_data void
+@@ -1435,9 +1436,181 @@ sign_extend(struct v3d_compile *c,
+         return value;
+ }
+ 
++/* A 2x16 float pair (v3d_half.cpp) lives in one register: .x in the low and
++ * .y in the high half. Returns the pair a vec2 source reads, with the input
++ * unpack that applies its swizzle; only the first operand of a V3D 2x16
++ * instruction can unpack.
++ */
++static struct qreg
++ntq_get_half_pair(struct v3d_compile *c, const nir_alu_src *src,
++                  enum v3d_qpu_input_unpack *unpack)
++{
++        const unsigned x = src->swizzle[0], y = src->swizzle[1];
++        *unpack = V3D_QPU_UNPACK_NONE;
++
++        if (nir_src_is_const(src->src)) {
++                const uint32_t lo = nir_src_comp_as_uint(src->src, x) & 0xffff;
++                const uint32_t hi = nir_src_comp_as_uint(src->src, y) & 0xffff;
++                return vir_uniform_ui(c, lo | hi << 16);
++        }
++
++        struct hash_entry *pair = nir_load_reg_for_def(src->src.ssa) ? NULL :
++                _mesa_hash_table_search(c->half_pairs, src->src.ssa);
++        if (pair) {
++                static const enum v3d_qpu_input_unpack swizzles[2][2] = {
++                        { V3D_QPU_UNPACK_REPLICATE_L_16, V3D_QPU_UNPACK_NONE },
++                        { V3D_QPU_UNPACK_SWAP_16, V3D_QPU_UNPACK_REPLICATE_H_16 },
++                };
++                *unpack = swizzles[x][y];
++                return *(struct qreg *)pair->data;
++        }
++
++        /* Two separate 16-bit values: each holds its value in the low half. */
++        struct qreg a = ntq_get_src(c, src->src, x);
++        if (x == y) {
++                *unpack = V3D_QPU_UNPACK_REPLICATE_L_16;
++                return a;
++        }
++        return vir_VPACK(c, a, ntq_get_src(c, src->src, y));
++}
++
++/* Does with integer instructions what an input unpack does, for the operands
++ * that cannot unpack.
++ */
++static struct qreg
++ntq_half_unpacked(struct v3d_compile *c, struct qreg r,
++                  enum v3d_qpu_input_unpack unpack)
++{
++        switch (unpack) {
++        case V3D_QPU_UNPACK_SWAP_16:
++                return vir_ROR(c, r, vir_uniform_ui(c, 16));
++        case V3D_QPU_UNPACK_REPLICATE_L_16:
++                return vir_VPACK(c, r, r);
++        case V3D_QPU_UNPACK_REPLICATE_H_16: {
++                struct qreg h = vir_SHR(c, r, vir_uniform_ui(c, 16));
++                return vir_VPACK(c, h, h);
++        }
++        default:
++                return r;
++        }
++}
++
++static void
++ntq_emit_alu_half_pair(struct v3d_compile *c, nir_alu_instr *instr)
++{
++        struct qreg result;
++
++        if (instr->op == nir_op_f2f16 || instr->op == nir_op_f2f16_rtne) {
++                const nir_alu_src *s = &instr->src[0];
++                struct qreg x = ntq_get_src(c, s->src, s->swizzle[0]);
++                struct qreg y = ntq_get_src(c, s->src, s->swizzle[1]);
++                result = vir_VFPACK(c, x, y);
++        } else if (nir_op_infos[instr->op].num_inputs == 1) {
++                enum v3d_qpu_input_unpack u;
++                struct qreg a = ntq_get_half_pair(c, &instr->src[0], &u);
++                a = ntq_half_unpacked(c, a, u);
++                result = instr->op == nir_op_fneg ? vir_VFNEG(c, a) :
++                                                    vir_VFABS(c, a);
++        } else {
++                enum v3d_qpu_input_unpack ua, ub;
++                struct qreg a = ntq_get_half_pair(c, &instr->src[0], &ua);
++                struct qreg b = ntq_get_half_pair(c, &instr->src[1], &ub);
++                if (ua == V3D_QPU_UNPACK_NONE && ub != V3D_QPU_UNPACK_NONE &&
++                    instr->op != nir_op_fsub) {
++                        struct qreg t = a;
++                        a = b;
++                        b = t;
++                        ua = ub;
++                        ub = V3D_QPU_UNPACK_NONE;
++                }
++                b = ntq_half_unpacked(c, b, ub);
++                switch (instr->op) {
++                case nir_op_fadd: result = vir_VFADD(c, a, b); break;
++                case nir_op_fsub: result = vir_VFSUB(c, a, b); break;
++                case nir_op_fmul: result = vir_VFMUL(c, a, b); break;
++                case nir_op_fmin: result = vir_VFMIN(c, a, b); break;
++                case nir_op_fmax: result = vir_VFMAX(c, a, b); break;
++                default: UNREACHABLE("not a 2x16 float operation");
++                }
++                if (ua != V3D_QPU_UNPACK_NONE)
++                        vir_set_unpack(c->defs[result.index], 0, ua);
++        }
++
++        const bool ssa = nir_store_reg_for_def(&instr->def) == NULL;
++        /* A register store retargets the last instruction, so give it a copy
++         * and keep the pair itself for the high half.
++         */
++        ntq_store_def(c, &instr->def, 0, ssa ? result : vir_MOV(c, result));
++        ntq_store_def(c, &instr->def, 1,
++                      vir_SHR(c, result, vir_uniform_ui(c, 16)));
++        if (ssa) {
++                struct qreg *pair = ralloc(c->half_pairs, struct qreg);
++                *pair = result;
++                _mesa_hash_table_insert(c->half_pairs, &instr->def, pair);
++        }
++}
++
++/* A scalar instruction that reads .y of a 2x16 pair as its first operand can
++ * read the pair itself and unpack its high half; the shift that extracted .y
++ * is then left unused.
++ */
++static void
++ntq_read_half_pair_high(struct v3d_compile *c, nir_alu_instr *instr,
++                        struct qreg result)
++{
++        if (nir_op_infos[instr->op].num_inputs == 0 ||
++            nir_src_bit_size(instr->src[0].src) != 16 ||
++            instr->src[0].swizzle[0] != 1 ||
++            nir_load_reg_for_def(instr->src[0].src.ssa))
++                return;
++        struct hash_entry *pair =
++                _mesa_hash_table_search(c->half_pairs, instr->src[0].src.ssa);
++        struct qinst *inst = result.file == QFILE_TEMP ? c->defs[result.index] : NULL;
++        if (!pair || !inst || inst->qpu.type != V3D_QPU_INSTR_TYPE_ALU)
++                return;
++        const struct qreg high = ntq_get_src(c, instr->src[0].src, 1);
++        const bool add = vir_is_add(inst);
++        const int srcs = add ? v3d_qpu_add_op_num_src(inst->qpu.alu.add.op) :
++                               v3d_qpu_mul_op_num_src(inst->qpu.alu.mul.op);
++        if (srcs < 1 || inst->src[0].file != high.file ||
++            inst->src[0].index != high.index ||
++            (srcs > 1 && inst->src[1].file == high.file &&
++             inst->src[1].index == high.index))
++                return;
++        enum v3d_qpu_input_unpack *unpack = add ? &inst->qpu.alu.add.a.unpack :
++                                                  &inst->qpu.alu.mul.a.unpack;
++        bool vector;
++        if (add) {
++                switch (inst->qpu.alu.add.op) {
++                case V3D_QPU_A_VFADD: case V3D_QPU_A_VFSUB:
++                case V3D_QPU_A_VFMIN: case V3D_QPU_A_VFMAX:
++                        vector = true; break;
++                case V3D_QPU_A_FADD: case V3D_QPU_A_FSUB: case V3D_QPU_A_FMIN:
++                case V3D_QPU_A_FMAX: case V3D_QPU_A_FMOV: case V3D_QPU_A_FTOIZ:
++                case V3D_QPU_A_FTOUZ: case V3D_QPU_A_FTOIN: case V3D_QPU_A_FCMP:
++                        vector = false; break;
++                default: return;
++                }
++        } else {
++                switch (inst->qpu.alu.mul.op) {
++                case V3D_QPU_M_VFMUL: vector = true; break;
++                case V3D_QPU_M_FMUL: case V3D_QPU_M_FMOV: vector = false; break;
++                default: return;
++                }
++        }
++        if (vector ? *unpack != V3D_QPU_UNPACK_NONE : *unpack != V3D_QPU_UNPACK_L)
++                return;
++        inst->src[0] = *(struct qreg *)pair->data;
++        *unpack = vector ? V3D_QPU_UNPACK_REPLICATE_H_16 : V3D_QPU_UNPACK_H;
++}
++
+ static void
+ ntq_emit_alu(struct v3d_compile *c, nir_alu_instr *instr)
+ {
++        if (c->devinfo->ver >= 71 && v3d_half_pair_op(instr)) {
++                ntq_emit_alu_half_pair(c, instr);
++                return;
++        }
+         /* Vectors are special in that they have non-scalarized writemasks,
+          * and just take the first swizzle channel for each argument in order
+          * into each writemask channel.
+@@ -1999,6 +2172,7 @@ ntq_emit_alu(struct v3d_compile *c, nir_alu_instr *instr)
+                 abort();
+         }
+ 
++        ntq_read_half_pair_high(c, instr, result);
+         ntq_store_def(c, &instr->def, 0, result);
+ }
+ 
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 85b5a09..c16114c 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -711,6 +711,11 @@ struct v3d_compile {
+          */
+         struct hash_table *def_ht;
+ 
++        /* 2x16 float pairs (v3d_half.cpp): def -> struct qreg with .x in
++         * the low and .y in the high half.
++         */
++        struct hash_table *half_pairs;
++
+         /* SSA defs with the result of a TMU lookup emitted under non-uniform
+          * control flow, where the lanes that are not active may not have
+          * done the lookup.
+diff --git a/src/broadcom/compiler/v3d_half.cpp b/src/broadcom/compiler/v3d_half.cpp
+new file mode 100644
+index 0000000..d005a43
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_half.cpp
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: MIT
++//
++// V3D 7.1 computes two 16-bit floats in one 32-bit register lane with vfadd,
++// vfsub, vfmul, vfmin, vfmax, vfneg and vfabs, and converts two 32-bit floats
++// into one such pair with vfpack. The compiler already uses these instructions,
++// but only for one value at a time: everything is scalarized, so half of every
++// 16-bit instruction is wasted and each 16-bit value takes a whole register.
++//
++// This pass runs after the last algebraic clean-up and asks nir_opt_vectorize
++// (as panfrost and ir3 do for their 2x16 units) to join the scalar 16-bit
++// float operations it can back into vec2 operations. nir_to_vir.c keeps such a
++// vec2 in one register: x in the low half and y in the high half.
++//
++// V3D_HALF_PAIRS=0 in the environment turns it off, for comparisons.
++
++#include "v3d_half.h"
++#include <cstdlib>
++
++namespace {
++
++bool wanted()
++{
++        static const bool on = [] {
++                const char *v = std::getenv("V3D_HALF_PAIRS");
++                return !(v && v[0] == '0');
++        }();
++        return on;
++}
++
++bool pairable(const nir_alu_instr *alu)
++{
++        if (alu->def.bit_size != 16)
++                return false;
++        switch (alu->op) {
++        case nir_op_fadd:
++        case nir_op_fsub:
++        case nir_op_fmul:
++        case nir_op_fmin:
++        case nir_op_fmax:
++        case nir_op_fneg:
++        case nir_op_fabs:
++                return true;
++        case nir_op_f2f16:
++        case nir_op_f2f16_rtne:
++                /* vfpack rounds to nearest even, as the scalar fmov.l does */
++                return nir_src_bit_size(alu->src[0].src) == 32;
++        default:
++                return false;
++        }
++}
++
++uint8_t width(const nir_instr *instr, const void *)
++{
++        if (instr->type != nir_instr_type_alu)
++                return 0;
++        return pairable(nir_instr_as_alu(instr)) ? 2 : 0;
++}
++
++} // namespace
++
++extern "C" bool v3d_half_pair_op(const nir_alu_instr *alu)
++{
++        return alu->def.num_components == 2 && pairable(alu);
++}
++
++extern "C" bool v3d_nir_pair_half(nir_shader *s)
++{
++        if (!wanted())
++                return false;
++        if (!nir_opt_vectorize(s, width, nullptr))
++                return false;
++        nir_opt_copy_prop(s);
++        nir_opt_dce(s);
++        return true;
++}
+diff --git a/src/broadcom/compiler/v3d_half.h b/src/broadcom/compiler/v3d_half.h
+new file mode 100644
+index 0000000..7ec7e56
+--- /dev/null
++++ b/src/broadcom/compiler/v3d_half.h
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include "compiler/nir/nir.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* Pairs 16-bit float ALU work for V3D 7.1's 2x16 instructions (v3d_half.cpp). */
++bool v3d_nir_pair_half(nir_shader *s);
++/* True for the 2-component 16-bit operations that pass leaves behind. */
++bool v3d_half_pair_op(const nir_alu_instr *alu);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index b44d92e..9f40e6d 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -23,6 +23,7 @@
+ 
+ #include "broadcom/common/v3d_device_info.h"
+ #include "v3d_compiler.h"
++#include "v3d_half.h"
+ #include "compiler/nir/nir_schedule.h"
+ #include "compiler/nir/nir_builder.h"
+ #include "compiler/nir/nir_builtin_builder.h"
+@@ -616,6 +617,7 @@ vir_compile_init(const struct v3d_compiler *compiler,
+ 
+         c->def_ht = _mesa_hash_table_create(c, _mesa_hash_pointer,
+                                             _mesa_key_pointer_equal);
++        c->half_pairs = _mesa_pointer_hash_table_create(c);
+ 
+         c->tmu.outstanding_regs = _mesa_pointer_set_create(c);
+         c->nonuniform_tmu_defs = _mesa_pointer_set_create(c);
+@@ -2267,6 +2269,9 @@ v3d_attempt_compile(struct v3d_compile *c)
+                 NIR_PASS(_, c->s, nir_opt_cse);
+         }
+ 
++        if (c->devinfo->ver >= 71)
++                NIR_PASS(_, c->s, v3d_nir_pair_half);
++
+         NIR_PASS(_, c->s, nir_opt_uadd_carry, 32);
+ 
+         NIR_PASS(_, c->s, nir_lower_bool_to_int32);

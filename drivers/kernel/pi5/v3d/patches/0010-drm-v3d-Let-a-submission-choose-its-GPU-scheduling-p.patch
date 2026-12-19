@@ -1,0 +1,322 @@
+From 1860851be81b8302af527c356873aa8f3367ff8a Mon Sep 17 00:00:00 2001
+From: Claude perf lane <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 07:56:51 -0500
+Subject: [PATCH 10/10] drm/v3d: Let a submission choose its GPU scheduling
+ priority
+
+Every v3d job is scheduled at DRM_SCHED_PRIORITY_NORMAL, so a compositor
+competes on equal terms with a game that keeps the GPU queues full, and
+its frames can wait behind a whole queue of game jobs. The scheduler
+already keeps one run queue per priority for v3d.
+
+Give each file one scheduler entity per queue and priority (LOW, NORMAL,
+HIGH), and let the CL, TFU, CSD and CPU submit ioctls pick the priority
+of their jobs with two flag bits (DRM_V3D_SUBMIT_PRIORITY_*). The choice
+is per submission, not per file, because userspace shares one file
+between contexts (Mesa's v3d has one fd per screen, v3dv one per device):
+a per-file setting would let one low-priority context demote every
+other context on the file. Jobs of one context keep their order, since
+they all use the same entity, and jobs of different entities are ordered
+by the explicit and implicit fences that already order jobs across
+queues.
+
+HIGH needs CAP_SYS_NICE (checked when the file is opened) or DRM master,
+as amdgpu requires for its high context priorities. Running jobs are not
+preempted; only the order in which waiting jobs are picked changes.
+
+Userspace queries support with DRM_V3D_PARAM_PRIORITY_MASK: bit N is set
+if the file may submit at priority N. The get_param value (0x1000) and
+the flag bits (30-31) sit outside the ranges upstream allocates from, so
+that they cannot collide with what upstream adds next. On a kernel
+without this patch, get_param fails with -EINVAL and the flag bits are
+rejected or ignored, so userspace must check the param first.
+
+Not upstream. UAPI: adds two submit flag bits and a get_param value.
+
+Signed-off-by: Claude perf lane <noreply@anthropic.com>
+---
+ drivers/gpu/drm/v3d/v3d_drv.c    | 32 ++++++++++++-----
+ drivers/gpu/drm/v3d/v3d_drv.h    | 13 ++++++-
+ drivers/gpu/drm/v3d/v3d_submit.c | 59 +++++++++++++++++++++++++++++---
+ include/uapi/drm/v3d_drm.h       | 21 ++++++++++++
+ 4 files changed, 111 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/gpu/drm/v3d/v3d_drv.c b/drivers/gpu/drm/v3d/v3d_drv.c
+index c2a55088925..779ebbf0743 100644
+--- a/drivers/gpu/drm/v3d/v3d_drv.c
++++ b/drivers/gpu/drm/v3d/v3d_drv.c
+@@ -129,6 +129,11 @@ static int v3d_get_param_ioctl(struct drm_device *dev, void *data,
+ 		for (enum v3d_queue q = 0; q < V3D_MAX_QUEUES; q++)
+ 			args->value += atomic_read(&v3d_priv->stats[q]->reset_counter);
+ 		return 0;
++	case DRM_V3D_PARAM_PRIORITY_MASK:
++		args->value = BIT(DRM_V3D_PRIORITY_LOW) | BIT(DRM_V3D_PRIORITY_NORMAL);
++		if (v3d_file_may_submit_high(file_priv))
++			args->value |= BIT(DRM_V3D_PRIORITY_HIGH);
++		return 0;
+ 	case DRM_V3D_PARAM_SUPPORTS_TFU_CCOL:
+ 		args->value = (v3d->ver >= V3D_GEN_71);
+ 		return 0;
+@@ -143,8 +148,13 @@ v3d_open(struct drm_device *dev, struct drm_file *file)
+ {
+ 	struct v3d_dev *v3d = to_v3d_dev(dev);
+ 	struct v3d_file_priv *v3d_priv;
++	static const enum drm_sched_priority prio[] = {
++		[DRM_V3D_PRIORITY_LOW] = DRM_SCHED_PRIORITY_LOW,
++		[DRM_V3D_PRIORITY_NORMAL] = DRM_SCHED_PRIORITY_NORMAL,
++		[DRM_V3D_PRIORITY_HIGH] = DRM_SCHED_PRIORITY_HIGH,
++	};
+ 	struct drm_gpu_scheduler *sched;
+-	int i, ret;
++	int i, p = 0, ret;
+ 
+ 	v3d_priv = kzalloc_obj(*v3d_priv);
+ 	if (!v3d_priv)
+@@ -160,12 +170,14 @@ v3d_open(struct drm_device *dev, struct drm_file *file)
+ 		}
+ 
+ 		sched = &v3d->queue[i].sched;
+-		ret = drm_sched_entity_init(&v3d_priv->sched_entity[i],
+-					    DRM_SCHED_PRIORITY_NORMAL, &sched,
+-					    1, NULL);
+-		if (ret)
+-			goto err_sched;
++		for (p = 0; p < ARRAY_SIZE(prio); p++) {
++			ret = drm_sched_entity_init(&v3d_priv->sched_entity[i][p],
++						    prio[p], &sched, 1, NULL);
++			if (ret)
++				goto err_sched;
++		}
+ 	}
++	v3d_priv->may_submit_high = capable(CAP_SYS_NICE);
+ 
+ 	v3d_perfmon_open_file(v3d_priv);
+ 	file->driver_priv = v3d_priv;
+@@ -173,10 +185,13 @@ v3d_open(struct drm_device *dev, struct drm_file *file)
+ 	return 0;
+ 
+ err_sched:
++	while (p--)
++		drm_sched_entity_destroy(&v3d_priv->sched_entity[i][p]);
+ 	v3d_stats_put(v3d_priv->stats[i]);
+ err_stats:
+ 	for (i--; i >= 0; i--) {
+-		drm_sched_entity_destroy(&v3d_priv->sched_entity[i]);
++		for (p = 0; p < ARRAY_SIZE(prio); p++)
++			drm_sched_entity_destroy(&v3d_priv->sched_entity[i][p]);
+ 		v3d_stats_put(v3d_priv->stats[i]);
+ 	}
+ 	kfree(v3d_priv);
+@@ -190,7 +205,8 @@ v3d_postclose(struct drm_device *dev, struct drm_file *file)
+ 	enum v3d_queue q;
+ 
+ 	for (q = 0; q < V3D_MAX_QUEUES; q++) {
+-		drm_sched_entity_destroy(&v3d_priv->sched_entity[q]);
++		for (int p = 0; p < ARRAY_SIZE(v3d_priv->sched_entity[q]); p++)
++			drm_sched_entity_destroy(&v3d_priv->sched_entity[q][p]);
+ 		v3d_stats_put(v3d_priv->stats[q]);
+ 	}
+ 
+diff --git a/drivers/gpu/drm/v3d/v3d_drv.h b/drivers/gpu/drm/v3d/v3d_drv.h
+index d854172ce6e..f672028c134 100644
+--- a/drivers/gpu/drm/v3d/v3d_drv.h
++++ b/drivers/gpu/drm/v3d/v3d_drv.h
+@@ -280,7 +280,11 @@ struct v3d_file_priv {
+ 
+ 	struct xarray perfmons;
+ 
+-	struct drm_sched_entity sched_entity[V3D_MAX_QUEUES];
++	/* One entity per queue and priority (indexed by DRM_V3D_PRIORITY_*). */
++	struct drm_sched_entity sched_entity[V3D_MAX_QUEUES][3];
++
++	/* The opener had CAP_SYS_NICE, so the file may submit at HIGH. */
++	bool may_submit_high;
+ 
+ 	/* Stores the GPU stats for a specific queue for this fd. */
+ 	struct v3d_stats *stats[V3D_MAX_QUEUES];
+@@ -342,6 +346,7 @@ to_v3d_fence(struct dma_fence *fence)
+ 
+ #define V3D_MAX_JOBS_PER_SUBMISSION 3
+ 
++
+ /* Per-ioctl submission context */
+ struct v3d_submit {
+ 	struct v3d_dev *v3d;
+@@ -359,8 +364,14 @@ struct v3d_submit {
+ 
+ 	/* Number of jobs currently in @jobs. */
+ 	u32 job_count;
++
++	/* DRM_V3D_PRIORITY_* of the submission's jobs. */
++	u32 priority;
+ };
+ 
++int v3d_submit_set_priority(struct v3d_submit *submit, u32 flags);
++bool v3d_file_may_submit_high(struct drm_file *file_priv);
++
+ struct v3d_job {
+ 	struct drm_sched_job base;
+ 
+diff --git a/drivers/gpu/drm/v3d/v3d_submit.c b/drivers/gpu/drm/v3d/v3d_submit.c
+index 61edfdfa3fb..1967414be96 100644
+--- a/drivers/gpu/drm/v3d/v3d_submit.c
++++ b/drivers/gpu/drm/v3d/v3d_submit.c
+@@ -7,6 +7,7 @@
+ #include <linux/dma-fence-unwrap.h>
+ #include <linux/overflow.h>
+ 
++#include <drm/drm_auth.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_syncobj.h>
+ 
+@@ -240,6 +241,33 @@ v3d_job_add_syncobj_dep(struct v3d_job *job, struct drm_file *file_priv,
+ 	return 0;
+ }
+ 
++bool v3d_file_may_submit_high(struct drm_file *file_priv)
++{
++	struct v3d_file_priv *v3d_priv = file_priv->driver_priv;
++
++	return v3d_priv->may_submit_high || drm_is_current_master(file_priv);
++}
++
++/* Takes the DRM_V3D_SUBMIT_PRIORITY_* bits of a submit ioctl's flags. */
++int v3d_submit_set_priority(struct v3d_submit *submit, u32 flags)
++{
++	switch (flags & DRM_V3D_SUBMIT_PRIORITY_MASK) {
++	case 0:
++		submit->priority = DRM_V3D_PRIORITY_NORMAL;
++		return 0;
++	case DRM_V3D_SUBMIT_PRIORITY_LOW:
++		submit->priority = DRM_V3D_PRIORITY_LOW;
++		return 0;
++	case DRM_V3D_SUBMIT_PRIORITY_HIGH:
++		if (!v3d_file_may_submit_high(submit->file_priv))
++			return -EACCES;
++		submit->priority = DRM_V3D_PRIORITY_HIGH;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static int
+ v3d_job_add_syncobjs(struct v3d_job *job, struct drm_file *file_priv,
+ 		     u32 in_sync, struct v3d_submit_ext *se)
+@@ -327,7 +355,8 @@ v3d_submit_add_job(struct v3d_submit *submit, enum v3d_queue queue)
+ 	job->free = v3d_job_types[queue].free;
+ 	job->has_implicit_dep = v3d_job_types[queue].has_implicit_dep;
+ 
+-	ret = drm_sched_job_init(&job->base, &v3d_priv->sched_entity[queue],
++	ret = drm_sched_job_init(&job->base,
++				 &v3d_priv->sched_entity[queue][submit->priority],
+ 				 1, v3d_priv, submit->file_priv->client_id);
+ 	if (ret)
+ 		goto fail_free;
+@@ -1161,11 +1190,16 @@ v3d_submit_cl_ioctl(struct drm_device *dev, void *data,
+ 
+ 	if (args->flags &&
+ 	    args->flags & ~(DRM_V3D_SUBMIT_CL_FLUSH_CACHE |
+-			    DRM_V3D_SUBMIT_EXTENSION)) {
++			    DRM_V3D_SUBMIT_EXTENSION |
++			    DRM_V3D_SUBMIT_PRIORITY_MASK)) {
+ 		drm_dbg(dev, "invalid flags: %d\n", args->flags);
+ 		return -EINVAL;
+ 	}
+ 
++	ret = v3d_submit_set_priority(&submit, args->flags);
++	if (ret)
++		return ret;
++
+ 	if (args->flags & DRM_V3D_SUBMIT_EXTENSION) {
+ 		ret = v3d_get_extensions(file_priv, args->extensions, &se, NULL);
+ 		if (ret) {
+@@ -1293,11 +1327,16 @@ v3d_submit_tfu_ioctl(struct drm_device *dev, void *data,
+ 	if (args->v71.pad)
+ 		return -EINVAL;
+ 
+-	if (args->flags && !(args->flags & DRM_V3D_SUBMIT_EXTENSION)) {
++	if ((args->flags & ~DRM_V3D_SUBMIT_PRIORITY_MASK) &&
++	    !(args->flags & DRM_V3D_SUBMIT_EXTENSION)) {
+ 		drm_dbg(dev, "invalid flags: %d\n", args->flags);
+ 		return -EINVAL;
+ 	}
+ 
++	ret = v3d_submit_set_priority(&submit, args->flags);
++	if (ret)
++		return ret;
++
+ 	if (args->flags & DRM_V3D_SUBMIT_EXTENSION) {
+ 		ret = v3d_get_extensions(file_priv, args->extensions, &se, NULL);
+ 		if (ret) {
+@@ -1397,11 +1436,16 @@ v3d_submit_csd_ioctl(struct drm_device *dev, void *data,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (args->flags && !(args->flags & DRM_V3D_SUBMIT_EXTENSION)) {
++	if ((args->flags & ~DRM_V3D_SUBMIT_PRIORITY_MASK) &&
++	    !(args->flags & DRM_V3D_SUBMIT_EXTENSION)) {
+ 		drm_dbg(dev, "invalid flags: %d\n", args->flags);
+ 		return -EINVAL;
+ 	}
+ 
++	ret = v3d_submit_set_priority(&submit, args->flags);
++	if (ret)
++		return ret;
++
+ 	if (args->flags & DRM_V3D_SUBMIT_EXTENSION) {
+ 		ret = v3d_get_extensions(file_priv, args->extensions, &se, NULL);
+ 		if (ret) {
+@@ -1591,11 +1635,16 @@ v3d_submit_cpu_ioctl(struct drm_device *dev, void *data,
+ 	struct v3d_cpu_job *cpu_job = NULL;
+ 	int ret;
+ 
+-	if (args->flags && !(args->flags & DRM_V3D_SUBMIT_EXTENSION)) {
++	if ((args->flags & ~DRM_V3D_SUBMIT_PRIORITY_MASK) &&
++	    !(args->flags & DRM_V3D_SUBMIT_EXTENSION)) {
+ 		drm_dbg(dev, "Invalid flags: %d\n", args->flags);
+ 		return -EINVAL;
+ 	}
+ 
++	ret = v3d_submit_set_priority(&submit, args->flags);
++	if (ret)
++		return ret;
++
+ 	cpu_job = (struct v3d_cpu_job *)v3d_submit_add_job(&submit, V3D_CPU);
+ 	if (IS_ERR(cpu_job))
+ 		return PTR_ERR(cpu_job);
+diff --git a/include/uapi/drm/v3d_drm.h b/include/uapi/drm/v3d_drm.h
+index 2750a6fbb6b..2c66d93a407 100644
+--- a/include/uapi/drm/v3d_drm.h
++++ b/include/uapi/drm/v3d_drm.h
+@@ -791,6 +791,27 @@ struct drm_v3d_perfmon_set_global {
+ 	__u32 id;
+ };
+ 
++/* Command-private get_param value (outside the enum so that it cannot collide with
++ * parameters upstream adds next): bit N is set if this file may submit at priority N.
++ */
++#define DRM_V3D_PARAM_PRIORITY_MASK 0x1000
++
++#define DRM_V3D_PRIORITY_LOW    0
++#define DRM_V3D_PRIORITY_NORMAL 1
++#define DRM_V3D_PRIORITY_HIGH   2
++
++/* Command-private submit flag bits (top bits, clear of the flags upstream adds from the
++ * bottom), accepted by the CL, TFU, CSD and CPU submit ioctls. They choose the GPU
++ * scheduling priority of the jobs of this submission: their jobs are picked ahead of
++ * (HIGH) or behind (LOW) waiting NORMAL jobs; running jobs are not preempted. Each
++ * priority has its own scheduler entities per file, so a context's priority does not
++ * affect other contexts that share the file. HIGH needs CAP_SYS_NICE or DRM master.
++ */
++#define DRM_V3D_SUBMIT_PRIORITY_SHIFT 30
++#define DRM_V3D_SUBMIT_PRIORITY_MASK  (3u << DRM_V3D_SUBMIT_PRIORITY_SHIFT)
++#define DRM_V3D_SUBMIT_PRIORITY_LOW   (1u << DRM_V3D_SUBMIT_PRIORITY_SHIFT)
++#define DRM_V3D_SUBMIT_PRIORITY_HIGH  (2u << DRM_V3D_SUBMIT_PRIORITY_SHIFT)
++
+ #if defined(__cplusplus)
+ }
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

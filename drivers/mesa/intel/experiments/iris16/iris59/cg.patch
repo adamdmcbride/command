@@ -1,0 +1,202 @@
+diff -uNr base/src/intel/compiler/elk/elk_compiler.h cg/src/intel/compiler/elk/elk_compiler.h
+--- base/src/intel/compiler/elk/elk_compiler.h	2026-12-17 17:23:48
++++ cg/src/intel/compiler/elk/elk_compiler.h	2026-12-17 17:23:56
+@@ -358,7 +358,7 @@
+     */
+    unsigned nr_userclip_plane_consts:4;
+    unsigned clamp_pointsize:1;
+-   unsigned padding:27;
++   unsigned preserve_streams_for_stats:1, padding:26;
+ };
+ 
+ enum elk_sf_primitive {
+diff -uNr base/src/intel/compiler/elk/elk_fs_nir.cpp cg/src/intel/compiler/elk/elk_fs_nir.cpp
+--- base/src/intel/compiler/elk/elk_fs_nir.cpp	2026-12-17 17:23:48
++++ cg/src/intel/compiler/elk/elk_fs_nir.cpp	2026-12-17 17:23:56
+@@ -2238,11 +2238,11 @@
+     * If the SOL stage is enabled, "Render Stream Select" is honored and
+     * primitives bound to non-zero streams are discarded after stream output.
+     *
+-    * Since the only purpose of primives sent to non-zero streams is to
+-    * be recorded by transform feedback, we can simply discard all geometry
+-    * bound to these streams when transform feedback is disabled.
++    * Generated primitive queries can observe nonzero streams even when
++    * no outputs are captured. The driver must enable SOL for this mode.
+     */
+-   if (stream_id > 0 && !s.nir->info.has_transform_feedback_varyings)
++   if (stream_id > 0 && !s.nir->info.has_transform_feedback_varyings &&
++       !s.gs_compile->key.preserve_streams_for_stats)
+       return;
+ 
+    /* If we're outputting 32 control data bits or less, then we can wait
+diff -uNr base/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp cg/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp
+--- base/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp	2026-12-17 17:23:48
++++ cg/src/intel/compiler/elk/elk_vec4_gs_visitor.cpp	2026-12-17 17:23:56
+@@ -410,11 +410,11 @@
+     * If the SOL stage is enabled, "Render Stream Select" is honored and
+     * primitives bound to non-zero streams are discarded after stream output.
+     *
+-    * Since the only purpose of primives sent to non-zero streams is to
+-    * be recorded by transform feedback, we can simply discard all geometry
+-    * bound to these streams when transform feedback is disabled.
++    * Generated primitive queries can observe nonzero streams even when
++    * no outputs are captured. The driver must enable SOL for this mode.
+     */
+-   if (stream_id > 0 && !nir->info.has_transform_feedback_varyings)
++   if (stream_id > 0 && !nir->info.has_transform_feedback_varyings &&
++       !c->key.preserve_streams_for_stats)
+       return;
+ 
+    /* If we're outputting 32 control data bits or less, then we can wait
+diff -uNr base/src/intel/vulkan_hasvk/anv_device.c cg/src/intel/vulkan_hasvk/anv_device.c
+--- base/src/intel/vulkan_hasvk/anv_device.c	2026-12-17 17:23:48
++++ cg/src/intel/vulkan_hasvk/anv_device.c	2026-12-17 17:24:31
+@@ -571,7 +571,8 @@
+       .primitivesGeneratedQuery = true,
+       .primitivesGeneratedQueryWithRasterizerDiscard =
+          pdevice->info.platform == INTEL_PLATFORM_HSW,
+-      .primitivesGeneratedQueryWithNonZeroStreams = false,
++      .primitivesGeneratedQueryWithNonZeroStreams =
++         pdevice->info.platform == INTEL_PLATFORM_HSW,
+ 
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexLast = true,
+diff -uNr base/src/intel/vulkan_hasvk/anv_pipeline.c cg/src/intel/vulkan_hasvk/anv_pipeline.c
+--- base/src/intel/vulkan_hasvk/anv_pipeline.c	2026-12-17 17:23:48
++++ cg/src/intel/vulkan_hasvk/anv_pipeline.c	2026-12-17 17:24:31
+@@ -283,6 +283,7 @@
+    memset(key, 0, sizeof(*key));
+ 
+    populate_base_prog_key(device, robust_flags, &key->base);
++   key->preserve_streams_for_stats = device->info->platform == INTEL_PLATFORM_HSW;
+ }
+ 
+ static void
+diff -uNr base/src/intel/vulkan_hasvk/genX_pipeline.c cg/src/intel/vulkan_hasvk/genX_pipeline.c
+--- base/src/intel/vulkan_hasvk/genX_pipeline.c	2026-12-17 17:23:48
++++ cg/src/intel/vulkan_hasvk/genX_pipeline.c	2026-12-17 17:24:31
+@@ -1117,6 +1117,21 @@
+    else
+       xfb_info = pipeline->shaders[MESA_SHADER_VERTEX]->xfb_info;
+ 
++#if GFX_VERx10 == 75
++   /* A nonzero stream may be queried even with no captured varyings.
++    * Haswell needs SOL enabled to filter the rasterized stream. Do not
++    * change the shader's transform feedback metadata or any user binding.
++    */
++   nir_xfb_info empty_xfb = {0};
++   bool stream_ids = false;
++   if (anv_pipeline_has_stage(pipeline, MESA_SHADER_GEOMETRY)) {
++      const struct elk_gs_prog_data *gs = get_gs_prog_data(pipeline);
++      stream_ids = gs->control_data_header_size_hwords &&
++                   gs->output_topology == _3DPRIM_POINTLIST;
++      if (stream_ids && !xfb_info)
++         xfb_info = &empty_xfb;
++   }
++#endif
+    if (xfb_info) {
+       struct GENX(SO_DECL) so_decl[MAX_XFB_STREAMS][128];
+       int next_offset[MAX_XFB_BUFFERS] = {0, 0, 0, 0};
+@@ -1188,15 +1203,34 @@
+          }
+       }
+ 
+-      int max_decls = 0;
+-      for (unsigned s = 0; s < MAX_XFB_STREAMS; s++)
+-         max_decls = MAX2(max_decls, decls[s]);
+-
+       uint8_t sbs[MAX_XFB_STREAMS] = { };
+       for (unsigned b = 0; b < MAX_XFB_BUFFERS; b++) {
+          if (xfb_info->buffers_written & (1 << b))
+             sbs[xfb_info->buffer_to_stream[b]] |= 1 << b;
+       }
++
++#if GFX_VERx10 == 75
++      if (stream_ids) {
++         /* Give each uncaptured stream a hole in an unused slot. A hole
++          * carries no vertex data. Its SOBufferEnable stays clear below.
++          * Keep all actual destination selections and strides intact.
++          */
++         unsigned spare = BITFIELD_MASK(MAX_XFB_BUFFERS) & ~xfb_info->buffers_written;
++         for (unsigned s = 1; s < MAX_XFB_STREAMS && spare; ++s) {
++            if (decls[s])
++               continue;
++            unsigned b = u_bit_scan(&spare);
++            sbs[s] = 1u << b;
++            so_decl[s][decls[s]++] = (struct GENX(SO_DECL)) {
++               .HoleFlag = 1, .OutputBufferSlot = b, .ComponentMask = 1,
++            };
++         }
++      }
++#endif
++
++      int max_decls = 0;
++      for (unsigned s = 0; s < MAX_XFB_STREAMS; s++)
++         max_decls = MAX2(max_decls, decls[s]);
+ 
+       /* Wa_16011773973:
+        * If SOL is enabled and SO_DECL state has to be programmed,
+diff -uNr base/src/intel/vulkan_hasvk/genX_query.c cg/src/intel/vulkan_hasvk/genX_query.c
+--- base/src/intel/vulkan_hasvk/genX_query.c	2026-12-17 17:23:48
++++ cg/src/intel/vulkan_hasvk/genX_query.c	2026-12-17 17:24:31
+@@ -856,6 +856,17 @@
+                mi_reg64(GENX(SO_PRIM_STORAGE_NEEDED0_num) + stream * 8));
+ }
+ 
++/* As in Crocus, the clipper only sees the rasterized stream. The stream
++ * output counters include primitives discarded when a buffer is full.
++ */
++static struct mi_value
++generated_counter(uint32_t index)
++{
++   assert(index < MAX_XFB_STREAMS);
++   return mi_reg64(index == 0 ? GENX(CL_INVOCATION_COUNT_num) :
++                   GENX(SO_PRIM_STORAGE_NEEDED0_num) + index * 8);
++}
++
+ static void
+ emit_perf_intel_query(struct anv_cmd_buffer *cmd_buffer,
+                       struct anv_query_pool *pool,
+@@ -931,15 +942,17 @@
+ 
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+ #if GFX_VERx10 == 75
+-      cmd_buffer->state.counting_primitives = true;
+-      cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_PRIMS_GENERATED;
++      if (index == 0) {
++         cmd_buffer->state.counting_primitives = true;
++         cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_PRIMS_GENERATED;
++      }
+ #endif
+       anv_batch_emit(&cmd_buffer->batch, GENX(PIPE_CONTROL), pc) {
+          pc.CommandStreamerStallEnable = true;
+          pc.StallAtPixelScoreboard = true;
+       }
+       mi_store(&b, mi_mem64(anv_address_add(query_addr, 8)),
+-                   mi_reg64(GENX(CL_INVOCATION_COUNT_num)));
++                   generated_counter(index));
+       break;
+ 
+    case VK_QUERY_TYPE_PIPELINE_STATISTICS: {
+@@ -1130,8 +1143,10 @@
+ 
+    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
+ #if GFX_VERx10 == 75
+-      cmd_buffer->state.counting_primitives = false;
+-      cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_PRIMS_GENERATED;
++      if (index == 0) {
++         cmd_buffer->state.counting_primitives = false;
++         cmd_buffer->state.gfx.dirty |= ANV_CMD_DIRTY_PRIMS_GENERATED;
++      }
+ #endif
+       /* Ensure previous commands have completed before capturing the register
+        * value.
+@@ -1142,7 +1157,7 @@
+       }
+ 
+       mi_store(&b, mi_mem64(anv_address_add(query_addr, 16)),
+-                   mi_reg64(GENX(CL_INVOCATION_COUNT_num)));
++                   generated_counter(index));
+       emit_query_mi_availability(&b, query_addr, true);
+       break;
+ 

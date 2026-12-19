@@ -30,12 +30,12 @@
    X(vkGetPhysicalDeviceFormatProperties) X(vkDeviceWaitIdle) X(vkGetPhysicalDeviceProperties2) \
    X(vkFreeMemory) X(vkCmdBindVertexBuffers2) X(vkCmdCopyBufferToImage) X(vkGetPhysicalDeviceImageFormatProperties) \
    X(vkCreateQueryPool) X(vkGetQueryPoolResults) X(vkGetPhysicalDeviceQueueFamilyProperties2) X(vkDestroyDevice) \
-   X(vkGetBufferDeviceAddress) X(vkCmdCopyMemoryIndirectKHR) X(vkCmdPipelineBarrier2) \
+   X(vkGetBufferDeviceAddress) X(vkCmdCopyMemoryIndirectKHR) X(vkCmdCopyMemoryToImageIndirectKHR) X(vkCmdPipelineBarrier2) \
    X(vkCreateBufferView) X(vkGetDescriptorSetLayoutSupport) X(vkCmdCopyImage) \
    X(vkDestroyPipeline) X(vkGetPipelineKeyKHR) X(vkCreatePipelineBinariesKHR) X(vkGetPipelineBinaryDataKHR) \
    X(vkDestroyPipelineBinaryKHR) X(vkReleaseCapturedPipelineDataKHR) \
    X(vkGetPhysicalDeviceFeatures) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) \
-   X(vkCmdCopyQueryPoolResults)
+   X(vkCmdCopyQueryPoolResults) X(vkGetPhysicalDeviceFormatProperties2) X(vkCmdWriteTimestamp)
 
 struct vkt {
    void *lib;

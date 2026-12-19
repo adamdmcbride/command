@@ -1,0 +1,39 @@
+From: Command OS Intel GL lane
+Subject: [PATCH] spirv: a pointer-size mismatch between module and device is a build error
+
+A SPIR-V kernel with AddressingModelPhysical64 given to a device with 32-bit
+addresses (rusticl picks nir_address_format_32bit_global) hit an assert in
+vtn_handle_preamble_instruction (debug builds abort, release builds go on
+with mismatched pointer sizes).  Fail the build with a message instead, the
+same for Physical32 on a 64-bit device.  Seen with the Pi OpenCL lane's
+byval64.spv probe on crocus (address bits 32): clBuildProgram now fails
+cleanly; byval32.spv is unaffected.
+
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index efbf934..71b7151 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -5084,6 +5084,11 @@ vtn_handle_preamble_instruction(struct vtn_builder *b, SpvOp opcode,
+                      "AddressingModelPhysical32 only supported for kernels");
+          b->shader->info.cs.ptr_size = 32;
+          b->physical_ptrs = true;
++         /* A module whose pointer size differs from the device's (for example a spirv64
++          * module on a device with 32-bit addresses) is a build error, not an assert. */
++         vtn_fail_if(nir_address_format_bit_size(b->options->global_addr_format) != 32,
++                     "AddressingModelPhysical32 module on a device with %u-bit addresses",
++                     nir_address_format_bit_size(b->options->global_addr_format));
+          assert(nir_address_format_bit_size(b->options->global_addr_format) == 32);
+          assert(nir_address_format_num_components(b->options->global_addr_format) == 1);
+          assert(nir_address_format_bit_size(b->options->shared_addr_format) == 32);
+@@ -5096,6 +5101,11 @@ vtn_handle_preamble_instruction(struct vtn_builder *b, SpvOp opcode,
+                      "AddressingModelPhysical64 only supported for kernels");
+          b->shader->info.cs.ptr_size = 64;
+          b->physical_ptrs = true;
++         /* A module whose pointer size differs from the device's (for example a spirv64
++          * module on a device with 32-bit addresses) is a build error, not an assert. */
++         vtn_fail_if(nir_address_format_bit_size(b->options->global_addr_format) != 64,
++                     "AddressingModelPhysical64 module on a device with %u-bit addresses",
++                     nir_address_format_bit_size(b->options->global_addr_format));
+          assert(nir_address_format_bit_size(b->options->global_addr_format) == 64);
+          assert(nir_address_format_num_components(b->options->global_addr_format) == 1);
+          assert(nir_address_format_bit_size(b->options->shared_addr_format) == 64);

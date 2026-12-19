@@ -1,0 +1,50 @@
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index 364dd5b..8fae538 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -3121,9 +3121,19 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
+ 		else
+ 		{
+ 			std::span<const uint64_t> modifiers = GetBackend()->GetSupportedModifiers( drmFormat );
+-			assert( !modifiers.empty() );
+-			possibleModifiers = modifiers.data();
+-			numPossibleModifiers = modifiers.size();
++			if ( modifiers.empty() )
++			{
++				// The display offered no modifier for this format: fall back to linear,
++				// which every scanout engine and V3D can use, instead of aborting.
++				vk_log.infof( "no display modifiers for format 0x%x; trying linear", drmFormat );
++				possibleModifiers = &linear;
++				numPossibleModifiers = 1;
++			}
++			else
++			{
++				possibleModifiers = modifiers.data();
++				numPossibleModifiers = modifiers.size();
++			}
+ 		}
+ 
+ 		auto CollectModifiers = [&]() -> bool
+@@ -3162,7 +3172,21 @@ bool CVulkanTexture::BInit( uint32_t width, uint32_t height, uint32_t depth, uin
+ 				return false;
+ 		}
+ 
+-		assert( modifiers.size() > 0 );
++		if ( modifiers.empty() && possibleModifiers != &linear )
++		{
++			// None of the display's modifiers can be exported by this Vulkan driver:
++			// try linear before giving up.
++			vk_log.infof( "no exportable modifier for format 0x%x; trying linear", drmFormat );
++			possibleModifiers = &linear;
++			numPossibleModifiers = 1;
++			if ( !CollectModifiers() )
++				return false;
++		}
++		if ( modifiers.empty() )
++		{
++			vk_log.errorf( "no usable modifier for format 0x%x, not even linear", drmFormat );
++			return false;
++		}
+ 
+ 		modifierListInfo = {
+ 			.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,

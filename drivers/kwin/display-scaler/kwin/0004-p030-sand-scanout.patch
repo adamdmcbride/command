@@ -1,0 +1,78 @@
+KWin v6.6.2 + 0002: let P030 SAND128 buffers reach an HVS plane.
+
+The scanout tranche is the render tranches intersected with the plane's IN_FORMATS
+(LinuxDmaBufV1Feedback::createScanoutTranches). P030 was missing only because no render
+tranche had it; 0002 adds P030 SAND128 to the external-only tranche, so the scanout
+tranche now offers it where vc4 lists it. P010 stays out: the HVS cannot scan it out.
+What remained is the modifier match. The Pi 5 decoder tags buffers with
+DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(h), and IN_FORMATS and Mesa list plain SAND128.
+KWin compared modifiers exactly, so such buffers failed the direct-scanout check
+(prepareDirectScanout) and the external-only check (EglDisplay::isExternalOnly, which
+gates import in testImportBuffer and picks GL_TEXTURE_EXTERNAL_OES). They now match on the
+base SAND modifier, as vc4 and v3d check it. Non-fullscreen video also needs overlay planes:
+KWIN_USE_OVERLAYS=1.
+Apply after 0002 (and 0003 if used): git apply 0004-p030-sand-scanout.patch
+
+diff --git a/src/compositor.cpp b/src/compositor.cpp
+index 47b7708..c46058e 100644
+--- a/src/compositor.cpp
++++ b/src/compositor.cpp
+@@ -402,7 +402,7 @@ static bool prepareDirectScanout(RenderView *view, LogicalOutput *logicalOutput,
+     }
+     const bool tearing = frame->presentationMode() == PresentationMode::Async || frame->presentationMode() == PresentationMode::AdaptiveAsync;
+     const auto formats = tearing ? layer->supportedAsyncDrmFormats() : layer->supportedDrmFormats();
+-    if (auto it = formats.find(attrs->format); it == formats.end() || !it->contains(attrs->modifier)) {
++    if (auto it = formats.find(attrs->format); it == formats.end() || !modifierListAccepts(*it, attrs->modifier)) {
+         layer->setScanoutCandidate(candidate);
+         candidate->setScanoutHint(layer->scanoutDevice(), formats);
+         return false;
+diff --git a/src/opengl/egldisplay.cpp b/src/opengl/egldisplay.cpp
+index e5d7dd9..9cea34f 100644
+--- a/src/opengl/egldisplay.cpp
++++ b/src/opengl/egldisplay.cpp
+@@ -261,7 +261,7 @@ QHash<uint32_t, QList<uint64_t>> EglDisplay::nonExternalOnlySupportedDrmFormats(
+ bool EglDisplay::isExternalOnly(uint32_t format, uint64_t modifier) const
+ {
+     if (const auto it = m_importFormats.find(format); it != m_importFormats.end()) {
+-        return it->externalOnlyModifiers.contains(modifier);
++        return modifierListAccepts(it->externalOnlyModifiers, modifier);
+     } else {
+         return false;
+     }
+diff --git a/src/utils/drm_format_helper.h b/src/utils/drm_format_helper.h
+index a66417d..5a1c0c7 100644
+--- a/src/utils/drm_format_helper.h
++++ b/src/utils/drm_format_helper.h
+@@ -53,6 +53,32 @@ static const QList<uint32_t> s_driverConvertedYuvFormats = {
+     DRM_FORMAT_P030,
+ };
+ 
++/**
++ * Whether @p modifiers accepts a buffer with @p modifier. Broadcom SAND modifiers carry the
++ * column height as a parameter (DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT), which the Pi 5
++ * video decoder sets, while drivers list the base modifier (IN_FORMATS, EGL). Those match
++ * on the base modifier, as the vc4 and v3d drivers themselves check it.
++ */
++inline bool modifierListAccepts(const QList<uint64_t> &modifiers, uint64_t modifier)
++{
++    if (modifiers.contains(modifier)) {
++        return true;
++    }
++    if (fourcc_mod_get_vendor(modifier) != DRM_FORMAT_MOD_VENDOR_BROADCOM || fourcc_mod_broadcom_param(modifier) == 0) {
++        return false;
++    }
++    const uint64_t base = fourcc_mod_broadcom_mod(modifier);
++    switch (base) {
++    case DRM_FORMAT_MOD_BROADCOM_SAND32:
++    case DRM_FORMAT_MOD_BROADCOM_SAND64:
++    case DRM_FORMAT_MOD_BROADCOM_SAND128:
++    case DRM_FORMAT_MOD_BROADCOM_SAND256:
++        return modifiers.contains(base);
++    default:
++        return false;
++    }
++}
++
+ struct KWIN_EXPORT FormatInfo
+ {
+     uint32_t drmFormat;

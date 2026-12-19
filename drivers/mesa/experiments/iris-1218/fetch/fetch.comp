@@ -1,0 +1,37 @@
+#version 460
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_buffer_reference2 : require
+layout(local_size_x=64) in;
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Quads {uvec4 quad[];};
+layout(set=0,binding=0,std430) readonly buffer Nodes {uvec4 quad[];} nodes;
+layout(set=0,binding=1) uniform usamplerBuffer texels;
+layout(set=0,binding=2,std430) buffer Out {uint sink[];} outv;
+layout(push_constant) uniform P { uvec2 addr; uint levels; uint walks; } p;
+// Heap-ordered tree descent: each step reads one 64-byte node (4 x 16 B)
+// and picks a child from the loaded data, like a BVH walk. Top levels are
+// shared by all lanes, deep levels diverge.
+uvec4 fetch(uint i){
+#if MODE==0
+   return Quads(p.addr).quad[i];
+#elif MODE==1
+   return nodes.quad[i];
+#else
+   return texelFetch(texels,int(i));
+#endif
+}
+void main(){
+   uint seed=gl_GlobalInvocationID.x*747796405u+2891336453u, acc=0u;
+   for(uint w=0u;w<p.walks;++w){
+      uint node=1u;
+      for(uint d=0u;d<p.levels;++d){
+         uint j=node*4u;
+         uvec4 a=fetch(j),b=fetch(j+1u),c=fetch(j+2u),e=fetch(j+3u);
+         uint h=a.x^b.y^c.z^e.w^seed;
+         seed=seed*1664525u+1013904223u;
+         // Coherent neighbours mostly agree near the root.
+         node=node*2u+((h>>(31u-min(d,31u)))&1u);
+         acc+=a.y+e.x;
+      }
+   }
+   outv.sink[gl_GlobalInvocationID.x]=acc;
+}

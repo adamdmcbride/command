@@ -1,0 +1,97 @@
+KWin v6.6.2: accept P030 (Broadcom SAND128, Pi 5 HEVC 10-bit decoder) as one external-only image.
+
+P030 holds three 10-bit samples per 32-bit word in 2 planes (Y; CbCr at half width and height).
+KWin's per-plane table (s_drmConversions, used by FormatInfo::yuvConversion) imports each plane as
+its own sampleable image (R16 + GR1616 for P010) and converts in KWin's shader. That cannot work for
+P030: no single-sample GL format matches 3-in-32 packing, and Mesa V3D accepts SAND128 per-plane
+imports only for R8, GR88, R16 and GR1616. Mesa does import the whole P030 SAND128 buffer as an
+external-only image and converts it itself. So this patch adds P030 to FormatInfo, lists it as
+driver-converted, advertises it in the external-only tranche, and has testImportBuffer try the whole
+buffer. SurfaceItem's existing whole-buffer path already binds such images as GL_TEXTURE_EXTERNAL_OES.
+Apply from the KWin source root: git apply 0002-p030-yuv-import.patch
+
+diff --git a/src/opengl/eglbackend.cpp b/src/opengl/eglbackend.cpp
+index 2fb7e6b..d2c8375 100644
+--- a/src/opengl/eglbackend.cpp
++++ b/src/opengl/eglbackend.cpp
+@@ -171,7 +171,7 @@ void EglBackend::initWayland()
+                     continue;
+                 }
+ 
+-                const bool externalOnlySupported = withExternalOnlyYUV && info && info->yuvConversion();
++                const bool externalOnlySupported = withExternalOnlyYUV && info && (info->yuvConversion() || info->driverConvertedYuv());
+                 QList<uint64_t> modifiers = externalOnlySupported ? it->allModifiers : it->nonExternalOnlyModifiers;
+ 
+                 if (externalOnlySupported && !modifiers.isEmpty()) {
+@@ -341,8 +341,12 @@ bool EglBackend::testImportBuffer(GraphicsBuffer *buffer)
+     if (auto it = nonExternalOnly.find(buffer->dmabufAttributes()->format); it != nonExternalOnly.end() && it->contains(buffer->dmabufAttributes()->modifier)) {
+         return importBufferAsImage(buffer) != EGL_NO_IMAGE_KHR;
+     }
+-    // external_only buffers aren't used as a single EGLImage, import them separately
+     const auto info = FormatInfo::get(buffer->dmabufAttributes()->format);
++    if (info && info->driverConvertedYuv() && m_display->isExternalOnly(buffer->dmabufAttributes()->format, buffer->dmabufAttributes()->modifier)) {
++        // the driver converts these as one external-only EGLImage
++        return importBufferAsImage(buffer) != EGL_NO_IMAGE_KHR;
++    }
++    // other external_only buffers aren't used as a single EGLImage, import them separately
+     if (!info || !info->yuvConversion()) {
+         return false;
+     }
+diff --git a/src/utils/drm_format_helper.cpp b/src/utils/drm_format_helper.cpp
+index 9c25215..11336e9 100644
+--- a/src/utils/drm_format_helper.cpp
++++ b/src/utils/drm_format_helper.cpp
+@@ -144,6 +144,17 @@ std::optional<FormatInfo> FormatInfo::get(uint32_t drmFormat)
+             .openglFormat = GL_R16,
+             .floatingPoint = false,
+         };
++    case DRM_FORMAT_P030:
++        // 2 planes: Y, then interleaved CbCr at half width and height,
++        // each 32-bit word holding three 10-bit samples
++        return FormatInfo{
++            .drmFormat = drmFormat,
++            .bitsPerColor = 10,
++            .alphaBits = 0,
++            .bitsPerPixel = 16,
++            .openglFormat = GL_RGB10_A2,
++            .floatingPoint = false,
++        };
+     case DRM_FORMAT_XYUV8888:
+         return FormatInfo{
+             .drmFormat = drmFormat,
+diff --git a/src/utils/drm_format_helper.h b/src/utils/drm_format_helper.h
+index a6d42bd..a66417d 100644
+--- a/src/utils/drm_format_helper.h
++++ b/src/utils/drm_format_helper.h
+@@ -43,6 +43,16 @@ static const QHash<uint32_t, YuvConversion> s_drmConversions = {
+                               {YuvFormat{DRM_FORMAT_XRGB8888, 1, 1}},
+                           }}};
+ 
++/**
++ * YUV formats that cannot be split into one sampleable image per plane, so the EGL
++ * driver converts them as a single external-only image (GL_TEXTURE_EXTERNAL_OES).
++ * P030 packs three 10-bit samples into each 32-bit word. With the Broadcom SAND128
++ * modifier (the Raspberry Pi 5 video decoder) Mesa's V3D accepts it only this way.
++ */
++static const QList<uint32_t> s_driverConvertedYuvFormats = {
++    DRM_FORMAT_P030,
++};
++
+ struct KWIN_EXPORT FormatInfo
+ {
+     uint32_t drmFormat;
+@@ -58,6 +68,14 @@ struct KWIN_EXPORT FormatInfo
+         return it != s_drmConversions.end() ? *it : std::optional<YuvConversion>{};
+     }
+ 
++    /**
++     * Whether only the EGL driver can convert this YUV format, as one external image.
++     */
++    bool driverConvertedYuv() const
++    {
++        return s_driverConvertedYuvFormats.contains(drmFormat);
++    }
++
+     static std::optional<FormatInfo> get(uint32_t drmFormat);
+     static QString drmFormatName(uint32_t format);
+ };

@@ -1,0 +1,247 @@
+From cc2573965688568feee87362977c96cfb022db31 Mon Sep 17 00:00:00 2001
+From: intel-gl <lane@local>
+Date: Fri, 18 Dec 2026 22:58:59 -0500
+Subject: [PATCH] elk: Haswell global memory through A32 stateless
+
+---
+ .../compiler/elk/elk_lower_logical_sends.cpp  |  19 ++-
+ src/intel/compiler/elk/elk_nir.c              |   3 +
+ src/intel/compiler/elk/elk_nir.h              |   3 +
+ .../elk/elk_nir_lower_global_stateless.cpp    | 140 ++++++++++++++++++
+ src/intel/compiler/elk/meson.build            |   1 +
+ 5 files changed, 164 insertions(+), 2 deletions(-)
+ create mode 100644 src/intel/compiler/elk/elk_nir_lower_global_stateless.cpp
+
+diff --git a/src/intel/compiler/elk/elk_lower_logical_sends.cpp b/src/intel/compiler/elk/elk_lower_logical_sends.cpp
+index 368c234..b9cf6e1 100644
+--- a/src/intel/compiler/elk/elk_lower_logical_sends.cpp
++++ b/src/intel/compiler/elk/elk_lower_logical_sends.cpp
+@@ -1151,7 +1151,7 @@ lower_surface_logical_send(const fs_builder &bld, elk_fs_inst *inst)
+    /* Get the logical send arguments. */
+    const elk_fs_reg addr = inst->src[SURFACE_LOGICAL_SRC_ADDRESS];
+    const elk_fs_reg src = inst->src[SURFACE_LOGICAL_SRC_DATA];
+-   const elk_fs_reg surface = inst->src[SURFACE_LOGICAL_SRC_SURFACE];
++   elk_fs_reg surface = inst->src[SURFACE_LOGICAL_SRC_SURFACE];
+    const elk_fs_reg surface_handle = inst->src[SURFACE_LOGICAL_SRC_SURFACE_HANDLE];
+    const UNUSED elk_fs_reg dims = inst->src[SURFACE_LOGICAL_SRC_IMM_DIMS];
+    const elk_fs_reg arg = inst->src[SURFACE_LOGICAL_SRC_IMM_ARG];
+@@ -1178,6 +1178,21 @@ lower_surface_logical_send(const fs_builder &bld, elk_fs_inst *inst)
+       surface.file == IMM && (surface.ud == ELK_BTI_STATELESS ||
+                               surface.ud == GFX8_BTI_STATELESS_NON_COHERENT);
+ 
++   /* Haswell global memory (elk_nir_lower_global_stateless) reaches here
++    * with HSW_BTI_STATELESS_GLOBALLY_COHERENT (252) as a marker that keeps it
++    * apart from scratch.  On the Iris 5100 only BTI 255 works for A32
++    * stateless data-port messages (252 and 253 read and write nothing; the
++    * PRM gives them meaning only on Gfx8+), so the message is sent to 255.
++    * Like every A32 stateless message it needs a header; unlike scratch, its
++    * buffer offset (M0.5) and scratch size (M0.3) are zero, so the
++    * per-channel offsets are plain GTT addresses.
++    */
++   const bool is_hsw_global =
++      devinfo->verx10 == 75 && surface.file == IMM &&
++      surface.ud == HSW_BTI_STATELESS_GLOBALLY_COHERENT;
++   if (is_hsw_global)
++      surface = elk_imm_ud(ELK_BTI_STATELESS);
++
+    const bool has_side_effects = inst->has_side_effects();
+ 
+    elk_fs_reg sample_mask = allow_sample_mask.ud ? elk_sample_mask_reg(bld) :
+@@ -1196,7 +1211,7 @@ lower_surface_logical_send(const fs_builder &bld, elk_fs_inst *inst)
+     * For all stateless A32 messages, we also need a header
+     */
+    elk_fs_reg header;
+-   if (is_typed_access || is_stateless) {
++   if (is_typed_access || is_stateless || is_hsw_global) {
+       fs_builder ubld = bld.exec_all().group(8, 0);
+       header = ubld.vgrf(ELK_REGISTER_TYPE_UD);
+       if (is_stateless) {
+diff --git a/src/intel/compiler/elk/elk_nir.c b/src/intel/compiler/elk/elk_nir.c
+index 5f04df9..2dfb6b1 100644
+--- a/src/intel/compiler/elk/elk_nir.c
++++ b/src/intel/compiler/elk/elk_nir.c
+@@ -1785,6 +1785,9 @@ elk_postprocess_nir(nir_shader *nir, const struct elk_compiler *compiler,
+       elk_nir_optimize(nir, is_scalar, devinfo);
+    }
+ 
++   /* Haswell has no A64 messages: global memory goes through A32 stateless. */
++   OPT(elk_nir_lower_global_stateless, devinfo);
++
+    elk_vectorize_lower_mem_access(nir, compiler, robust_flags);
+ 
+    if (OPT(nir_lower_int64))
+diff --git a/src/intel/compiler/elk/elk_nir.h b/src/intel/compiler/elk/elk_nir.h
+index dfb307f..c51799a 100644
+--- a/src/intel/compiler/elk/elk_nir.h
++++ b/src/intel/compiler/elk/elk_nir.h
+@@ -201,6 +201,9 @@ struct elk_nir_lower_storage_image_opts {
+    bool lower_get_size;
+ };
+ 
++bool elk_nir_lower_global_stateless(nir_shader *nir,
++                                    const struct intel_device_info *devinfo);
++
+ bool elk_nir_lower_storage_image(nir_shader *nir,
+                                  const struct elk_nir_lower_storage_image_opts *opts);
+ 
+diff --git a/src/intel/compiler/elk/elk_nir_lower_global_stateless.cpp b/src/intel/compiler/elk/elk_nir_lower_global_stateless.cpp
+new file mode 100644
+index 0000000..0919d63
+--- /dev/null
++++ b/src/intel/compiler/elk/elk_nir_lower_global_stateless.cpp
+@@ -0,0 +1,140 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Haswell (Gfx7.5) has no A64 data-port messages, so nir_intrinsic_*_global
++ * cannot be emitted directly.  It does have A32 *stateless* access: the
++ * untyped surface read/write/atomic and byte scattered messages accept the
++ * stateless binding table index 255, carry a message header, and then treat
++ * the 32-bit offset as an address relative to General State Base Address
++ * (plus the header's M0.5 buffer offset, which is zero here).  Drivers using this pass must program General State Base Address
++ * to 0 (crocus and hasvk both do) so the offset is the GPU virtual address.
++ * The per-context GTT on Haswell is 2 GiB (I915_CONTEXT_PARAM_GTT_SIZE ==
++ * 2^31), so every buffer address fits in the low 32 bits.
++ *
++ * This pass rewrites global memory intrinsics into the matching SSBO
++ * intrinsics with a constant block index equal to the stateless BTI.  It
++ * must run after the driver has remapped SSBO indices to binding table
++ * entries (elk_postprocess_nir), because the index is already a final BTI.
++ * 64-bit addresses (Vulkan buffer device address, SPIR-V
++ * PhysicalStorageBuffer64) stay 64-bit in NIR and are truncated to their low
++ * 32 bits here.  Every load/store bit size and vector width NIR emits for
++ * global is handled, because the SSBO intrinsics this produces then go
++ * through ELK's normal nir_lower_mem_access_bit_sizes split (dword untyped
++ * read/write up to vec4, byte scattered for 8/16-bit).  All 32-bit integer
++ * atomics (add/inc/dec, min/max signed and unsigned, and/or/xor, xchg and
++ * cmpxchg = atomic_swap) map to untyped atomics on the same BTI.  Gfx7.5 has
++ * no float atomics and no 64-bit atomic messages: those must be lowered to
++ * 32-bit cmpxchg loops before this pass.
++ *
++ * Address space: on this hardware/kernel (Linux 7.4 i915, MacBookPro11,1)
++ * I915_PARAM_HAS_ALIASING_PPGTT reports 1 = ALIASING.  The aliasing PPGTT
++ * mirrors the global GTT, so the 32-bit stateless address space is SHARED by
++ * every context and process, not per-context.  Consequences for drivers:
++ *  - Addresses must be the kernel's: use each BO's presumed offset and emit
++ *    an execbuf relocation for every place an address is stored (batch,
++ *    state or constant data), so the kernel can patch it if it moves the BO.
++ *  - EXEC_OBJECT_PINNED (softpin) at self-chosen fixed addresses is not safe
++ *    here: the range is shared with other clients' and the display's GTT
++ *    nodes, so a pinned placement can collide or force evictions.
++ *  - Addresses stored in memory by shaders (pointer-in-buffer) stay valid only
++ *    while the kernel does not move the BO; the BO should stay resident and
++ *    referenced by every execbuf that may dereference it.
++ *  - A wild pointer can reach any GTT-resident buffer of any process; this is
++ *    the same exposure the hardware already gives any surface state.
++ * Message index: the SSBO intrinsics carry HSW_BTI_STATELESS_GLOBALLY_COHERENT
++ * (252) only as a marker; elk_lower_logical_sends turns it into BTI 255 with
++ * a zero header, which keeps it apart from scratch (BTI 255 with the
++ * per-thread scratch header).  Measured on the Iris 5100 (clprobe, 2026-12-19):
++ * 255 works for untyped read/write/atomics and byte scattered; 252 and 253
++ * read zeros and drop writes, as the PRM defines them only for Gfx8+.
++ * Coherence: Mesa names 255 HSW_BTI_STATELESS_LOCALLY_COHERENT.  What was
++ * measured: global atomics across all work-groups and results read by the
++ * CPU after the batch completes are exact (clprobe atomics/vadd/bigbuf).
++ * Cross-work-group visibility of plain stores inside one dispatch is not
++ * proven; OpenCL 1.2/3.0 only requires it at kernel boundaries.
++ */
++
++#include "elk_nir.h"
++#include "elk_eu_defines.h"
++#include "compiler/nir/nir_builder.h"
++
++namespace {
++
++nir_def *
++addr32(nir_builder *b, nir_def *addr)
++{
++   return addr->bit_size == 64 ? nir_unpack_64_2x32_split_x(b, addr) : addr;
++}
++
++bool
++lower_global(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
++{
++   const unsigned bti = *(const unsigned *)data;
++   nir_def *res = nullptr;
++
++   b->cursor = nir_before_instr(&intrin->instr);
++   nir_def *block = nir_imm_int(b, bti);
++
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant: {
++      gl_access_qualifier access = nir_intrinsic_access(intrin);
++      if (intrin->intrinsic == nir_intrinsic_load_global_constant)
++         access = (gl_access_qualifier)(access | ACCESS_NON_WRITEABLE |
++                                        ACCESS_CAN_REORDER);
++      res = nir_load_ssbo(b, intrin->def.num_components, intrin->def.bit_size,
++                          block, addr32(b, intrin->src[0].ssa),
++                          .access = access,
++                          .align_mul = nir_intrinsic_align_mul(intrin),
++                          .align_offset = nir_intrinsic_align_offset(intrin));
++      break;
++   }
++   case nir_intrinsic_store_global:
++      nir_store_ssbo(b, intrin->src[0].ssa, block,
++                     addr32(b, intrin->src[1].ssa),
++                     .write_mask = nir_intrinsic_write_mask(intrin),
++                     .access = nir_intrinsic_access(intrin),
++                     .align_mul = nir_intrinsic_align_mul(intrin),
++                     .align_offset = nir_intrinsic_align_offset(intrin));
++      break;
++   case nir_intrinsic_global_atomic:
++      res = nir_ssbo_atomic(b, intrin->def.bit_size, block,
++                            addr32(b, intrin->src[0].ssa),
++                            intrin->src[1].ssa,
++                            .access = nir_intrinsic_access(intrin),
++                            .atomic_op = nir_intrinsic_atomic_op(intrin));
++      break;
++   case nir_intrinsic_global_atomic_swap:
++      res = nir_ssbo_atomic_swap(b, intrin->def.bit_size, block,
++                                 addr32(b, intrin->src[0].ssa),
++                                 intrin->src[1].ssa, intrin->src[2].ssa,
++                                 .access = nir_intrinsic_access(intrin),
++                                 .atomic_op = nir_intrinsic_atomic_op(intrin));
++      break;
++   default:
++      return false;
++   }
++
++   if (res)
++      nir_def_rewrite_uses(&intrin->def, res);
++   nir_instr_remove(&intrin->instr);
++   return true;
++}
++
++} /* namespace */
++
++bool
++elk_nir_lower_global_stateless(nir_shader *nir,
++                               const struct intel_device_info *devinfo)
++{
++   if (devinfo->verx10 != 75)
++      return false;
++
++   /* Globally coherent: CL/Vulkan global memory must be visible to other
++    * work-groups (and the CPU after a fence), not only within one EU.
++    */
++   unsigned bti = HSW_BTI_STATELESS_GLOBALLY_COHERENT;
++   return nir_shader_intrinsics_pass(nir, lower_global,
++                                     nir_metadata_control_flow, &bti);
++}
+diff --git a/src/intel/compiler/elk/meson.build b/src/intel/compiler/elk/meson.build
+index 1aa61b2..0172d97 100644
+--- a/src/intel/compiler/elk/meson.build
++++ b/src/intel/compiler/elk/meson.build
+@@ -72,6 +72,7 @@ libintel_compiler_elk_files = files(
+   'elk_nir_attribute_workarounds.c',
+   'elk_nir_lower_alpha_to_coverage.c',
+   'elk_nir_lower_cs_intrinsics.c',
++  'elk_nir_lower_global_stateless.cpp',
+   'elk_nir_lower_storage_image.c',
+   'elk_nir_options.h',
+   'elk_nir_options.c',
+-- 
+2.54.0 (Apple Git-157)
+

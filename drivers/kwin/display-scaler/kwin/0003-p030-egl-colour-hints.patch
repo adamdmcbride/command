@@ -1,0 +1,276 @@
+KWin v6.6.2 + 0002: correct colours for P030 imported as one external-only image.
+
+Without EGL hints Mesa converts P030 with BT.601 limited range. This passes
+EGL_YUV_COLOR_SPACE_HINT_EXT and EGL_SAMPLE_RANGE_HINT_EXT from the surface's colour
+representation (wp_color_representation, else KWin's P010-style default: BT.2020, limited,
+BT2020PQ). The hinted image has its own cache key, so the hint-less image from
+testImportBuffer is never reused. KWin's shader no longer applies its own YUV matrix to a
+driver-converted texture. wp_color_representation now accepts YUV coefficients for P030.
+Fixes updateDmabufTexture binding a whole-buffer image to GL_TEXTURE_2D: an external-only
+image must be bound to its GL_TEXTURE_EXTERNAL_OES texture, otherwise every frame after
+the first stays stale. NV12 and P010 are unchanged: they import per plane (R8/GR88,
+R16/GR1616) and KWin's shader applies the surface's matrix and range already.
+The hint mapping is the inline eglYuvHints() in opengl/eglbackend.h, so it can be unit tested.
+Apply after 0002: git apply 0003-p030-egl-colour-hints.patch
+
+diff --git a/src/opengl/eglbackend.cpp b/src/opengl/eglbackend.cpp
+index d2c8375..cd326dd 100644
+--- a/src/opengl/eglbackend.cpp
++++ b/src/opengl/eglbackend.cpp
+@@ -298,6 +298,30 @@ EGLImageKHR EglBackend::importBufferAsImage(GraphicsBuffer *buffer, int plane, i
+     return image;
+ }
+ 
++EGLImageKHR EglBackend::importBufferAsImage(GraphicsBuffer *buffer, YUVMatrixCoefficients coefficients, EncodingRange range)
++{
++    const auto [colorSpace, sampleRange] = eglYuvHints(coefficients, range);
++    // planes use keys 0..3; hinted whole-buffer images get their own key per hint pair,
++    // so an image imported without hints (testImportBuffer) is never reused here
++    const auto key = std::pair(buffer, 0x10000 | ((colorSpace & 0xff) << 8) | (sampleRange & 0xff));
++    auto it = m_importedBuffers.constFind(key);
++    if (Q_LIKELY(it != m_importedBuffers.constEnd())) {
++        return *it;
++    }
++
++    Q_ASSERT(buffer->dmabufAttributes());
++    EGLImageKHR image = m_display->importDmaBufAsImage(*buffer->dmabufAttributes(), colorSpace, sampleRange);
++    if (image != EGL_NO_IMAGE_KHR) {
++        m_importedBuffers[key] = image;
++        connect(buffer, &QObject::destroyed, this, [this, key]() {
++            m_display->destroyImage(m_importedBuffers.take(key));
++        });
++    } else {
++        qCWarning(KWIN_OPENGL) << "failed to import dmabuf" << buffer;
++    }
++    return image;
++}
++
+ EGLImageKHR EglBackend::importBufferAsImage(GraphicsBuffer *buffer)
+ {
+     auto key = std::pair(buffer, 0);
+diff --git a/src/opengl/eglbackend.h b/src/opengl/eglbackend.h
+index 0f1bd61..f4ba59d 100644
+--- a/src/opengl/eglbackend.h
++++ b/src/opengl/eglbackend.h
+@@ -9,6 +9,7 @@
+ */
+ #pragma once
+ 
++#include "core/colorspace.h"
+ #include "core/renderbackend.h"
+ #include "opengl/eglcontext.h"
+ #include "opengl/egldisplay.h"
+@@ -20,6 +21,29 @@
+ 
+ namespace KWin
+ {
++
++/**
++ * EGL_YUV_COLOR_SPACE_HINT_EXT and EGL_SAMPLE_RANGE_HINT_EXT values for a YUV buffer the
++ * EGL driver converts. The colour space is 0 (no hint) for identity coefficients.
++ */
++inline std::pair<EGLint, EGLint> eglYuvHints(YUVMatrixCoefficients coefficients, EncodingRange range)
++{
++    EGLint colorSpace = 0;
++    switch (coefficients) {
++    case YUVMatrixCoefficients::Identity:
++        break;
++    case YUVMatrixCoefficients::BT601:
++        colorSpace = EGL_ITU_REC601_EXT;
++        break;
++    case YUVMatrixCoefficients::BT709:
++        colorSpace = EGL_ITU_REC709_EXT;
++        break;
++    case YUVMatrixCoefficients::BT2020:
++        colorSpace = EGL_ITU_REC2020_EXT;
++        break;
++    }
++    return {colorSpace, range == EncodingRange::Full ? EGL_YUV_FULL_RANGE_EXT : EGL_YUV_NARROW_RANGE_EXT};
++}
+ class LogicalOutput;
+ class GLTexture;
+ class EglContext;
+@@ -80,6 +104,11 @@ public:
+     EGLImageKHR importDmaBufAsImage(const DmaBufAttributes &attributes) const;
+     EGLImageKHR importDmaBufAsImage(const DmaBufAttributes &attributes, int plane, int format, const QSize &size) const;
+     EGLImageKHR importBufferAsImage(GraphicsBuffer *buffer);
++    /**
++     * Imports a YUV buffer the EGL driver converts itself as one image, with the
++     * colour space and range hints of the surface it is shown on.
++     */
++    EGLImageKHR importBufferAsImage(GraphicsBuffer *buffer, YUVMatrixCoefficients coefficients, EncodingRange range);
+     EGLImageKHR importBufferAsImage(GraphicsBuffer *buffer, int plane, int format, const QSize &size);
+ 
+ protected:
+diff --git a/src/opengl/egldisplay.cpp b/src/opengl/egldisplay.cpp
+index ec411f7..e5d7dd9 100644
+--- a/src/opengl/egldisplay.cpp
++++ b/src/opengl/egldisplay.cpp
+@@ -163,10 +163,10 @@ bool EglDisplay::supportsNativeFence() const
+     return m_supportsNativeFence;
+ }
+ 
+-EGLImageKHR EglDisplay::importDmaBufAsImage(const DmaBufAttributes &dmabuf) const
++EGLImageKHR EglDisplay::importDmaBufAsImage(const DmaBufAttributes &dmabuf, EGLint yuvColorSpaceHint, EGLint sampleRangeHint) const
+ {
+     QList<EGLint> attribs;
+-    attribs.reserve(6 + dmabuf.planeCount * 10 + 1);
++    attribs.reserve(6 + dmabuf.planeCount * 10 + 4 + 1);
+ 
+     attribs << EGL_WIDTH << dmabuf.width
+             << EGL_HEIGHT << dmabuf.height
+@@ -210,6 +210,13 @@ EGLImageKHR EglDisplay::importDmaBufAsImage(const DmaBufAttributes &dmabuf) cons
+         }
+     }
+ 
++    if (yuvColorSpaceHint) {
++        attribs << EGL_YUV_COLOR_SPACE_HINT_EXT << yuvColorSpaceHint;
++    }
++    if (sampleRangeHint) {
++        attribs << EGL_SAMPLE_RANGE_HINT_EXT << sampleRangeHint;
++    }
++
+     attribs << EGL_NONE;
+ 
+     return createImage(EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs.data());
+diff --git a/src/opengl/egldisplay.h b/src/opengl/egldisplay.h
+index 67ec070..999ef9f 100644
+--- a/src/opengl/egldisplay.h
++++ b/src/opengl/egldisplay.h
+@@ -53,7 +53,11 @@ public:
+     EGLImageKHR createImage(EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list) const;
+     void destroyImage(EGLImageKHR image) const;
+ 
+-    EGLImageKHR importDmaBufAsImage(const DmaBufAttributes &dmabuf) const;
++    /**
++     * @p yuvColorSpaceHint and @p sampleRangeHint are EGL_YUV_COLOR_SPACE_HINT_EXT and
++     * EGL_SAMPLE_RANGE_HINT_EXT values for YUV buffers the driver converts, or 0 for none.
++     */
++    EGLImageKHR importDmaBufAsImage(const DmaBufAttributes &dmabuf, EGLint yuvColorSpaceHint = 0, EGLint sampleRangeHint = 0) const;
+     EGLImageKHR importDmaBufAsImage(const DmaBufAttributes &dmabuf, int plane, int format, const QSize &size) const;
+ 
+     static bool shouldUseOpenGLES();
+diff --git a/src/scene/itemrenderer_opengl.cpp b/src/scene/itemrenderer_opengl.cpp
+index 034f3ae..c1e9dc3 100644
+--- a/src/scene/itemrenderer_opengl.cpp
++++ b/src/scene/itemrenderer_opengl.cpp
+@@ -233,7 +233,7 @@ void ItemRendererOpenGL::createRenderNode(Item *item, RenderContext *context, co
+                     .hasFloatingPointColor = texture->isFloatingPoint(),
+                 });
+                 renderNode.geometry.postProcessTextureCoordinates(texture->texture().planes.at(0)->matrix(UnnormalizedCoordinates));
+-                if (surfaceItem->colorDescription()->yuvCoefficients() != YUVMatrixCoefficients::Identity) {
++                if (surfaceItem->colorDescription()->yuvCoefficients() != YUVMatrixCoefficients::Identity && !texture->isDriverConvertedYuv()) {
+                     renderNode.traits |= ShaderTrait::YuvConversion;
+                 }
+ 
+diff --git a/src/scene/surfaceitem.cpp b/src/scene/surfaceitem.cpp
+index 9e2ec59..075fe8e 100644
+--- a/src/scene/surfaceitem.cpp
++++ b/src/scene/surfaceitem.cpp
+@@ -14,6 +14,7 @@
+ #include "qpainter/qpainterbackend.h"
+ #include "scene/scene.h"
+ #include "utils/common.h"
++#include "utils/drm_format_helper.h"
+ 
+ #include <QPainter>
+ 
+@@ -358,6 +359,21 @@ bool OpenGLSurfaceTexture::isFloatingPoint() const
+     return m_isFloatingPoint;
+ }
+ 
++bool OpenGLSurfaceTexture::isDriverConvertedYuv() const
++{
++    return m_isDriverConvertedYuv;
++}
++
++static EGLImageKHR importWholeBuffer(EglBackend *backend, SurfaceItem *item, GraphicsBuffer *buffer)
++{
++    const auto info = FormatInfo::get(buffer->dmabufAttributes()->format);
++    if (info && info->driverConvertedYuv()) {
++        const auto description = item->colorDescription();
++        return backend->importBufferAsImage(buffer, description->yuvCoefficients(), description->range());
++    }
++    return backend->importBufferAsImage(buffer);
++}
++
+ bool OpenGLSurfaceTexture::loadShmTexture(GraphicsBuffer *buffer)
+ {
+     const GraphicsBufferView view(buffer);
+@@ -455,7 +471,7 @@ bool OpenGLSurfaceTexture::loadDmabufTexture(GraphicsBuffer *buffer)
+         m_texture = {textures};
+     } else {
+         const bool isExternal = m_backend->eglDisplayObject()->isExternalOnly(attribs->format, attribs->modifier);
+-        auto texture = createTexture(m_backend->importBufferAsImage(buffer), buffer->size(), isExternal);
++        auto texture = createTexture(importWholeBuffer(m_backend, m_item, buffer), buffer->size(), isExternal);
+         if (!texture) {
+             return false;
+         }
+@@ -465,6 +481,7 @@ bool OpenGLSurfaceTexture::loadDmabufTexture(GraphicsBuffer *buffer)
+     m_size = buffer->size();
+     const auto info = FormatInfo::get(buffer->dmabufAttributes()->format);
+     m_isFloatingPoint = info && info->floatingPoint;
++    m_isDriverConvertedYuv = info && info->driverConvertedYuv();
+ 
+     return true;
+ }
+@@ -492,8 +509,9 @@ void OpenGLSurfaceTexture::updateDmabufTexture(GraphicsBuffer *buffer)
+         }
+     } else {
+         Q_ASSERT(m_texture.planes.count() == 1);
++        // an external-only image must be bound to the GL_TEXTURE_EXTERNAL_OES texture it was created for
+         m_texture.planes[0]->bind();
+-        glEGLImageTargetTexture2DOES(target, static_cast<GLeglImageOES>(m_backend->importBufferAsImage(buffer)));
++        glEGLImageTargetTexture2DOES(m_texture.planes[0]->target(), static_cast<GLeglImageOES>(importWholeBuffer(m_backend, m_item, buffer)));
+         m_texture.planes[0]->unbind();
+     }
+     const auto info = FormatInfo::get(buffer->dmabufAttributes()->format);
+diff --git a/src/scene/surfaceitem.h b/src/scene/surfaceitem.h
+index ac70d88..458bc81 100644
+--- a/src/scene/surfaceitem.h
++++ b/src/scene/surfaceitem.h
+@@ -148,6 +148,11 @@ public:
+     void update(const Region &region) override;
+     bool isValid() const override;
+     bool isFloatingPoint() const;
++    /**
++     * The buffer is YUV converted by the EGL driver (one external image), so the
++     * renderer must not apply its own YUV conversion again.
++     */
++    bool isDriverConvertedYuv() const;
+ 
+     OpenGLSurfaceContents texture() const;
+ 
+@@ -169,6 +174,7 @@ private:
+ 
+     BufferType m_bufferType = BufferType::None;
+     bool m_isFloatingPoint = false;
++    bool m_isDriverConvertedYuv = false;
+     EglBackend *m_backend;
+     SurfaceItem *m_item;
+     OpenGLSurfaceContents m_texture;
+diff --git a/src/wayland/colorrepresentation_v1.cpp b/src/wayland/colorrepresentation_v1.cpp
+index abd985b..1f544f4 100644
+--- a/src/wayland/colorrepresentation_v1.cpp
++++ b/src/wayland/colorrepresentation_v1.cpp
+@@ -136,7 +136,7 @@ bool ColorRepresentationSurfaceV1::maybeEmitProtocolErrors()
+         // this assumes that we only support YUV formats we have conversions for
+         // if we ever change that, we should add a "isYUV" flag in FormatInfo
+         const auto info = FormatInfo::get(attrs->format);
+-        yuv = info && info->yuvConversion();
++        yuv = info && (info->yuvConversion() || info->driverConvertedYuv());
+     } else if (auto attrs = priv->pending->buffer->shmAttributes()) {
+         const auto info = FormatInfo::get(attrs->format);
+         yuv = info && info->yuvConversion();
+diff --git a/src/wayland/surface.cpp b/src/wayland/surface.cpp
+index 119af7e..210c450 100644
+--- a/src/wayland/surface.cpp
++++ b/src/wayland/surface.cpp
+@@ -381,6 +381,7 @@ void SurfaceInterfacePrivate::surface_commit(Resource *resource)
+             }
+             break;
+         case DRM_FORMAT_P010:
++        case DRM_FORMAT_P030:
+             if (!hasColorRepresentation) {
+                 pending->yuvCoefficients = YUVMatrixCoefficients::BT2020;
+                 pending->range = EncodingRange::Limited;

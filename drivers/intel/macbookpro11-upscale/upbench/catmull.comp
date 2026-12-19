@@ -1,0 +1,35 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D picture;
+layout(binding = 1, rgba8) uniform writeonly image2D shownImage;
+layout(push_constant) uniform P { vec2 pixel; vec2 outSize; float sharpness; } pc;
+#define pixel pc.pixel
+#define sharpness pc.sharpness
+vec2 UV; vec4 COLOR;
+vec3 shown(vec3 c) { return c; }
+vec3 stored(vec3 c) { return c; }
+vec3 at(vec2 uv) { return textureLod(picture, uv, 0.0).rgb; }
+void fragment_() {
+	vec2 place = UV / pixel;
+	vec2 c = floor(place - 0.5) + 0.5;
+	vec2 f = place - c;
+	vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+	vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+	vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+	vec2 w3 = f * f * (-0.5 + 0.5 * f);
+	vec2 w12 = w1 + w2;
+	vec2 m = (c + w2 / w12) * pixel;
+	vec2 l = (c - 1.0) * pixel;
+	vec2 r = (c + 2.0) * pixel;
+	vec3 sum = at(m) * (w12.x * w12.y) + at(vec2(l.x, m.y)) * (w0.x * w12.y) + at(vec2(r.x, m.y)) * (w3.x * w12.y) + at(vec2(m.x, l.y)) * (w12.x * w0.y) + at(vec2(m.x, r.y)) * (w12.x * w3.y);
+	float allw = w12.x * w12.y + w0.x * w12.y + w3.x * w12.y + w12.x * w0.y + w12.x * w3.y;
+	COLOR = vec4(stored(clamp(sum / allw, 0.0, 1.0)), 1.0);
+}
+
+void main() {
+	uvec2 g = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(g, uvec2(pc.outSize)))) return;
+	UV = (vec2(g) + 0.5) / pc.outSize;
+	fragment_();
+	imageStore(shownImage, ivec2(g), COLOR);
+}

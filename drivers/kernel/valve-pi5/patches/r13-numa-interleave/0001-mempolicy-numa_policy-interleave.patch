@@ -1,0 +1,51 @@
+--- a/mm/mempolicy.c	2026-12-10 16:09:16.837746716 -0500
++++ b/mm/mempolicy.c	2026-12-10 16:09:16.841746671 -0500
+@@ -140,6 +140,9 @@
+ 	.mode = MPOL_LOCAL,
+ };
+ 
++/* Raspberry Pi downstream: numa_policy=interleave spreads allocations over the (fake) nodes. */
++static bool numa_policy_interleave_boot;
++
+ static struct mempolicy preferred_node_policy[MAX_NUMNODES];
+ 
+ /*
+@@ -1840,6 +1843,10 @@
+ 	int lmode = mode;
+ 	int err;
+ 
++	/* As downstream: keep the boot-selected interleave policy against applications. */
++	if (numa_policy_interleave_boot)
++		return 0;
++
+ 	err = sanitize_mpol_flags(&lmode, &mode_flags);
+ 	if (err)
+ 		return err;
+@@ -3388,9 +3395,27 @@
+ /* Reset policy of current process to default */
+ void numa_default_policy(void)
+ {
++	if (numa_policy_interleave_boot) {
++		nodemask_t nodes = node_states[N_MEMORY];
++
++		if (!do_set_mempolicy(MPOL_INTERLEAVE, 0, &nodes))
++			return;
++	}
+ 	do_set_mempolicy(MPOL_DEFAULT, 0, NULL);
+ }
+ 
++static int __init setup_numa_policy(char *str)
++{
++	if (str && !strcmp(str, "interleave")) {
++		numa_policy_interleave_boot = true;
++		pr_info("NUMA default policy overridden to 'interleave'\n");
++		return 1;
++	}
++	pr_warn("Unsupported numa_policy=%s (only interleave)\n", str ? str : "");
++	return 1;
++}
++__setup("numa_policy=", setup_numa_policy);
++
+ /*
+  * Parse and format mempolicy from/to strings
+  */

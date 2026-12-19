@@ -1,0 +1,1433 @@
+mesa-core-max-samplers-64: raise the GL frontend's per-stage sampler ceiling to 64
+
+Shared generic patch (Intel GL lane, approved by the coordinator 2026-12-19).
+Applies with `git apply` to Command Mesa ce121db/3ec3217 (Intel lanes, also on top of
+series-mov) and to the Pi base 5040b58efe, base+Pi5.patch and base+Pi5-combined.patch.
+
+What it does
+- MAX_TEXTURE_IMAGE_UNITS / MAX_SAMPLERS 32 -> 64 (per-stage ceiling; st/mesa still takes
+  min(driver cap, ceiling)).
+- New PIPE_MAX_SHADER_SAMPLERS 64 (frontend ceiling). PIPE_MAX_SAMPLERS stays 32: asahi,
+  panfrost, llvmpipe, softpipe, svga, d3d12, zink and TGSI use it as their own limit/layout.
+- MAX_COMBINED_TEXTURE_IMAGE_UNITS stays 32 * stages; st/mesa clamps the combined count to it.
+  MAX_TEXTURE_UNITS (fixed function) stays 32.
+- The vertex stage is clamped to PIPE_MAX_SAMPLERS: feedback/select run it in the draw module.
+- Sampler masks become 64-bit: gl_program SamplersUsed, ShadowSamplers, ExternalSamplersUsed,
+  Y2YSamplersUsed; gl_linked_shader shadow_samplers; shader_info samplers_used (BITSET 64);
+  the linker's shader_samplers_used/shadow/y2y; st depth_textures, free_slots,
+  extra_sampler_views; nir_remove_tex_shadow takes a uint64_t mask.
+- Arrays sized PIPE_MAX_SHADER_SAMPLERS in st/mesa, cso_context and driver_ddebug.
+
+Behaviour for a driver reporting <= 32 samplers is unchanged: every limit is min(cap, ceiling)
+with cap <= 32, the combined clamp is never reached, masks hold the same low 32 bits.
+
+Explicit (not silent) 32-unit limits that remain
+- YUV external-sampler lowering (st_add_external_sampler_key, nir_lower_tex_options masks,
+  shared by all drivers) only for units < 32; a unit past 31 warns once and samples plane 0.
+  key.external_y2y keeps the low 32 bits (only lowered units use it).
+- TGSI (tgsi_to_nir, nir_to_tgsi_info) stays 32: TGSI drivers report PIPE_MAX_SAMPLERS.
+
+Every user of the widened masks (grep of src/ and the Pi lanes' patches, 2026-12-19)
+fixed  src/mesa/main: uniforms.c, texstate.c (2 loops + fallback shadow bit), uniform_query.cpp,
+       atifragshader.c, ff_fragment_shader.c (both BITSET words), shader_types.h
+fixed  src/mesa/program: program.c gl_external_samplers, arbprogparse.c, prog_print.c (PRIx64),
+       prog_to_nir.c (util_last_bit64), program.h
+fixed  src/compiler/glsl: gl_nir_link_uniforms.c (64-bit masks, BITFIELD64_BIT), serialize.cpp
+       (Shadow/External/Y2Y as uint64; SamplersUsed already uint64)
+fixed  src/compiler/nir: nir_remove_tex_shadow (uint64_t, index >= 64 skipped)
+fixed  src/mesa/state_tracker: st_atom_sampler.c, st_atom_texture.c, st_atom_shader.c
+       (u_foreach_bit64 ShadowSamplers), st_program.c/.h (ffsll, 64-bit keys, PRIx64 debug),
+       st_nir_lower_tex_src_plane.c, st_nir.h, st_texture.h, st_cb_bitmap.c,
+       st_cb_drawpixels.c, st_cb_eglimage.c, st_draw_feedback.c (asserts at draw's 32),
+       st_context.h, st_extensions.c
+fixed  src/gallium/auxiliary: cso_context.c, driver_ddebug (dd_pipe.h, dd_context.c, dd_draw.c)
+safe   st_glsl_to_nir.cpp BITSET_COPY (same type); gl_nir_lower_samplers_as_deref BITSET_SET_COUNT
+       (wider now); nir_print; nir_lower_cl_images; nir_draw_helpers, vl_compositor_cs,
+       vl_deint_filter_cs, hud_context, agx_blit (BITSET_SET of small indices)
+safe   drivers reading shader_info.samplers_used: llvmpipe (BITSET_LAST_BIT/TEST, reports 32),
+       iris (samplers_used[0]; reports 32), crocus (BITSET_LAST_BIT), asahi (BITSET_COUNT),
+       r600 (BITSET_COUNT); v3d, vc4, freedreno, panfrost, etnaviv, zink: no use of these masks
+safe   TGSI: tgsi_to_nir.c, nir_to_tgsi_info.c, tgsi_scan.c (32, documented)
+safe   Pi lanes (pi5-driver-source combined/next/speed, pi5-gl46 9002): only PIPE_MAX_SAMPLERS
+       (unchanged 32) and BITSET_SET on info.samplers_used
+Sized by PIPE_MAX_SAMPLERS and left at 32 on purpose: draw module, gallivm/llvmpipe, softpipe,
+tgsi_ureg, u_blitter (fragment sampler save; not used by crocus), every driver's own arrays.
+
+diff --git a/src/compiler/glsl/gl_nir_link_uniforms.c b/src/compiler/glsl/gl_nir_link_uniforms.c
+index a8bdd9d..1e0842b 100644
+--- a/src/compiler/glsl/gl_nir_link_uniforms.c
++++ b/src/compiler/glsl/gl_nir_link_uniforms.c
+@@ -746,9 +746,9 @@ struct nir_link_uniforms_state {
+    unsigned num_shader_samplers;
+    unsigned num_shader_images;
+    unsigned num_shader_uniform_components;
+-   unsigned shader_samplers_used;
+-   unsigned shader_shadow_samplers;
+-   unsigned shader_y2y_samplers;
++   uint64_t shader_samplers_used;
++   uint64_t shader_shadow_samplers;
++   uint64_t shader_y2y_samplers;
+    unsigned shader_storage_blocks_write_access;
+    struct gl_program_parameter_list *params;
+ 
+@@ -969,12 +969,12 @@ update_uniforms_shader_info(struct gl_shader_program *prog,
+                  i < MIN2(state->next_sampler_index, MAX_SAMPLERS); i++) {
+                sh->Program->sh.SamplerTargets[i] =
+                   texture_index_for_type(type_no_array);
+-               state->shader_samplers_used |= 1U << i;
+-               state->shader_shadow_samplers |= shadow << i;
++               state->shader_samplers_used |= BITFIELD64_BIT(i);
++               state->shader_shadow_samplers |= (uint64_t)shadow << i;
+ 
+                const enum glsl_sampler_dim dim = glsl_get_sampler_dim(type_no_array);
+                if (dim == GLSL_SAMPLER_DIM_EXTERNAL_2D_Y2Y)
+-                  state->shader_y2y_samplers |= 1U << i;
++                  state->shader_y2y_samplers |= BITFIELD64_BIT(i);
+             }
+          }
+       }
+diff --git a/src/compiler/glsl/serialize.cpp b/src/compiler/glsl/serialize.cpp
+index 632bcaa..671a53b 100644
+--- a/src/compiler/glsl/serialize.cpp
++++ b/src/compiler/glsl/serialize.cpp
+@@ -1186,9 +1186,9 @@ write_shader_metadata(struct blob *metadata, gl_linked_shader *shader)
+                     sizeof(glprog->SamplerUnits));
+    blob_write_bytes(metadata, glprog->sh.SamplerTargets,
+                     sizeof(glprog->sh.SamplerTargets));
+-   blob_write_uint32(metadata, glprog->ShadowSamplers);
+-   blob_write_uint32(metadata, glprog->ExternalSamplersUsed);
+-   blob_write_uint32(metadata, glprog->Y2YSamplersUsed);
++   blob_write_uint64(metadata, glprog->ShadowSamplers);
++   blob_write_uint64(metadata, glprog->ExternalSamplersUsed);
++   blob_write_uint64(metadata, glprog->Y2YSamplersUsed);
+    blob_write_uint32(metadata, glprog->sh.ShaderStorageBlocksWriteAccess);
+ 
+    blob_write_bytes(metadata, glprog->sh.image_access,
+@@ -1239,9 +1239,9 @@ read_shader_metadata(struct blob_reader *metadata,
+                    sizeof(glprog->SamplerUnits));
+    blob_copy_bytes(metadata, (uint8_t *) glprog->sh.SamplerTargets,
+                    sizeof(glprog->sh.SamplerTargets));
+-   glprog->ShadowSamplers = blob_read_uint32(metadata);
+-   glprog->ExternalSamplersUsed = blob_read_uint32(metadata);
+-   glprog->Y2YSamplersUsed = blob_read_uint32(metadata);
++   glprog->ShadowSamplers = blob_read_uint64(metadata);
++   glprog->ExternalSamplersUsed = blob_read_uint64(metadata);
++   glprog->Y2YSamplersUsed = blob_read_uint64(metadata);
+    glprog->sh.ShaderStorageBlocksWriteAccess = blob_read_uint32(metadata);
+ 
+    blob_copy_bytes(metadata, (uint8_t *) glprog->sh.image_access,
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index 7bfe048..9c53a06 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -7561,7 +7561,7 @@ bool nir_lower_poly_line_smooth(nir_shader *shader, bool use_load_sample_mask_in
+ bool nir_mod_analysis(nir_scalar val, nir_alu_type val_type, unsigned div, unsigned *mod);
+ 
+ bool
+-nir_remove_tex_shadow(nir_shader *shader, unsigned textures_bitmask);
++nir_remove_tex_shadow(nir_shader *shader, uint64_t textures_bitmask);
+ 
+ bool
+ nir_trivialize_registers(nir_shader *s);
+diff --git a/src/compiler/nir/nir_remove_tex_shadow.c b/src/compiler/nir/nir_remove_tex_shadow.c
+index 0a271d8..0fbd9bd 100644
+--- a/src/compiler/nir/nir_remove_tex_shadow.c
++++ b/src/compiler/nir/nir_remove_tex_shadow.c
+@@ -68,9 +68,10 @@ remove_tex_shadow(struct nir_builder *b, nir_instr *instr, void *data)
+    if (!tex->is_shadow)
+       return false;
+ 
+-   unsigned *textures_bitmask = data;
++   uint64_t *textures_bitmask = data;
+ 
+-   if (BITFIELD_BIT(tex->texture_index) & ~*textures_bitmask)
++   if (tex->texture_index >= 64 ||
++       !(BITFIELD64_BIT(tex->texture_index) & *textures_bitmask))
+       return false;
+ 
+    int index = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+@@ -101,7 +102,7 @@ remove_tex_shadow(struct nir_builder *b, nir_instr *instr, void *data)
+ }
+ 
+ bool
+-nir_remove_tex_shadow(nir_shader *shader, unsigned textures_bitmask)
++nir_remove_tex_shadow(nir_shader *shader, uint64_t textures_bitmask)
+ {
+    return nir_shader_instructions_pass(shader, remove_tex_shadow,
+                                        nir_metadata_none, &textures_bitmask);
+diff --git a/src/compiler/shader_info.h b/src/compiler/shader_info.h
+index cb61193..4d3d84c 100644
+--- a/src/compiler/shader_info.h
++++ b/src/compiler/shader_info.h
+@@ -151,7 +151,7 @@ typedef struct shader_info {
+    BITSET_DECLARE(texture_buffers, 128);
+ 
+    /** Bitfield of which samplers are used */
+-   BITSET_DECLARE(samplers_used, 32);
++   BITSET_DECLARE(samplers_used, 64);
+ 
+    /** Bitfield of which images are used */
+    BITSET_DECLARE(images_used, 64);
+diff --git a/src/gallium/auxiliary/cso_cache/cso_context.c b/src/gallium/auxiliary/cso_cache/cso_context.c
+index ce00e5e..e61fbf5 100644
+--- a/src/gallium/auxiliary/cso_cache/cso_context.c
++++ b/src/gallium/auxiliary/cso_cache/cso_context.c
+@@ -57,8 +57,8 @@
+  */
+ struct sampler_info
+ {
+-   struct cso_sampler *cso_samplers[PIPE_MAX_SAMPLERS];
+-   void *samplers[PIPE_MAX_SAMPLERS];
++   struct cso_sampler *cso_samplers[PIPE_MAX_SHADER_SAMPLERS];
++   void *samplers[PIPE_MAX_SHADER_SAMPLERS];
+ };
+ 
+ 
+@@ -190,27 +190,27 @@ sanitize_hash(struct cso_hash *hash, enum cso_cache_type type,
+       return;
+ 
+    if (type == CSO_SAMPLER) {
+-      samplers_to_restore = MALLOC((MESA_SHADER_MESH_STAGES + 2) * PIPE_MAX_SAMPLERS *
++      samplers_to_restore = MALLOC((MESA_SHADER_MESH_STAGES + 2) * PIPE_MAX_SHADER_SAMPLERS *
+                                    sizeof(*samplers_to_restore));
+ 
+       /* Temporarily remove currently bound sampler states from the hash
+        * table, to prevent them from being deleted
+        */
+       for (int i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
+-         for (int j = 0; j < PIPE_MAX_SAMPLERS; j++) {
++         for (int j = 0; j < PIPE_MAX_SHADER_SAMPLERS; j++) {
+             struct cso_sampler *sampler = ctx->samplers[i].cso_samplers[j];
+ 
+             if (sampler && cso_hash_take(hash, sampler->hash_key))
+                samplers_to_restore[to_restore++] = sampler;
+          }
+       }
+-      for (int j = 0; j < PIPE_MAX_SAMPLERS; j++) {
++      for (int j = 0; j < PIPE_MAX_SHADER_SAMPLERS; j++) {
+          struct cso_sampler *sampler = ctx->fragment_samplers_saved.cso_samplers[j];
+ 
+          if (sampler && cso_hash_take(hash, sampler->hash_key))
+             samplers_to_restore[to_restore++] = sampler;
+       }
+-      for (int j = 0; j < PIPE_MAX_SAMPLERS; j++) {
++      for (int j = 0; j < PIPE_MAX_SHADER_SAMPLERS; j++) {
+          struct cso_sampler *sampler = ctx->compute_samplers_saved.cso_samplers[j];
+ 
+          if (sampler && cso_hash_take(hash, sampler->hash_key))
+@@ -452,7 +452,7 @@ cso_unbind_context(struct cso_context *cso)
+       {
+          static struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLER_VIEWS] = { NULL };
+          static struct pipe_shader_buffer ssbos[PIPE_MAX_SHADER_BUFFERS] = { 0 };
+-         static void *zeros[PIPE_MAX_SAMPLERS] = { NULL };
++         static void *zeros[PIPE_MAX_SHADER_SAMPLERS] = { NULL };
+          struct pipe_screen *scr = ctx->base.pipe->screen;
+          mesa_shader_stage sh;
+          for (sh = 0; sh < MESA_SHADER_MESH_STAGES; sh++) {
+@@ -484,7 +484,7 @@ cso_unbind_context(struct cso_context *cso)
+             int maxssbo = scr->shader_caps[sh].max_shader_buffers;
+             int maxcb = scr->shader_caps[sh].max_const_buffers;
+             int maximg = scr->shader_caps[sh].max_shader_images;
+-            assert(maxsam <= PIPE_MAX_SAMPLERS);
++            assert(maxsam <= PIPE_MAX_SHADER_SAMPLERS);
+             assert(maxview <= PIPE_MAX_SHADER_SAMPLER_VIEWS);
+             assert(maxssbo <= PIPE_MAX_SHADER_BUFFERS);
+             assert(maxcb <= PIPE_MAX_CONSTANT_BUFFERS);
+@@ -549,7 +549,7 @@ cso_unbind_context(struct cso_context *cso)
+    /* Check the bound samplers for entries not in the cache and free them */
+    if (ctx->base.pipe->screen->caps.disable_custom_border_color_caching) {
+       for (i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
+-         for (j = 0; j < PIPE_MAX_SAMPLERS; j++) {
++         for (j = 0; j < PIPE_MAX_SHADER_SAMPLERS; j++) {
+             if (ctx->samplers[i].cso_samplers[j] &&
+                sampler_requires_custom_border_color(&ctx->samplers[i].cso_samplers[j]->state)) {
+                delete_cso(ctx, ctx->samplers[i].cso_samplers[j], CSO_SAMPLER);
+@@ -1290,7 +1290,7 @@ cso_restore_compute_samplers(struct cso_context_priv *ctx)
+           sizeof(info->cso_samplers));
+    memcpy(info->samplers, saved->samplers, sizeof(info->samplers));
+ 
+-   for (int i = PIPE_MAX_SAMPLERS - 1; i >= 0; i--) {
++   for (int i = PIPE_MAX_SHADER_SAMPLERS - 1; i >= 0; i--) {
+       if (info->samplers[i]) {
+          ctx->max_sampler_seen = i;
+          break;
+@@ -1765,7 +1765,7 @@ cso_restore_fragment_samplers(struct cso_context_priv *ctx)
+           sizeof(info->cso_samplers));
+    memcpy(info->samplers, saved->samplers, sizeof(info->samplers));
+ 
+-   for (int i = PIPE_MAX_SAMPLERS - 1; i >= 0; i--) {
++   for (int i = PIPE_MAX_SHADER_SAMPLERS - 1; i >= 0; i--) {
+       if (info->samplers[i]) {
+          ctx->max_sampler_seen = i;
+          break;
+diff --git a/src/gallium/auxiliary/driver_ddebug/dd_context.c b/src/gallium/auxiliary/driver_ddebug/dd_context.c
+index cb35c6f..719e2ea 100644
+--- a/src/gallium/auxiliary/driver_ddebug/dd_context.c
++++ b/src/gallium/auxiliary/driver_ddebug/dd_context.c
+@@ -225,7 +225,7 @@ dd_context_bind_sampler_states(struct pipe_context *_pipe,
+                sizeof(void*) * count);
+ 
+    if (states) {
+-      void *samp[PIPE_MAX_SAMPLERS];
++      void *samp[PIPE_MAX_SHADER_SAMPLERS];
+       int i;
+ 
+       for (i = 0; i < count; i++) {
+diff --git a/src/gallium/auxiliary/driver_ddebug/dd_draw.c b/src/gallium/auxiliary/driver_ddebug/dd_draw.c
+index 0790b51..cace0a8 100644
+--- a/src/gallium/auxiliary/driver_ddebug/dd_draw.c
++++ b/src/gallium/auxiliary/driver_ddebug/dd_draw.c
+@@ -244,11 +244,11 @@ dd_dump_shader(struct dd_draw_state *dstate, mesa_shader_stage sh, FILE *f)
+             DUMP_M(resource, &dstate->constant_buffers[sh][i], buffer);
+       }
+ 
+-   for (i = 0; i < PIPE_MAX_SAMPLERS; i++)
++   for (i = 0; i < PIPE_MAX_SHADER_SAMPLERS; i++)
+       if (dstate->sampler_states[sh][i])
+          DUMP_I(sampler_state, &dstate->sampler_states[sh][i]->state.sampler, i);
+ 
+-   for (i = 0; i < PIPE_MAX_SAMPLERS; i++)
++   for (i = 0; i < PIPE_MAX_SHADER_SAMPLERS; i++)
+       if (dstate->sampler_views[sh][i]) {
+          DUMP_I(sampler_view, dstate->sampler_views[sh][i], i);
+          DUMP_M(resource, dstate->sampler_views[sh][i], texture);
+@@ -774,7 +774,7 @@ dd_init_copy_of_draw_state(struct dd_draw_state_copy *state)
+ 
+    for (i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
+       state->base.shaders[i] = &state->shaders[i];
+-      for (j = 0; j < PIPE_MAX_SAMPLERS; j++)
++      for (j = 0; j < PIPE_MAX_SHADER_SAMPLERS; j++)
+          state->base.sampler_states[i][j] = &state->sampler_states[i][j];
+    }
+ 
+@@ -801,7 +801,7 @@ dd_unreference_copy_of_draw_state(struct dd_draw_state_copy *state)
+ 
+       for (j = 0; j < PIPE_MAX_CONSTANT_BUFFERS; j++)
+          pipe_resource_reference(&dst->constant_buffers[i][j].buffer, NULL);
+-      for (j = 0; j < PIPE_MAX_SAMPLERS; j++)
++      for (j = 0; j < PIPE_MAX_SHADER_SAMPLERS; j++)
+          pipe_sampler_view_reference(&dst->sampler_views[i][j], NULL);
+       for (j = 0; j < PIPE_MAX_SHADER_IMAGES; j++)
+          pipe_resource_reference(&dst->shader_images[i][j].resource, NULL);
+@@ -860,7 +860,7 @@ dd_copy_draw_state(struct dd_draw_state *dst, struct dd_draw_state *src)
+                 sizeof(src->constant_buffers[i][j]));
+       }
+ 
+-      for (j = 0; j < PIPE_MAX_SAMPLERS; j++) {
++      for (j = 0; j < PIPE_MAX_SHADER_SAMPLERS; j++) {
+          pipe_sampler_view_reference(&dst->sampler_views[i][j],
+                                      src->sampler_views[i][j]);
+          if (src->sampler_states[i][j])
+diff --git a/src/gallium/auxiliary/driver_ddebug/dd_pipe.h b/src/gallium/auxiliary/driver_ddebug/dd_pipe.h
+index f210fe9..b87d1bd 100644
+--- a/src/gallium/auxiliary/driver_ddebug/dd_pipe.h
++++ b/src/gallium/auxiliary/driver_ddebug/dd_pipe.h
+@@ -251,8 +251,8 @@ struct dd_draw_state
+ 
+    struct dd_state *shaders[MESA_SHADER_MESH_STAGES];
+    struct pipe_constant_buffer constant_buffers[MESA_SHADER_MESH_STAGES][PIPE_MAX_CONSTANT_BUFFERS];
+-   struct pipe_sampler_view *sampler_views[MESA_SHADER_MESH_STAGES][PIPE_MAX_SAMPLERS];
+-   struct dd_state *sampler_states[MESA_SHADER_MESH_STAGES][PIPE_MAX_SAMPLERS];
++   struct pipe_sampler_view *sampler_views[MESA_SHADER_MESH_STAGES][PIPE_MAX_SHADER_SAMPLERS];
++   struct dd_state *sampler_states[MESA_SHADER_MESH_STAGES][PIPE_MAX_SHADER_SAMPLERS];
+    struct pipe_image_view shader_images[MESA_SHADER_MESH_STAGES][PIPE_MAX_SHADER_IMAGES];
+    struct pipe_shader_buffer shader_buffers[MESA_SHADER_MESH_STAGES][PIPE_MAX_SHADER_BUFFERS];
+ 
+@@ -286,7 +286,7 @@ struct dd_draw_state_copy
+     */
+    struct dd_query render_cond;
+    struct dd_state shaders[MESA_SHADER_MESH_STAGES];
+-   struct dd_state sampler_states[MESA_SHADER_MESH_STAGES][PIPE_MAX_SAMPLERS];
++   struct dd_state sampler_states[MESA_SHADER_MESH_STAGES][PIPE_MAX_SHADER_SAMPLERS];
+    struct dd_state velems;
+    struct dd_state rs;
+    struct dd_state dsa;
+diff --git a/src/gallium/auxiliary/nir/nir_to_tgsi_info.c b/src/gallium/auxiliary/nir/nir_to_tgsi_info.c
+index 6addb18..4fa2817 100644
+--- a/src/gallium/auxiliary/nir/nir_to_tgsi_info.c
++++ b/src/gallium/auxiliary/nir/nir_to_tgsi_info.c
+@@ -619,6 +619,8 @@ void nir_tgsi_scan_shader(const struct nir_shader *nir,
+ 
+    info->const_file_max[0] = nir->num_uniforms - 1;
+    info->images_declared = nir->info.images_used[0];
++   /* TGSI consumers take PIPE_MAX_SAMPLERS (32) samplers: word 0 only. */
++   STATIC_ASSERT(PIPE_MAX_SAMPLERS <= 32);
+    info->samplers_declared = nir->info.textures_used[0];
+ 
+    info->file_max[TGSI_FILE_SAMPLER] = BITSET_LAST_BIT(nir->info.samplers_used) - 1;
+diff --git a/src/gallium/auxiliary/nir/tgsi_to_nir.c b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+index f2b144d..f320ba0 100644
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+@@ -2206,6 +2206,7 @@ ttn_compile_init(const void *tgsi_tokens,
+    s->info.num_textures = util_last_bit(scan.samplers_declared);
+    BITSET_SET32(s->info.textures_used, scan.samplers_declared);
+    BITSET_ZERO(s->info.textures_used_by_txf); /* No scan information yet */
++   /* TGSI declares at most PIPE_MAX_SAMPLERS (32) samplers: word 0 only. */
+    BITSET_SET32(s->info.samplers_used, scan.samplers_declared);
+    s->info.internal = false;
+ 
+diff --git a/src/gallium/include/pipe/p_state.h b/src/gallium/include/pipe/p_state.h
+index 0b3bfe4..76fe11b 100644
+--- a/src/gallium/include/pipe/p_state.h
++++ b/src/gallium/include/pipe/p_state.h
+@@ -69,6 +69,9 @@ struct nir_shader;
+ #define PIPE_MAX_SHADER_INPUTS    80 /* 32 GENERIC + 32 PATCH + 16 others */
+ #define PIPE_MAX_SHADER_OUTPUTS   80 /* 32 GENERIC + 32 PATCH + 16 others */
+ #define PIPE_MAX_SHADER_SAMPLER_VIEWS 128
++/* Frontend ceiling for sampler states per stage (st/mesa, cso_context).  A
++ * driver reports its own limit, usually PIPE_MAX_SAMPLERS (32). */
++#define PIPE_MAX_SHADER_SAMPLERS  64
+ #define PIPE_MAX_SHADER_BUFFERS   32
+ #define PIPE_MAX_SHADER_IMAGES    64
+ #define PIPE_MAX_TEXTURE_LEVELS   16
+diff --git a/src/mesa/main/atifragshader.c b/src/mesa/main/atifragshader.c
+index 3ba87c0..5c80e78 100644
+--- a/src/mesa/main/atifragshader.c
++++ b/src/mesa/main/atifragshader.c
+@@ -446,7 +446,7 @@ _mesa_EndFragmentShaderATI(void)
+ 
+          if (texinst->Opcode == ATI_FRAGMENT_SHADER_SAMPLE_OP) {
+             /* by default there is 1:1 mapping between samplers and textures */
+-            prog->SamplersUsed |= (1 << r);
++            prog->SamplersUsed |= BITFIELD64_BIT(r);
+             /* the target is unknown here, it will be fixed in the draw call */
+             prog->TexturesUsed[r] = TEXTURE_2D_BIT;
+          }
+diff --git a/src/mesa/main/config.h b/src/mesa/main/config.h
+index 913b1f6..f139ba4 100644
+--- a/src/mesa/main/config.h
++++ b/src/mesa/main/config.h
+@@ -109,10 +109,11 @@
+ #define MAX_ARRAY_TEXTURE_LAYERS 64
+ 
+ /**
+- * Max number of texture image units.  Also determines number of texture
+- * samplers in shaders.
++ * Max number of texture image units per shader stage.  Also determines number
++ * of texture samplers in shaders.  This is a ceiling: each driver reports its
++ * own limit (most report 32), and st/mesa clamps to it.
+  */
+-#define MAX_TEXTURE_IMAGE_UNITS 32
++#define MAX_TEXTURE_IMAGE_UNITS 64
+ 
+ /**
+  * Larger of MAX_TEXTURE_COORD_UNITS and MAX_TEXTURE_IMAGE_UNITS.
+@@ -121,7 +122,7 @@
+  * corresponding ctx->Const.MaxTextureCoord/ImageUnits fields) should be
+  * used almost everywhere else.
+  */
+-#define MAX_TEXTURE_UNITS ((MAX_TEXTURE_COORD_UNITS > MAX_TEXTURE_IMAGE_UNITS) ? MAX_TEXTURE_COORD_UNITS : MAX_TEXTURE_IMAGE_UNITS)
++#define MAX_TEXTURE_UNITS ((MAX_TEXTURE_COORD_UNITS > 32) ? MAX_TEXTURE_COORD_UNITS : 32)
+ 
+ /** Maximum number of viewports supported with ARB_viewport_array */
+ #define MAX_VIEWPORTS 16
+@@ -209,7 +210,9 @@
+ 
+ /** For GL_ARB_vertex_shader */
+ /*@{*/
+-#define MAX_COMBINED_TEXTURE_IMAGE_UNITS (MAX_TEXTURE_IMAGE_UNITS * MESA_SHADER_MESH_STAGES)
++/* 32 per stage, as before the per-stage ceiling rose to 64; st/mesa clamps the
++ * combined count to this, so the texture-unit arrays keep their size. */
++#define MAX_COMBINED_TEXTURE_IMAGE_UNITS (32 * MESA_SHADER_MESH_STAGES)
+ /*@}*/
+ 
+ 
+diff --git a/src/mesa/main/ff_fragment_shader.c b/src/mesa/main/ff_fragment_shader.c
+index be15b08..e6ee7a5 100644
+--- a/src/mesa/main/ff_fragment_shader.c
++++ b/src/mesa/main/ff_fragment_shader.c
+@@ -1014,7 +1014,8 @@ _mesa_get_fixed_func_fragment_program(struct gl_context *ctx)
+       prog->state.type = PIPE_SHADER_IR_NIR;
+       prog->nir = s;
+ 
+-      prog->SamplersUsed = s->info.samplers_used[0];
++      prog->SamplersUsed = s->info.samplers_used[0] |
++                          (uint64_t)s->info.samplers_used[1] << 32;
+ 
+       /* default mapping from samplers to texture units */
+       for (unsigned i = 0; i < MAX_SAMPLERS; i++)
+diff --git a/src/mesa/main/shader_types.h b/src/mesa/main/shader_types.h
+index bb11820..939e7d5 100644
+--- a/src/mesa/main/shader_types.h
++++ b/src/mesa/main/shader_types.h
+@@ -271,7 +271,7 @@ struct gl_linked_shader
+     * \note Each of these fields is only set post-linking.
+     */
+    /*@{*/
+-   GLbitfield shadow_samplers;	/**< Samplers used for shadow sampling. */
++   GLbitfield64 shadow_samplers;	/**< Samplers used for shadow sampling. */
+    /*@}*/
+ 
+    /**
+@@ -543,13 +543,13 @@ struct gl_program
+    /** TEXTURE_x_BIT bitmask */
+    GLbitfield16 TexturesUsed[MAX_COMBINED_TEXTURE_IMAGE_UNITS];
+    /** Bitfield of which samplers are used */
+-   GLbitfield SamplersUsed;
++   GLbitfield64 SamplersUsed;
+    /** Texture units used for shadow sampling. */
+-   GLbitfield ShadowSamplers;
++   GLbitfield64 ShadowSamplers;
+    /** Texture units used for samplerExternalOES */
+-   GLbitfield ExternalSamplersUsed;
++   GLbitfield64 ExternalSamplersUsed;
+    /** Texture units used for samplerExternal2DY2YEXT (bypass YUV conversion) */
+-   GLbitfield Y2YSamplersUsed;
++   GLbitfield64 Y2YSamplersUsed;
+    /** Named parameters, constants, etc. from program text */
+    struct gl_program_parameter_list *Parameters;
+ 
+diff --git a/src/mesa/main/texstate.c b/src/mesa/main/texstate.c
+index 4eec6a8..34d3817 100644
+--- a/src/mesa/main/texstate.c
++++ b/src/mesa/main/texstate.c
+@@ -635,7 +635,7 @@ update_single_program_texture(struct gl_context *ctx, struct gl_program *prog,
+     */
+    if (MESA_DEBUG_FLAGS & DEBUG_FALLBACK_TEXTURE)
+       _mesa_debug(NULL, "Using fallback texture for target %u\n", target_index);
+-   texObj = _mesa_get_fallback_texture(ctx, target_index, !!(prog->ShadowSamplers & BITFIELD_BIT(unit)));
++   texObj = _mesa_get_fallback_texture(ctx, target_index, !!(prog->ShadowSamplers & BITFIELD64_BIT(unit)));
+    assert(texObj);
+ 
+    return texObj;
+@@ -664,7 +664,7 @@ update_program_texture_state(struct gl_context *ctx, struct gl_program **prog,
+    int i;
+ 
+    for (i = 0; i < MESA_SHADER_MESH_STAGES; i++) {
+-      GLbitfield mask;
++      GLbitfield64 mask;
+       GLuint s;
+ 
+       if (!prog[i])
+@@ -673,7 +673,7 @@ update_program_texture_state(struct gl_context *ctx, struct gl_program **prog,
+       mask = prog[i]->SamplersUsed;
+ 
+       while (mask) {
+-         s = u_bit_scan(&mask);
++         s = u_bit_scan64(&mask);
+ 
+          update_single_program_texture_state(ctx, prog[i],
+                                              prog[i]->SamplerUnits[s],
+@@ -790,10 +790,10 @@ fix_missing_textures_for_atifs(struct gl_context *ctx,
+                                struct gl_program *prog,
+                                BITSET_WORD *enabled_texture_units)
+ {
+-   GLbitfield mask = prog->SamplersUsed;
++   GLbitfield64 mask = prog->SamplersUsed;
+ 
+    while (mask) {
+-      const int s = u_bit_scan(&mask);
++      const int s = u_bit_scan64(&mask);
+       const int unit = prog->SamplerUnits[s];
+       const gl_texture_index target_index = ffs(prog->TexturesUsed[unit]) - 1;
+ 
+diff --git a/src/mesa/main/uniform_query.cpp b/src/mesa/main/uniform_query.cpp
+index 7f6e27c..93df581 100644
+--- a/src/mesa/main/uniform_query.cpp
++++ b/src/mesa/main/uniform_query.cpp
+@@ -2220,7 +2220,7 @@ _mesa_sampler_uniforms_pipeline_are_valid(struct gl_pipeline_object *pipeline)
+     *           maximum number of texture image units allowed."
+     */
+ 
+-   GLbitfield mask;
++   GLbitfield64 mask;
+    GLbitfield TexturesUsed[MAX_COMBINED_TEXTURE_IMAGE_UNITS];
+    unsigned active_samplers = 0;
+    const struct gl_program **prog =
+@@ -2235,7 +2235,7 @@ _mesa_sampler_uniforms_pipeline_are_valid(struct gl_pipeline_object *pipeline)
+ 
+       mask = prog[idx]->SamplersUsed;
+       while (mask) {
+-         const int s = u_bit_scan(&mask);
++         const int s = u_bit_scan64(&mask);
+          GLuint unit = prog[idx]->SamplerUnits[s];
+          GLuint tgt = prog[idx]->sh.SamplerTargets[s];
+ 
+diff --git a/src/mesa/main/uniforms.c b/src/mesa/main/uniforms.c
+index c73253f..6bf9f3c 100644
+--- a/src/mesa/main/uniforms.c
++++ b/src/mesa/main/uniforms.c
+@@ -101,7 +101,7 @@ void
+ _mesa_update_shader_textures_used(struct gl_shader_program *shProg,
+                                   struct gl_program *prog)
+ {
+-   GLbitfield mask = prog->SamplersUsed;
++   GLbitfield64 mask = prog->SamplersUsed;
+    ASSERTED mesa_shader_stage prog_stage = prog->info.stage;
+    GLuint s;
+ 
+@@ -111,7 +111,7 @@ _mesa_update_shader_textures_used(struct gl_shader_program *shProg,
+    prog->ShadowSamplers = prog->shader_program->_LinkedShaders[prog_stage]->shadow_samplers;
+ 
+    while (mask) {
+-      s = u_bit_scan(&mask);
++      s = u_bit_scan64(&mask);
+ 
+       update_single_shader_texture_used(shProg, prog,
+                                         prog->SamplerUnits[s],
+diff --git a/src/mesa/program/arbprogparse.c b/src/mesa/program/arbprogparse.c
+index 1d0b970..73575e5 100644
+--- a/src/mesa/program/arbprogparse.c
++++ b/src/mesa/program/arbprogparse.c
+@@ -105,7 +105,7 @@ _mesa_parse_arb_fragment_program(struct gl_context* ctx, GLenum target,
+    for (i = 0; i < MAX_TEXTURE_IMAGE_UNITS; i++) {
+       program->TexturesUsed[i] = prog.TexturesUsed[i];
+       if (prog.TexturesUsed[i])
+-         program->SamplersUsed |= (1 << i);
++         program->SamplersUsed |= BITFIELD64_BIT(i);
+    }
+    program->ShadowSamplers = prog.ShadowSamplers;
+    program->info.fs.origin_upper_left = state.option.OriginUpperLeft;
+diff --git a/src/mesa/program/prog_print.c b/src/mesa/program/prog_print.c
+index ca2508b..146937c 100644
+--- a/src/mesa/program/prog_print.c
++++ b/src/mesa/program/prog_print.c
+@@ -818,7 +818,7 @@ _mesa_fprint_program_parameters(FILE *f,
+    fprintf(f, "IndirectRegisterFiles: 0x%x (0b%s)\n",
+            prog->arb.IndirectRegisterFiles,
+            binary(prog->arb.IndirectRegisterFiles));
+-   fprintf(f, "SamplersUsed: 0x%x (0b%s)\n",
++   fprintf(f, "SamplersUsed: 0x%" PRIx64 " (0b%s)\n",
+                  prog->SamplersUsed, binary(prog->SamplersUsed));
+    fprintf(f, "Samplers=[ ");
+    for (i = 0; i < MAX_SAMPLERS; i++) {
+diff --git a/src/mesa/program/prog_to_nir.c b/src/mesa/program/prog_to_nir.c
+index a83d1cb..47b9978 100644
+--- a/src/mesa/program/prog_to_nir.c
++++ b/src/mesa/program/prog_to_nir.c
+@@ -853,7 +853,7 @@ prog_to_nir(const struct gl_context *ctx, const struct gl_program *prog)
+    ptn_add_output_stores(c);
+ 
+    s->info.name = ralloc_asprintf(s, "ARB%d", prog->Id);
+-   s->info.num_textures = util_last_bit(prog->SamplersUsed);
++   s->info.num_textures = util_last_bit64(prog->SamplersUsed);
+    s->info.num_ubos = 0;
+    s->info.num_abos = 0;
+    s->info.num_ssbos = 0;
+diff --git a/src/mesa/program/program.c b/src/mesa/program/program.c
+index d0a68fb..c1133b4 100644
+--- a/src/mesa/program/program.c
++++ b/src/mesa/program/program.c
+@@ -374,17 +374,17 @@ _mesa_get_min_invocations_per_fragment(struct gl_context *ctx,
+ }
+ 
+ 
+-GLbitfield
++GLbitfield64
+ gl_external_samplers(const struct gl_program *prog)
+ {
+-   GLbitfield external_samplers = 0;
+-   GLbitfield mask = prog->SamplersUsed;
++   GLbitfield64 external_samplers = 0;
++   GLbitfield64 mask = prog->SamplersUsed;
+ 
+    assert(!prog->is_arb_asm);
+    while (mask) {
+-      int idx = u_bit_scan(&mask);
++      int idx = u_bit_scan64(&mask);
+       if (prog->sh.SamplerTargets[idx] == TEXTURE_EXTERNAL_INDEX)
+-         external_samplers |= (1 << idx);
++         external_samplers |= BITFIELD64_BIT(idx);
+    }
+ 
+    return external_samplers;
+diff --git a/src/mesa/program/program.h b/src/mesa/program/program.h
+index d52e6d3..c6c914d 100644
+--- a/src/mesa/program/program.h
++++ b/src/mesa/program/program.h
+@@ -145,7 +145,7 @@ _mesa_shader_stage_to_program(unsigned stage)
+ }
+ 
+ 
+-GLbitfield
++GLbitfield64
+ gl_external_samplers(const struct gl_program *prog);
+ 
+ void
+diff --git a/src/mesa/state_tracker/st_atom_sampler.c b/src/mesa/state_tracker/st_atom_sampler.c
+index 119be6d..b9419c9 100644
+--- a/src/mesa/state_tracker/st_atom_sampler.c
++++ b/src/mesa/state_tracker/st_atom_sampler.c
+@@ -219,12 +219,12 @@ update_shader_samplers(struct st_context *st,
+                        unsigned *out_num_samplers)
+ {
+    struct gl_context *ctx = st->ctx;
+-   GLbitfield samplers_used = prog->SamplersUsed;
+-   GLbitfield free_slots = ~prog->SamplersUsed;
+-   GLbitfield external_samplers_used = prog->ExternalSamplersUsed;
++   GLbitfield64 samplers_used = prog->SamplersUsed;
++   GLbitfield64 free_slots = ~prog->SamplersUsed;
++   GLbitfield64 external_samplers_used = prog->ExternalSamplersUsed;
+    unsigned num_samplers;
+-   struct pipe_sampler_state local_samplers[PIPE_MAX_SAMPLERS];
+-   const struct pipe_sampler_state *states[PIPE_MAX_SAMPLERS];
++   struct pipe_sampler_state local_samplers[PIPE_MAX_SHADER_SAMPLERS];
++   const struct pipe_sampler_state *states[PIPE_MAX_SHADER_SAMPLERS];
+ 
+    /* For emulated polygon stipple: a nearest-filtered, repeating sampler for
+     * the stipple texture, matching util_pstipple_create_sampler().
+@@ -249,7 +249,7 @@ update_shader_samplers(struct st_context *st,
+    if (!samplers)
+       samplers = local_samplers;
+ 
+-   num_samplers = util_last_bit(samplers_used);
++   num_samplers = util_last_bit64(samplers_used);
+ 
+    /* loop over sampler units (aka tex image units) */
+    for (unsigned unit = 0; samplers_used; unit++, samplers_used >>= 1) {
+@@ -276,7 +276,7 @@ update_shader_samplers(struct st_context *st,
+     * Just re-use the existing sampler-state from the primary slot.
+     */
+    while (unlikely(external_samplers_used)) {
+-      GLuint unit = u_bit_scan(&external_samplers_used);
++      GLuint unit = u_bit_scan64(&external_samplers_used);
+       GLuint extra = 0;
+       struct gl_texture_object *stObj =
+             st_get_texture_object(st->ctx, prog, unit);
+@@ -328,7 +328,7 @@ update_shader_samplers(struct st_context *st,
+          }
+ 
+          /* we need one additional sampler: */
+-         extra = u_bit_scan(&free_slots);
++         extra = u_bit_scan64(&free_slots);
+          states[extra] = sampler;
+          break;
+       case PIPE_FORMAT_IYUV:
+@@ -338,9 +338,9 @@ update_shader_samplers(struct st_context *st,
+             break;
+          }
+          /* we need two additional samplers: */
+-         extra = u_bit_scan(&free_slots);
++         extra = u_bit_scan64(&free_slots);
+          states[extra] = sampler;
+-         extra = u_bit_scan(&free_slots);
++         extra = u_bit_scan64(&free_slots);
+          states[extra] = sampler;
+          break;
+       case PIPE_FORMAT_Y10X6_U10X6_V10X6_420_UNORM:
+@@ -353,9 +353,9 @@ update_shader_samplers(struct st_context *st,
+       case PIPE_FORMAT_Y16_U16_V16_422_UNORM:
+       case PIPE_FORMAT_Y16_U16_V16_444_UNORM:
+          /* we need two additional samplers: */
+-         extra = u_bit_scan(&free_slots);
++         extra = u_bit_scan64(&free_slots);
+          states[extra] = sampler;
+-         extra = u_bit_scan(&free_slots);
++         extra = u_bit_scan64(&free_slots);
+          states[extra] = sampler;
+          break;
+       default:
+@@ -366,7 +366,7 @@ update_shader_samplers(struct st_context *st,
+    }
+ 
+    if (stipple_unit >= 0) {
+-      assert(stipple_unit < PIPE_MAX_SAMPLERS);
++      assert(stipple_unit < PIPE_MAX_SHADER_SAMPLERS);
+       for (unsigned i = num_samplers; i < (unsigned)stipple_unit; i++)
+          states[i] = NULL;
+       states[stipple_unit] = &stipple_sampler;
+diff --git a/src/mesa/state_tracker/st_atom_shader.c b/src/mesa/state_tracker/st_atom_shader.c
+index 2588e60..f40ba74 100644
+--- a/src/mesa/state_tracker/st_atom_shader.c
++++ b/src/mesa/state_tracker/st_atom_shader.c
+@@ -151,7 +151,7 @@ update_gl_clamp(struct st_context *st, struct gl_program *prog, uint32_t *gl_cla
+       return;
+ 
+    gl_clamp[0] = gl_clamp[1] = gl_clamp[2] = gl_clamp[3] = 0;
+-   GLbitfield samplers_used = prog->SamplersUsed;
++   GLbitfield64 samplers_used = prog->SamplersUsed;
+    unsigned unit;
+    /* same as st_atom_sampler.c */
+    for (unit = 0; samplers_used; unit++, samplers_used >>= 1) {
+@@ -263,14 +263,14 @@ st_update_fp( struct st_context *st )
+       }
+ 
+       if (!fp->shader_program && fp->ShadowSamplers) {
+-         u_foreach_bit(i, fp->ShadowSamplers) {
++         u_foreach_bit64(i, fp->ShadowSamplers) {
+             struct gl_texture_object *tex_obj =
+                 _mesa_get_tex_unit(st->ctx, fp->SamplerUnits[i])->_Current;
+             GLenum16 baseFormat = _mesa_base_tex_image(tex_obj)->_BaseFormat;
+ 
+             if (baseFormat == GL_DEPTH_COMPONENT ||
+                 baseFormat == GL_DEPTH_STENCIL)
+-               key.depth_textures |= BITFIELD_BIT(i);
++               key.depth_textures |= BITFIELD64_BIT(i);
+          }
+       }
+ 
+diff --git a/src/mesa/state_tracker/st_atom_texture.c b/src/mesa/state_tracker/st_atom_texture.c
+index 568ef7b..fbb34e0 100644
+--- a/src/mesa/state_tracker/st_atom_texture.c
++++ b/src/mesa/state_tracker/st_atom_texture.c
+@@ -116,13 +116,13 @@ unsigned
+ st_add_yuv_plane_views(struct pipe_context *pipe,
+                        struct gl_texture_object *stObj,
+                        const struct pipe_sampler_view *view,
+-                       GLbitfield used_slots,
++                       GLbitfield64 used_slots,
+                        struct pipe_sampler_view **sampler_views,
+-                       unsigned *extra_sampler_views)
++                       uint64_t *extra_sampler_views)
+ {
+    /* use original view as template: */
+    struct pipe_sampler_view tmpl = *view;
+-   GLbitfield free_slots = ~(used_slots | *extra_sampler_views);
++   GLbitfield64 free_slots = ~(used_slots | *extra_sampler_views);
+    GLuint extra = 0;
+ 
+    /* if no extra YUV plane views are needed, skip */
+@@ -138,10 +138,10 @@ st_add_yuv_plane_views(struct pipe_context *pipe,
+       /* we need one additional R8G8 view: */
+       tmpl.format = PIPE_FORMAT_R8G8_UNORM;
+       tmpl.swizzle_g = PIPE_SWIZZLE_Y;   /* tmpl from Y plane is R8 */
+-      extra = u_bit_scan(&free_slots);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe, stObj->pt->next, &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
+       break;
+    case PIPE_FORMAT_NV12:
+       if (stObj->pt->format == PIPE_FORMAT_R8_G8B8_420_UNORM)
+@@ -151,10 +151,10 @@ st_add_yuv_plane_views(struct pipe_context *pipe,
+       /* we need one additional R8G8 view: */
+       tmpl.format = PIPE_FORMAT_R8G8_UNORM;
+       tmpl.swizzle_g = PIPE_SWIZZLE_Y;   /* tmpl from Y plane is R8 */
+-      extra = u_bit_scan(&free_slots);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe, stObj->pt->next, &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
+       break;
+    case PIPE_FORMAT_NV21:
+       if (stObj->pt->format == PIPE_FORMAT_R8_B8G8_420_UNORM)
+@@ -164,10 +164,10 @@ st_add_yuv_plane_views(struct pipe_context *pipe,
+       /* we need one additional R8G8 view: */
+       tmpl.format = PIPE_FORMAT_R8G8_UNORM;
+       tmpl.swizzle_g = PIPE_SWIZZLE_Y;   /* tmpl from Y plane is R8 */
+-      extra = u_bit_scan(&free_slots);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe, stObj->pt->next, &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
+       break;
+    case PIPE_FORMAT_NV61:
+    case PIPE_FORMAT_NV24:
+@@ -175,10 +175,10 @@ st_add_yuv_plane_views(struct pipe_context *pipe,
+       /* we need one additional R8G8 view: */
+       tmpl.format = PIPE_FORMAT_R8G8_UNORM;
+       tmpl.swizzle_g = PIPE_SWIZZLE_Y;   /* tmpl from Y plane is R8 */
+-      extra = u_bit_scan(&free_slots);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe, stObj->pt->next, &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
+       break;
+    case PIPE_FORMAT_P010:
+       if (stObj->pt->format == PIPE_FORMAT_X6R10_X6G10X6B10_420_UNORM)
+@@ -191,10 +191,10 @@ st_add_yuv_plane_views(struct pipe_context *pipe,
+       /* we need one additional R16G16 view: */
+       tmpl.format = stObj->pt->next->format;
+       tmpl.swizzle_g = PIPE_SWIZZLE_Y;   /* tmpl from Y plane is R16 */
+-      extra = u_bit_scan(&free_slots);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe, stObj->pt->next, &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
+       break;
+    case PIPE_FORMAT_IYUV:
+       if (stObj->pt->format == PIPE_FORMAT_R8_G8_B8_420_UNORM ||
+@@ -204,14 +204,14 @@ st_add_yuv_plane_views(struct pipe_context *pipe,
+ 
+       /* we need two additional R8 views: */
+       tmpl.format = PIPE_FORMAT_R8_UNORM;
+-      extra = u_bit_scan(&free_slots);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe, stObj->pt->next, &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
+-      extra = u_bit_scan(&free_slots);
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe, stObj->pt->next->next, &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
+       break;
+    case PIPE_FORMAT_Y10X6_U10X6_V10X6_420_UNORM:
+    case PIPE_FORMAT_Y10X6_U10X6_V10X6_422_UNORM:
+@@ -224,15 +224,15 @@ st_add_yuv_plane_views(struct pipe_context *pipe,
+    case PIPE_FORMAT_Y16_U16_V16_444_UNORM:
+       /* we need two additional R16 views: */
+       tmpl.format = stObj->pt->next->format;
+-      extra = u_bit_scan(&free_slots);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe, stObj->pt->next, &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
+       tmpl.format = stObj->pt->next->next->format;
+-      extra = u_bit_scan(&free_slots);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe, stObj->pt->next->next, &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
+       break;
+    case PIPE_FORMAT_YUYV:
+    case PIPE_FORMAT_YVYU:
+@@ -245,12 +245,12 @@ st_add_yuv_plane_views(struct pipe_context *pipe,
+       tmpl.format = PIPE_FORMAT_B8G8R8A8_UNORM;
+       tmpl.swizzle_b = PIPE_SWIZZLE_Z;
+       tmpl.swizzle_a = PIPE_SWIZZLE_W;
+-      extra = u_bit_scan(&free_slots);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe,
+                                       packed_yuv_chroma_resource(stObj),
+                                       &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
+       break;
+    case PIPE_FORMAT_UYVY:
+    case PIPE_FORMAT_VYUY:
+@@ -263,12 +263,12 @@ st_add_yuv_plane_views(struct pipe_context *pipe,
+       tmpl.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+       tmpl.swizzle_b = PIPE_SWIZZLE_Z;
+       tmpl.swizzle_a = PIPE_SWIZZLE_W;
+-      extra = u_bit_scan(&free_slots);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe,
+                                       packed_yuv_chroma_resource(stObj),
+                                       &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
+       break;
+    case PIPE_FORMAT_Y210:
+    case PIPE_FORMAT_Y212:
+@@ -282,12 +282,12 @@ st_add_yuv_plane_views(struct pipe_context *pipe,
+       tmpl.format = packed_yuv_chroma_resource(stObj)->format;
+       tmpl.swizzle_b = PIPE_SWIZZLE_Z;
+       tmpl.swizzle_a = PIPE_SWIZZLE_W;
+-      extra = u_bit_scan(&free_slots);
++      extra = u_bit_scan64(&free_slots);
+       sampler_views[extra] =
+             pipe->create_sampler_view(pipe,
+                                       packed_yuv_chroma_resource(stObj),
+                                       &tmpl);
+-      (*extra_sampler_views) |= 1 << extra;
++      (*extra_sampler_views) |= BITFIELD64_BIT(extra);
+       break;
+    default:
+       break;
+@@ -302,25 +302,26 @@ st_get_sampler_views(struct st_context *st,
+                      mesa_shader_stage shader_stage,
+                      const struct gl_program *prog,
+                      struct pipe_sampler_view **sampler_views,
+-                     unsigned *extra_sampler_views)
++                     uint64_t *extra_sampler_views)
+ {
+    struct pipe_context *pipe = st->pipe;
+    const GLuint old_max = st->state.num_sampler_views[shader_stage];
+-   GLbitfield samplers_used = prog->SamplersUsed;
+-   GLbitfield texel_fetch_samplers = prog->info.textures_used_by_txf[0];
+-   GLbitfield external_samplers_used = prog->ExternalSamplersUsed;
++   GLbitfield64 samplers_used = prog->SamplersUsed;
++   GLbitfield64 texel_fetch_samplers = prog->info.textures_used_by_txf[0] |
++                                       (uint64_t)prog->info.textures_used_by_txf[1] << 32;
++   GLbitfield64 external_samplers_used = prog->ExternalSamplersUsed;
+    *extra_sampler_views = 0;
+ 
+    if (samplers_used == 0x0 && old_max == 0)
+       return 0;
+ 
+-   unsigned num_textures = util_last_bit(samplers_used);
++   unsigned num_textures = util_last_bit64(samplers_used);
+    const bool glsl130 =
+       (prog->shader_program ? prog->shader_program->GLSL_Version : 0) >= 130;
+ 
+    /* loop over sampler units (aka tex image units) */
+    for (GLuint unit = 0; unit < num_textures; unit++) {
+-      unsigned bit = BITFIELD_BIT(unit);
++      GLbitfield64 bit = BITFIELD64_BIT(unit);
+ 
+       if (!(samplers_used & bit)) {
+          sampler_views[unit] = NULL;
+@@ -370,7 +371,7 @@ st_get_sampler_views(struct st_context *st,
+     * guess no point to try to optimize this feature.
+     */
+    while (unlikely(external_samplers_used)) {
+-      GLuint unit = u_bit_scan(&external_samplers_used);
++      GLuint unit = u_bit_scan64(&external_samplers_used);
+       struct gl_texture_object *stObj =
+             st_get_texture_object(st->ctx, prog, unit);
+ 
+@@ -395,9 +396,9 @@ update_textures(struct st_context *st,
+                 mesa_shader_stage shader_stage,
+                 const struct gl_program *prog)
+ {
+-   struct pipe_sampler_view *sampler_views[PIPE_MAX_SAMPLERS];
++   struct pipe_sampler_view *sampler_views[PIPE_MAX_SHADER_SAMPLERS];
+    struct pipe_context *pipe = st->pipe;
+-   unsigned extra_sampler_views = 0;
++   uint64_t extra_sampler_views = 0;
+    unsigned num_textures =
+       st_get_sampler_views(st, shader_stage, prog, sampler_views, &extra_sampler_views);
+ 
+@@ -407,7 +408,7 @@ update_textures(struct st_context *st,
+     */
+    if (shader_stage == MESA_SHADER_FRAGMENT && st->fp_stipple_sampler >= 0) {
+       unsigned unit = st->fp_stipple_sampler;
+-      assert(unit < PIPE_MAX_SAMPLERS);
++      assert(unit < PIPE_MAX_SHADER_SAMPLERS);
+       for (unsigned i = num_textures; i < unit; i++)
+          sampler_views[i] = NULL;
+       sampler_views[unit] = st->pstipple.sampler_view;
+@@ -424,7 +425,7 @@ update_textures(struct st_context *st,
+ 
+    /* release YUV views back to driver */
+    if (pipe->sampler_view_release) {
+-      u_foreach_bit (i, extra_sampler_views) {
++      u_foreach_bit64 (i, extra_sampler_views) {
+          pipe->sampler_view_release(pipe, sampler_views[i]);
+       }
+    }
+diff --git a/src/mesa/state_tracker/st_cb_bitmap.c b/src/mesa/state_tracker/st_cb_bitmap.c
+index b2d1121..919acc4 100644
+--- a/src/mesa/state_tracker/st_cb_bitmap.c
++++ b/src/mesa/state_tracker/st_cb_bitmap.c
+@@ -225,7 +225,7 @@ setup_render_state(struct gl_context *ctx,
+ 
+    /* user samplers, plus our bitmap sampler */
+    {
+-      struct pipe_sampler_state *samplers[PIPE_MAX_SAMPLERS];
++      struct pipe_sampler_state *samplers[PIPE_MAX_SHADER_SAMPLERS];
+       uint num = MAX2(fpv->bitmap_sampler + 1,
+                       st->state.num_frag_samplers);
+       uint i;
+@@ -239,8 +239,8 @@ setup_render_state(struct gl_context *ctx,
+ 
+    /* user textures, plus the bitmap texture */
+    {
+-      unsigned extra_sampler_views = 0;
+-      struct pipe_sampler_view *sampler_views[PIPE_MAX_SAMPLERS];
++      uint64_t extra_sampler_views = 0;
++      struct pipe_sampler_view *sampler_views[PIPE_MAX_SHADER_SAMPLERS];
+       unsigned num_views =
+          st_get_sampler_views(st, MESA_SHADER_FRAGMENT, fp, sampler_views, &extra_sampler_views);
+ 
+@@ -250,7 +250,7 @@ setup_render_state(struct gl_context *ctx,
+                               sampler_views);
+       st->state.num_sampler_views[MESA_SHADER_FRAGMENT] = num_views;
+       /* only free YUV samplerviews */
+-      u_foreach_bit(i, extra_sampler_views)
++      u_foreach_bit64(i, extra_sampler_views)
+          pipe->sampler_view_release(pipe, sampler_views[i]);
+    }
+ 
+diff --git a/src/mesa/state_tracker/st_cb_drawpixels.c b/src/mesa/state_tracker/st_cb_drawpixels.c
+index 4785ff7..aaf6dfe 100644
+--- a/src/mesa/state_tracker/st_cb_drawpixels.c
++++ b/src/mesa/state_tracker/st_cb_drawpixels.c
+@@ -828,7 +828,7 @@ draw_textured_quad(struct gl_context *ctx, GLint x, GLint y, GLfloat z,
+ 
+       if (fpv) {
+          /* drawing a color image */
+-         const struct pipe_sampler_state *samplers[PIPE_MAX_SAMPLERS];
++         const struct pipe_sampler_state *samplers[PIPE_MAX_SHADER_SAMPLERS];
+          uint num = MAX3(fpv->drawpix_sampler + 1,
+                          fpv->pixelmap_sampler + 1,
+                          st->state.num_frag_samplers);
+@@ -855,8 +855,8 @@ draw_textured_quad(struct gl_context *ctx, GLint x, GLint y, GLfloat z,
+ 
+    /* user textures, plus the drawpix textures */
+    if (fpv) {
+-      struct pipe_sampler_view *sampler_views[PIPE_MAX_SAMPLERS];
+-      unsigned extra_sampler_views = 0;
++      struct pipe_sampler_view *sampler_views[PIPE_MAX_SHADER_SAMPLERS];
++      uint64_t extra_sampler_views = 0;
+       /* drawing a color image */
+       unsigned num_views =
+          st_get_sampler_views(st, MESA_SHADER_FRAGMENT,
+@@ -873,7 +873,7 @@ draw_textured_quad(struct gl_context *ctx, GLint x, GLint y, GLfloat z,
+       st->state.num_sampler_views[MESA_SHADER_FRAGMENT] = num_views;
+ 
+       /* release YUV views back to driver */
+-      u_foreach_bit (i, extra_sampler_views) {
++      u_foreach_bit64 (i, extra_sampler_views) {
+          pipe->sampler_view_release(pipe, sampler_views[i]);
+       }
+    } else {
+diff --git a/src/mesa/state_tracker/st_cb_eglimage.c b/src/mesa/state_tracker/st_cb_eglimage.c
+index c839e0b..80c316e 100644
+--- a/src/mesa/state_tracker/st_cb_eglimage.c
++++ b/src/mesa/state_tracker/st_cb_eglimage.c
+@@ -977,7 +977,7 @@ draw_fs(struct st_context *st, void *fs, struct pipe_sampler_view **views,
+       .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+       .min_mip_filter = PIPE_TEX_MIPFILTER_NONE,
+    };
+-   const struct pipe_sampler_state *samplers[PIPE_MAX_SAMPLERS];
++   const struct pipe_sampler_state *samplers[PIPE_MAX_SHADER_SAMPLERS];
+    for (unsigned i = 0; i < num_views; i++)
+       samplers[i] = &sampler;
+    cso_set_samplers(cso, MESA_SHADER_FRAGMENT, num_views, samplers);
+@@ -1033,7 +1033,7 @@ draw_texture(struct st_context *st, struct gl_texture_object *texObj,
+              struct pipe_resource *dst)
+ {
+    struct pipe_context *pipe = st->pipe;
+-   struct pipe_sampler_view *views[PIPE_MAX_SAMPLERS] = {0};
++   struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLERS] = {0};
+ 
+    views[0] = st_get_texture_sampler_view_from_stobj(st, texObj,
+                                                      &texObj->Sampler, true,
+@@ -1042,16 +1042,16 @@ draw_texture(struct st_context *st, struct gl_texture_object *texObj,
+       return false;
+ 
+    struct st_external_sampler_key key = {0};
+-   unsigned extra_views = 0;
++   uint64_t extra_views = 0;
+    st_add_yuv_plane_views(pipe, texObj, views[0], BITFIELD_BIT(0), views,
+                           &extra_views);
+    st_add_external_sampler_key(&key, 0, texObj);
+    void *fs = get_external_sampler_fs(st, &key);
+-   bool drawn = fs && draw_fs(st, fs, views, util_last_bit(extra_views | 1),
++   bool drawn = fs && draw_fs(st, fs, views, util_last_bit64(extra_views | 1),
+                               dst);
+ 
+    /* release YUV views back to driver */
+-   u_foreach_bit (i, extra_views)
++   u_foreach_bit64 (i, extra_views)
+       pipe->sampler_view_release(pipe, views[i]);
+    return drawn;
+ }
+diff --git a/src/mesa/state_tracker/st_context.h b/src/mesa/state_tracker/st_context.h
+index f24b05c..6647d0c 100644
+--- a/src/mesa/state_tracker/st_context.h
++++ b/src/mesa/state_tracker/st_context.h
+@@ -193,8 +193,8 @@ struct st_context
+       struct pipe_blend_state               blend;
+       struct pipe_depth_stencil_alpha_state depth_stencil;
+       struct pipe_rasterizer_state          rasterizer;
+-      struct pipe_sampler_state vert_samplers[PIPE_MAX_SAMPLERS];
+-      struct pipe_sampler_state frag_samplers[PIPE_MAX_SAMPLERS];
++      struct pipe_sampler_state vert_samplers[PIPE_MAX_SHADER_SAMPLERS];
++      struct pipe_sampler_state frag_samplers[PIPE_MAX_SHADER_SAMPLERS];
+       GLuint num_vert_samplers;
+       GLuint num_frag_samplers;
+       GLuint num_sampler_views[MESA_SHADER_MESH_STAGES];
+diff --git a/src/mesa/state_tracker/st_draw_feedback.c b/src/mesa/state_tracker/st_draw_feedback.c
+index 99aa350..7e7c0b1 100644
+--- a/src/mesa/state_tracker/st_draw_feedback.c
++++ b/src/mesa/state_tracker/st_draw_feedback.c
+@@ -257,6 +257,8 @@ st_feedback_draw_vbo(struct gl_context *ctx,
+ 
+    /* samplers */
+    struct pipe_sampler_state *samplers[PIPE_MAX_SAMPLERS];
++   /* st_extensions.c caps vertex samplers at the draw module's limit */
++   assert(st->state.num_vert_samplers <= PIPE_MAX_SAMPLERS);
+    for (unsigned i = 0; i < st->state.num_vert_samplers; i++)
+       samplers[i] = &st->state.vert_samplers[i];
+ 
+@@ -264,11 +266,12 @@ st_feedback_draw_vbo(struct gl_context *ctx,
+                      st->state.num_vert_samplers);
+ 
+    /* sampler views */
+-   struct pipe_sampler_view *views[PIPE_MAX_SAMPLERS];
+-   unsigned extra_sampler_views = 0;
++   struct pipe_sampler_view *views[PIPE_MAX_SHADER_SAMPLERS];
++   uint64_t extra_sampler_views = 0;
+    unsigned num_views =
+       st_get_sampler_views(st, MESA_SHADER_VERTEX, prog, views, &extra_sampler_views);
+ 
++   assert(num_views <= PIPE_MAX_SAMPLERS);
+    draw_set_sampler_views(draw, MESA_SHADER_VERTEX, views, num_views);
+ 
+    struct pipe_transfer *sv_transfer[PIPE_MAX_SAMPLERS][PIPE_MAX_TEXTURE_LEVELS];
+@@ -429,7 +432,7 @@ st_feedback_draw_vbo(struct gl_context *ctx,
+    draw_set_sampler_views(draw, MESA_SHADER_VERTEX, NULL, 0);
+ 
+    /* release YUV views back to driver */
+-   u_foreach_bit (i, extra_sampler_views) {
++   u_foreach_bit64 (i, extra_sampler_views) {
+       pipe->sampler_view_release(pipe, views[i]);
+    }
+ 
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index 66fa621..e734787 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -37,6 +37,7 @@
+ 
+ #include "pipe/p_context.h"
+ #include "pipe/p_defines.h"
++#include "pipe/p_state.h"
+ #include "pipe/p_screen.h"
+ #include "tgsi/tgsi_from_mesa.h"
+ #include "util/u_math.h"
+@@ -228,6 +229,12 @@ void st_init_limits(struct pipe_screen *screen,
+       pc->MaxTextureImageUnits =
+          _min(screen->shader_caps[sh].max_texture_samplers,
+               MAX_TEXTURE_IMAGE_UNITS);
++      /* Feedback/select run the vertex shader in the draw module, whose
++       * sampler arrays hold PIPE_MAX_SAMPLERS (32).
++       */
++      if (sh == MESA_SHADER_VERTEX)
++         pc->MaxTextureImageUnits = MIN2(pc->MaxTextureImageUnits,
++                                         PIPE_MAX_SAMPLERS);
+ 
+       pc->MaxInstructions =
+          screen->shader_caps[sh].max_instructions;
+@@ -396,6 +403,13 @@ void st_init_limits(struct pipe_screen *screen,
+       MAX2(c->MaxCombinedTextureImageUnits,
+            mesh_pipeline_max_combined_texture_image_units);
+ 
++   /* The texture-unit arrays are sized for 32 units per stage; a driver that
++    * reports more than 32 samplers in a stage still gets at most this many
++    * combined units.  Drivers reporting 32 or fewer are below it anyway.
++    */
++   c->MaxCombinedTextureImageUnits =
++      MIN2(c->MaxCombinedTextureImageUnits, MAX_COMBINED_TEXTURE_IMAGE_UNITS);
++
+    /* This depends on program constants. */
+    c->MaxTextureCoordUnits
+       = _min(c->Program[MESA_SHADER_FRAGMENT].MaxTextureImageUnits,
+diff --git a/src/mesa/state_tracker/st_nir.h b/src/mesa/state_tracker/st_nir.h
+index dbb36a1..c7761ce 100644
+--- a/src/mesa/state_tracker/st_nir.h
++++ b/src/mesa/state_tracker/st_nir.h
+@@ -62,7 +62,7 @@ bool st_nir_lower_point_size_mov(struct nir_shader *shader,
+                                  bool packed_driver_uniform_storage);
+ 
+ bool st_nir_lower_builtin(struct nir_shader *shader);
+-bool st_nir_lower_tex_src_plane(struct nir_shader *shader, unsigned free_slots,
++bool st_nir_lower_tex_src_plane(struct nir_shader *shader, uint64_t free_slots,
+                                 unsigned lower_2plane, unsigned lower_3plane);
+ 
+ bool st_nir_lower_wpos_ytransform(struct nir_shader *nir,
+diff --git a/src/mesa/state_tracker/st_nir_lower_tex_src_plane.c b/src/mesa/state_tracker/st_nir_lower_tex_src_plane.c
+index 84fb566..19ce8b8 100644
+--- a/src/mesa/state_tracker/st_nir_lower_tex_src_plane.c
++++ b/src/mesa/state_tracker/st_nir_lower_tex_src_plane.c
+@@ -43,7 +43,7 @@ typedef struct {
+    /* Maps a primary sampler (used for Y) to the U or UV sampler.  In
+     * case of 3-plane YUV format, the V plane is next sampler after U.
+     */
+-   unsigned char sampler_map[PIPE_MAX_SAMPLERS][2];
++   unsigned char sampler_map[PIPE_MAX_SHADER_SAMPLERS][2];
+ } lower_tex_src_state;
+ 
+ static nir_variable *
+@@ -76,7 +76,7 @@ add_sampler(lower_tex_src_state *state, unsigned orig_binding,
+ }
+ 
+ static void
+-assign_extra_samplers(lower_tex_src_state *state, unsigned free_slots)
++assign_extra_samplers(lower_tex_src_state *state, uint64_t free_slots)
+ {
+    unsigned mask = state->lower_2plane | state->lower_3plane;
+ 
+@@ -85,18 +85,18 @@ assign_extra_samplers(lower_tex_src_state *state, unsigned free_slots)
+ 
+       if (state->lower_3plane & (1 << y_samp)) {
+          /* two additional planes (U and V): */
+-         extra = u_bit_scan(&free_slots);
++         extra = u_bit_scan64(&free_slots);
+          state->sampler_map[y_samp][0] = extra;
+ 
+          add_sampler(state, y_samp, extra, "u");
+ 
+-         extra = u_bit_scan(&free_slots);
++         extra = u_bit_scan64(&free_slots);
+          state->sampler_map[y_samp][1] = extra;
+ 
+          add_sampler(state, y_samp, extra, "v");
+       } else {
+          /* single additional UV plane: */
+-         extra = u_bit_scan(&free_slots);
++         extra = u_bit_scan64(&free_slots);
+          state->sampler_map[y_samp][0] = extra;
+ 
+          add_sampler(state, y_samp, extra, "uv");
+@@ -162,7 +162,7 @@ lower_tex_src_plane(nir_builder *b, nir_instr *instr, void *data)
+ }
+ 
+ bool
+-st_nir_lower_tex_src_plane(struct nir_shader *shader, unsigned free_slots,
++st_nir_lower_tex_src_plane(struct nir_shader *shader, uint64_t free_slots,
+                            unsigned lower_2plane, unsigned lower_3plane)
+ {
+    lower_tex_src_state state = {0};
+diff --git a/src/mesa/state_tracker/st_program.c b/src/mesa/state_tracker/st_program.c
+index 80f1691..d207dbd 100644
+--- a/src/mesa/state_tracker/st_program.c
++++ b/src/mesa/state_tracker/st_program.c
+@@ -31,6 +31,7 @@
+   */
+ 
+ 
++#include <inttypes.h>
+ #include "nir_builder.h"
+ #include "main/errors.h"
+ 
+@@ -1157,7 +1158,7 @@ st_nir_lower_external_samplers(nir_shader *nir,
+ void
+ st_nir_lower_external_sampler_planes(nir_shader *nir,
+                                      const struct st_external_sampler_key *key,
+-                                     unsigned free_slots)
++                                     uint64_t free_slots)
+ {
+    NIR_PASS(_, nir, st_nir_lower_tex_src_plane, free_slots,
+             key->lower_semi_planar | key->lower_semi_planar_vu |
+@@ -1259,7 +1260,7 @@ st_create_fp_variant(struct st_context *st,
+    if (key->bitmap) {
+       nir_lower_bitmap_options options = {0};
+ 
+-      variant->bitmap_sampler = ffs(~fp->SamplersUsed) - 1;
++      variant->bitmap_sampler = ffsll(~fp->SamplersUsed) - 1;
+       options.sampler = variant->bitmap_sampler;
+       options.swizzle_xxxx = st->bitmap.tex_format == PIPE_FORMAT_R8_UNORM;
+ 
+@@ -1269,16 +1270,16 @@ st_create_fp_variant(struct st_context *st,
+    /* glDrawPixels (color only) */
+    if (key->drawpixels) {
+       nir_lower_drawpixels_options options = {{0}};
+-      unsigned samplers_used = fp->SamplersUsed;
++      uint64_t samplers_used = fp->SamplersUsed;
+ 
+       /* Find the first unused slot. */
+-      variant->drawpix_sampler = ffs(~samplers_used) - 1;
++      variant->drawpix_sampler = ffsll(~samplers_used) - 1;
+       options.drawpix_sampler = variant->drawpix_sampler;
+-      samplers_used |= (1 << variant->drawpix_sampler);
++      samplers_used |= BITFIELD64_BIT(variant->drawpix_sampler);
+ 
+       options.pixel_maps = key->pixelMaps;
+       if (key->pixelMaps) {
+-         variant->pixelmap_sampler = ffs(~samplers_used) - 1;
++         variant->pixelmap_sampler = ffsll(~samplers_used) - 1;
+          options.pixelmap_sampler = variant->pixelmap_sampler;
+       }
+ 
+@@ -1309,13 +1310,13 @@ st_create_fp_variant(struct st_context *st,
+     */
+    variant->stipple_sampler = -1;
+    if (key->lower_polygon_stipple &&
+-      !BITSET_TEST(state.ir.nir->info.samplers_used, PIPE_MAX_SAMPLERS - 1)) {
++      !BITSET_TEST(state.ir.nir->info.samplers_used, PIPE_MAX_SHADER_SAMPLERS - 1)) {
+       unsigned unit = 0;
+       NIR_PASS(finalize, state.ir.nir, nir_lower_pstipple_fs, &unit, 0,
+                st->screen->caps.fs_position_is_sysval, true /* samplers_as_deref */,
+                nir_type_bool1);
+       variant->stipple_sampler = unit;
+-      assert(variant->stipple_sampler < PIPE_MAX_SAMPLERS);
++      assert(variant->stipple_sampler < PIPE_MAX_SHADER_SAMPLERS);
+    }
+ 
+    bool need_lower_tex_src_plane = false;
+@@ -1423,7 +1424,7 @@ st_get_fp_variant(struct st_context *st,
+ 
+       if (fp->variants != NULL) {
+          _mesa_perf_debug(st->ctx, MESA_DEBUG_SEVERITY_MEDIUM,
+-                          "Compiling fragment shader variant (%s%s%s%s%s%s%s%s%s%s%s%s%s%s%d)",
++                          "Compiling fragment shader variant (%s%s%s%s%s%s%s%s%s%s%s%s%s%s0x%" PRIx64 ")",
+                           key->bitmap ? "bitmap," : "",
+                           key->drawpixels ? "drawpixels," : "",
+                           key->scaleAndBias ? "scale_bias," : "",
+diff --git a/src/mesa/state_tracker/st_program.h b/src/mesa/state_tracker/st_program.h
+index 55ce2f9..e36c5c8 100644
+--- a/src/mesa/state_tracker/st_program.h
++++ b/src/mesa/state_tracker/st_program.h
+@@ -84,6 +84,21 @@ st_add_external_sampler_key(struct st_external_sampler_key *key,
+    if (!stObj->needs_yuv_plane_views)
+       return;
+ 
++   /* The lowering masks here and in nir_lower_tex_options are 32-bit, shared
++    * by every driver.  A YUV external sampler past unit 31 (only possible on a
++    * driver reporting more than 32 samplers) is not lowered; say so rather
++    * than shifting past the mask.
++    */
++   if (unit >= 32) {
++      static bool warned;
++      if (!warned) {
++         warned = true;
++         fprintf(stderr, "Mesa: YUV external sampler %u is past the 32 that "
++                 "can be lowered; it samples the luma plane only\n", unit);
++      }
++      return;
++   }
++
+    switch (format) {
+    case PIPE_FORMAT_Y8U8V8_420_UNORM_PACKED:
+       /* This format is HW-defined, so we can't lower it to anything but its
+@@ -254,16 +269,19 @@ st_add_external_sampler_key(struct st_external_sampler_key *key,
+ static inline struct st_external_sampler_key
+ st_get_external_sampler_key(struct st_context *st, struct gl_program *prog)
+ {
+-   unsigned mask = prog->ExternalSamplersUsed;
++   GLbitfield64 mask = prog->ExternalSamplersUsed;
+    struct st_external_sampler_key key;
+ 
+    memset(&key, 0, sizeof(key));
+ 
+    /* Set Y2Y samplers from the stored bitfield */
+-   key.external_y2y = prog->Y2YSamplersUsed;
++   /* Only units below 32 get YUV lowering (st_add_external_sampler_key), so
++    * the 32-bit nir_lower_tex bypass mask covers every lowered unit.
++    */
++   key.external_y2y = (GLuint)(prog->Y2YSamplersUsed & 0xffffffffu);
+ 
+    while (unlikely(mask)) {
+-      unsigned unit = u_bit_scan(&mask);
++      unsigned unit = u_bit_scan64(&mask);
+       struct gl_texture_object *stObj =
+             st_get_texture_object(st->ctx, prog, unit);
+ 
+@@ -282,7 +300,7 @@ st_nir_lower_external_samplers(struct nir_shader *nir,
+ void
+ st_nir_lower_external_sampler_planes(struct nir_shader *nir,
+                                      const struct st_external_sampler_key *key,
+-                                     unsigned free_slots);
++                                     uint64_t free_slots);
+ 
+ /** Fragment program variant key
+  *
+@@ -334,7 +352,7 @@ struct st_fp_variant_key
+    uint32_t gl_clamp[4];
+ 
+    /* bitmask of shadow samplers with depth textures in them for ARB programs; */
+-   GLbitfield depth_textures;
++   GLbitfield64 depth_textures;
+ };
+ 
+ /**
+diff --git a/src/mesa/state_tracker/st_texture.h b/src/mesa/state_tracker/st_texture.h
+index 71b6b33..6e862cd 100644
+--- a/src/mesa/state_tracker/st_texture.h
++++ b/src/mesa/state_tracker/st_texture.h
+@@ -307,16 +307,16 @@ unsigned
+ st_add_yuv_plane_views(struct pipe_context *pipe,
+                        struct gl_texture_object *stObj,
+                        const struct pipe_sampler_view *view,
+-                       GLbitfield used_slots,
++                       GLbitfield64 used_slots,
+                        struct pipe_sampler_view **sampler_views,
+-                       unsigned *extra_sampler_views);
++                       uint64_t *extra_sampler_views);
+ 
+ unsigned
+ st_get_sampler_views(struct st_context *st,
+                      mesa_shader_stage shader_stage,
+                      const struct gl_program *prog,
+                      struct pipe_sampler_view **sampler_views,
+-                     unsigned *extra_sampler_views);
++                     uint64_t *extra_sampler_views);
+ 
+ void
+ st_make_bound_samplers_resident(struct st_context *st,

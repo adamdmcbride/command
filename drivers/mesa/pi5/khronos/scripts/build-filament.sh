@@ -11,8 +11,9 @@ K=/mnt/command-os/work/claude-khronos; S=$K/src/filament; B=$K/build/aarch64/fil
 LLVM=$K/tools/LLVM-23.1.8-Linux-ARM64
 # EGL headers and the glvnd libEGL come from the Pi (copied into $K/sysroot-pi), as the guest has no EGL.
 P=$K/sysroot-pi
-# Lane fix (gltf/filament-jit-platform.patch): gltfio's JIT provider builds desktop-only shaders, but EGL on
-# Linux runs a GLES context ("material was not built for mobile", then SIGSEGV).
+# Lane fixes (gltf/filament-jit-platform.patch): (1) gltfio JIT provider built desktop-only shaders, but EGL on
+# Linux runs a GLES context ("material was not built for mobile", then SIGSEGV); (2) PlatformEGL left
+# EGL_SURFACE_TYPE at its WINDOW_BIT default, which surfaceless (pbuffer-only) configs never match.
 git -C $S apply --check $K/gltf/filament-jit-platform.patch 2>/dev/null && git -C $S apply $K/gltf/filament-jit-platform.patch
 mkdir -p $B; printf "#pragma once\n#ifdef __cplusplus\n#include <algorithm>\n#include <exception>\n#include <stdexcept>\n#include <memory>\n#include <functional>\n#include <iterator>\n#include <numeric>\n#include <limits>\n#include <cstring>\n#include <cstdint>\n#include <cmath>\n#include <string>\n#include <vector>\n#include <utility>\n#include <tuple>\n#include <mutex>\n#include <atomic>\n#endif\n" > $B/filament-compat.h
 cmake -S $S -B $B -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=$LLVM/bin/clang -DCMAKE_CXX_COMPILER=$LLVM/bin/clang++ \

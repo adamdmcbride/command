@@ -1,0 +1,72 @@
+diff --git a/src/broadcom/vulkan/v3dv_queue.c b/src/broadcom/vulkan/v3dv_queue.c
+index b83128c..9cf4623 100644
+--- a/src/broadcom/vulkan/v3dv_queue.c
++++ b/src/broadcom/vulkan/v3dv_queue.c
+@@ -998,23 +998,15 @@ queue_handle_job(struct v3dv_queue *queue,
+    }
+ }
+ 
+-/* Merges an array of syncobj handles into a single target syncobj */
++/* Export and merge the sources once before importing the same fence into
++ * each signal. Importing a sync file does not consume its fd.
++ */
+ static VkResult
+-merge_syncobjs(struct v3dv_device *device,
+-                    const uint32_t *src_syncobjs,
+-                    uint32_t src_count,
+-                    uint32_t dst_syncobj)
++signal_syncobjs(struct v3dv_device *device, const uint32_t *src_syncobjs,
++                uint32_t src_count, const struct vk_queue_submit *submit)
+ {
+    int accum_fd = -1;
+ 
+-   if (src_count == 0) {
+-      /* If there are no jobs and no wait dependencies, the signal semaphores/fences
+-       * must trigger immediately to satisfy the Vulkan spec.
+-       */
+-      drmSyncobjSignal(device->fd, &dst_syncobj, 1);
+-      return VK_SUCCESS;
+-   }
+-
+    for (uint32_t i = 0; i < src_count; i++) {
+       int queue_fd = -1;
+       if (drmSyncobjExportSyncFile(device->fd, src_syncobjs[i], &queue_fd) != 0)
+@@ -1034,11 +1026,15 @@ merge_syncobjs(struct v3dv_device *device,
+       }
+    }
+ 
+-   /* Import the final accumulated fence fd back into the destination syncobj */
+-   if (drmSyncobjImportSyncFile(device->fd, dst_syncobj, accum_fd) != 0)
+-      goto ioctl_error;
+-
+-   close(accum_fd);
++   for (uint32_t i = 0; i < submit->signal_count; i++) {
++      uint32_t dst = vk_sync_as_drm_syncobj(submit->signals[i].sync)->syncobj;
++      int ret = accum_fd < 0 ? drmSyncobjSignal(device->fd, &dst, 1)
++                             : drmSyncobjImportSyncFile(device->fd, dst, accum_fd);
++      if (ret != 0)
++         goto ioctl_error;
++   }
++   if (accum_fd >= 0)
++      close(accum_fd);
+ 
+    return VK_SUCCESS;
+ 
+@@ -1148,14 +1144,9 @@ v3dv_queue_driver_submit(struct vk_queue *vk_queue,
+             src_syncobjs[src_count++] = vk_sync_as_drm_syncobj(submit->waits[i].sync)->syncobj;
+       }
+ 
+-      /* Merge the accumulated syncobjs into each Vulkan signal semaphore */
+-      for (uint32_t i = 0; i < submit->signal_count; i++) {
+-         uint32_t dst_syncobj = vk_sync_as_drm_syncobj(submit->signals[i].sync)->syncobj;
+-
+-         result = merge_syncobjs(queue->device, src_syncobjs, src_count, dst_syncobj);
+-         if (result != VK_SUCCESS)
+-            return result;
+-      }
++      result = signal_syncobjs(queue->device, src_syncobjs, src_count, submit);
++      if (result != VK_SUCCESS)
++         return result;
+    }
+ 
+    queue->pending_barrier = pending_barrier;

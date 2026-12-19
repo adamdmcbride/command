@@ -1,0 +1,27 @@
+--- a/src/vulkan/runtime/vk_semaphore.c
++++ b/src/vulkan/runtime/vk_semaphore.c
+@@ -364,8 +364,22 @@
+    if (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT)
+       wait_flags |= VK_SYNC_WAIT_ANY;
+ 
+-   VkResult result = vk_sync_wait_many(device, wait_count, waits,
+-                                       wait_flags, abs_timeout_ns);
++   /* On Haswell an assisted submission can still be in Mesa's worker
++    * when the host starts waiting. Let the kernel publish the target
++    * fence before waiting for its completion. Both phases share the same
++    * absolute deadline. Do not change polling or multi-object WAIT_ANY.
++    */
++   VkResult result = VK_SUCCESS;
++   if (timeout != 0 && (wait_count == 1 || !(wait_flags & VK_SYNC_WAIT_ANY)) &&
++       device->timeline_mode == VK_DEVICE_TIMELINE_MODE_ASSISTED &&
++       device->physical->properties.vendorID == 0x8086 &&
++       device->physical->properties.deviceID == 0x0a2e) {
++      result = vk_sync_wait_many(device, wait_count, waits,
++                                 VK_SYNC_WAIT_PENDING, abs_timeout_ns);
++   }
++   if (result == VK_SUCCESS)
++      result = vk_sync_wait_many(device, wait_count, waits,
++                                 wait_flags, abs_timeout_ns);
+ 
+    STACK_ARRAY_FINISH(waits);
+ 

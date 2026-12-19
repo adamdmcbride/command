@@ -1,0 +1,88 @@
+--- a/src/Backends/WaylandBackend.cpp
++++ b/src/Backends/WaylandBackend.cpp
+@@ -1,4 +1,5 @@
+ #include "backend.h"
++#include "WaylandFrame.h"
+ #include "rendervulkan.hpp"
+ #include "wlserver.hpp"
+ #include "vblankmanager.hpp"
+@@ -1081,7 +1082,7 @@
+ 
+         bool bNeedsFullComposite = false;
+ 
+-        if ( !m_bVisible )
++        if ( !m_bVisible || !pFrameInfo->layers.count() )
+         {
+             uint32_t uCurrentPlane = 0;
+             for ( int i = 0; i < 8 && uCurrentPlane < 8; i++ )
+@@ -1114,6 +1115,15 @@
+ 
+             bNeedsFullComposite |= !!(g_uCompositeDebug & CompositeDebugFlag::Heatmap);
+ 
++            for ( int i = 0; i < pFrameInfo->layers.count(); ++i )
++                if ( !pFrameInfo->layers[i].tex )
++                {
++                    xdg_log.errorf( "Missing texture for Wayland layer %d", i );
++                    return -EINVAL;
++                }
++            if ( !bNeedsFullComposite && !CanPresentWaylandLayers( pFrameInfo->layers, std::size( m_Planes ), m_pBackend->GetBlackFb() ) )
++                bNeedsFullComposite = true;
++
+             if ( !bNeedsFullComposite )
+             {
+                 bool bNeedsBacking = true;
+@@ -1171,6 +1181,11 @@
+                 compositeLayer.ctm = nullptr;
+                 compositeLayer.colorspace = pFrameInfo->outputEncodingEOTF == EOTF_PQ ? GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ : GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
+ 
++                if ( !WaylandBufferFor<CWaylandFb>( compositeLayer ) )
++                {
++                    xdg_log.errorf( "Vulkan output has no presentable Wayland buffer" );
++                    return -EINVAL;
++                }
+                 m_Planes[0].Present( &compositeLayer );
+ 
+                 for ( int i = 1; i < 8; i++ )
+@@ -1688,7 +1703,7 @@
+ 
+     void CWaylandPlane::Present( const FrameInfo_t::Layer_t *pLayer )
+     {
+-        CWaylandFb *pWaylandFb = pLayer && pLayer->tex != nullptr ? static_cast<CWaylandFb*>( pLayer->tex->GetBackendFb()->EnsureImported() ) : nullptr;
++        CWaylandFb *pWaylandFb = pLayer ? WaylandBufferFor<CWaylandFb>( *pLayer ) : nullptr;
+         wl_buffer *pBuffer = pWaylandFb ? pWaylandFb->GetHostBuffer() : nullptr;
+ 
+         if ( pBuffer )
+--- /dev/null
++++ b/src/Backends/WaylandFrame.h
+@@ -0,0 +1,31 @@
++#pragma once
++#include <cstddef>
++
++namespace gamescope
++{
++    // Transfer-only buffers yield a valid Vulkan texture with no host wl_buffer.
++    // Decide the route for the entire frame before acquiring any Wayland plane.
++    template<class Fb, class Layer>
++    Fb *WaylandBufferFor( const Layer &layer )
++    {
++        auto *backend = layer.tex ? layer.tex->GetBackendFb() : nullptr;
++        auto *fb = backend ? static_cast<Fb *>( backend->EnsureImported() ) : nullptr;
++        return fb && fb->GetHostBuffer() ? fb : nullptr;
++    }
++
++    template<class Fb, class Layers>
++    bool CanPresentWaylandLayers( const Layers &layers, size_t planes, Fb *black )
++    {
++        if ( !layers.count() )
++            return false;
++        const bool backing = !layers[0].isScreenSize() || layers[0].hasAlpha();
++        if ( backing && ( !black || !black->GetHostBuffer() ) )
++            return false;
++        if ( size_t( layers.count() ) + backing > planes )
++            return false;
++        for ( int i = 0; i < layers.count(); ++i )
++            if ( !WaylandBufferFor<Fb>( layers[i] ) )
++                return false;
++        return true;
++    }
++}

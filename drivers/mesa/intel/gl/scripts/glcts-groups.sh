@@ -5,8 +5,8 @@ set -u
 TAG=$1; TO=$2; shift 2
 . $HOME/claude-intel-gl/scripts/kit-env.sh
 export HOME=$HOME/claude-intel-gl/home MESA_SHADER_CACHE_DISABLE=true EGL_PLATFORM=surfaceless  # the CTS surfaceless target calls eglGetDisplay(NULL)
-cd /home/deck/claude-intel-gl/glcts
-L=/home/deck/claude-intel-gl/logs; : > $L/glcts-$TAG.txt
+cd ~/claude-intel-gl/glcts
+L=~/claude-intel-gl/logs; : > $L/glcts-$TAG.txt
 n=0
 for pat in "$@"; do
   n=$((n+1))

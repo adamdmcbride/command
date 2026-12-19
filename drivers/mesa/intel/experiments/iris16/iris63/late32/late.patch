@@ -1,0 +1,62 @@
+--- a/vktSynchronizationSignalOrderTests.cpp
++++ b/vktSynchronizationSignalOrderTests.cpp
+@@ -1416,20 +1416,11 @@
+                 // Unblock the whole lot.
+                 hostSignal(vk, device, semaphoreHandlesA.front(), 1);
+ 
+-                VK_CHECK(vk.waitSemaphores(device, &waitInfo, ~0ull));
+-                uint64_t completed = 0;
+-                VK_CHECK(vk.getSemaphoreCounterValue(device, semaphoreHandlesB.back(), &completed));
+-                if (completed < timelineValuesB.back()) {
+-                    const auto firstFence = vk.getFenceStatus(device, *fence);
+-                    const auto repeat = vk.waitSemaphores(device, &waitInfo, 5000000000ull);
+-                    uint64_t observed = 0;
+-                    VK_CHECK(vk.getSemaphoreCounterValue(device, semaphoreHandlesB.back(), &observed));
+-                    const auto idle = vk.deviceWaitIdle(device);
+-                    std::fprintf(stderr,
+-                        "DIAGNOSTIC early wait round=%u target=%llu completed=%llu firstFence=%d secondWait=%d next=%llu idle=%d\n",
+-                        roundIndex, (unsigned long long)timelineValuesB.back(), (unsigned long long)completed,
+-                        int(firstFence), int(repeat), (unsigned long long)observed, int(idle));
+-                    return tcu::TestStatus::fail("Host wait returned below requested timeline value");
++                const auto waitResult = vk.waitSemaphores(device, &waitInfo, ~0ull);
++                if (waitResult != VK_SUCCESS) {
++                    std::fprintf(stderr,"DIAGNOSTIC unsuccessful wait round=%u result=%d\n",roundIndex,int(waitResult));
++                    VK_CHECK(waitResult);
++                    return tcu::TestStatus::fail("Infinite wait did not complete");
+                 }
+             }
+             else
+@@ -1457,6 +1448,12 @@
+             {
+                 if (0 != deMemCmp(expected.data, actual.data, expected.size))
+                 {
++                    // No diagnostic Vulkan call on a successful comparison.
++                    // Take both observations before console I/O or another scan.
++                    const auto firstWord = *static_cast<const volatile unsigned char*>(actual.data);
++                    uint64_t completed = 0;
++                    const auto query = vk.getSemaphoreCounterValue(device, semaphoreHandlesB.back(), &completed);
++                    const auto firstFence = vk.getFenceStatus(device,*fence);
+                     auto countMismatch = [](const Data& a, const Data& b) {
+                         auto left = static_cast<const unsigned char*>(a.data);
+                         auto right = static_cast<const unsigned char*>(b.data);
+@@ -1473,11 +1470,16 @@
+                     };
+                     std::fprintf(stderr,"DIAGNOSTIC mismatch round=%u write=%u queueA=%u queueB=%u",roundIndex,iterIdx,m_queueFamilyIndexA,m_queueFamilyIndexB);
+                     countMismatch(expected,actual);
+-                    std::fprintf(stderr," fence=%d",int(vk.getFenceStatus(device,*fence)));
+-                    uint64_t completed = 0;
+-                    VK_CHECK(vk.getSemaphoreCounterValue(device, semaphoreHandlesB.back(), &completed));
+-                    std::fprintf(stderr," target=%llu completed=%llu",
++                    std::fprintf(stderr," fence=%d firstByte=%u query=%d target=%llu completed=%llu",
++                                 int(firstFence),unsigned(firstWord),int(query),
+                                  (unsigned long long)timelineValuesB.back(), (unsigned long long)completed);
++                    const auto waited = vk.waitForFences(device, 1, &fence.get(), VK_TRUE, 5000000000ull);
++                    std::fprintf(stderr," waited=%d",int(waited));
++                    if(waited == VK_SUCCESS) {
++                        countMismatch(expected,actual);
++                        std::fprintf(stderr," invalidated");
++                        countMismatch(expected,iter.readOp->getData());
++                    }
+                     auto idle = vk.deviceWaitIdle(device);
+                     std::fprintf(stderr," idle=%d",int(idle));
+                     if (idle == VK_SUCCESS)

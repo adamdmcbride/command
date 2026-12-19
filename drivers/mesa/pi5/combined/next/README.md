@@ -20,7 +20,9 @@
    caught on the Pi GPU: taking the size from one access (36 of 252 draws
    wrong), then counting each access as one element (18 wrong: a TES reads
    all four distances in one vec4 load, so clip[1..3] folded to 0). This
-   version's TES code reads .y/.z/.w on the M5; the Pi pixel check is next.
+   version's TES code reads .y/.z/.w on the M5, and on the Pi GPU all 252
+   draws are correct (wrong=0, both runs identical, the same sequence as
+   Codex's llvmpipe reference; `pi-results/stage-*.out`).
 4. **`flrp64.patch`** (new): `mix()` on doubles aborted the compiler
    (`Unknown NIR ALU inst: pack_64_2x32_split`) because the soft-FP64 options
    never asked for 64-bit `flrp` lowering and the FP64 library has no
@@ -42,3 +44,12 @@ reference sequence (252 draws; offline, no pixels); T5 clip probe identical acro
 
 `stage-gpu.cpp` is Codex's separate-stage test with its pixel checks run on
 the real V3D. Pi results: see `../README.md`.
+
+## Pi GPU results for this build (2026-12-18, Command OS r26)
+
+- stage-gpu (separate-stage programs, clip widths 1/4/5/8): `END draws=252
+  pixels=252 wrong=0`, twice, identical. The two earlier fixes gave 36 and 18
+  wrong; the Pi5/combined drivers crash (SIGSEGV) at clip(1).
+- spirv-gpu (GL_ARB_gl_spirv): `PASS mode=gpu`.
+- Not re-run on this build: the glcts/deqp lists. The full conformance run
+  waits until all lanes are done.

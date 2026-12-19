@@ -1,0 +1,112 @@
+From 994c8fcf7145f5a396e0652b7897667ca6334063 Mon Sep 17 00:00:00 2001
+From: PI-DRIVER <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 01:39:13 -0500
+Subject: [PATCH 2/2] v3d: GL_ARM_shader_framebuffer_fetch_depth_stencil (depth
+ read inside the tile, no copy)
+
+---
+ src/broadcom/compiler/nir_to_vir.c   |  9 +++++++++
+ src/broadcom/compiler/v3d_compiler.h |  2 ++
+ src/broadcom/compiler/vir.c          |  1 +
+ src/gallium/drivers/v3d/v3d_screen.c |  1 +
+ src/gallium/drivers/v3d/v3dx_draw.c  | 20 +++++++++++++++++++-
+ 5 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+index d56d8db49fd..11b6fadd177 100644
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2707,6 +2707,15 @@ ntq_setup_outputs(struct v3d_compile *c)
+                 assert(glsl_type_is_vector_or_scalar(var->type));
+                 unsigned loc = var->data.driver_location * 4;
+ 
++                /* gl_LastFragDepthARM / gl_LastFragStencilARM are declared as
++                 * read-only outputs: the shader reads them from the TLB and
++                 * never writes them.
++                 */
++                if (var->data.fb_fetch_output && var->data.read_only &&
++                    (var->data.location == FRAG_RESULT_DEPTH ||
++                     var->data.location == FRAG_RESULT_STENCIL))
++                        continue;
++
+                 for (int i = 0; i < 4 - var->data.location_frac; i++) {
+                         add_output(c, loc + var->data.location_frac + i,
+                                    var->data.location,
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 62d86518480..c6a4d72e2f7 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -1069,6 +1069,8 @@ struct v3d_fs_prog_data {
+         uint8_t num_inputs;
+         bool writes_z;
+         bool writes_z_from_fep;
++        /* Reads depth or stencil from the tile buffer (framebuffer fetch) */
++        bool reads_tlb_zs;
+         bool disable_ez;
+         bool uses_center_w;
+         bool uses_implicit_point_line_varyings;
+diff --git a/src/broadcom/compiler/vir.c b/src/broadcom/compiler/vir.c
+index 8544ca13e0e..782d2228211 100644
+--- a/src/broadcom/compiler/vir.c
++++ b/src/broadcom/compiler/vir.c
+@@ -1011,6 +1011,7 @@ v3d_fs_set_prog_data(struct v3d_compile *c,
+         v3d_set_fs_prog_data_inputs(c, prog_data);
+         prog_data->writes_z = c->writes_z;
+         prog_data->writes_z_from_fep = c->writes_z_from_fep;
++        prog_data->reads_tlb_zs = c->reads_tlb_zs;
+         prog_data->disable_ez = !c->s->info.fs.early_fragment_tests;
+         prog_data->uses_center_w = c->uses_center_w;
+         prog_data->uses_implicit_point_line_varyings =
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index d8d1c83b8ca..f6d063a07f5 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -335,6 +335,7 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+         caps->max_render_targets = screen->devinfo.max_render_targets;
+         caps->fbfetch = caps->max_render_targets;
+         caps->fbfetch_coherent = true;
++        caps->fbfetch_zs = true;
+         caps->max_dual_source_render_targets = 1;
+ 
+         caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 1d55ad29887..bd517141b12 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -959,7 +959,9 @@ v3d_update_job_ez(struct v3d_context *v3d, struct v3d_job *job)
+                  * cases.
+                  */
+                 bool needs_depth_load = v3d->zsa && job->zsbuf.texture &&
+-                        v3d->zsa->base.depth_enabled &&
++                        (v3d->zsa->base.depth_enabled ||
++                         (v3d->prog.fs &&
++                          v3d->prog.fs->prog_data.fs->reads_tlb_zs)) &&
+                         (PIPE_CLEAR_DEPTH & ~job->clear_tlb);
+                 if (needs_depth_load) {
+                         if (job->zsbuf.texture->format == PIPE_FORMAT_Z16_UNORM &&
+@@ -1087,6 +1089,22 @@ v3d_update_job_tlb_load_store(struct v3d_job *job) {
+                 rsc->initialized_buffers |= PIPE_CLEAR_DEPTH;
+         }
+ 
++        /* A shader that fetches depth/stencil from the tile needs them there
++         * even when the Z/S tests are off.
++         */
++        if (job->zsbuf.texture && v3d->prog.fs &&
++            v3d->prog.fs->prog_data.fs->reads_tlb_zs) {
++                struct v3d_resource *rsc = v3d_resource(job->zsbuf.texture);
++                v3d_job_add_bo(job, rsc->bo);
++                job->load |= PIPE_CLEAR_DEPTH & ~no_load_mask;
++                if (util_format_is_depth_and_stencil(job->zsbuf.texture->format)) {
++                        struct v3d_resource *srsc = rsc->separate_stencil ?
++                                rsc->separate_stencil : rsc;
++                        v3d_job_add_bo(job, srsc->bo);
++                        job->load |= PIPE_CLEAR_STENCIL & ~no_load_mask;
++                }
++        }
++
+         if (v3d->zsa && job->zsbuf.texture &&
+             v3d->zsa->base.stencil[0].enabled) {
+                 struct v3d_resource *rsc = v3d_resource(job->zsbuf.texture);
+-- 
+2.54.0 (Apple Git-157)
+

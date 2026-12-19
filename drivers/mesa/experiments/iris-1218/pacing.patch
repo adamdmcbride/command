@@ -1,0 +1,63 @@
+diff --git a/compute/thermal_pacing.h b/compute/thermal_pacing.h
+index 5715a9482680618bcca075a1eb52c397795d212d..4ab39072da4caed71f24c89ccde24ef9fc3cb988 100644
+--- a/compute/thermal_pacing.h
++++ b/compute/thermal_pacing.h
+@@ -20,6 +20,7 @@ struct Controller {
+     explicit Controller(bool rampUp = false) : ramp(rampUp), extra(rampUp ? 200u : 70u) {}
+     unsigned ceiling() const { return ramp ? rampLimit : limit; }
+     int high = 0;
++    int offset = 0; // millidegrees added to every band (COMMAND_QUERY_HOT)
+     unsigned samples = 0;
+     unsigned windows = 0;
+     bool update(int mc) {
+@@ -27,6 +28,7 @@ struct Controller {
+         if (++samples != 40)
+             return false;
+         ++windows;
++        high -= offset;
+         if (ramp) {
+             // Start cool, then approach the requested floor in bounded steps.
+             // Keep a quiet band below the 81 C pause threshold. A hot window
+diff --git a/compute/thermal_run.cpp b/compute/thermal_run.cpp
+index 67b6eb542121520c52e7cfae334179fec0c9929c..e9d26df7b0b6b48d25613a11f523e4230067bb31 100644
+--- a/compute/thermal_run.cpp
++++ b/compute/thermal_run.cpp
+@@ -18,13 +18,18 @@
+ #endif
+ 
+ enum class Action { run, cool, abortRun };
++// COMMAND_QUERY_HOT=1 (owner-approved 2026-12-18) shifts every limit up 14 C:
++// pause 95, resume 88, abort 97; still below the i5-4258U's 100 C Tjunction.
++// COMMAND_QUERY_HOT=2 (owner: max heat, stay under 100 C) shifts 17 C:
++// pause 98, resume 91, abort 99.
++static int hot = 0;
+ static Action decide(bool paused, int mc, bool ready, int pauses = 0) {
+     if (!ready || mc < 1000)
+         return Action::abortRun;
+     // Reject a sustained hot run even if each individual stop succeeds.
+-    if (mc >= 85000 || (mc >= 81000 && !paused && pauses >= 3))
++    if (mc >= (hot > 14000 ? 99000 : hot ? 97000 : 85000) || (mc >= 81000 + hot && !paused && pauses >= 3))
+         return Action::abortRun;
+-    if (mc >= 81000 || (paused && mc > 74000))
++    if (mc >= 81000 + hot || (paused && mc > 74000 + hot))
+         return Action::cool;
+     return Action::run;
+ }
+@@ -117,7 +122,17 @@ static int run(int argc, char **argv) {
+     if (peak > 73000 || decide(false, peak, ready(sep, argv)) != Action::run)
+         return 3;
+     const char *option = std::getenv("COMMAND_QUERY_RAMP");
++    const char *hotOption = std::getenv("COMMAND_QUERY_HOT");
++    if (hotOption && !strcmp(hotOption, "1"))
++        hot = 14000;
++    if (hotOption && !strcmp(hotOption, "2"))
++        hot = 17000;
+     command_pacing::Controller pacing(option && !strcmp(option, "1"));
++    pacing.offset = hot;
++    // Hot runs settle near 80 ms of extra wait; a cool start begins there
++    // instead of spending the first 20 s stepping down from 200 ms.
++    if (hot && pacing.ramp)
++        pacing.extra = std::min(pacing.extra, 80u);
+     int feedback = -1;
+     const char *adaptive = std::getenv("COMMAND_QUERY_ADAPTIVE");
+     if (adaptive && !strcmp(adaptive, "1")) {

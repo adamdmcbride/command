@@ -1,0 +1,1483 @@
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -90,6 +90,7 @@
+ #include "vk_queue.h"
+ #include "vk_log.h"
+ #include "vk_ycbcr_conversion.h"
++#include "vk_video.h"
+ 
+ /* Pre-declarations needed for WSI entrypoints */
+ struct wl_surface;
+@@ -807,9 +808,12 @@
+ 
+    /* Driver internal information */
+    enum intel_engine_class engine_class;
++
++   /* Command HasVK: Vulkan Video codec operations of a VCS family. */
++   VkVideoCodecOperationFlagsKHR video_codec_ops;
+ };
+ 
+-#define ANV_MAX_QUEUE_FAMILIES 3
++#define ANV_MAX_QUEUE_FAMILIES 4
+ 
+ struct anv_memory_type {
+    /* Standard bits passed on to the client */
+@@ -2625,10 +2629,37 @@
+     *
+     */
+    struct u_trace                               trace;
++
++   /* Command HasVK Vulkan Video: state between Begin/EndVideoCodingKHR. */
++   struct {
++      struct anv_hsw_video_session *vid;
++      struct vk_video_session_parameters *params;
++   } video;
+ };
+ 
+ extern const struct vk_command_buffer_ops anv_cmd_buffer_ops;
+ 
++/* Command HasVK Vulkan Video (anv_hsw_video.cpp + anv_cmd_buffer.c glue). */
++struct anv_hsw_video_session {
++   struct vk_video_session vk;
++   struct {
++      struct anv_device_memory *mem;
++      uint64_t offset;
++      uint64_t size;
++   } mem[4];
++};
++
++static inline bool
++anv_cmd_buffer_is_video(const struct anv_cmd_buffer *cmd_buffer)
++{
++   return cmd_buffer->queue_family &&
++          (cmd_buffer->queue_family->queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR);
++}
++
++void anv_hsw_video_cmd_flush(struct anv_cmd_buffer *cmd_buffer);
++void anv_hsw_video_cmd_write_event(struct anv_cmd_buffer *cmd_buffer,
++                                   struct anv_address addr, uint64_t value);
++
+ /* Determine whether we can chain a given cmd_buffer to another one. We need
+  * softpin and we also need to make sure that we can edit the end of the batch
+  * to point to next one, which requires the command buffer to not be used
+@@ -3249,6 +3280,10 @@
+        */
+       bool can_non_zero_fast_clear;
+    } planes[3];
++
++   /* Command HasVK Vulkan Video: per-layer direct MV buffer (DPB images). */
++   struct anv_image_memory_range vid_dmv;
++   uint64_t vid_dmv_pitch;
+ };
+ 
+ static inline bool
+@@ -3791,6 +3826,8 @@
+ VK_DEFINE_NONDISP_HANDLE_CASTS(anv_device_memory, base, VkDeviceMemory,
+                                VK_OBJECT_TYPE_DEVICE_MEMORY)
+ VK_DEFINE_NONDISP_HANDLE_CASTS(anv_event, base, VkEvent, VK_OBJECT_TYPE_EVENT)
++VK_DEFINE_NONDISP_HANDLE_CASTS(anv_hsw_video_session, vk.base, VkVideoSessionKHR,
++                               VK_OBJECT_TYPE_VIDEO_SESSION_KHR)
+ VK_DEFINE_NONDISP_HANDLE_CASTS(anv_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
+ VK_DEFINE_NONDISP_HANDLE_CASTS(anv_image_view, vk.base, VkImageView,
+                                VK_OBJECT_TYPE_IMAGE_VIEW);
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -41,6 +41,7 @@
+ #include "c11/time.h"
+ 
+ #include "anv_private.h"
++#include "anv_hsw_video.h"
+ #include "anv_measure.h"
+ #include "util/u_debug.h"
+ #include "util/build_id.h"
+@@ -162,10 +163,23 @@
+ #endif
+ };
+ 
++/* Command HasVK: true when a VCS queue family with Vulkan Video exists. */
++static bool
++anv_physical_device_has_video_decode(const struct anv_physical_device *device)
++{
++   for (uint32_t i = 0; i < device->queue.family_count; i++) {
++      if (device->queue.families[i].video_codec_ops)
++         return true;
++   }
++   return false;
++}
++
+ static void
+ get_device_extensions(const struct anv_physical_device *device,
+                       struct vk_device_extension_table *ext)
+ {
++   const bool video_decode = anv_physical_device_has_video_decode(device);
++
+ #ifdef ANV_USE_WSI_PLATFORM
+    const struct anv_instance *instance = device->instance;
+ #endif
+@@ -270,6 +284,11 @@
+       .KHR_timeline_semaphore                = true,
+       .KHR_uniform_buffer_standard_layout    = true,
+       .KHR_variable_pointers                 = true,
++      .KHR_video_queue                       = video_decode,
++      .KHR_video_decode_queue                = video_decode,
++      .KHR_video_decode_h264                 = video_decode,
++      .KHR_video_maintenance1                = video_decode,
++      .KHR_video_maintenance2                = video_decode,
+       .KHR_vulkan_memory_model               = true,
+       .KHR_workgroup_memory_explicit_layout  = true,
+       .KHR_zero_initialize_workgroup_memory  = true,
+@@ -613,6 +632,10 @@
+ 
+       /* VK_KHR_cooperative_matrix (Command HasVK: anv_command_cmat.cpp) */
+       .cooperativeMatrix = pdevice->info.verx10 == 75,
++
++      /* VK_KHR_video_maintenance1/2 (Command HasVK: anv_hsw_video.cpp) */
++      .videoMaintenance1 = anv_physical_device_has_video_decode(pdevice),
++      .videoMaintenance2 = anv_physical_device_has_video_decode(pdevice),
+       .cooperativeMatrixRobustBufferAccess = false,
+ 
+       /* VK_EXT_shader_atomic_float2 (Command HasVK, Haswell emulation) */
+@@ -1750,6 +1773,12 @@
+                              INTEL_ENGINE_CLASS_RENDER);
+       int g_count = pdevice->info.platform == INTEL_PLATFORM_HSW && gc_count > 0 ? 1 : 0;
+       int c_count = 0;
++      /* Command HasVK: Haswell's MFX (VCS) as a Vulkan Video decode queue. */
++      const char *video_env = getenv("HASVK_VIDEO_DECODE");
++      int v_count = pdevice->info.verx10 == 75 &&
++                    !(video_env && !strcmp(video_env, "0")) ?
++         MIN2(intel_engines_count(pdevice->engine_info,
++                                  INTEL_ENGINE_CLASS_VIDEO), 1) : 0;
+ 
+       anv_override_engine_counts(&gc_count, &g_count, &c_count);
+ 
+@@ -1778,10 +1807,18 @@
+             .engine_class = INTEL_ENGINE_CLASS_RENDER,
+          };
+       }
++      if (v_count > 0) {
++         pdevice->queue.families[family_count++] = (struct anv_queue_family) {
++            .queueFlags = VK_QUEUE_VIDEO_DECODE_BIT_KHR,
++            .queueCount = v_count,
++            .engine_class = INTEL_ENGINE_CLASS_VIDEO,
++            .video_codec_ops = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
++         };
++      }
+       /* Increase count below when other families are added as a reminder to
+        * increase the ANV_MAX_QUEUE_FAMILIES value.
+        */
+-      STATIC_ASSERT(ANV_MAX_QUEUE_FAMILIES >= 3);
++      STATIC_ASSERT(ANV_MAX_QUEUE_FAMILIES >= 4);
+    } else {
+       /* Default to a single render queue */
+       pdevice->queue.families[family_count++] = (struct anv_queue_family) {
+@@ -2286,6 +2323,11 @@
+          p->queueFamilyProperties = anv_queue_family_properties_template;
+          p->queueFamilyProperties.queueFlags = queue_family->queueFlags;
+          p->queueFamilyProperties.queueCount = queue_family->queueCount;
++         if (queue_family->video_codec_ops) {
++            /* Command HasVK: MFX has no timestamp path wired yet. */
++            p->queueFamilyProperties.timestampValidBits = 0;
++            anv_hsw_video_queue_family_properties(p);
++         }
+ 
+          vk_foreach_struct(sType, ext, p->pNext) {
+             switch (sType) {
+@@ -2312,6 +2354,17 @@
+                break;
+             }
+ 
++            case VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR:
++            case VK_STRUCTURE_TYPE_QUEUE_FAMILY_QUERY_RESULT_STATUS_PROPERTIES_KHR:
++               /* Command HasVK: filled by anv_hsw_video.cpp for VCS. */
++               if (!queue_family->video_codec_ops) {
++                  if (sType == VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR)
++                     ((VkQueueFamilyVideoPropertiesKHR *)ext)->videoCodecOperations = 0;
++                  else
++                     ((VkQueueFamilyQueryResultStatusPropertiesKHR *)ext)->queryResultStatusSupport = VK_FALSE;
++               }
++               break;
++
+             default:
+                vk_debug_ignored_stype(sType);
+             }
+--- a/src/intel/vulkan_hasvk/anv_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/anv_cmd_buffer.c
+@@ -31,6 +31,7 @@
+ #include "anv_measure.h"
+ 
+ #include "vk_util.h"
++#include "anv_hsw_video.h"
+ 
+ /** \file anv_cmd_buffer.c
+  *
+@@ -954,5 +955,262 @@
+                        VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    so->internal = false;
+    return true;
++}
++
++
++/*
++ * Command HasVK: Vulkan Video on the Haswell MFX engine. Thin C glue: resolve
++ * Vulkan handles to buffer objects and relocations; the decoder logic and the
++ * MFX packets are in anv_hsw_video.cpp.
++ */
++
++VkResult
++anv_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
++                                          const VkVideoProfileInfoKHR *pVideoProfile,
++                                          VkVideoCapabilitiesKHR *pCapabilities)
++{
++   return anv_hsw_video_capabilities(pVideoProfile, pCapabilities);
++}
++
++VkResult
++anv_GetPhysicalDeviceVideoFormatPropertiesKHR(VkPhysicalDevice physicalDevice,
++                                              const VkPhysicalDeviceVideoFormatInfoKHR *pVideoFormatInfo,
++                                              uint32_t *pVideoFormatPropertyCount,
++                                              VkVideoFormatPropertiesKHR *pVideoFormatProperties)
++{
++   return anv_hsw_video_format_properties(pVideoFormatInfo,
++                                          pVideoFormatPropertyCount,
++                                          pVideoFormatProperties);
++}
++
++VkResult
++anv_CreateVideoSessionKHR(VkDevice _device,
++                          const VkVideoSessionCreateInfoKHR *pCreateInfo,
++                          const VkAllocationCallbacks *pAllocator,
++                          VkVideoSessionKHR *pVideoSession)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++
++   VkResult result = anv_hsw_video_profile_supported(pCreateInfo->pVideoProfile);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct anv_hsw_video_session *vid =
++      vk_zalloc2(&device->vk.alloc, pAllocator, sizeof(*vid), 8,
++                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!vid)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   result = vk_video_session_init(&device->vk, &vid->vk, pCreateInfo);
++   if (result != VK_SUCCESS) {
++      vk_free2(&device->vk.alloc, pAllocator, vid);
++      return result;
++   }
++
++   *pVideoSession = anv_hsw_video_session_to_handle(vid);
++   return VK_SUCCESS;
++}
++
++void
++anv_DestroyVideoSessionKHR(VkDevice _device, VkVideoSessionKHR _session,
++                           const VkAllocationCallbacks *pAllocator)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++   ANV_FROM_HANDLE(anv_hsw_video_session, vid, _session);
++   if (!vid)
++      return;
++   vk_video_session_finish(&vid->vk);
++   vk_free2(&device->vk.alloc, pAllocator, vid);
++}
++
++VkResult
++anv_GetVideoSessionMemoryRequirementsKHR(VkDevice _device,
++                                         VkVideoSessionKHR videoSession,
++                                         uint32_t *pCount,
++                                         VkVideoSessionMemoryRequirementsKHR *pReqs)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++   ANV_FROM_HANDLE(anv_hsw_video_session, vid, videoSession);
++   const uint32_t types = (1u << device->physical->memory.type_count) - 1;
++   return anv_hsw_video_memory_requirements(&vid->vk, types, pCount, pReqs);
++}
++
++VkResult
++anv_BindVideoSessionMemoryKHR(VkDevice _device, VkVideoSessionKHR videoSession,
++                              uint32_t count,
++                              const VkBindVideoSessionMemoryInfoKHR *binds)
++{
++   ANV_FROM_HANDLE(anv_hsw_video_session, vid, videoSession);
++   for (uint32_t i = 0; i < count; i++) {
++      const uint32_t idx = binds[i].memoryBindIndex;
++      if (idx >= ARRAY_SIZE(vid->mem))
++         continue;
++      vid->mem[idx].mem = anv_device_memory_from_handle(binds[i].memory);
++      /* Small allocations are sub-allocated from the shared command heap BO
++       * (anv_AllocateMemory): the bound range starts at command_offset.
++       */
++      vid->mem[idx].offset = vid->mem[idx].mem->command_offset +
++                             binds[i].memoryOffset;
++      vid->mem[idx].size = binds[i].memorySize;
++   }
++   return VK_SUCCESS;
++}
++
++static uint32_t *
++hsw_video_dwords(void *ctx, unsigned count)
++{
++   struct anv_cmd_buffer *cmd_buffer = ctx;
++   return anv_batch_emit_dwords(&cmd_buffer->batch, count);
++}
++
++static uint32_t
++hsw_video_reloc(void *ctx, uint32_t *location,
++                const struct anv_hsw_video_addr *addr, bool write)
++{
++   struct anv_cmd_buffer *cmd_buffer = ctx;
++   if (!addr->bo)
++      return 0;
++   return (uint32_t)anv_batch_emit_reloc(&cmd_buffer->batch, location,
++                                         addr->bo, (uint32_t)addr->offset);
++}
++
++static struct anv_hsw_video_emitter
++hsw_video_emitter(struct anv_cmd_buffer *cmd_buffer)
++{
++   return (struct anv_hsw_video_emitter) {
++      .ctx = cmd_buffer,
++      .dwords = hsw_video_dwords,
++      .reloc = hsw_video_reloc,
++   };
++}
++
++void
++anv_hsw_video_cmd_flush(struct anv_cmd_buffer *cmd_buffer)
++{
++   const struct anv_hsw_video_emitter e = hsw_video_emitter(cmd_buffer);
++   anv_hsw_video_emit_flush(&e);
+ }
+ 
++/* Events on the video ring: MI_FLUSH_DW with a QWord immediate post-sync
++ * write (PIPE_CONTROL is render-only and hangs VCS).
++ */
++void
++anv_hsw_video_cmd_write_event(struct anv_cmd_buffer *cmd_buffer,
++                              struct anv_address addr, uint64_t value)
++{
++   uint32_t *dw = anv_batch_emit_dwords(&cmd_buffer->batch, 4);
++   if (!dw)
++      return;
++   dw[0] = (0x26u << 23) | (1u << 14) /* write immediate */ | (4 - 2);
++   dw[1] = (uint32_t)anv_batch_emit_reloc(&cmd_buffer->batch, &dw[1],
++                                          addr.bo, (uint32_t)addr.offset);
++   dw[2] = (uint32_t)value;
++   dw[3] = (uint32_t)(value >> 32);
++}
++
++static struct anv_hsw_video_addr
++hsw_video_addr(struct anv_address a)
++{
++   return (struct anv_hsw_video_addr) { .bo = a.bo, .offset = a.offset };
++}
++
++static struct anv_hsw_video_picture
++hsw_video_picture(const VkVideoPictureResourceInfoKHR *res)
++{
++   ANV_FROM_HANDLE(anv_image_view, iv, res->imageViewBinding);
++   const struct anv_image *image = iv->image;
++   const uint32_t layer = iv->vk.base_array_layer + res->baseArrayLayer;
++   const struct anv_surface *y = &image->planes[0].primary_surface;
++
++   struct anv_address pic = anv_image_address(image, &y->memory_range);
++   pic = anv_address_add(pic, (uint64_t)layer * isl_surf_get_array_pitch(&y->isl));
++
++   struct anv_address dmv = ANV_NULL_ADDRESS;
++   if (image->vid_dmv.size) {
++      dmv = anv_image_address(image, &image->vid_dmv);
++      dmv = anv_address_add(dmv, (uint64_t)layer * image->vid_dmv_pitch);
++   }
++
++   return (struct anv_hsw_video_picture) {
++      .pic = hsw_video_addr(pic),
++      .dmv = hsw_video_addr(dmv),
++   };
++}
++
++void
++anv_CmdBeginVideoCodingKHR(VkCommandBuffer commandBuffer,
++                           const VkVideoBeginCodingInfoKHR *pBeginInfo)
++{
++   ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
++   cmd_buffer->video.vid =
++      anv_hsw_video_session_from_handle(pBeginInfo->videoSession);
++   cmd_buffer->video.params =
++      vk_video_session_parameters_from_handle(pBeginInfo->videoSessionParameters);
++}
++
++void
++anv_CmdControlVideoCodingKHR(VkCommandBuffer commandBuffer,
++                             const VkVideoCodingControlInfoKHR *pCodingControlInfo)
++{
++   /* MFX keeps no decode state across pictures: every DecodeVideo programs
++    * the whole pipe, so RESET has nothing to clear. */
++}
++
++void
++anv_CmdEndVideoCodingKHR(VkCommandBuffer commandBuffer,
++                         const VkVideoEndCodingInfoKHR *pEndCodingInfo)
++{
++   ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
++   cmd_buffer->video.vid = NULL;
++   cmd_buffer->video.params = NULL;
++}
++
++void
++anv_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
++                      const VkVideoDecodeInfoKHR *frame_info)
++{
++   ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
++   ANV_FROM_HANDLE(anv_buffer, src, frame_info->srcBuffer);
++   struct anv_hsw_video_session *vid = cmd_buffer->video.vid;
++
++   if (anv_batch_has_error(&cmd_buffer->batch) || !vid)
++      return;
++
++   ANV_FROM_HANDLE(anv_image_view, dst_iv,
++                   frame_info->dstPictureResource.imageViewBinding);
++   const struct anv_image *dst = dst_iv->image;
++   const struct anv_surface *y = &dst->planes[0].primary_surface;
++   const struct anv_surface *uv = &dst->planes[1].primary_surface;
++
++   struct anv_hsw_video_decode_desc desc = {
++      .pitch = y->isl.row_pitch_B,
++      .cb_offset_rows = (uint32_t)((uv->memory_range.offset -
++                                    y->memory_range.offset) / y->isl.row_pitch_B),
++      .width = dst->vk.extent.width,
++      .height = dst->vk.extent.height,
++      .dst = hsw_video_picture(&frame_info->dstPictureResource),
++      .bitstream = hsw_video_addr(anv_address_add(src->address,
++                                                  frame_info->srcBufferOffset)),
++   };
++
++   const uint32_t nrefs = MIN2(frame_info->referenceSlotCount,
++                               ANV_HSW_VIDEO_MAX_REFS);
++   for (uint32_t i = 0; i < nrefs; i++) {
++      const VkVideoReferenceSlotInfoKHR *rs = &frame_info->pReferenceSlots[i];
++      if (rs->slotIndex >= 0 && rs->pPictureResource)
++         desc.refs[i] = hsw_video_picture(rs->pPictureResource);
++   }
++
++   for (unsigned i = 0; i < ANV_HSW_VID_SCRATCH_COUNT; i++) {
++      if (vid->mem[i].mem) {
++         desc.scratch[i] = (struct anv_hsw_video_addr) {
++            .bo = vid->mem[i].mem->bo,
++            .offset = vid->mem[i].offset,
++         };
++      }
++   }
++
++   const struct anv_hsw_video_emitter e = hsw_video_emitter(cmd_buffer);
++   anv_hsw_video_decode_h264(&e, &vid->vk, cmd_buffer->video.params,
++                             frame_info, &desc);
++}
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -30,6 +30,7 @@
+ #include "drm-uapi/drm_fourcc.h"
+ 
+ #include "anv_private.h"
++#include "anv_hsw_video.h"
+ #include "util/u_debug.h"
+ #include "vk_util.h"
+ #include "util/u_math.h"
+@@ -218,6 +219,11 @@
+    if (vk_usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR)
+       isl_usage |= ISL_SURF_USAGE_CPB_BIT;
+ 
++   /* Command HasVK: MFX decode surfaces must be Y-tiled (isl_gfx7). */
++   if (vk_usage & (VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
++                   VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR))
++      isl_usage |= ISL_SURF_USAGE_VIDEO_DECODE_BIT;
++
+    if (vk_create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)
+       isl_usage |= ISL_SURF_USAGE_CUBE_BIT;
+ 
+@@ -1256,6 +1262,23 @@
+    if (r != VK_SUCCESS)
+       goto fail;
+ 
++   /* Command HasVK: per-layer direct MV buffer for MFX H.264 decode. DPB
++    * and output coincide on Haswell, so either usage can be a reference.
++    */
++   if (device->info->verx10 == 75 &&
++       (image->vk.usage & (VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
++                           VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR))) {
++      const uint64_t dmv = anv_hsw_video_dmv_size(image->vk.extent.width,
++                                                  image->vk.extent.height);
++      image->vid_dmv_pitch = align64(dmv, 4096);
++      r = image_binding_grow(device, image, ANV_IMAGE_MEMORY_BINDING_PRIVATE,
++                             ANV_OFFSET_IMPLICIT,
++                             image->vid_dmv_pitch * image->vk.array_layers,
++                             4096, &image->vid_dmv);
++      if (r != VK_SUCCESS)
++         goto fail;
++   }
++
+    r = alloc_private_binding(device, image, pCreateInfo);
+    if (r != VK_SUCCESS)
+       goto fail;
+--- a/src/intel/vulkan_hasvk/anv_formats.c
++++ b/src/intel/vulkan_hasvk/anv_formats.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include "anv_private.h"
++#include "anv_hsw_video.h"
+ #include "drm-uapi/drm_fourcc.h"
+ #include "vk_android.h"
+ #include "vk_enum_defines.h"
+@@ -733,6 +734,10 @@
+          VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
+ 
+       flags &= ~disallowed_ycbcr_image_features;
++
++      /* Command HasVK: NV12 is the MFX decode surface (DPB = output). */
++      if (devinfo->verx10 == 75)
++         flags |= anv_hsw_video_format_features(vk_format, vk_tiling);
+    }
+ 
+    if (vk_tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+@@ -1172,7 +1177,27 @@
+       if (!(format_feature_flags & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+          goto unsupported;
+       }
++   }
++
++   /* Command HasVK Vulkan Video: one Y-tiled 2D NV12 surface, not disjoint. */
++   if (image_usage & (VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
++                      VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR)) {
++      const VkFormatFeatureFlags2 need =
++         ((image_usage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR) ?
++          VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR : 0) |
++         ((image_usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR) ?
++          VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR : 0);
++      if ((format_feature_flags & need) != need ||
++          info->type != VK_IMAGE_TYPE_2D ||
++          (info->flags & VK_IMAGE_CREATE_DISJOINT_BIT))
++         goto unsupported;
+    }
++
++   if (image_usage & (VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR |
++                      VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
++                      VK_IMAGE_USAGE_VIDEO_ENCODE_DST_BIT_KHR |
++                      VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR))
++      goto unsupported;
+ 
+    if (info->flags & VK_IMAGE_CREATE_DISJOINT_BIT) {
+       /* From the Vulkan 1.2.149 spec, VkImageCreateInfo:
+@@ -1391,6 +1416,7 @@
+          break;
+       }
+       case VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO:
++      case VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR:
+          /* Ignore but don't warn */
+          break;
+       case VK_STRUCTURE_TYPE_WSI_IMAGE_CREATE_INFO_MESA:
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -1343,6 +1343,10 @@
+       cmd_buffer->usage_flags &= ~VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+ 
+    trace_intel_begin_cmd_buffer(&cmd_buffer->trace);
++
++   /* Command HasVK: the VCS ring has no 3D/GPGPU state to set up. */
++   if (anv_cmd_buffer_is_video(cmd_buffer))
++      return VK_SUCCESS;
+ 
+    genX(cmd_buffer_emit_state_base_address)(cmd_buffer);
+ 
+@@ -1512,6 +1516,13 @@
+ 
+    anv_measure_endcommandbuffer(cmd_buffer);
+ 
++   /* Command HasVK: video command buffers end with a plain MI_FLUSH_DW. */
++   if (anv_cmd_buffer_is_video(cmd_buffer)) {
++      anv_hsw_video_cmd_flush(cmd_buffer);
++      anv_cmd_buffer_end_batch_buffer(cmd_buffer);
++      return VK_SUCCESS;
++   }
++
+    /* We want every command buffer to start with the PMA fix in a known state,
+     * so we disable it at the end of the command buffer.
+     */
+@@ -1966,6 +1977,12 @@
+                    const VkDependencyInfo *dep_infos,
+                    const char *reason)
+ {
++   /* Command HasVK: on the VCS ring a barrier is a video cache flush. */
++   if (anv_cmd_buffer_is_video(cmd_buffer)) {
++      anv_hsw_video_cmd_flush(cmd_buffer);
++      return;
++   }
++
+    /* XXX: Right now, we're really dumb and just flush whatever categories
+     * the app asks for.  One of these days we may make this a bit better
+     * but right now that's all the hardware allows for in most areas.
+@@ -5989,6 +6006,13 @@
+ {
+    ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
+    ANV_FROM_HANDLE(anv_event, event, _event);
++
++   if (anv_cmd_buffer_is_video(cmd_buffer)) {
++      anv_hsw_video_cmd_write_event(cmd_buffer, (struct anv_address) {
++            cmd_buffer->device->dynamic_state_pool.block_pool.bo,
++            event->state.offset }, VK_EVENT_SET);
++      return;
++   }
+ 
+    VkPipelineStageFlags2 src_stages =
+       vk_collect_dependency_info_src_stages(pDependencyInfo);
+@@ -6021,6 +6045,13 @@
+    ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
+    ANV_FROM_HANDLE(anv_event, event, _event);
+ 
++   if (anv_cmd_buffer_is_video(cmd_buffer)) {
++      anv_hsw_video_cmd_write_event(cmd_buffer, (struct anv_address) {
++            cmd_buffer->device->dynamic_state_pool.block_pool.bo,
++            event->state.offset }, VK_EVENT_RESET);
++      return;
++   }
++
+    cmd_buffer->state.pending_pipe_bits |= ANV_PIPE_POST_SYNC_BIT;
+    genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+ 
+--- a/src/intel/vulkan_hasvk/genX_state.c
++++ b/src/intel/vulkan_hasvk/genX_state.c
+@@ -123,6 +123,11 @@
+       case INTEL_ENGINE_CLASS_RENDER:
+          res = init_render_queue_state(queue);
+          break;
++      case INTEL_ENGINE_CLASS_VIDEO:
++         /* Command HasVK: MFX needs no context setup; every decode
++          * programs the whole pipe. */
++         res = VK_SUCCESS;
++         break;
+       default:
+          res = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+          break;
+--- a/src/intel/vulkan_hasvk/meson.build
++++ b/src/intel/vulkan_hasvk/meson.build
+@@ -150,6 +150,7 @@
+   'anv_command_cmat.cpp',
+   'anv_hsw_shader.cpp',
+   'anv_hsw_fp16.cpp',
++  'anv_hsw_video.cpp',
+   'anv_pipeline_cache.c',
+   'anv_private.h',
+   'anv_queue.c',
+--- a/src/vulkan/runtime/vk_video.h
++++ b/src/vulkan/runtime/vk_video.h
+@@ -402,10 +402,6 @@
+ 
+ VkResult
+ vk_video_is_profile_supported(const VkVideoProfileInfoKHR *video_profile);
+-
+-#ifdef __cplusplus
+-}
+-#endif
+ 
+ void
+ vk_video_encode_h264_slice_header(const StdVideoEncodeH264PictureInfo *pic_info,
+@@ -447,4 +443,8 @@
+                             const struct vk_video_session_parameters *params,
+                             const VkVideoDecodeInfoKHR *decode_info,
+                             const StdVideoAV1SequenceHeader **seq_hdr_p);
++#ifdef __cplusplus
++}
+ #endif
++
++#endif
+--- a/src/intel/tools/intel_noop_drm_shim.c
++++ b/src/intel/tools/intel_noop_drm_shim.c
+@@ -396,7 +396,10 @@
+       case DRM_I915_QUERY_ENGINE_INFO: {
+          uint32_t num_copy = 1;
+          uint32_t num_render = 1;
+-         uint32_t num_engines = num_copy + num_render;
++         /* Command HasVK test aid: INTEL_STUB_GPU_VIDEO=1 adds a VCS. */
++         const char *stub_video = getenv("INTEL_STUB_GPU_VIDEO");
++         uint32_t num_video = stub_video && !strcmp(stub_video, "1") ? 1 : 0;
++         uint32_t num_engines = num_copy + num_render + num_video;
+ 
+          struct drm_i915_query_engine_info *info =
+             (struct drm_i915_query_engine_info*)(uintptr_t)item->data_ptr;
+@@ -423,9 +426,16 @@
+             for (uint32_t e = 0; e < num_copy; e++, info->num_engines++) {
+                info->engines[info->num_engines].engine.engine_class =
+                   INTEL_ENGINE_CLASS_COPY;
++               info->engines[info->num_engines].engine.engine_instance = e;
++            }
++
++            for (uint32_t e = 0; e < num_video; e++, info->num_engines++) {
++               info->engines[info->num_engines].engine.engine_class =
++                  INTEL_ENGINE_CLASS_VIDEO;
+                info->engines[info->num_engines].engine.engine_instance = e;
+             }
+ 
++
+             assert(info->num_engines == num_engines);
+ 
+             if (item->length > data_length)
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_hsw_video.h
+@@ -0,0 +1,104 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Command HasVK: Vulkan Video H.264 decode on the Haswell MFX engine (VCS).
++ *
++ * The logic (capabilities, formats, the H.264 -> MFX command generator) lives
++ * in anv_hsw_video.cpp and only sees Vulkan types and the plain structs below.
++ * The C side (anv_cmd_buffer.c, anv_device.c) resolves handles to buffer
++ * objects and turns addresses into relocations through the emitter callbacks.
++ *
++ * Learned from: anv's Gen9+ short-format decoder (genX_cmd_video.c,
++ * anv_video.c), intel-vaapi-driver gen75_mfd.c (B+ stepping command layouts)
++ * and the Haswell PRM Vol 2b / Vol 8 (MFX command definitions).
++ */
++#ifndef ANV_HSW_VIDEO_H
++#define ANV_HSW_VIDEO_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <vulkan/vulkan_core.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct vk_video_session;
++struct vk_video_session_parameters;
++
++enum anv_hsw_video_scratch {
++   ANV_HSW_VID_INTRA_ROW_STORE = 0,
++   ANV_HSW_VID_DEBLOCK_ROW_STORE,
++   ANV_HSW_VID_BSD_MPC_ROW_STORE,
++   ANV_HSW_VID_MPR_ROW_STORE,
++   ANV_HSW_VID_SCRATCH_COUNT,
++};
++
++#define ANV_HSW_VIDEO_MAX_REFS 16
++
++/* A GPU address the C side turns into a relocation. bo == NULL: none. */
++struct anv_hsw_video_addr {
++   void *bo;
++   uint64_t offset;
++};
++
++struct anv_hsw_video_picture {
++   struct anv_hsw_video_addr pic; /* Y plane of the picture's layer */
++   struct anv_hsw_video_addr dmv; /* direct MV buffer of that layer */
++};
++
++struct anv_hsw_video_decode_desc {
++   uint32_t pitch;           /* Y and UV row pitch in bytes */
++   uint32_t cb_offset_rows;  /* UV plane start, in rows below Y */
++   uint32_t width, height;   /* destination image extent */
++   struct anv_hsw_video_picture dst;
++   /* Indexed like VkVideoDecodeInfoKHR::pReferenceSlots. */
++   struct anv_hsw_video_picture refs[ANV_HSW_VIDEO_MAX_REFS];
++   struct anv_hsw_video_addr scratch[ANV_HSW_VID_SCRATCH_COUNT];
++   /* srcBuffer + srcBufferOffset; BO GPU addresses are page aligned, so the
++    * low 12 bits of offset equal those of the GPU address. */
++   struct anv_hsw_video_addr bitstream;
++};
++
++struct anv_hsw_video_emitter {
++   void *ctx;
++   /* Reserve count dwords in the batch; NULL on allocation failure. */
++   uint32_t *(*dwords)(void *ctx, unsigned count);
++   /* Record a relocation at location, return the 32-bit address value. */
++   uint32_t (*reloc)(void *ctx, uint32_t *location,
++                     const struct anv_hsw_video_addr *addr, bool write);
++};
++
++/* Device level */
++VkResult anv_hsw_video_profile_supported(const VkVideoProfileInfoKHR *profile);
++VkResult anv_hsw_video_capabilities(const VkVideoProfileInfoKHR *profile,
++                                    VkVideoCapabilitiesKHR *caps);
++VkResult anv_hsw_video_format_properties(
++   const VkPhysicalDeviceVideoFormatInfoKHR *info, uint32_t *count,
++   VkVideoFormatPropertiesKHR *props);
++VkFormatFeatureFlags2 anv_hsw_video_format_features(VkFormat format,
++                                                    VkImageTiling tiling);
++void anv_hsw_video_queue_family_properties(VkQueueFamilyProperties2 *props);
++
++/* Session level */
++uint64_t anv_hsw_video_scratch_size(const struct vk_video_session *vid,
++                                    unsigned index);
++uint64_t anv_hsw_video_dmv_size(uint32_t width, uint32_t height);
++VkResult anv_hsw_video_memory_requirements(
++   const struct vk_video_session *vid, uint32_t memory_types,
++   uint32_t *count, VkVideoSessionMemoryRequirementsKHR *reqs);
++
++/* Command level */
++void anv_hsw_video_emit_flush(const struct anv_hsw_video_emitter *e);
++void anv_hsw_video_decode_h264(const struct anv_hsw_video_emitter *e,
++                               const struct vk_video_session *vid,
++                               const struct vk_video_session_parameters *params,
++                               const VkVideoDecodeInfoKHR *info,
++                               const struct anv_hsw_video_decode_desc *desc);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ANV_HSW_VIDEO_H */
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/anv_hsw_video.cpp
+@@ -0,0 +1,650 @@
++/*
++ * Copyright © 2026 Command OS contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * Command HasVK: Vulkan Video H.264 decode on Haswell's MFX fixed-function
++ * decoder (VCS ring), AVC short-format (DXVA2 short slice) VLD mode.
++ *
++ * The hardware parses the slice headers itself in short format, so the driver
++ * only programs picture state (SPS/PPS fields, DPB, POCs, scaling matrices)
++ * and points the BSD unit at each slice. This is the same model as anv's
++ * Gen9+ decoder; the command layouts below are Haswell's, written as raw
++ * dwords because gen75.xml's MFX definitions are incomplete (wrong lengths for
++ * MFX_AVC_IMG_STATE / MFD_AVC_DPB_STATE on GT3, B+ stepping layouts missing).
++ *
++ * Sources checked for every packet: HSW PRM Vol 2b (Command Reference:
++ * Instructions, "MFX_*" / "MFD_AVC_*"), intel-vaapi-driver gen75_mfd.c
++ * (*_bplus layouts), anv genX_cmd_video.c (short-format field semantics).
++ */
++
++#include "anv_hsw_video.h"
++
++#include "vk_video.h"
++#include "vk_util.h"
++#include "util/vl_zscan_data.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace {
++
++constexpr uint32_t MB_SIZE = 16;
++constexpr uint32_t MAX_REFS = ANV_HSW_VIDEO_MAX_REFS;
++
++/* ---- MFX opcode helpers (PRM: Command Type 3 = PARALLEL_VIDEO_PIPE) ---- */
++constexpr uint32_t
++mfx_op(uint32_t pipeline, uint32_t op, uint32_t sub_a, uint32_t sub_b,
++       uint32_t total_dwords)
++{
++   return (3u << 29) | (pipeline << 27) | (op << 24) | (sub_a << 21) |
++          (sub_b << 16) | (total_dwords - 2);
++}
++
++/* MFX_COMMON (pipeline 2, opcode 0) */
++constexpr uint32_t MFX_PIPE_MODE_SELECT_LEN = 5;
++constexpr uint32_t MFX_SURFACE_STATE_LEN = 6;
++constexpr uint32_t MFX_PIPE_BUF_ADDR_STATE_LEN = 61;       /* B+ */
++constexpr uint32_t MFX_IND_OBJ_BASE_ADDR_STATE_LEN = 26;   /* B+ */
++constexpr uint32_t MFX_BSP_BUF_BASE_ADDR_STATE_LEN = 10;   /* B+ */
++constexpr uint32_t MFX_QM_STATE_LEN = 18;
++/* MFX_AVC (pipeline 2, opcode 1) */
++constexpr uint32_t MFX_AVC_IMG_STATE_LEN = 17;
++constexpr uint32_t MFX_AVC_DIRECTMODE_STATE_LEN = 71;      /* B+ */
++constexpr uint32_t MFD_AVC_PICID_STATE_LEN = 10;
++constexpr uint32_t MFD_AVC_DPB_STATE_LEN = 27;             /* HSW:GT3 */
++constexpr uint32_t MFD_AVC_SLICEADDR_LEN = 3;
++constexpr uint32_t MFD_AVC_BSD_OBJECT_LEN = 6;
++constexpr uint32_t MI_FLUSH_DW_LEN = 4;
++
++constexpr uint32_t MI_FLUSH_DW = (0x26u << 23) | (MI_FLUSH_DW_LEN - 2);
++constexpr uint32_t MI_FLUSH_DW_VIDEO_PIPELINE_CACHE_INVALIDATE = 1u << 7;
++
++constexpr uint32_t MFX_FORMAT_AVC = 2;
++constexpr uint32_t MFX_SURFACE_PLANAR_420_8 = 4;
++
++enum mfx_qm_avc {
++   MFX_QM_AVC_4X4_INTRA = 0,
++   MFX_QM_AVC_4X4_INTER = 1,
++   MFX_QM_AVC_8X8_INTRA = 2,
++   MFX_QM_AVC_8X8_INTER = 3,
++};
++
++/* HASVK_VIDEO_DEBUG=1 prints every MFX packet to stderr. */
++bool
++video_debug()
++{
++   static int v = -1;
++   if (v < 0) {
++      const char *e = getenv("HASVK_VIDEO_DEBUG");
++      v = e && atoi(e) != 0;
++   }
++   return v;
++}
++
++class packet {
++public:
++   packet(const anv_hsw_video_emitter *e, unsigned n)
++      : e_(e), dw_(e->dwords(e->ctx, n)), n_(n)
++   {
++      if (dw_)
++         std::memset(dw_, 0, n * sizeof(uint32_t));
++   }
++
++   ~packet()
++   {
++      if (dw_ && video_debug()) {
++         std::fprintf(stderr, "HSWVID %08x:", dw_[0]);
++         for (unsigned i = 1; i < n_; i++)
++            std::fprintf(stderr, " %08x", dw_[i]);
++         std::fprintf(stderr, "\n");
++      }
++   }
++
++   bool ok() const { return dw_ != nullptr; }
++
++   void set(unsigned i, uint32_t v)
++   {
++      if (dw_ && i < n_)
++         dw_[i] = v;
++   }
++
++   void addr(unsigned i, const anv_hsw_video_addr &a, bool write)
++   {
++      if (!dw_ || i >= n_ || !a.bo)
++         return;
++      dw_[i] = e_->reloc(e_->ctx, &dw_[i], &a, write);
++   }
++
++private:
++   const anv_hsw_video_emitter *e_;
++   uint32_t *dw_;
++   unsigned n_;
++};
++
++uint32_t
++width_in_mbs(uint32_t w)
++{
++   return (w + MB_SIZE - 1) / MB_SIZE;
++}
++
++/* Row-store sizes, from intel-vaapi-driver gen75_mfd_avc_decode_init
++ * (per MB column): intra 64 B, deblocking 4 x 64 B, BSD/MPC 2 x 64 B,
++ * MPR 2 x 64 B. Rounded up to a page each.
++ */
++uint64_t
++scratch_bytes(uint32_t mb_width, unsigned index)
++{
++   uint64_t per_mb = 0;
++   switch (index) {
++   case ANV_HSW_VID_INTRA_ROW_STORE:   per_mb = 64; break;
++   case ANV_HSW_VID_DEBLOCK_ROW_STORE: per_mb = 4 * 64; break;
++   case ANV_HSW_VID_BSD_MPC_ROW_STORE: per_mb = 2 * 64; break;
++   case ANV_HSW_VID_MPR_ROW_STORE:     per_mb = 2 * 64; break;
++   default: return 0;
++   }
++   return (mb_width * per_mb + 4095) & ~uint64_t(4095);
++}
++
++const VkVideoDecodeH264ProfileInfoKHR *
++h264_profile(const VkVideoProfileInfoKHR *profile)
++{
++   return vk_find_struct_const(profile->pNext,
++                               VIDEO_DECODE_H264_PROFILE_INFO_KHR);
++}
++
++void
++emit_qm(const anv_hsw_video_emitter *e, uint32_t type, const uint8_t *m)
++{
++   packet p(e, MFX_QM_STATE_LEN);
++   p.set(0, mfx_op(2, 0, 0, 7, MFX_QM_STATE_LEN));
++   p.set(1, type);
++   for (unsigned i = 0; i < 16; i++) {
++      p.set(2 + i, uint32_t(m[4 * i]) | uint32_t(m[4 * i + 1]) << 8 |
++                   uint32_t(m[4 * i + 2]) << 16 |
++                   uint32_t(m[4 * i + 3]) << 24);
++   }
++}
++
++} /* namespace */
++
++extern "C" {
++
++VkResult
++anv_hsw_video_profile_supported(const VkVideoProfileInfoKHR *profile)
++{
++   if (profile->videoCodecOperation != VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)
++      return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
++
++   const VkVideoDecodeH264ProfileInfoKHR *h264 = h264_profile(profile);
++   if (!h264)
++      return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
++
++   VkResult result = vk_video_is_profile_supported(profile);
++   if (result != VK_SUCCESS)
++      return result;
++
++   /* MFX: NV12 4:2:0 8-bit only (PRM MFX_SURFACE_STATE). */
++   if (profile->chromaSubsampling != VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR ||
++       profile->lumaBitDepth != VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR ||
++       profile->chromaBitDepth != VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR)
++      return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
++
++   switch (h264->stdProfileIdc) {
++   case STD_VIDEO_H264_PROFILE_IDC_BASELINE:
++   case STD_VIDEO_H264_PROFILE_IDC_MAIN:
++   case STD_VIDEO_H264_PROFILE_IDC_HIGH:
++      break;
++   default:
++      return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
++   }
++
++   /* Field pictures and MBAFF: MFX writes the field's lines of the frame
++    * surface (IMG_STATE image structure), and the B+ stepping keeps one
++    * per-frame DMV buffer (MFX_AVC_DIRECTMODE_STATE "in frame" addresses),
++    * so interleaved-lines layout needs nothing more. Separate-planes layout
++    * would need each field in its own surface state: not supported.
++    */
++   if (h264->pictureLayout != VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR &&
++       h264->pictureLayout != VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_INTERLACED_INTERLEAVED_LINES_BIT_KHR)
++      return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
++
++   return VK_SUCCESS;
++}
++
++VkResult
++anv_hsw_video_capabilities(const VkVideoProfileInfoKHR *profile,
++                           VkVideoCapabilitiesKHR *caps)
++{
++   VkResult result = anv_hsw_video_profile_supported(profile);
++   if (result != VK_SUCCESS)
++      return result;
++
++   caps->flags = VK_VIDEO_CAPABILITY_SEPARATE_REFERENCE_IMAGES_BIT_KHR;
++   /* BSD data start is byte addressed relative to a page-aligned base. */
++   caps->minBitstreamBufferOffsetAlignment = 1;
++   caps->minBitstreamBufferSizeAlignment = 1;
++   caps->pictureAccessGranularity = { MB_SIZE, MB_SIZE };
++   caps->minCodedExtent = { MB_SIZE, MB_SIZE };
++   /* PRM MFX_SURFACE_STATE: "Gen7 Video Codecs must program less than and
++    * equal to 4K"; 4096x2304 is level 5.1's largest frame. */
++   caps->maxCodedExtent = { 4096, 2304 };
++   caps->maxDpbSlots = 17;
++   caps->maxActiveReferencePictures = MAX_REFS;
++   std::strcpy(caps->stdHeaderVersion.extensionName,
++               VK_STD_VULKAN_VIDEO_CODEC_H264_DECODE_EXTENSION_NAME);
++   caps->stdHeaderVersion.specVersion =
++      VK_STD_VULKAN_VIDEO_CODEC_H264_DECODE_SPEC_VERSION;
++
++   vk_foreach_struct(stype, s, caps->pNext) {
++      switch (stype) {
++      case VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR: {
++         auto *dec = static_cast<VkVideoDecodeCapabilitiesKHR *>(s);
++         dec->flags = VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR;
++         break;
++      }
++      case VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR: {
++         auto *h264 = static_cast<VkVideoDecodeH264CapabilitiesKHR *>(s);
++         h264->maxLevelIdc = STD_VIDEO_H264_LEVEL_IDC_5_1;
++         h264->fieldOffsetGranularity = { 0, 0 };
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   return VK_SUCCESS;
++}
++
++VkResult
++anv_hsw_video_format_properties(const VkPhysicalDeviceVideoFormatInfoKHR *info,
++                                uint32_t *count,
++                                VkVideoFormatPropertiesKHR *props)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkVideoFormatPropertiesKHR, out, props, count);
++
++   const VkVideoProfileListInfoKHR *list =
++      vk_find_struct_const(info->pNext, VIDEO_PROFILE_LIST_INFO_KHR);
++   const VkImageUsageFlags2CreateInfoKHR *usage2 =
++      vk_find_struct_const(info->pNext, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
++   const VkImageUsageFlags2KHR requested =
++      usage2 ? usage2->usage : VkImageUsageFlags2KHR(info->imageUsage);
++
++   const VkImageUsageFlags2KHR video_usage =
++      VK_IMAGE_USAGE_2_VIDEO_DECODE_DST_BIT_KHR |
++      VK_IMAGE_USAGE_2_VIDEO_DECODE_DPB_BIT_KHR;
++
++   if (!(requested & video_usage))
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++   if (requested & ~(video_usage |
++                     VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR |
++                     VK_IMAGE_USAGE_2_TRANSFER_DST_BIT_KHR |
++                     VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR))
++      return VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR;
++
++   if (!list || list->profileCount == 0)
++      return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
++   for (uint32_t i = 0; i < list->profileCount; i++) {
++      VkResult r = anv_hsw_video_profile_supported(&list->pProfiles[i]);
++      if (r != VK_SUCCESS)
++         return r;
++   }
++
++   /* DPB and output coincide: one NV12 Y-tiled image serves both. */
++   const VkImageUsageFlags2KHR supported =
++      video_usage | VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR |
++      VK_IMAGE_USAGE_2_TRANSFER_DST_BIT_KHR | VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR;
++   const VkImageCreateFlags create_flags =
++      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
++      VK_IMAGE_CREATE_VIDEO_PROFILE_INDEPENDENT_BIT_KHR;
++
++   vk_outarray_append_typed(VkVideoFormatPropertiesKHR, &out, p) {
++      p->format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
++      p->componentMapping = {
++         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
++         VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
++      };
++      p->imageCreateFlags = create_flags;
++      p->imageType = VK_IMAGE_TYPE_2D;
++      p->imageTiling = VK_IMAGE_TILING_OPTIMAL;
++      p->imageUsageFlags = VkImageUsageFlags(supported);
++
++      vk_foreach_struct(stype, s, p->pNext) {
++         if (stype == VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR)
++            static_cast<VkImageUsageFlags2CreateInfoKHR *>(s)->usage = supported;
++         else if (stype == VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR)
++            static_cast<VkImageCreateFlags2CreateInfoKHR *>(s)->flags = create_flags;
++      }
++   }
++
++   return vk_outarray_status(&out);
++}
++
++VkFormatFeatureFlags2
++anv_hsw_video_format_features(VkFormat format, VkImageTiling tiling)
++{
++   if (format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
++       tiling != VK_IMAGE_TILING_OPTIMAL)
++      return 0;
++   return VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR |
++          VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR;
++}
++
++void
++anv_hsw_video_queue_family_properties(VkQueueFamilyProperties2 *props)
++{
++   vk_foreach_struct(stype, s, props->pNext) {
++      switch (stype) {
++      case VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR:
++         static_cast<VkQueueFamilyVideoPropertiesKHR *>(s)->videoCodecOperations =
++            VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
++         break;
++      case VK_STRUCTURE_TYPE_QUEUE_FAMILY_QUERY_RESULT_STATUS_PROPERTIES_KHR:
++         /* The status/error report (PIPE_MODE_SELECT DW3 + error buffer) is
++          * not wired to queries yet. */
++         static_cast<VkQueueFamilyQueryResultStatusPropertiesKHR *>(s)->queryResultStatusSupport =
++            VK_FALSE;
++         break;
++      default:
++         break;
++      }
++   }
++}
++
++uint64_t
++anv_hsw_video_scratch_size(const struct vk_video_session *vid, unsigned index)
++{
++   return scratch_bytes(width_in_mbs(vid->max_coded.width), index);
++}
++
++uint64_t
++anv_hsw_video_dmv_size(uint32_t width, uint32_t height)
++{
++   /* 128 B of direct MVs per MB (intel-vaapi-driver, anv). */
++   return uint64_t(width_in_mbs(width)) * width_in_mbs(height) * 128;
++}
++
++VkResult
++anv_hsw_video_memory_requirements(const struct vk_video_session *vid,
++                                  uint32_t memory_types, uint32_t *count,
++                                  VkVideoSessionMemoryRequirementsKHR *reqs)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkVideoSessionMemoryRequirementsKHR, out, reqs, count);
++   for (unsigned i = 0; i < ANV_HSW_VID_SCRATCH_COUNT; i++) {
++      vk_outarray_append_typed(VkVideoSessionMemoryRequirementsKHR, &out, p) {
++         p->memoryBindIndex = i;
++         p->memoryRequirements.size = anv_hsw_video_scratch_size(vid, i);
++         p->memoryRequirements.alignment = 4096;
++         p->memoryRequirements.memoryTypeBits = memory_types;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++void
++anv_hsw_video_emit_flush(const struct anv_hsw_video_emitter *e)
++{
++   packet p(e, MI_FLUSH_DW_LEN);
++   p.set(0, MI_FLUSH_DW | MI_FLUSH_DW_VIDEO_PIPELINE_CACHE_INVALIDATE);
++}
++
++void
++anv_hsw_video_decode_h264(const struct anv_hsw_video_emitter *e,
++                          const struct vk_video_session *vid,
++                          const struct vk_video_session_parameters *params,
++                          const VkVideoDecodeInfoKHR *info,
++                          const struct anv_hsw_video_decode_desc *d)
++{
++   const VkVideoDecodeH264PictureInfoKHR *h264 =
++      vk_find_struct_const(info->pNext, VIDEO_DECODE_H264_PICTURE_INFO_KHR);
++   if (!h264 || !h264->pStdPictureInfo || h264->sliceCount == 0)
++      return;
++
++   const StdVideoH264SequenceParameterSet *sps = nullptr;
++   const StdVideoH264PictureParameterSet *pps = nullptr;
++   vk_video_get_h264_parameters(vid, params, info, h264, &sps, &pps);
++   if (!sps || !pps)
++      return;
++
++   const StdVideoDecodeH264PictureInfo *pic = h264->pStdPictureInfo;
++   const uint32_t nrefs = std::min(info->referenceSlotCount, MAX_REFS);
++
++   /* Gather per-reference data, indexed by position in pReferenceSlots. */
++   struct ref_data {
++      bool valid;
++      int32_t slot;
++      const StdVideoDecodeH264ReferenceInfo *std;
++   } refs[MAX_REFS] = {};
++   for (uint32_t i = 0; i < nrefs; i++) {
++      const VkVideoReferenceSlotInfoKHR *rs = &info->pReferenceSlots[i];
++      const VkVideoDecodeH264DpbSlotInfoKHR *dpb =
++         vk_find_struct_const(rs->pNext, VIDEO_DECODE_H264_DPB_SLOT_INFO_KHR);
++      if (rs->slotIndex < 0 || !dpb || !dpb->pStdReferenceInfo)
++         continue;
++      refs[i] = { true, rs->slotIndex, dpb->pStdReferenceInfo };
++   }
++
++   const uint32_t mb_w = sps->pic_width_in_mbs_minus1 + 1;
++   uint32_t mb_h = sps->pic_height_in_map_units_minus1 + 1;
++   if (!sps->flags.frame_mbs_only_flag)
++      mb_h *= 2;
++
++   /* 1. Invalidate the video pipeline caches. */
++   anv_hsw_video_emit_flush(e);
++
++   /* 2. MFX_PIPE_MODE_SELECT: AVC, decode, VLD, short format (bit 17 = 0),
++    *    post-deblocking output only (the deblocking filter result is the
++    *    picture; with filtering disabled per slice it equals pre-deblock).
++    */
++   {
++      packet p(e, MFX_PIPE_MODE_SELECT_LEN);
++      p.set(0, mfx_op(2, 0, 0, 0, MFX_PIPE_MODE_SELECT_LEN));
++      p.set(1, MFX_FORMAT_AVC | (0u << 4) /* decode */ |
++               (0u << 8) /* pre-deblock off */ | (1u << 9) /* post-deblock on */ |
++               (0u << 15) /* VLD */ | (0u << 17) /* short format */);
++   }
++
++   /* 3. MFX_SURFACE_STATE: NV12, chroma interleaved, Y-major tiled. */
++   {
++      packet p(e, MFX_SURFACE_STATE_LEN);
++      p.set(0, mfx_op(2, 0, 0, 1, MFX_SURFACE_STATE_LEN));
++      p.set(1, 0); /* surface id 0: decoded picture and references */
++      /* PRM: AVC frame height must be a multiple of 16; use the coded
++       * (MB aligned) size, which the image always covers. */
++      p.set(2, ((mb_h * MB_SIZE - 1) << 18) | ((mb_w * MB_SIZE - 1) << 4));
++      p.set(3, (MFX_SURFACE_PLANAR_420_8 << 28) | (1u << 27) /* interleave */ |
++               ((d->pitch - 1) << 3) | (1u << 1) /* tiled */ | 1u /* Y major */);
++      p.set(4, d->cb_offset_rows);
++      p.set(5, 0);
++   }
++
++   /* 4. MFX_PIPE_BUF_ADDR_STATE (B+, 61 dw). */
++   {
++      packet p(e, MFX_PIPE_BUF_ADDR_STATE_LEN);
++      p.set(0, mfx_op(2, 0, 0, 2, MFX_PIPE_BUF_ADDR_STATE_LEN));
++      p.addr(4, d->dst.pic, true);                     /* post-deblock */
++      p.addr(13, d->scratch[ANV_HSW_VID_INTRA_ROW_STORE], true);
++      p.addr(16, d->scratch[ANV_HSW_VID_DEBLOCK_ROW_STORE], true);
++      for (uint32_t i = 0; i < nrefs; i++) {
++         if (refs[i].valid)
++            p.addr(19 + 2 * i, d->refs[i].pic, false);
++      }
++   }
++
++   /* 5. MFX_IND_OBJ_BASE_ADDR_STATE (B+, 26 dw): bitstream base page. */
++   const uint32_t bs_low = uint32_t(d->bitstream.offset & 4095);
++   {
++      anv_hsw_video_addr base = d->bitstream;
++      base.offset &= ~uint64_t(4095);
++      packet p(e, MFX_IND_OBJ_BASE_ADDR_STATE_LEN);
++      p.set(0, mfx_op(2, 0, 0, 3, MFX_IND_OBJ_BASE_ADDR_STATE_LEN));
++      p.addr(1, base, false);
++      p.set(4, 0x80000000u); /* upper bound: 2 GiB, as vaapi */
++   }
++
++   /* 6. MFX_BSP_BUF_BASE_ADDR_STATE (B+, 10 dw). */
++   {
++      packet p(e, MFX_BSP_BUF_BASE_ADDR_STATE_LEN);
++      p.set(0, mfx_op(2, 0, 0, 4, MFX_BSP_BUF_BASE_ADDR_STATE_LEN));
++      p.addr(1, d->scratch[ANV_HSW_VID_BSD_MPC_ROW_STORE], true);
++      p.addr(4, d->scratch[ANV_HSW_VID_MPR_ROW_STORE], true);
++   }
++
++   /* 7. MFD_AVC_DPB_STATE (GT3: 27 dw). */
++   {
++      uint32_t non_existing = 0, long_term = 0, used = 0;
++      uint16_t frame_num[MAX_REFS] = {};
++      for (uint32_t i = 0; i < nrefs; i++) {
++         if (!refs[i].valid)
++            continue;
++         const auto *r = refs[i].std;
++         non_existing |= uint32_t(r->flags.is_non_existing) << i;
++         long_term |= uint32_t(r->flags.used_for_long_term_reference) << i;
++         uint32_t u = (!r->flags.top_field_flag && !r->flags.bottom_field_flag) ? 3 :
++                      (uint32_t(r->flags.top_field_flag) |
++                       uint32_t(r->flags.bottom_field_flag) << 1);
++         used |= u << (2 * i);
++         frame_num[i] = r->FrameNum;
++      }
++      packet p(e, MFD_AVC_DPB_STATE_LEN);
++      p.set(0, mfx_op(2, 1, 1, 6, MFD_AVC_DPB_STATE_LEN));
++      p.set(1, non_existing | (long_term << 16));
++      p.set(2, used);
++      for (unsigned k = 0; k < 8; k++)
++         p.set(3 + k, uint32_t(frame_num[2 * k]) | uint32_t(frame_num[2 * k + 1]) << 16);
++   }
++
++   /* 8. MFD_AVC_PICID_STATE: picture IDs follow DPB slot indices so the
++    *    hardware can match DMV data across frames.
++    */
++   {
++      uint16_t ids[MAX_REFS];
++      for (uint32_t i = 0; i < MAX_REFS; i++)
++         ids[i] = (i < nrefs && refs[i].valid) ? uint16_t(refs[i].slot) : 0xffff;
++      packet p(e, MFD_AVC_PICID_STATE_LEN);
++      p.set(0, mfx_op(2, 1, 1, 5, MFD_AVC_PICID_STATE_LEN));
++      p.set(1, 0); /* picture ID remapping enabled */
++      for (unsigned k = 0; k < 8; k++)
++         p.set(2 + k, uint32_t(ids[2 * k]) | uint32_t(ids[2 * k + 1]) << 16);
++   }
++
++   /* 9. MFX_AVC_IMG_STATE (17 dw). Field layout matches gen75.xml DW3..16;
++    *    short format needs DW13..15 (SPS/PPS syntax the hardware parses with).
++    */
++   {
++      const uint32_t img_struct = !pic->flags.field_pic_flag ? 0 :
++                                  pic->flags.bottom_field_flag ? 3 : 1;
++      const bool mbaff = sps->flags.mb_adaptive_frame_field_flag &&
++                         !pic->flags.field_pic_flag;
++      packet p(e, MFX_AVC_IMG_STATE_LEN);
++      p.set(0, mfx_op(2, 1, 0, 0, MFX_AVC_IMG_STATE_LEN));
++      p.set(1, mb_w * mb_h - 1);
++      p.set(2, ((mb_h - 1) << 16) | (mb_w - 1));
++      p.set(3, ((uint32_t(pps->second_chroma_qp_index_offset) & 0x1f) << 24) |
++               ((uint32_t(pps->chroma_qp_index_offset) & 0x1f) << 16) |
++               (uint32_t(pps->flags.weighted_pred_flag) << 12) |
++               ((uint32_t(pps->weighted_bipred_idc) & 3) << 10) |
++               (img_struct << 8));
++      p.set(4, ((uint32_t(sps->chroma_format_idc) & 3) << 10) |
++               (uint32_t(pps->flags.entropy_coding_mode_flag) << 7) |
++               (uint32_t(!pic->flags.is_reference) << 6) |
++               (uint32_t(pps->flags.constrained_intra_pred_flag) << 5) |
++               (uint32_t(sps->flags.direct_8x8_inference_flag) << 4) |
++               (uint32_t(pps->flags.transform_8x8_mode_flag) << 3) |
++               (uint32_t(sps->flags.frame_mbs_only_flag) << 2) |
++               (uint32_t(mbaff) << 1) |
++               uint32_t(pic->flags.field_pic_flag));
++      p.set(5, 1u << 27); /* trellis quantization chroma disable (default) */
++      p.set(13, ((nrefs & 0x1f) << 24) |
++                (((uint32_t(pps->num_ref_idx_l1_default_active_minus1) + 1) & 0x3f) << 16) |
++                (((uint32_t(pps->num_ref_idx_l0_default_active_minus1) + 1) & 0x3f) << 8) |
++                (uint32_t(int32_t(pps->pic_init_qp_minus26)) & 0xff));
++      p.set(14, ((uint32_t(sps->log2_max_pic_order_cnt_lsb_minus4) & 0xff) << 24) |
++                ((uint32_t(sps->log2_max_frame_num_minus4) & 0xff) << 16) |
++                (uint32_t(pps->flags.deblocking_filter_control_present_flag) << 15) |
++                (uint32_t(pps->flags.redundant_pic_cnt_present_flag) << 11) |
++                ((uint32_t(sps->pic_order_cnt_type) & 3) << 2) |
++                (uint32_t(sps->flags.delta_pic_order_always_zero_flag) << 1) |
++                uint32_t(pps->flags.bottom_field_pic_order_in_frame_present_flag));
++      p.set(15, uint32_t(pic->frame_num) << 16);
++   }
++
++   /* 10. MFX_QM_STATE: matrices in raster order (PRM), Vulkan gives zigzag. */
++   {
++      StdVideoH264ScalingLists sl;
++      vk_video_derive_h264_scaling_list(sps, pps, &sl);
++      uint8_t m[64];
++      std::memset(m, 0, sizeof(m));
++      for (unsigned l = 0; l < 3; l++)
++         for (unsigned q = 0; q < 16; q++)
++            m[l * 16 + vl_zscan_normal_16[q]] = sl.ScalingList4x4[l][q];
++      emit_qm(e, MFX_QM_AVC_4X4_INTRA, m);
++      std::memset(m, 0, sizeof(m));
++      for (unsigned l = 0; l < 3; l++)
++         for (unsigned q = 0; q < 16; q++)
++            m[l * 16 + vl_zscan_normal_16[q]] = sl.ScalingList4x4[l + 3][q];
++      emit_qm(e, MFX_QM_AVC_4X4_INTER, m);
++      if (pps->flags.transform_8x8_mode_flag) {
++         for (unsigned q = 0; q < 64; q++)
++            m[vl_zscan_normal[q]] = sl.ScalingList8x8[0][q];
++         emit_qm(e, MFX_QM_AVC_8X8_INTRA, m);
++         for (unsigned q = 0; q < 64; q++)
++            m[vl_zscan_normal[q]] = sl.ScalingList8x8[1][q];
++         emit_qm(e, MFX_QM_AVC_8X8_INTER, m);
++      }
++   }
++
++   /* 11. MFX_AVC_DIRECTMODE_STATE (B+, 71 dw). */
++   {
++      packet p(e, MFX_AVC_DIRECTMODE_STATE_LEN);
++      p.set(0, mfx_op(2, 1, 0, 2, MFX_AVC_DIRECTMODE_STATE_LEN));
++      for (uint32_t i = 0; i < nrefs; i++) {
++         if (!refs[i].valid)
++            continue;
++         p.addr(1 + 2 * i, d->refs[i].dmv, false);
++         p.set(37 + 2 * i, uint32_t(refs[i].std->PicOrderCnt[0]));
++         p.set(38 + 2 * i, uint32_t(refs[i].std->PicOrderCnt[1]));
++      }
++      p.addr(34, d->dst.dmv, true);
++      p.set(69, uint32_t(pic->PicOrderCnt[0]));
++      p.set(70, uint32_t(pic->PicOrderCnt[1]));
++   }
++
++   /* 12. Slices. pSliceOffsets point at the 00 00 01 start code; the BSD
++    *     data starts at the NAL header byte (PRM: "It includes the NAL
++    *     Header"), so skip the 3-byte start code like anv.
++    */
++   constexpr uint32_t START_CODE = 3;
++   const uint32_t range = uint32_t(info->srcBufferRange);
++   for (uint32_t s = 0; s < h264->sliceCount; s++) {
++      const bool last = s + 1 == h264->sliceCount;
++      const uint32_t cur = h264->pSliceOffsets[s];
++      const uint32_t end = last ? range : h264->pSliceOffsets[s + 1];
++
++      if (!last) {
++         const uint32_t next = h264->pSliceOffsets[s + 1];
++         const uint32_t next_end = s + 2 < h264->sliceCount ?
++                                   h264->pSliceOffsets[s + 2] : range;
++         packet p(e, MFD_AVC_SLICEADDR_LEN);
++         p.set(0, mfx_op(2, 1, 1, 7, MFD_AVC_SLICEADDR_LEN));
++         p.set(1, std::min(next_end - next - START_CODE, 5u) & 0xffffff);
++         p.set(2, (bs_low + next + START_CODE) & 0x1fffffff);
++      }
++
++      packet p(e, MFD_AVC_BSD_OBJECT_LEN);
++      p.set(0, mfx_op(2, 1, 1, 8, MFD_AVC_BSD_OBJECT_LEN));
++      p.set(1, (end - cur - START_CODE) & 0xffffff);
++      p.set(2, (bs_low + cur + START_CODE) & 0x1fffffff);
++      p.set(3, 0);
++      p.set(4, (uint32_t(last) << 3) | (1u << 7) /* fix prev MB skipped */);
++      p.set(5, (1u << 0) /* intra prediction error control */ |
++               (1u << 1) /* intra 8x8/4x4 concealment */ |
++               (1u << 31) /* I slice concealment mode */);
++   }
++
++   /* 13. Make the picture visible to the next command. */
++   anv_hsw_video_emit_flush(e);
++}
++
++} /* extern "C" */

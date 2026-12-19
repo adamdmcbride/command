@@ -1,0 +1,60 @@
+--- mesa/src/intel/vulkan_hasvk/anv_command_nir.cpp	2026-12-16 17:01:01.544813105 -0500
++++ mesa-vec/src/intel/vulkan_hasvk/anv_command_nir.cpp	2026-12-18 21:26:24.746146454 -0500
+@@ -73,6 +73,39 @@
+    return store ? NIR_LOWER_INSTR_PROGRESS_REPLACE : nir_if_phi(b, first, second);
+ }
+ }
++namespace {
++/* Merge adjacent global loads before they are split over the two arena views.
++ * Each lowered load becomes an if/else pair of SSBO reads, which the later
++ * vectoriser cannot merge, so a node read field by field costs one send per
++ * dword.  View 0 spans the first 1 GiB, 64 KiB past the split, so a merged
++ * read of at most 16 bytes that starts below the split stays inside it.
++ */
++bool merge_global(unsigned align_mul, unsigned align_offset, unsigned bit_size,
++                  unsigned num_components, int64_t hole_size,
++                  nir_intrinsic_instr *low, nir_intrinsic_instr *, void *)
++{
++   if (low->intrinsic != nir_intrinsic_load_global &&
++       low->intrinsic != nir_intrinsic_load_global_constant)
++      return false;
++   return bit_size == 32 && num_components <= 4 && hole_size <= 0 &&
++          align_mul >= 4 && align_offset % 4 == 0;
++}
++}
++
++extern "C" bool
++anv_command_merge_global_loads(nir_shader *shader)
++{
++   bool progress = false;
++   NIR_PASS(progress, shader, nir_opt_copy_prop);
++   NIR_PASS(progress, shader, nir_opt_constant_folding);
++   NIR_PASS(progress, shader, nir_opt_cse);
++   nir_load_store_vectorize_options options{};
++   options.modes = nir_var_mem_global;
++   options.callback = merge_global;
++   NIR_PASS(progress, shader, nir_opt_load_store_vectorize, &options);
++   return progress;
++}
++
+ extern "C" bool
+ anv_command_lower_addresses(nir_shader *shader, unsigned slot)
+ {
+--- mesa/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c	2026-12-16 08:46:07.000000000 -0500
++++ mesa-vec/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c	2026-12-18 21:25:05.238701757 -0500
+@@ -28,6 +28,7 @@
+ #include "util/set.h"
+ 
+ extern bool anv_command_lower_addresses(nir_shader *, unsigned);
++extern bool anv_command_merge_global_loads(nir_shader *);
+ 
+ /* Sampler tables don't actually have a maximum size but we pick one just so
+  * that we don't end up emitting too much state on-the-fly.
+@@ -1473,6 +1474,7 @@
+ 
+    if (pdevice->info.platform == INTEL_PLATFORM_HSW &&
+        map->surface_count + 2 <= MAX_BINDING_TABLE_SIZE &&
++       (anv_command_merge_global_loads(shader), true) &&
+        anv_command_lower_addresses(shader, map->surface_count)) {
+       for (unsigned i = 0; i < 2; ++i)
+          map->surface_to_descriptor[map->surface_count++] =

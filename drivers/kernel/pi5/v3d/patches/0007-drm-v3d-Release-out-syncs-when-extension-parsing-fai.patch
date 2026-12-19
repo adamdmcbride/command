@@ -1,0 +1,66 @@
+From 5edff0af116bb2e32d3475344e61edf3a56bed33 Mon Sep 17 00:00:00 2001
+From: Xuanzhe Yu <xuanzheyu6@gmail.com>
+Date: Sat, 19 Dec 2026 14:36:44 +0800
+Subject: [PATCH 07/10] drm/v3d: Release out-syncs when extension parsing fails
+
+A MULTI_SYNC extension can allocate an output syncobj array and take a
+reference to each syncobj in it. If parsing a later extension fails, the
+CL, TFU and CSD submission ioctls return without freeing the array or
+dropping the references.
+
+Release the output dependencies when v3d_get_extensions() fails. Clear
+the array pointer and count so the CPU submission ioctl can still run
+its existing cleanup path without releasing the same resources twice.
+
+Fixes: e4165ae8304e ("drm/v3d: add multiple syncobjs support")
+Cc: stable@vger.kernel.org
+Signed-off-by: Xuanzhe Yu <xuanzheyu6@gmail.com>
+Signed-off-by: Yige Jiang <yigejiang86@gmail.com>
+---
+ drivers/gpu/drm/v3d/v3d_submit.c | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/v3d/v3d_submit.c b/drivers/gpu/drm/v3d/v3d_submit.c
+index 76e2ded800c..f7e58437ec4 100644
+--- a/drivers/gpu/drm/v3d/v3d_submit.c
++++ b/drivers/gpu/drm/v3d/v3d_submit.c
+@@ -1047,7 +1047,8 @@ v3d_get_extensions(struct drm_file *file_priv,
+ 
+ 		if (copy_from_user(&ext, user_ext, sizeof(ext))) {
+ 			drm_dbg(&v3d->drm, "Failed to copy submit extension\n");
+-			return -EFAULT;
++			ret = -EFAULT;
++			goto fail;
+ 		}
+ 
+ 		switch (ext.id) {
+@@ -1074,16 +1075,24 @@ v3d_get_extensions(struct drm_file *file_priv,
+ 			break;
+ 		default:
+ 			drm_dbg(&v3d->drm, "Unknown V3D extension ID: %d\n", ext.id);
+-			return -EINVAL;
++			ret = -EINVAL;
++			goto fail;
+ 		}
+ 
+ 		if (ret)
+-			return ret;
++			goto fail;
+ 
+ 		user_ext = u64_to_user_ptr(ext.next);
+ 	}
+ 
+ 	return 0;
++
++fail:
++	v3d_submit_put_post_deps(NULL, se);
++	se->out_syncs = NULL;
++	se->out_sync_count = 0;
++
++	return ret;
+ }
+ 
+ /**
+-- 
+2.54.0 (Apple Git-157)
+

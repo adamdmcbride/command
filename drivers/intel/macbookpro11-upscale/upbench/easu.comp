@@ -1,0 +1,94 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D picture;
+layout(binding = 1, rgba8) uniform writeonly image2D shownImage;
+layout(push_constant) uniform P { vec2 pixel; vec2 outSize; float sharpness; } pc;
+#define pixel pc.pixel
+#define sharpness pc.sharpness
+vec2 UV; vec4 COLOR;
+vec3 shown(vec3 c) { return c; }
+vec3 stored(vec3 c) { return c; }
+vec3 at(vec2 uv) { return textureLod(picture, uv, 0.0).rgb; }
+float bright(vec3 c) { return c.r * 0.5 + c.b * 0.5 + c.g; }
+void slope(inout vec2 dir, inout float len, float w, float a, float b, float c, float d, float e) {
+	float dc = d - c;
+	float cb = c - b;
+	float x = d - b;
+	dir.x += x * w;
+	float s = clamp(abs(x) / max(max(abs(dc), abs(cb)), 0.0001), 0.0, 1.0);
+	len += s * s * w;
+	float ec = e - c;
+	float ca = c - a;
+	float y = e - a;
+	dir.y += y * w;
+	s = clamp(abs(y) / max(max(abs(ec), abs(ca)), 0.0001), 0.0, 1.0);
+	len += s * s * w;
+}
+void tap(inout vec3 sum, inout float allw, vec2 by, vec2 dir, vec2 stretch, float lobe, float most, vec3 c) {
+	vec2 v = vec2(dot(by, dir), dot(by, vec2(-dir.y, dir.x))) * stretch;
+	float d2 = min(dot(v, v), most);
+	float b = 0.4 * d2 - 1.0;
+	float a = lobe * d2 - 1.0;
+	b *= b;
+	a *= a;
+	float w = (1.5625 * b - 0.5625) * a;
+	sum += c * w;
+	allw += w;
+}
+void fragment_() {
+	vec2 place = UV / pixel - 0.5;
+	vec2 whole = floor(place);
+	vec2 p = place - whole;
+	vec2 o = whole + 0.5;
+	vec3 cb = at((o + vec2(0.0, -1.0)) * pixel);
+	vec3 cc = at((o + vec2(1.0, -1.0)) * pixel);
+	vec3 ce = at((o + vec2(-1.0, 0.0)) * pixel);
+	vec3 cf = at(o * pixel);
+	vec3 cg = at((o + vec2(1.0, 0.0)) * pixel);
+	vec3 ch = at((o + vec2(2.0, 0.0)) * pixel);
+	vec3 ci = at((o + vec2(-1.0, 1.0)) * pixel);
+	vec3 cj = at((o + vec2(0.0, 1.0)) * pixel);
+	vec3 ck = at((o + vec2(1.0, 1.0)) * pixel);
+	vec3 cl = at((o + vec2(2.0, 1.0)) * pixel);
+	vec3 cn = at((o + vec2(0.0, 2.0)) * pixel);
+	vec3 co = at((o + vec2(1.0, 2.0)) * pixel);
+	float b = bright(cb); float c = bright(cc); float e = bright(ce); float f = bright(cf); float g = bright(cg); float h = bright(ch);
+	float i = bright(ci); float j = bright(cj); float k = bright(ck); float l = bright(cl); float n = bright(cn); float q = bright(co);
+	vec2 dir = vec2(0.0);
+	float len = 0.0;
+	slope(dir, len, (1.0 - p.x) * (1.0 - p.y), b, e, f, g, j);
+	slope(dir, len, p.x * (1.0 - p.y), c, f, g, h, k);
+	slope(dir, len, (1.0 - p.x) * p.y, f, i, j, k, n);
+	slope(dir, len, p.x * p.y, g, j, k, l, q);
+	float r = dot(dir, dir);
+	dir = r < 0.00003 ? vec2(1.0, 0.0) : dir / sqrt(r);
+	len = len * 0.5;
+	len *= len;
+	float longer = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+	vec2 stretch = vec2(1.0 + (longer - 1.0) * len, 1.0 - 0.5 * len);
+	float lobe = 0.5 - 0.29 * len;
+	float most = 1.0 / lobe;
+	vec3 sum = vec3(0.0);
+	float allw = 0.0;
+	tap(sum, allw, vec2(0.0, -1.0) - p, dir, stretch, lobe, most, cb);
+	tap(sum, allw, vec2(1.0, -1.0) - p, dir, stretch, lobe, most, cc);
+	tap(sum, allw, vec2(-1.0, 1.0) - p, dir, stretch, lobe, most, ci);
+	tap(sum, allw, vec2(0.0, 1.0) - p, dir, stretch, lobe, most, cj);
+	tap(sum, allw, -p, dir, stretch, lobe, most, cf);
+	tap(sum, allw, vec2(-1.0, 0.0) - p, dir, stretch, lobe, most, ce);
+	tap(sum, allw, vec2(1.0, 1.0) - p, dir, stretch, lobe, most, ck);
+	tap(sum, allw, vec2(2.0, 1.0) - p, dir, stretch, lobe, most, cl);
+	tap(sum, allw, vec2(2.0, 0.0) - p, dir, stretch, lobe, most, ch);
+	tap(sum, allw, vec2(1.0, 0.0) - p, dir, stretch, lobe, most, cg);
+	tap(sum, allw, vec2(1.0, 2.0) - p, dir, stretch, lobe, most, co);
+	tap(sum, allw, vec2(0.0, 2.0) - p, dir, stretch, lobe, most, cn);
+	COLOR = vec4(stored(clamp(sum / allw, min(min(cf, cg), min(cj, ck)), max(max(cf, cg), max(cj, ck)))), 1.0);
+}
+
+void main() {
+	uvec2 g = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(g, uvec2(pc.outSize)))) return;
+	UV = (vec2(g) + 0.5) / pc.outSize;
+	fragment_();
+	imageStore(shownImage, ivec2(g), COLOR);
+}

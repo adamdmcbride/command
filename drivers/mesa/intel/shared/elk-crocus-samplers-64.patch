@@ -1,0 +1,185 @@
+elk-crocus-samplers-64: 64 sampler states per stage on Haswell (ELK + crocus)
+
+Intel shared patch (GL lane), stacks after components/mesa/shared/mesa-core-max-samplers-64.patch
+on series-mov (applies after elk-hsw-64bit-mov-indirect and the lane's 0002-0015).
+
+Hardware: Gfx7.5 sampler messages carry a 4-bit sampler index; indices past 15 already work in
+ELK by moving the sampler-state pointer in the message header (elk_adjust_sampler_state_pointer:
+immediate indices any value, indirect indices up to 255). So the ELK sampler-index limit does NOT
+change for HasVK; only ELK_MAX_SAMPLERS (key arrays) grows.
+
+ELK
+- ELK_MAX_SAMPLERS 32 -> 64: elk_sampler_prog_key_data swizzles[] and gfx6_gather_wa[] grow
+  (key 112 -> 208 bytes; still -Wpadded clean). HasVK keys get bigger, values unchanged.
+- gather_channel_quirk_mask stays 32-bit (Ivy Bridge only, 16 samplers); the shifts in
+  elk_fs_nir.cpp / elk_vec4_nir.cpp are guarded for texture_index >= 32 (no UB shift).
+crocus
+- CROCUS_MAX_TEXTURE_SAMPLERS 32 -> 64 (both definitions); Haswell reports 64 samplers / views
+  per stage (st/mesa keeps the vertex stage at 32); Ivy Bridge stays 16.
+- max_shader_images for non-compute stays 32 (was tied to the sampler constant).
+- Sampler key population scans textures_used words 0 and 1.
+- GL_CLAMP lowering (nir_lower_tex saturate_* masks, 32 units) only for units < 32; units 32-63
+  with GL_CLAMP + linear filtering sample as CLAMP_TO_BORDER (compatibility profile only).
+- crocus_lower_swizzles keeps 32 units: only Ivy Bridge sets key swizzles; Haswell uses SCS.
+
+diff --git a/src/gallium/drivers/crocus/crocus_context.h b/src/gallium/drivers/crocus/crocus_context.h
+index dd0e63f..78bc4f6 100644
+--- a/src/gallium/drivers/crocus/crocus_context.h
++++ b/src/gallium/drivers/crocus/crocus_context.h
+@@ -47,7 +47,7 @@ struct blorp_batch;
+ struct blorp_params;
+ 
+ #define CROCUS_MAX_TEXTURE_BUFFER_SIZE (1 << 27)
+-#define CROCUS_MAX_TEXTURE_SAMPLERS 32
++#define CROCUS_MAX_TEXTURE_SAMPLERS 64
+ /* CROCUS_MAX_ABOS and CROCUS_MAX_SSBOS must be the same. */
+ #define CROCUS_MAX_ABOS 16
+ #define CROCUS_MAX_SSBOS 16
+diff --git a/src/gallium/drivers/crocus/crocus_program.c b/src/gallium/drivers/crocus/crocus_program.c
+index 25c694b..043ab66 100644
+--- a/src/gallium/drivers/crocus/crocus_program.c
++++ b/src/gallium/drivers/crocus/crocus_program.c
+@@ -156,10 +156,12 @@ crocus_populate_sampler_prog_key_data(struct crocus_context *ice,
+                                       struct elk_sampler_prog_key_data *key)
+ {
+    struct crocus_screen *screen = (struct crocus_screen *)ice->ctx.screen;
+-   uint32_t mask = ish->nir->info.textures_used[0];
++   STATIC_ASSERT(ELK_MAX_SAMPLERS == 64);
++   uint64_t mask = ish->nir->info.textures_used[0] |
++                   (uint64_t)ish->nir->info.textures_used[1] << 32;
+ 
+    while (mask) {
+-      const int s = u_bit_scan(&mask);
++      const int s = u_bit_scan64(&mask);
+ 
+       struct crocus_sampler_view *texture = ice->state.shaders[stage].textures[s];
+       key->swizzles[s] = SWIZZLE_NOOP;
+@@ -204,7 +206,7 @@ crocus_populate_sampler_prog_key_data(struct crocus_context *ice,
+              * needs a shader workaround.
+              */
+             if (devinfo->verx10 < 75)
+-               key->gather_channel_quirk_mask |= 1 << s;
++               key->gather_channel_quirk_mask |= 1u << s; /* IVB: s < 16 */
+             break;
+          default:
+             break;
+@@ -223,6 +225,9 @@ crocus_lower_swizzles(struct nir_shader *nir,
+    struct nir_lower_tex_options tex_options = {
+       .lower_invalid_implicit_lod = true,
+    };
++   /* nir_lower_tex swizzles hold 32 units; only Ivy Bridge (16 samplers)
++    * sets non-identity key swizzles, Haswell uses SCS.
++    */
+    uint32_t mask = nir->info.textures_used[0];
+ 
+    while (mask) {
+@@ -977,7 +982,8 @@ crocus_setup_binding_table(const struct intel_device_info *devinfo,
+                texture index */
+             if (devinfo->verx10 == 70) {
+                if (tex->component == 1)
+-                  if (key->gather_channel_quirk_mask & (1 << tex->texture_index))
++                  if (tex->texture_index < 32 &&
++                      (key->gather_channel_quirk_mask & (1u << tex->texture_index)))
+                      tex->component = 2;
+             }
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_screen.c b/src/gallium/drivers/crocus/crocus_screen.c
+index afdd5f0..5a4c80d 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.c
++++ b/src/gallium/drivers/crocus/crocus_screen.c
+@@ -179,6 +179,10 @@ crocus_init_shader_caps(struct crocus_screen *screen)
+       caps->indirect_const_addr = true;
+ 
+       caps->integers = true;
++      /* Haswell: 64 sampler states per stage (indices past 15 offset the
++       * sampler-state pointer in the message header).  st/mesa keeps the
++       * vertex stage at 32 for the draw module (feedback/select).
++       */
+       caps->max_texture_samplers =
+       caps->max_sampler_views =
+          (devinfo->verx10 >= 75) ? CROCUS_MAX_TEXTURE_SAMPLERS : 16;
+@@ -199,7 +203,7 @@ crocus_init_shader_caps(struct crocus_screen *screen)
+           devinfo->verx10 >= 75)
+          caps->max_shader_images =
+             (devinfo->verx10 >= 75 && i == MESA_SHADER_COMPUTE) ?
+-            PIPE_MAX_SHADER_IMAGES : CROCUS_MAX_TEXTURE_SAMPLERS;
++            PIPE_MAX_SHADER_IMAGES : 32;
+ 
+       caps->max_shader_buffers =
+          devinfo->ver >= 7 ? (CROCUS_MAX_ABOS + CROCUS_MAX_SSBOS) : 0;
+diff --git a/src/gallium/drivers/crocus/crocus_screen.h b/src/gallium/drivers/crocus/crocus_screen.h
+index 8a58bbd..b2da145 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.h
++++ b/src/gallium/drivers/crocus/crocus_screen.h
+@@ -50,7 +50,7 @@ struct shader_info;
+ #define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
+ #define WRITE_ONCE(x, v) *(volatile __typeof__(x) *)&(x) = (v)
+ 
+-#define CROCUS_MAX_TEXTURE_SAMPLERS 32
++#define CROCUS_MAX_TEXTURE_SAMPLERS 64
+ #define CROCUS_MAX_SOL_BUFFERS 4
+ #define CROCUS_MAP_BUFFER_ALIGNMENT 64
+ 
+diff --git a/src/gallium/drivers/crocus/crocus_state.c b/src/gallium/drivers/crocus/crocus_state.c
+index 11dcddd..a45aa1e 100644
+--- a/src/gallium/drivers/crocus/crocus_state.c
++++ b/src/gallium/drivers/crocus/crocus_state.c
+@@ -9271,6 +9271,13 @@ static void crocus_fill_clamp_mask(const struct crocus_sampler_state *samp,
+    /* OpenCL images read with no sampler bound (read_image without one). */
+    if (!samp)
+       return;
++   /* The GL_CLAMP lowering masks (nir_lower_tex saturate_*) hold 32 units.
++    * On units 32-63 (Haswell only) GL_CLAMP with linear filtering is not
++    * lowered and samples as TCM_CLAMP_BORDER (CLAMP_TO_BORDER); GL_CLAMP is
++    * compatibility-profile only.
++    */
++   if (s >= 32)
++      return;
+    if (samp->pstate.min_img_filter != PIPE_TEX_FILTER_NEAREST &&
+        samp->pstate.mag_img_filter != PIPE_TEX_FILTER_NEAREST) {
+       if (samp->pstate.wrap_s == PIPE_TEX_WRAP_CLAMP)
+diff --git a/src/intel/compiler/elk/elk_compiler.h b/src/intel/compiler/elk/elk_compiler.h
+index 984580f..6b0af51 100644
+--- a/src/intel/compiler/elk/elk_compiler.h
++++ b/src/intel/compiler/elk/elk_compiler.h
+@@ -153,7 +153,11 @@ enum PACKED elk_gfx6_gather_sampler_wa {
+    ELK_WA_16BIT = 4,     /* if we have a 16bit format needing wa */
+ };
+ 
+-#define ELK_MAX_SAMPLERS 32
++/* Sampler states per stage.  Any index works on Gfx7.5: indices past 15
++ * move the sampler-state pointer in the message header
++ * (elk_adjust_sampler_state_pointer).
++ */
++#define ELK_MAX_SAMPLERS 64
+ 
+ /* Provide explicit padding for each member, to ensure that the compiler
+  * initializes every bit in the shader cache keys.  The keys will be compared
+diff --git a/src/intel/compiler/elk/elk_fs_nir.cpp b/src/intel/compiler/elk/elk_fs_nir.cpp
+index 6309399..7b0a681 100644
+--- a/src/intel/compiler/elk/elk_fs_nir.cpp
++++ b/src/intel/compiler/elk/elk_fs_nir.cpp
+@@ -6594,7 +6594,8 @@ fs_nir_emit_texture(nir_to_elk_state &ntb,
+ 
+    if (instr->op == nir_texop_tg4) {
+       if (instr->component == 1 &&
+-          s.key_tex->gather_channel_quirk_mask & (1 << instr->texture_index)) {
++          instr->texture_index < 32 &&
++          s.key_tex->gather_channel_quirk_mask & (1u << instr->texture_index)) {
+          /* gather4 sampler is broken for green channel on RG32F --
+           * we must ask for blue instead.
+           */
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index 170562f..401004c 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -2020,7 +2020,8 @@ vec4_visitor::nir_emit_texture(nir_tex_instr *instr)
+    /* Stuff the channel select bits in the top of the texture offset */
+    if (instr->op == nir_texop_tg4) {
+       if (instr->component == 1 &&
+-          (key_tex->gather_channel_quirk_mask & (1 << texture))) {
++          texture < 32 &&
++          (key_tex->gather_channel_quirk_mask & (1u << texture))) {
+          /* gather4 sampler is broken for green channel on RG32F --
+           * we must ask for blue instead.
+           */

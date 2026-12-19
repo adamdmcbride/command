@@ -23,7 +23,7 @@
    X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdDispatch) X(vkCmdPushConstants) \
    X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkCreateImage) X(vkGetImageMemoryRequirements) \
    X(vkBindImageMemory) X(vkCreateImageView) X(vkCmdBeginRendering) X(vkCmdEndRendering) \
-   X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) \
+   X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdFillBuffer) X(vkCmdExecuteCommands) \
    X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdBindIndexBuffer) X(vkCmdBindVertexBuffers) \
    X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdClearColorImage) X(vkCreateSampler) \
    X(vkCmdDrawIndirectCount) X(vkCmdDrawIndexedIndirectCount) X(vkCmdCopyBuffer) \

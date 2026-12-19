@@ -15,4 +15,3 @@ kernel void a_inc(global int *out) {
   barrier(CLK_GLOBAL_MEM_FENCE);
   if (get_global_id(0) == 0) { out[0] = counter; out[1] = uninit; out[2] = as_int(arr[2]); out[3] = hits; out[4] = as_int(*p_arr); }
 }
-

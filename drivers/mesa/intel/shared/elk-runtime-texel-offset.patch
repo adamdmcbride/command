@@ -1,0 +1,218 @@
+elk: runtime texel offsets in the sampler message header (Gen7+)
+
+A non-constant Offset on a non-gather sample (VK_KHR_maintenance8) is packed
+like elk_texture_offset into header DWord 2 from the first live channel; the
+value must be uniform across the message (HasVK loops over divergent ones).
+FS: TEX_LOGICAL_SRC_TG4_OFFSET carries the packed scalar for opcodes other
+than TG4_OFFSET_LOGICAL. vec4: the IR builds the header (header_prebuilt),
+the generator keeps DWord 3. Paths with constant offsets are unchanged.
+Stacked after elk-fs-scratch-write-simd32.
+
+diff --git a/src/intel/compiler/elk/elk_fs.cpp b/src/intel/compiler/elk/elk_fs.cpp
+index cbe2838..d2510d1 100644
+--- a/src/intel/compiler/elk/elk_fs.cpp
++++ b/src/intel/compiler/elk/elk_fs.cpp
+@@ -675,7 +675,8 @@ elk_fs_inst::components_read(unsigned i) const
+          return src[TEX_LOGICAL_SRC_GRAD_COMPONENTS].ud;
+       /* Texture offset. */
+       else if (i == TEX_LOGICAL_SRC_TG4_OFFSET)
+-         return 2;
++         /* Other opcodes carry one packed runtime header offset. */
++         return opcode == ELK_SHADER_OPCODE_TG4_OFFSET_LOGICAL ? 2 : 1;
+       /* MCS */
+       else if (i == TEX_LOGICAL_SRC_MCS) {
+          if (opcode == ELK_SHADER_OPCODE_TXF_CMS_W_LOGICAL)
+diff --git a/src/intel/compiler/elk/elk_fs_nir.cpp b/src/intel/compiler/elk/elk_fs_nir.cpp
+index 8c2f610..6309399 100644
+--- a/src/intel/compiler/elk/elk_fs_nir.cpp
++++ b/src/intel/compiler/elk/elk_fs_nir.cpp
+@@ -6407,6 +6407,30 @@ fs_nir_emit_texture(nir_to_elk_state &ntb,
+          uint32_t offset_bits = 0;
+          if (elk_texture_offset(instr, i, &offset_bits)) {
+             header_bits |= offset_bits;
++         } else if (instr->op != nir_texop_tg4) {
++            /* A runtime texel offset (VK_KHR_maintenance8 Offset operand):
++             * pack it into header DWord 2 the way elk_texture_offset does
++             * for constants.  The value must be uniform across the message
++             * (the driver wraps divergent offsets in a loop); the first
++             * live channel is used.  For these opcodes the TG4_OFFSET
++             * source then holds one packed scalar.
++             */
++            const fs_builder ubld = bld.exec_all().group(1, 0);
++            elk_fs_reg packed = ubld.vgrf(ELK_REGISTER_TYPE_UD);
++            const unsigned n = nir_tex_instr_src_size(instr, i);
++            for (unsigned c = 0; c < n; c++) {
++               elk_fs_reg v = bld.emit_uniformize(
++                  retype(offset(src, bld, c), ELK_REGISTER_TYPE_UD));
++               elk_fs_reg t = ubld.vgrf(ELK_REGISTER_TYPE_UD);
++               ubld.AND(t, v, elk_imm_ud(0xf));
++               if (c < 2)
++                  ubld.SHL(t, t, elk_imm_ud(4 * (2 - c)));
++               if (c == 0)
++                  ubld.MOV(packed, t);
++               else
++                  ubld.OR(packed, packed, t);
++            }
++            srcs[TEX_LOGICAL_SRC_TG4_OFFSET] = component(packed, 0);
+          } else {
+             srcs[TEX_LOGICAL_SRC_TG4_OFFSET] =
+                retype(src, ELK_REGISTER_TYPE_D);
+diff --git a/src/intel/compiler/elk/elk_ir_vec4.h b/src/intel/compiler/elk/elk_ir_vec4.h
+index d6e4a7c..fde0b74 100644
+--- a/src/intel/compiler/elk/elk_ir_vec4.h
++++ b/src/intel/compiler/elk/elk_ir_vec4.h
+@@ -265,6 +265,9 @@ public:
+    unsigned sol_binding; /**< gfx6: SOL binding table index */
+    bool sol_final_write; /**< gfx6: send commit message */
+    unsigned sol_vertex; /**< gfx6: used for setting dst index in SVB header */
++   /** Sampler message header already written to base_mrf by the IR (a
++    *  runtime texel offset); the generator only adjusts DWord 3. */
++   bool header_prebuilt;
+ 
+    bool is_send_from_grf() const;
+    unsigned size_read(unsigned arg) const;
+diff --git a/src/intel/compiler/elk/elk_lower_logical_sends.cpp b/src/intel/compiler/elk/elk_lower_logical_sends.cpp
+index 368c234..5ebaa42 100644
+--- a/src/intel/compiler/elk/elk_lower_logical_sends.cpp
++++ b/src/intel/compiler/elk/elk_lower_logical_sends.cpp
+@@ -693,8 +693,14 @@ lower_sampler_logical_send_gfx7(const fs_builder &bld, elk_fs_inst *inst, elk_op
+    assert((surface.file == BAD_FILE) != (surface_handle.file == BAD_FILE));
+    assert((sampler.file == BAD_FILE) != (sampler_handle.file == BAD_FILE));
+ 
++   /* For opcodes other than TG4_OFFSET, tg4_offset is a packed runtime
++    * texel offset for header DWord 2.
++    */
++   const bool runtime_offset = op != ELK_SHADER_OPCODE_TG4_OFFSET &&
++                               tg4_offset.file != BAD_FILE;
++
+    if (op == ELK_SHADER_OPCODE_TG4 || op == ELK_SHADER_OPCODE_TG4_OFFSET ||
+-       inst->offset != 0 || inst->eot ||
++       inst->offset != 0 || inst->eot || runtime_offset ||
+        op == ELK_SHADER_OPCODE_SAMPLEINFO ||
+        sampler_handle.file != BAD_FILE ||
+        is_high_sampler(devinfo, sampler) ||
+@@ -729,7 +735,12 @@ lower_sampler_logical_send_gfx7(const fs_builder &bld, elk_fs_inst *inst, elk_op
+       const fs_builder ubld = bld.exec_all().group(8 * reg_unit(devinfo), 0);
+       const fs_builder ubld1 = ubld.group(1, 0);
+       ubld.MOV(header, retype(elk_vec8_grf(0, 0), ELK_REGISTER_TYPE_UD));
+-      if (inst->offset) {
++      if (runtime_offset && tg4_offset.file == IMM) {
++         /* Copy propagation may have folded the packed offset. */
++         ubld1.MOV(component(header, 2), elk_imm_ud(inst->offset | tg4_offset.ud));
++      } else if (runtime_offset) {
++         ubld1.OR(component(header, 2), tg4_offset, elk_imm_ud(inst->offset));
++      } else if (inst->offset) {
+          ubld1.MOV(component(header, 2), elk_imm_ud(inst->offset));
+       } else if (bld.shader->stage != MESA_SHADER_VERTEX &&
+                  bld.shader->stage != MESA_SHADER_FRAGMENT) {
+diff --git a/src/intel/compiler/elk/elk_vec4_generator.cpp b/src/intel/compiler/elk/elk_vec4_generator.cpp
+index 7a33e12..e485317 100644
+--- a/src/intel/compiler/elk/elk_vec4_generator.cpp
++++ b/src/intel/compiler/elk/elk_vec4_generator.cpp
+@@ -195,7 +195,19 @@ generate_tex(struct elk_codegen *p,
+     * to set it up explicitly and load the offset bitfield.  Otherwise, we can
+     * use an implied move from g0 to the first message register.
+     */
+-   if (inst->header_size != 0) {
++   if (inst->header_size != 0 && inst->header_prebuilt) {
++      /* DWords 0-2 were written by the IR (runtime texel offset). */
++      struct elk_reg header =
++         retype(elk_message_reg(inst->base_mrf), ELK_REGISTER_TYPE_UD);
++      elk_push_insn_state(p);
++      elk_set_default_mask_control(p, ELK_MASK_DISABLE);
++      elk_set_default_access_mode(p, ELK_ALIGN_1);
++      if (!inst->src[0].is_null())
++         elk_MOV(p, get_element_ud(header, 3), get_element_ud(src, 0));
++      else
++         elk_adjust_sampler_state_pointer(p, header, sampler_index);
++      elk_pop_insn_state(p);
++   } else if (inst->header_size != 0) {
+       if (devinfo->ver < 6 && !inst->offset) {
+          /* Set up an implied move from g0 to the MRF. */
+          src = elk_vec8_grf(0, 0);
+diff --git a/src/intel/compiler/elk/elk_vec4_nir.cpp b/src/intel/compiler/elk/elk_vec4_nir.cpp
+index 2c6177a..170562f 100644
+--- a/src/intel/compiler/elk/elk_vec4_nir.cpp
++++ b/src/intel/compiler/elk/elk_vec4_nir.cpp
+@@ -1867,6 +1867,7 @@ vec4_visitor::nir_emit_texture(nir_tex_instr *instr)
+    const glsl_type *coord_type = NULL;
+    src_reg shadow_comparator;
+    src_reg offset_value;
++   src_reg runtime_offset; /* packed header DWord 2 bits, uniform */
+    src_reg lod, lod2;
+    src_reg sample_index;
+    src_reg mcs;
+@@ -1936,7 +1937,31 @@ vec4_visitor::nir_emit_texture(nir_tex_instr *instr)
+       }
+ 
+       case nir_tex_src_offset:
+-         if (!elk_texture_offset(instr, i, &constant_offset)) {
++         if (elk_texture_offset(instr, i, &constant_offset)) {
++            /* constant */
++         } else if (instr->op != nir_texop_tg4) {
++            /* A runtime texel offset (VK_KHR_maintenance8): packed like
++             * elk_texture_offset into header DWord 2.  The driver makes the
++             * value uniform; the first live channel is used.
++             */
++            const unsigned n = nir_tex_instr_src_size(instr, i);
++            src_reg off = get_nir_src(instr->src[i].src, ELK_REGISTER_TYPE_UD, n);
++            dst_reg packed(this, glsl_uint_type());
++            for (unsigned c = 0; c < n; c++) {
++               src_reg v = emit_uniformize(swizzle(off, ELK_SWIZZLE4(c, c, c, c)));
++               /* Both SIMD4x2 halves: the header copy below reads the
++                * first half even when only the second vertex is live. */
++               dst_reg t(this, glsl_uint_type());
++               emit(AND(t, v, elk_imm_ud(0xf)))->force_writemask_all = true;
++               if (c < 2)
++                  emit(SHL(t, src_reg(t), elk_imm_ud(4 * (2 - c))))->force_writemask_all = true;
++               if (c == 0)
++                  emit(MOV(packed, src_reg(t)))->force_writemask_all = true;
++               else
++                  emit(OR(packed, src_reg(packed), src_reg(t)))->force_writemask_all = true;
++            }
++            runtime_offset = src_reg(packed);
++         } else {
+             offset_value =
+                get_nir_src(instr->src[i].src, ELK_REGISTER_TYPE_D, 2);
+          }
+@@ -2047,6 +2072,7 @@ vec4_visitor::nir_emit_texture(nir_tex_instr *instr)
+    inst->header_size =
+       (devinfo->ver < 5 ||
+        inst->offset != 0 ||
++       runtime_offset.file != BAD_FILE ||
+        opcode == ELK_SHADER_OPCODE_TG4 ||
+        opcode == ELK_SHADER_OPCODE_TG4_OFFSET ||
+        opcode == ELK_SHADER_OPCODE_SAMPLEINFO ||
+@@ -2061,6 +2087,20 @@ vec4_visitor::nir_emit_texture(nir_tex_instr *instr)
+    inst->src[2] = sampler_reg;
+    inst->src[0] = sampler_handle; /* BAD_FILE unless bindless */
+ 
++   if (runtime_offset.file != BAD_FILE) {
++      /* Build the header here so DWord 2 can take a register: g0, then the
++       * offset bits.  The generator keeps the Sampler State Pointer part.
++       */
++      inst->header_prebuilt = true;
++      const dst_reg header(MRF, inst->base_mrf, glsl_uint_type(), WRITEMASK_XYZW);
++      emit(MOV(header, src_reg(retype(elk_vec8_grf(0, 0), ELK_REGISTER_TYPE_UD))))
++         ->force_writemask_all = true;
++      dst_reg dw2 = header;
++      dw2.writemask = WRITEMASK_Z;
++      emit(OR(dw2, swizzle(runtime_offset, ELK_SWIZZLE_XXXX), elk_imm_ud(inst->offset)))
++         ->force_writemask_all = true;
++   }
++
+    /* MRF for the first parameter */
+    int param_base = inst->base_mrf + inst->header_size;
+ 
+diff --git a/src/intel/compiler/elk/elk_vec4_visitor.cpp b/src/intel/compiler/elk/elk_vec4_visitor.cpp
+index 45a7883..e555aec 100644
+--- a/src/intel/compiler/elk/elk_vec4_visitor.cpp
++++ b/src/intel/compiler/elk/elk_vec4_visitor.cpp
+@@ -32,6 +32,7 @@ vec4_instruction::vec4_instruction(enum elk_opcode opcode, const dst_reg &dst,
+    this->eot = false;
+    this->ir = NULL;
+    this->urb_write_flags = ELK_URB_WRITE_NO_FLAGS;
++   this->header_prebuilt = false;
+    this->header_size = 0;
+    this->flag_subreg = 0;
+    this->mlen = 0;

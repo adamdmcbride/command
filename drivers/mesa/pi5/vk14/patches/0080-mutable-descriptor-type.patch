@@ -1,0 +1,469 @@
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index 8cca0f2..a085a7b 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -78,6 +78,7 @@ libv3dv_files = files(
+   'v3dv_video_mem.cpp',
+   'v3dv_userptr.cpp',
+   'v3dv_query_stats_secondary.cpp',
++  'v3dv_descriptor_mutable.cpp',
+   'v3dv_video_priv.h',
+   'v3dv_version_dispatch.h',
+   'v3dv_wsi.c',
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_mutable.cpp b/src/broadcom/vulkan/v3dv_descriptor_mutable.cpp
+new file mode 100644
+index 0000000..4193344
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_descriptor_mutable.cpp
+@@ -0,0 +1,45 @@
++/*
++ * Copyright © 2026 Raspberry Pi Ltd
++ * SPDX-License-Identifier: MIT
++ */
++
++/* VK_EXT_mutable_descriptor_type.
++ *
++ * A mutable descriptor holds any one of the types its list names. Every
++ * type keeps its contents at the start of its descriptor slot (texture
++ * shader state, sampler state or the info block), so a mutable binding is
++ * an ordinary binding whose slot is the largest of its types: the binding
++ * layout's bo_size. Shaders access a mutable binding as the type their
++ * SPIR-V declares, and the host descriptor records the type written last,
++ * which is what the uniforms read at draw time.
++ */
++
++/* v3dv_bo.h has no C++ guard: include it with C linkage first */
++extern "C" {
++#include "v3dv_bo.h"
++}
++#include "v3dv_device.h"
++#include "v3dv_descriptor_set.h"
++#include "vk_util.h"
++
++/* Slot size for the mutable type list "index" of a layout or pool create
++ * info: the largest bo size of its types, or the largest of every type
++ * (fallback) when the list is missing or empty.
++ */
++extern "C" uint32_t
++v3dv_mutable_bo_size(const void *create_info_pnext, uint32_t index,
++                     uint32_t (*bo_size)(VkDescriptorType), uint32_t fallback)
++{
++   const VkMutableDescriptorTypeCreateInfoEXT *info =
++      (const VkMutableDescriptorTypeCreateInfoEXT *)
++      vk_find_struct_const(create_info_pnext, MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
++   if (!info || index >= info->mutableDescriptorTypeListCount)
++      return fallback;
++   const VkMutableDescriptorTypeListEXT *list = &info->pMutableDescriptorTypeLists[index];
++   if (list->descriptorTypeCount == 0)
++      return fallback;
++   uint32_t size = 0;
++   for (uint32_t i = 0; i < list->descriptorTypeCount; i++)
++      size = MAX2(size, bo_size(list->pDescriptorTypes[i]));
++   return size;
++}
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.c b/src/broadcom/vulkan/v3dv_descriptor_set.c
+index 4d5f15b..d4bbd50 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -69,7 +69,7 @@ descriptor_bo_map(struct v3dv_device *device,
+     * descriptor data, so their descriptor BO size is 0 even though they
+     * do use BO memory.
+     */
+-   uint32_t bo_size = v3d_X((&device->devinfo), descriptor_bo_size)(binding_layout->type);
++   uint32_t bo_size = binding_layout->bo_size;
+    assert(bo_size > 0 ||
+           binding_layout->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
+ 
+@@ -149,16 +149,21 @@ v3dv_descriptor_map_get_descriptor_bo(struct v3dv_device *device,
+       &set->layout->binding[binding_number];
+ 
+ 
+-   uint32_t bo_size = v3d_X((&device->devinfo), descriptor_bo_size)(binding_layout->type);
++   uint32_t bo_size = binding_layout->bo_size;
+ 
+    assert(binding_layout->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ||
+           bo_size > 0);
+-   if (out_type)
+-      *out_type = binding_layout->type;
+ 
+    uint32_t array_index = map->array_index[index];
+    assert(array_index < binding_layout->array_size);
+ 
++   /* a mutable descriptor is of the type written last */
++   if (out_type) {
++      *out_type = binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT ?
++         set->descriptors[binding_layout->descriptor_index + array_index].type :
++         binding_layout->type;
++   }
++
+    struct v3dv_cl_reloc reloc = {
+       .bo = set->pool->bo,
+       .offset = set->base_offset + binding_layout->descriptor_offset +
+@@ -215,8 +220,10 @@ v3dv_descriptor_map_get_sampler(struct v3dv_descriptor_state *descriptor_state,
+    struct v3dv_descriptor *descriptor =
+       &set->descriptors[binding_layout->descriptor_index + array_index];
+ 
+-   assert(descriptor->type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+-          descriptor->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
++   /* A mutable element may hold another type (never accessed) */
++   if (descriptor->type != VK_DESCRIPTOR_TYPE_SAMPLER &&
++       descriptor->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
++      return NULL;
+ 
+    return descriptor->sampler;
+ }
+@@ -235,8 +242,10 @@ v3dv_descriptor_map_get_sampler_state(struct v3dv_device *device,
+                                             pipeline_layout,
+                                             index, &type);
+ 
+-   assert(type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+-          type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
++   /* A mutable element holding another type is never accessed */
++   if (type != VK_DESCRIPTOR_TYPE_SAMPLER &&
++       type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
++      return (struct v3dv_cl_reloc) { 0 };
+ 
+    if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+       reloc.offset += v3d_X((&device->devinfo), combined_image_sampler_sampler_state_offset)(map->plane[index]);
+@@ -273,7 +282,8 @@ v3dv_descriptor_map_get_texture_bo(struct v3dv_descriptor_state *descriptor_stat
+       return image->planes[map->plane[index]].mem->bo;
+    }
+    default:
+-      UNREACHABLE("descriptor type doesn't has a texture bo");
++      /* A mutable element holding another type (never accessed) */
++      return NULL;
+    }
+ }
+ 
+@@ -291,12 +301,14 @@ v3dv_descriptor_map_get_texture_shader_state(struct v3dv_device *device,
+                                             pipeline_layout,
+                                             index, &type);
+ 
+-   assert(type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+-          type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+-          type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+-          type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+-          type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+-          type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
++   /* A mutable element holding another type is never accessed */
++   if (type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
++       type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
++       type != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
++       type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
++       type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
++       type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
++      return (struct v3dv_cl_reloc) { 0 };
+ 
+    if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+       reloc.offset += v3d_X((&device->devinfo), combined_image_sampler_texture_state_offset)(map->plane[index]);
+@@ -331,6 +343,7 @@ blake3_update_descriptor_set_binding_layout(blake3_hasher *ctx,
+    BLAKE3_UPDATE_VALUE(ctx, layout->descriptor_offset);
+    BLAKE3_UPDATE_VALUE(ctx, layout->immutable_samplers_offset);
+    BLAKE3_UPDATE_VALUE(ctx, layout->plane_stride);
++   BLAKE3_UPDATE_VALUE(ctx, layout->bo_size);
+    BLAKE3_UPDATE_VALUE(ctx, layout->flags);
+ 
+    if (layout->immutable_samplers_offset) {
+@@ -494,6 +507,7 @@ v3dv_CreateDescriptorPool(VkDevice _device,
+       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+       case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+       case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
++      case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+          break;
+       default:
+          UNREACHABLE("Unimplemented descriptor type");
+@@ -511,8 +525,13 @@ v3dv_CreateDescriptorPool(VkDevice _device,
+          bo_size += pCreateInfo->pPoolSizes[i].descriptorCount;
+       } else {
+          descriptor_count += pCreateInfo->pPoolSizes[i].descriptorCount;
+-         bo_size += v3d_X((&device->devinfo), descriptor_bo_size)(pCreateInfo->pPoolSizes[i].type) *
+-            pCreateInfo->pPoolSizes[i].descriptorCount;
++         const uint32_t size =
++            pCreateInfo->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT ?
++            v3dv_mutable_bo_size(pCreateInfo->pNext, i,
++                                 v3d_X((&device->devinfo), descriptor_bo_size),
++                                 v3d_X((&device->devinfo), max_descriptor_bo_size)()) :
++            v3d_X((&device->devinfo), descriptor_bo_size)(pCreateInfo->pPoolSizes[i].type);
++         bo_size += size * pCreateInfo->pPoolSizes[i].descriptorCount;
+       }
+    }
+ 
+@@ -798,6 +817,7 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+       case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+       case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
++      case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+          /* Nothing here, just to keep the descriptor type filtering below */
+          break;
+       default:
+@@ -814,6 +834,21 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : binding->descriptorType;
+       set_layout->binding[binding_number].array_size = binding->descriptorCount;
+ 
++      /* Mutable type lists are indexed like pCreateInfo->pBindings */
++      uint32_t bo_size =
++         v3d_X((&device->devinfo), descriptor_bo_size)(set_layout->binding[binding_number].type);
++      if (binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
++         for (uint32_t k = 0; k < pCreateInfo->bindingCount; k++) {
++            if (pCreateInfo->pBindings[k].binding == binding_number) {
++               bo_size = v3dv_mutable_bo_size(pCreateInfo->pNext, k,
++                                              v3d_X((&device->devinfo), descriptor_bo_size),
++                                              v3d_X((&device->devinfo), max_descriptor_bo_size)());
++               break;
++            }
++         }
++      }
++      set_layout->binding[binding_number].bo_size = bo_size;
++
+       /* Binding flags are indexed like pCreateInfo->pBindings, not like
+        * the sorted bindings.
+        */
+@@ -859,7 +894,7 @@ v3dv_CreateDescriptorSetLayout(VkDevice _device,
+          set_layout->binding[binding_number].descriptor_offset =
+             set_layout->bo_size;
+          set_layout->bo_size +=
+-            v3d_X((&device->devinfo), descriptor_bo_size)(set_layout->binding[binding_number].type) *
++            set_layout->binding[binding_number].bo_size *
+             binding->descriptorCount * set_layout->binding[binding_number].plane_stride;
+       } else {
+          /* We align all our buffers, inline buffers too. We made sure to take
+@@ -957,8 +992,7 @@ descriptor_set_create(struct v3dv_device *device,
+           vb->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+          const uint32_t unused = vb->array_size - variable_count;
+          descriptor_count -= unused;
+-         set_bo_size -= unused * vb->plane_stride *
+-            v3d_X((&device->devinfo), descriptor_bo_size)(vb->type);
++         set_bo_size -= unused * vb->plane_stride * vb->bo_size;
+          var_array_size = variable_count;
+       }
+    }
+@@ -1173,7 +1207,9 @@ descriptor_bo_copy(struct v3dv_device *device,
+                    const struct v3dv_descriptor_set_binding_layout *src_binding_layout,
+                    uint32_t src_array_index)
+ {
+-   assert(dst_binding_layout->type == src_binding_layout->type);
++   assert(dst_binding_layout->type == src_binding_layout->type ||
++          dst_binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT ||
++          src_binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+    assert(src_binding_layout->plane_stride == dst_binding_layout->plane_stride);
+ 
+    void *dst_map = descriptor_bo_map(device, dst_set, dst_binding_layout,
+@@ -1181,8 +1217,9 @@ descriptor_bo_copy(struct v3dv_device *device,
+    void *src_map = descriptor_bo_map(device, src_set, src_binding_layout,
+                                      src_array_index);
+ 
++   /* to or from a mutable slot, only the copied descriptor's own size */
+    memcpy(dst_map, src_map,
+-          v3d_X((&device->devinfo), descriptor_bo_size)(src_binding_layout->type) *
++          MIN2(src_binding_layout->bo_size, dst_binding_layout->bo_size) *
+           src_binding_layout->plane_stride);
+ }
+ 
+@@ -1555,7 +1592,9 @@ v3dv_UpdateDescriptorSets(VkDevice  _device,
+       const struct v3dv_descriptor_set_binding_layout *dst_binding_layout =
+          dst_set->layout->binding + copyset->dstBinding;
+ 
+-      assert(src_binding_layout->type == dst_binding_layout->type);
++      assert(src_binding_layout->type == dst_binding_layout->type ||
++             src_binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT ||
++             dst_binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT);
+ 
+       struct v3dv_descriptor *src_descriptor = src_set->descriptors;
+       struct v3dv_descriptor *dst_descriptor = dst_set->descriptors;
+@@ -1587,7 +1626,7 @@ v3dv_UpdateDescriptorSets(VkDevice  _device,
+          dst_descriptor++;
+          src_descriptor++;
+ 
+-         if (v3d_X((&device->devinfo), descriptor_bo_size)(src_binding_layout->type) > 0) {
++         if (src_binding_layout->bo_size > 0) {
+             descriptor_bo_copy(device,
+                                dst_set, dst_binding_layout,
+                                j + copyset->dstArrayElement,
+@@ -1629,7 +1668,12 @@ v3dv_GetDescriptorSetLayoutSupport(
+          break;
+       }
+ 
+-      uint32_t desc_bo_size = v3d_X((&device->devinfo), descriptor_bo_size)(binding->descriptorType);
++      uint32_t desc_bo_size =
++         binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT ?
++         v3dv_mutable_bo_size(pCreateInfo->pNext, i,
++                              v3d_X((&device->devinfo), descriptor_bo_size),
++                              v3d_X((&device->devinfo), max_descriptor_bo_size)()) :
++         v3d_X((&device->devinfo), descriptor_bo_size)(binding->descriptorType);
+       if (desc_bo_size > 0 &&
+           (UINT32_MAX - bo_size) / desc_bo_size < binding->descriptorCount) {
+          supported = false;
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.h b/src/broadcom/vulkan/v3dv_descriptor_set.h
+index ef3d35d..e966a3c 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.h
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.h
+@@ -169,6 +169,12 @@ struct v3dv_descriptor_set_binding_layout {
+     * For mutable descriptors, this is always 1.
+     */
+    uint8_t plane_stride;
++
++   /* Bytes of one descriptor plane in the descriptor BO: descriptor_bo_size()
++    * of the type, or for VK_DESCRIPTOR_TYPE_MUTABLE_EXT the largest of the
++    * types in its list (v3dv_descriptor_mutable.cpp).
++    */
++   uint32_t bo_size;
+ };
+ 
+ struct v3dv_descriptor_set_layout {
+@@ -356,4 +362,10 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_descriptor_set_layout, base,
+ VK_DEFINE_NONDISP_HANDLE_CASTS(v3dv_sampler, base, VkSampler,
+                                VK_OBJECT_TYPE_SAMPLER)
+ 
++#ifdef __cplusplus
++extern "C"
++#endif
++uint32_t v3dv_mutable_bo_size(const void *create_info_pnext, uint32_t index,
++                              uint32_t (*bo_size)(VkDescriptorType), uint32_t fallback);
++
+ #endif /* V3DV_DESCRIPTOR_SET_H */
+diff --git a/src/broadcom/vulkan/v3dv_device.c b/src/broadcom/vulkan/v3dv_device.c
+index 024970d..d55a3bd 100644
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -397,6 +397,7 @@ get_device_extensions(const struct v3dv_physical_device *device,
+       .EXT_robustness2                      = true,
+       .EXT_primitive_topology_list_restart  = true,
+       .EXT_primitives_generated_query       = true,
++      .EXT_mutable_descriptor_type          = true,
+       .EXT_private_data                     = true,
+       .EXT_provoking_vertex                 = true,
+       .EXT_queue_family_foreign             = true,
+@@ -843,6 +844,9 @@ get_features(const struct v3dv_physical_device *physical_device,
+       /* VK_EXT_primitive_topology_list_restart */
+       .primitiveTopologyListRestart = true,
+ 
++      /* VK_EXT_mutable_descriptor_type (v3dv_descriptor_mutable.cpp) */
++      .mutableDescriptorType = true,
++
+       /* VK_EXT_primitives_generated_query (on the statistics counters) */
+       .primitivesGeneratedQuery = true,
+       .primitivesGeneratedQueryWithRasterizerDiscard = true,
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.c b/src/broadcom/vulkan/v3dv_pipeline.c
+index e41a493..5177588 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -783,8 +783,7 @@ bindless_descriptor_addr(nir_builder *b, const struct v3dv_device *device,
+                          const struct v3dv_descriptor_set_binding_layout *bl,
+                          nir_def *index, unsigned offset)
+ {
+-   const uint32_t stride =
+-      v3d_X((&device->devinfo), descriptor_bo_size)(bl->type) * bl->plane_stride;
++   const uint32_t stride = bl->bo_size * bl->plane_stride;
+    index = nir_umin(b, index, nir_imm_int(b, MAX2(bl->array_size, 1) - 1));
+    nir_def *addr = nir_load_desc_addr_v3d(b, 32, .desc_set = set,
+                                           .binding = binding);
+@@ -1179,6 +1178,17 @@ lower_vulkan_resource_index(nir_builder *b,
+       &set_layout->binding[binding];
+    unsigned index = 0;
+ 
++   /* VK_EXT_mutable_descriptor_type: lower as the type the shader uses */
++   struct v3dv_descriptor_set_binding_layout mutable_bl;
++   if (binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
++      mutable_bl = *binding_layout;
++      mutable_bl.type = nir_intrinsic_desc_type(instr);
++      /* acceleration structures are storage buffers (v3dv_descriptor_set.c) */
++      if (mutable_bl.type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
++         mutable_bl.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++      binding_layout = &mutable_bl;
++   }
++
+    switch (binding_layout->type) {
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+@@ -1363,6 +1373,17 @@ lower_tex_src(nir_builder *b,
+    struct v3dv_descriptor_set_binding_layout *binding_layout =
+       &set_layout->binding[binding];
+ 
++   /* VK_EXT_mutable_descriptor_type: lower as the type the shader uses */
++   struct v3dv_descriptor_set_binding_layout mutable_bl;
++   if (binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
++      mutable_bl = *binding_layout;
++      mutable_bl.type = is_sampler ? VK_DESCRIPTOR_TYPE_SAMPLER :
++                        instr->sampler_dim == GLSL_SAMPLER_DIM_BUF ?
++                        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER :
++                        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++      binding_layout = &mutable_bl;
++   }
++
+    uint8_t sampler_is_32b;
+    if (V3D_DBG(TMU_16BIT))
+       sampler_is_32b = false;
+@@ -1536,6 +1557,16 @@ lower_image_deref(nir_builder *b,
+    struct v3dv_descriptor_set_binding_layout *binding_layout =
+       &set_layout->binding[binding];
+ 
++   /* VK_EXT_mutable_descriptor_type: lower as the type the shader uses */
++   struct v3dv_descriptor_set_binding_layout mutable_bl;
++   if (binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
++      mutable_bl = *binding_layout;
++      mutable_bl.type = nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_BUF ?
++                        VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER :
++                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++      binding_layout = &mutable_bl;
++   }
++
+    assert(binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+           binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+ 
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index cf00329..1dd9e05 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -316,9 +316,18 @@ write_ubo_ssbo_uniforms(struct v3dv_cmd_buffer *cmd_buffer,
+        */
+       assert(descriptor);
+ 
++      /* A mutable element holding a non-buffer type is never accessed:
++       * treat it as a null descriptor.
++       */
++      const bool is_buffer =
++         descriptor->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
++         descriptor->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
++         descriptor->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
++         descriptor->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
++         descriptor->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+       if (content == QUNIFORM_GET_SSBO_SIZE ||
+           content == QUNIFORM_GET_UBO_SIZE) {
+-         cl_aligned_u32(uniforms, descriptor->range);
++         cl_aligned_u32(uniforms, is_buffer ? descriptor->range : 0);
+       } else {
+          /* Inline uniform buffers store their contents in pool memory instead
+           * of an external buffer.
+@@ -339,8 +348,9 @@ write_ubo_ssbo_uniforms(struct v3dv_cmd_buffer *cmd_buffer,
+              * case the compiler will not emit the buffer access so
+              * the descriptor won't be accessed at all.
+              */
+-            if (!descriptor->buffer) {
+-               assert(cmd_buffer->device->vk.enabled_features.nullDescriptor);
++            if (!is_buffer || !descriptor->buffer) {
++               assert(!is_buffer ||
++                      cmd_buffer->device->vk.enabled_features.nullDescriptor);
+                bo = NULL;
+                addr = 0;
+             } else {
+@@ -494,7 +504,8 @@ get_texture_size(struct v3dv_cmd_buffer *cmd_buffer,
+       return get_texture_size_from_buffer_view(descriptor->buffer_view,
+                                                contents, data);
+    default:
+-      UNREACHABLE("Wrong descriptor for getting texture size");
++      /* A mutable element holding another type (never accessed) */
++      return 0;
+    }
+ }
+ 
+@@ -765,7 +776,9 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+             v3dv_descriptor_map_get_descriptor(ds,
+                &pipeline->shared_data->maps[variant->stage]->texture_map,
+                pipeline->layout, data, NULL);
+-         cl_aligned_u32(&uniforms, d && d->buffer_view ?
++         const bool texel = d && (d->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
++                                  d->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
++         cl_aligned_u32(&uniforms, texel && d->buffer_view ?
+                         v3dv_buffer_view_offset_word(d->buffer_view) : 0);
+          break;
+       }

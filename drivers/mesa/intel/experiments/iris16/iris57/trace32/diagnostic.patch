@@ -1,0 +1,61 @@
+--- a/vktSynchronizationSignalOrderTests.cpp
++++ b/vktSynchronizationSignalOrderTests.cpp
+@@ -22,6 +22,7 @@
+  * \brief Signal ordering tests
+  *//*--------------------------------------------------------------------*/
+ 
++#include <cstdio>
+ #include "vktSynchronizationSignalOrderTests.hpp"
+ #include "vktSynchronizationOperation.hpp"
+ #include "vktSynchronizationOperationResources.hpp"
+@@ -1217,6 +1218,18 @@
+ 
+     tcu::TestStatus iterate(void)
+     {
++        // Diagnostic derivative only. Exercise real submits and host waits each time.
++        for (unsigned n = 0; n < 64; ++n)
++        {
++            auto status = single(n);
++            if (status.getCode() != QP_TEST_RESULT_PASS)
++                return status;
++        }
++        std::fprintf(stderr,"DIAGNOSTIC verified 64 rounds, 768 image comparisons\n");
++        return tcu::TestStatus::pass("Diagnostic repeated");
++    }
++    tcu::TestStatus single(unsigned roundIndex)
++    {
+         const bool isTimelineSemaphore = (m_semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE_KHR);
+         const VkDevice &device         = *m_device;
+         const DeviceInterface &vk      = m_device.getDriver();
+@@ -1429,7 +1442,31 @@
+             else
+             {
+                 if (0 != deMemCmp(expected.data, actual.data, expected.size))
++                {
++                    auto countMismatch = [](const Data& a, const Data& b) {
++                        auto left = static_cast<const unsigned char*>(a.data);
++                        auto right = static_cast<const unsigned char*>(b.data);
++                        size_t mismatch = 0, first = a.size, zeros = 0;
++                        if (a.size != b.size) return;
++                        for (size_t j=0; j<a.size; ++j) {
++                            if (!right[j]) ++zeros;
++                            if (left[j] != right[j]) {
++                                if (!mismatch) first=j;
++                                ++mismatch;
++                            }
++                        }
++                        std::fprintf(stderr," bytes=%zu diff=%zu first=%zu zeros=%zu",size_t(a.size),mismatch,first,zeros);
++                    };
++                    std::fprintf(stderr,"DIAGNOSTIC mismatch round=%u write=%u queueA=%u queueB=%u",roundIndex,iterIdx,m_queueFamilyIndexA,m_queueFamilyIndexB);
++                    countMismatch(expected,actual);
++                    std::fprintf(stderr," fence=%d",int(vk.getFenceStatus(device,*fence)));
++                    auto idle = vk.deviceWaitIdle(device);
++                    std::fprintf(stderr," idle=%d",int(idle));
++                    if (idle == VK_SUCCESS)
++                        countMismatch(iter.writeOp->getData(),iter.readOp->getData());
++                    std::fprintf(stderr,"\n");
+                     return tcu::TestStatus::fail("Memory contents don't match");
++                }
+             }
+         }
+ 

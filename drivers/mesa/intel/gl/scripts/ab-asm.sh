@@ -8,7 +8,7 @@ GLT="int64_cs int64_vs image1darray_vs image1darray_cs texoffset_vs texoffset_cs
 CLT="vadd bytes vload3 atomics local two_buffers subbuffer int64 fp64 fp64fma bigbuf image manyimages fatomics f64conv vec3conv vec3race farloop"
 run() {  # side kitvar tool test
   env LD_PRELOAD=$SH INTEL_STUB_GPU_DEVICE_ID=0x0a2e MESA_SHADER_CACHE_DISABLE=true INTEL_DEBUG=vs,tcs,tes,gs,fs,cs,color=never \
-      GLPROBE_COMPILE_ONLY=1 EGL_PLATFORM=surfaceless "$@" 2>&1 | grep -vE "^(PASS|FAIL|RESULT)|wrong|got 0x|blake3|compiled only|cycles|Compacted|^device|^platform|^extensions|^OpenCL C|^address|^images" 
+      GLPROBE_COMPILE_ONLY=1 EGL_PLATFORM=surfaceless "$@" 2>&1 | grep -vE "^(PASS|FAIL|RESULT)|wrong|got 0x|blake3|compiled only|cycles|Compacted|^device|^platform|^extensions|^OpenCL C|^address|^images"
 }
 for side in A B; do
   [ $side = A ] && { G=$1; C=$3; } || { G=$2; C=$4; }

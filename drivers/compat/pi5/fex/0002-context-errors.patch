@@ -1,0 +1,56 @@
+--- a/ThunkLibs/libGL/ContextError.h
++++ b/ThunkLibs/libGL/ContextError.h
+@@ -8,7 +8,7 @@
+ #include <dlfcn.h>
+ 
+ // Xlib's per-display wire translator receives Mesa's synchronous, local
+-// GLXBadFBConfig before Xlib invokes the process-wide application handler.
++// context errors before Xlib invokes the process-wide application handler.
+ // Keep the exact wire error until the host display has been unlocked.
+ namespace GLXBridge {
+ using Wire = Bool (*)(Display*, XErrorEvent*, xError*);
+@@ -16,14 +16,18 @@
+ struct Pending {
+   Display* display;
+   int opcode;
+-  Wire previous{};
++  struct Slot { int code; Wire previous{}; };
++  Slot slots[6];
+   bool ready{};
+   xError packet{};
+   static inline thread_local Pending* active{};
+   static Bool Translate(Display* d, XErrorEvent* e, xError* w) {
+     auto* p = active;
+     if (!p || p->display != d) return True;
+-    if (p->previous && !p->previous(d, e, w)) return False;
++    for (auto& slot : p->slots) {
++      if (w->errorCode == slot.code && slot.previous && !slot.previous(d, e, w))
++        return False;
++    }
+     if (p->ready || w->majorCode != p->opcode || w->minorCode != 0) return True;
+     p->packet = *w;
+     p->ready = true;
+@@ -39,15 +43,18 @@
+   static const auto set = reinterpret_cast<SetWire>(dlsym(x11, "XESetWireToError"));
+   int opcode{}, event{}, base{};
+   if (!d || !d->lock || !d->lock_fns || !lock || !unlock || !set || !query || Pending::active ||
+-      !query(d, "GLX", &opcode, &event, &base) || base <= 0 || base > 255 - GLXBadFBConfig)
++      !query(d, "GLX", &opcode, &event, &base) || base < 128 || base > 255 - GLXBadProfileARB)
+     return create();
+-  Pending p{d, opcode};
+-  const auto code = base + GLXBadFBConfig;
++  // Only errors specified by GLX_ARB_create_context. Mesa signals local
++  // context creation failures with the GLX major opcode and minor zero.
++  Pending p{d, opcode, {{BadMatch}, {BadValue}, {BadAlloc},
++                        {base + GLXBadContext}, {base + GLXBadFBConfig},
++                        {base + GLXBadProfileARB}}};
+   lock(d);
+   Pending::active = &p;
+-  p.previous = set(d, code, &Pending::Translate);
++  for (auto& slot : p.slots) slot.previous = set(d, slot.code, &Pending::Translate);
+   auto result = create();
+-  set(d, code, p.previous);
++  for (auto& slot : p.slots) set(d, slot.code, slot.previous);
+   Pending::active = nullptr;
+   unlock(d);
+   if (p.ready) deliver(p.packet);

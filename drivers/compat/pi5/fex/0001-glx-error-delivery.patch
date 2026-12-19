@@ -1,0 +1,187 @@
+--- a/ThunkLibs/libGL/libGL_Guest.cpp
++++ b/ThunkLibs/libGL/libGL_Guest.cpp
+@@ -79,7 +79,10 @@
+   return malloc(size);
+ }
+ 
++#include "GuestError.h"
++
+ static void OnInit() {
++  fexfn_pack_GL_SetGuestContextError((uintptr_t)GLXBridge::Dispatch, (uintptr_t)CallbackUnpack<decltype(GLXBridge::Dispatch)>::Unpack);
+   fexfn_pack_GL_SetGuestMalloc((uintptr_t)malloc_wrapper, (uintptr_t)CallbackUnpack<decltype(malloc_wrapper)>::Unpack);
+   fexfn_pack_GL_SetGuestXSync((uintptr_t)XSync, (uintptr_t)CallbackUnpack<decltype(XSync)>::Unpack);
+   fexfn_pack_GL_SetGuestXGetVisualInfo((uintptr_t)XGetVisualInfo, (uintptr_t)CallbackUnpack<decltype(XGetVisualInfo)>::Unpack);
+--- a/ThunkLibs/libGL/libGL_Host.cpp
++++ b/ThunkLibs/libGL/libGL_Host.cpp
+@@ -22,6 +22,7 @@
+ 
+ #include "common/Host.h"
+ #include "common/X11Manager.h"
++#include "ContextError.h"
+ 
+ template<>
+ struct host_layout<_XDisplay*> {
+@@ -66,6 +67,17 @@
+   MakeHostTrampolineForGuestFunctionAt(GuestTarget, GuestUnpacker, &x11_manager.GuestXDisplayString);
+ }
+ 
++static void (*GuestContextError)(void*, unsigned, unsigned, unsigned, unsigned) = nullptr;
++
++static void fexfn_impl_libGL_GL_SetGuestContextError(uintptr_t GuestTarget, uintptr_t GuestUnpacker) {
++  auto init = reinterpret_cast<decltype(&XInitThreads)>(dlsym(X11Manager::GetLibX11(), "XInitThreads"));
++  if (!init || !init()) {
++    fprintf(stderr, "FEX GLX: no Xlib thread support for guest error delivery\n");
++    return;
++  }
++  MakeHostTrampolineForGuestFunctionAt(GuestTarget, GuestUnpacker, &GuestContextError);
++}
++
+ #include "thunkgen_host_libGL.inl"
+ 
+ auto fexfn_impl_libGL_glXGetProcAddress(const GLubyte* name) -> void (*)() {
+@@ -133,6 +145,9 @@
+     return (VoidFn)fexfn_impl_libGL_glXGetVisualFromFBConfigSGIX;
+   } else if (name_sv == "glXChooseVisual") {
+     return (VoidFn)fexfn_impl_libGL_glXChooseVisual;
++  } else if (name_sv == "glXCreateContextAttribsARB") {
++    if (!fexldr_ptr_libGL_glXCreateContextAttribsARB || !glXGetProcAddress(name)) return nullptr;
++    return (VoidFn)fexfn_impl_libGL_glXCreateContextAttribsARB;
+   } else if (name_sv == "glXCreateContext") {
+     return (VoidFn)fexfn_impl_libGL_glXCreateContext;
+   } else if (name_sv == "glXCreateGLXPixmap") {
+@@ -388,6 +403,16 @@
+ 
+ guest_layout<XVisualInfo*> fexfn_impl_libGL_glXChooseVisual(Display* Display, int Screen, int* Attributes) {
+   return MapToGuestVisualInfo(Display, fexldr_ptr_libGL_glXChooseVisual(Display, Screen, Attributes));
++}
++
++GLXContext fexfn_impl_libGL_glXCreateContextAttribsARB(Display* d, GLXFBConfig cfg, GLXContext share, Bool direct, const int* attrs) {
++  if (!fexldr_ptr_libGL_glXCreateContextAttribsARB) return nullptr;
++  auto create = [&] { return fexldr_ptr_libGL_glXCreateContextAttribsARB(d, cfg, share, direct, attrs); };
++  if (!GuestContextError || !d) return create();
++  auto guest = x11_manager.HostToGuestDisplay(d);
++  return GLXBridge::Request(X11Manager::GetLibX11(), d, create, [&](const xError& error) {
++    GuestContextError(guest.get_pointer(), error.errorCode, error.majorCode, error.minorCode, error.resourceID);
++  });
+ }
+ 
+ GLXContext fexfn_impl_libGL_glXCreateContext(Display* Display, guest_layout<XVisualInfo*> Info, GLXContext ShareList, Bool Direct) {
+--- a/ThunkLibs/libGL/libGL_interface.cpp
++++ b/ThunkLibs/libGL/libGL_interface.cpp
+@@ -24,6 +24,7 @@
+ // internal use
+ void GL_SetGuestMalloc(uintptr_t, uintptr_t);
+ void GL_SetGuestXSync(uintptr_t, uintptr_t);
++void GL_SetGuestContextError(uintptr_t, uintptr_t);
+ void GL_SetGuestXGetVisualInfo(uintptr_t, uintptr_t);
+ void GL_SetGuestXDisplayString(uintptr_t, uintptr_t);
+ template<>
+@@ -31,6 +32,8 @@
+ template<>
+ struct fex_gen_config<GL_SetGuestXSync> : fexgen::custom_guest_entrypoint, fexgen::custom_host_impl {};
+ template<>
++struct fex_gen_config<GL_SetGuestContextError> : fexgen::custom_guest_entrypoint, fexgen::custom_host_impl {};
++template<>
+ struct fex_gen_config<GL_SetGuestXGetVisualInfo> : fexgen::custom_guest_entrypoint, fexgen::custom_host_impl {};
+ template<>
+ struct fex_gen_config<GL_SetGuestXDisplayString> : fexgen::custom_guest_entrypoint, fexgen::custom_host_impl {};
+@@ -266,7 +269,7 @@
+ 
+ // template<> struct fex_gen_config<glXCreateContextAttribs> {};
+ template<>
+-struct fex_gen_config<glXCreateContextAttribsARB> {};
++struct fex_gen_config<glXCreateContextAttribsARB> : fexgen::custom_host_impl {};
+ template<>
+ struct fex_gen_config<glXSwapIntervalEXT> {};
+ 
+--- /dev/null
++++ b/ThunkLibs/libGL/ContextError.h
+@@ -0,0 +1,56 @@
++#pragma once
++#include <X11/Xlib.h>
++#include <X11/Xproto.h>
++#include <X11/Xlibint.h>
++#undef min
++#undef max
++#include <GL/glxproto.h>
++#include <dlfcn.h>
++
++// Xlib's per-display wire translator receives Mesa's synchronous, local
++// GLXBadFBConfig before Xlib invokes the process-wide application handler.
++// Keep the exact wire error until the host display has been unlocked.
++namespace GLXBridge {
++using Wire = Bool (*)(Display*, XErrorEvent*, xError*);
++using SetWire = Wire (*)(Display*, int, Wire);
++struct Pending {
++  Display* display;
++  int opcode;
++  Wire previous{};
++  bool ready{};
++  xError packet{};
++  static inline thread_local Pending* active{};
++  static Bool Translate(Display* d, XErrorEvent* e, xError* w) {
++    auto* p = active;
++    if (!p || p->display != d) return True;
++    if (p->previous && !p->previous(d, e, w)) return False;
++    if (p->ready || w->majorCode != p->opcode || w->minorCode != 0) return True;
++    p->packet = *w;
++    p->ready = true;
++    return False; // The guest Xlib must perform final dispatch exactly once.
++  }
++};
++
++template<class Create, class Deliver>
++auto Request(void* x11, Display* d, Create create, Deliver deliver) {
++  static const auto lock = reinterpret_cast<decltype(&XLockDisplay)>(dlsym(x11, "XLockDisplay"));
++  static const auto unlock = reinterpret_cast<decltype(&XUnlockDisplay)>(dlsym(x11, "XUnlockDisplay"));
++  static const auto query = reinterpret_cast<decltype(&XQueryExtension)>(dlsym(x11, "XQueryExtension"));
++  static const auto set = reinterpret_cast<SetWire>(dlsym(x11, "XESetWireToError"));
++  int opcode{}, event{}, base{};
++  if (!d || !d->lock || !d->lock_fns || !lock || !unlock || !set || !query || Pending::active ||
++      !query(d, "GLX", &opcode, &event, &base) || base <= 0 || base > 255 - GLXBadFBConfig)
++    return create();
++  Pending p{d, opcode};
++  const auto code = base + GLXBadFBConfig;
++  lock(d);
++  Pending::active = &p;
++  p.previous = set(d, code, &Pending::Translate);
++  auto result = create();
++  set(d, code, p.previous);
++  Pending::active = nullptr;
++  unlock(d);
++  if (p.ready) deliver(p.packet);
++  return result;
++}
++}
+--- /dev/null
++++ b/ThunkLibs/libGL/GuestError.h
+@@ -0,0 +1,21 @@
++#pragma once
++#include <X11/Xlibint.h>
++#undef min
++#undef max
++namespace GLXBridge {
++// Host and guest sequence numbers belong to different X connections.
++// GuestXSync has already drained earlier requests. A local context failure
++// has no wire request of its own. No host pointer crosses this boundary.
++inline void Dispatch(Display* d, unsigned code, unsigned opcode, unsigned minor, unsigned resource) {
++  xError error{};
++  error.type = X_Error;
++  error.errorCode = code;
++  error.majorCode = opcode;
++  error.minorCode = minor;
++  error.resourceID = resource;
++  LockDisplay(d);
++  error.sequenceNumber = static_cast<CARD16>(X_DPY_GET_LAST_REQUEST_READ(d));
++  _XError(d, &error);
++  UnlockDisplay(d);
++}
++}
+--- a/ThunkLibs/libX11/libX11_NativeGuest.cpp
++++ b/ThunkLibs/libX11/libX11_NativeGuest.cpp
+@@ -5,3 +5,5 @@
+ 
+ // Define some symbol so that the linker doesn't consider this library unused
+ extern "C" void XSetErrorHandler() {}
++// Link-only placeholder. Actual dispatch runs in the guest's libX11.
++extern "C" int _XError(void*, void*) { __builtin_trap(); }

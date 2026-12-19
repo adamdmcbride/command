@@ -5,6 +5,7 @@
 # window (pi-probes.sh / pi-multi.sh stop a file at its first GPU reset):
 #   f4 sampler bit 57 on integer textures, f1 GS header stream bits, f6 Draw Index base vertex /
 #   draw ID, f5 VPM sweep (highest values first, stops at the first deadlock), f2 ASTC codes 78-95,
+#   f7 Rasterizer Oversample Mode 2 and 3 (msaaprobe, kit-h24p; coordinator 2026-12-19).
 #   f3 raster sampling bits.
 # Between files it waits up to 90 s for plasmashell. After each file it scans dmesg: a kernel
 # oops, BUG or call trace stops everything (STOP_OOPS); MMU faults are recorded.
@@ -37,7 +38,7 @@ log "WAIT gates $GO and $OCL"
 for i in $(seq 1 1440); do [ -e $GO ] && [ -e $OCL ] && break; sleep ${GATE_POLL:-20}; done
 [ -e $GO ] && [ -e $OCL ] || { log "gates never opened, nothing ran"; exit 1; }
 log "GATES open; kit $KIT"
-for f in f4-bit57 f1-gs f6-bv f5-vpm f2-astc f3-raster; do
+for f in f4-bit57 f1-gs f6-bv f5-vpm f2-astc f3-raster f7-oversample; do
   [ -e $GO ] || { log "GO-RESET removed: stopping before $f"; break; }
   waitplasma
   if [ $f = f5-vpm ]; then

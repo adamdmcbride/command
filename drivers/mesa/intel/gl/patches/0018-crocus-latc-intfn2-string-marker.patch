@@ -1,0 +1,88 @@
+crocus: EXT_texture_compression_latc, INTEL_shader_integer_functions2, GREMEDY_string_marker
+
+- LATC1/LATC2 sample from BC4/BC5 surfaces with the luminance (RRR1) and
+  luminance-alpha (RRRG) swizzles: Haswell shader channel select does the
+  swizzle in hardware.
+- INTEL_shader_integer_functions2 on Gfx7.5: the scalar ELK backend has every
+  operation, and the shared elk-vec4-integer-functions2 lowers the ones the
+  vec4 backend lacks.
+- GREMEDY_string_marker (with ST_DEBUG=gremedy): markers are accepted and
+  ignored.
+
+Intel GL lane (claude/intel-gl); applies after series-next (needs
+elk-vec4-integer-functions2).
+diff --git a/src/gallium/drivers/crocus/crocus_context.c b/src/gallium/drivers/crocus/crocus_context.c
+index e344e62..40dc73a 100644
+--- a/src/gallium/drivers/crocus/crocus_context.c
++++ b/src/gallium/drivers/crocus/crocus_context.c
+@@ -40,6 +40,15 @@
+ /**
+  * The pipe->set_debug_callback() driver hook.
+  */
++/**
++ * The pipe->emit_string_marker() driver hook (GREMEDY_string_marker): the
++ * marker is for capture tools reading the GL stream; nothing is emitted.
++ */
++static void
++crocus_emit_string_marker(struct pipe_context *ctx, const char *string, int len)
++{
++}
++
+ static void
+ crocus_set_debug_callback(struct pipe_context *ctx,
+                           const struct util_debug_callback *cb)
+@@ -246,6 +255,7 @@ crocus_create_context(struct pipe_screen *pscreen, void *priv, unsigned flags)
+ 
+    ctx->destroy = crocus_destroy_context;
+    ctx->set_debug_callback = crocus_set_debug_callback;
++   ctx->emit_string_marker = crocus_emit_string_marker;
+    ctx->set_device_reset_callback = crocus_set_device_reset_callback;
+    ctx->get_device_reset_status = crocus_get_device_reset_status;
+    ctx->get_sample_position = u_default_get_sample_position;
+diff --git a/src/gallium/drivers/crocus/crocus_formats.c b/src/gallium/drivers/crocus/crocus_formats.c
+index cce3f1b..7cc8783 100644
+--- a/src/gallium/drivers/crocus/crocus_formats.c
++++ b/src/gallium/drivers/crocus/crocus_formats.c
+@@ -144,6 +144,13 @@ crocus_isl_format_for_pipe_format(enum pipe_format pf)
+       [PIPE_FORMAT_RGTC1_SNORM]             = ISL_FORMAT_BC4_SNORM,
+       [PIPE_FORMAT_RGTC2_UNORM]             = ISL_FORMAT_BC5_UNORM,
+       [PIPE_FORMAT_RGTC2_SNORM]             = ISL_FORMAT_BC5_SNORM,
++      /* EXT_texture_compression_latc: LATC1/LATC2 are BC4/BC5 blocks read as
++       * luminance (L = R) and luminance-alpha (A = G); the swizzle below maps
++       * them. */
++      [PIPE_FORMAT_LATC1_UNORM]             = ISL_FORMAT_BC4_UNORM,
++      [PIPE_FORMAT_LATC1_SNORM]             = ISL_FORMAT_BC4_SNORM,
++      [PIPE_FORMAT_LATC2_UNORM]             = ISL_FORMAT_BC5_UNORM,
++      [PIPE_FORMAT_LATC2_SNORM]             = ISL_FORMAT_BC5_SNORM,
+ 
+       [PIPE_FORMAT_R10G10B10A2_USCALED]     = ISL_FORMAT_R10G10B10A2_USCALED,
+       [PIPE_FORMAT_R11G11B10_FLOAT]         = ISL_FORMAT_R11G11B10_FLOAT,
+@@ -358,7 +365,8 @@ crocus_format_for_usage(const struct intel_device_info *devinfo,
+ 
+    const struct isl_format_layout *fmtl = isl_format_get_layout(info.fmt);
+ 
+-   if (util_format_is_snorm(pformat)) {
++   /* SNORM L/A/I formats and LATC are stored as R/RG ISL formats. */
++   if (util_format_is_snorm(pformat) || util_format_is_compressed(pformat)) {
+       if (util_format_is_intensity(pformat)) {
+          info.swizzles[0] = PIPE_SWIZZLE_X;
+          info.swizzles[1] = PIPE_SWIZZLE_X;
+diff --git a/src/gallium/drivers/crocus/crocus_screen.c b/src/gallium/drivers/crocus/crocus_screen.c
+index 13d678b..6c84cc8 100644
+--- a/src/gallium/drivers/crocus/crocus_screen.c
++++ b/src/gallium/drivers/crocus/crocus_screen.c
+@@ -334,6 +334,14 @@ crocus_init_screen_caps(struct crocus_screen *screen)
+     * (shader caps fp16 off): lowering it to fp16 here would only add
+     * conversions. */
+    caps->fp16 = devinfo->verx10 >= 75;
++   /* INTEL_shader_integer_functions2: the scalar backend has every
++    * operation; the vec4 backend gets NIR lowering for the ones it lacks
++    * (shared elk-vec4-integer-functions2). */
++   caps->opencl_integer_functions =
++   caps->integer_multiply_32x16 = devinfo->verx10 >= 75;
++   /* GREMEDY_string_marker (exposed with ST_DEBUG=gremedy): markers are
++    * accepted and ignored, which the extension allows. */
++   caps->string_marker = true;
+    /* ARB_shader_ballot applies to every stage; the Gfx7 vec4 back-end
+     * (VS/TCS/TES/GS run SIMD4x2 in hardware) has no subgroup operations.
+     */

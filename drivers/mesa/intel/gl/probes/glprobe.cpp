@@ -23,7 +23,7 @@ typedef void (*PFN_SampleLocations)(GLuint, GLuint, GLsizei, const GLfloat *);
 #define GLF(X)                                                                                     \
   X(PFNGLGETSTRINGPROC, glGetString) X(PFNGLGETSTRINGIPROC, glGetStringi)                          \
   X(PFNGLPATCHPARAMETERIPROC, glPatchParameteri) X(PFNGLDELETEVERTEXARRAYSPROC, glDeleteVertexArrays) \
-  X(PFNGLUNIFORM2DVPROC, glUniform2dv) X(PFNGLUNIFORM1UIVPROC, glUniform1uiv) X(PFNGLTEXTURESTORAGE3DPROC, glTextureStorage3D) \
+  X(PFNGLUNIFORM2DVPROC, glUniform2dv) X(PFNGLUNIFORM1UIVPROC, glUniform1uiv) X(PFNGLCOMPRESSEDTEXTURESUBIMAGE2DPROC, glCompressedTextureSubImage2D) X(PFNGLTEXTURESTORAGE3DPROC, glTextureStorage3D) \
   X(PFNGLTEXTURESUBIMAGE3DPROC, glTextureSubImage3D) \
   X(PFNGLGETINTEGERVPROC, glGetIntegerv) X(PFNGLGETINTEGER64VPROC, glGetInteger64v) X(PFNGLGETINTEGERI_VPROC, glGetIntegeri_v) X(PFNGLGETFLOATVPROC, glGetFloatv) X(PFNGLCREATESHADERPROC, glCreateShader)                  \
   X(PFNGLSHADERSOURCEPROC, glShaderSource) X(PFNGLCOMPILESHADERPROC, glCompileShader)              \
@@ -57,6 +57,8 @@ typedef void (*PFN_SampleLocations)(GLuint, GLuint, GLsizei, const GLfloat *);
 GLF(DECL)
 
 static int failures;
+// Compatibility-profile context for compat-only extensions (LATC); set up in main().
+static std::function<bool()> g_use_compat, g_use_core;
 
 static bool ext(const char *e) {
   GLint n = 0; glGetIntegerv(GL_NUM_EXTENSIONS, &n);
@@ -741,6 +743,132 @@ static bool farloop_run(bool vertex) {
 static bool t_farloop() { return farloop_run(false); }
 static bool t_farloop_vs() { return farloop_run(true); }
 
+// ---- EXT_texture_compression_latc (compat only): LATC1/LATC2 4x4 blocks sampled with texelFetch,
+// against a CPU BC4 decode.  Block A uses the 8-value mode (r0 > r1), block B the 6-value mode
+// with the 0 and 255 codes.  LATC1 must read (L, L, L, 1), LATC2 (L, L, L, A).
+static void bc4_decode(const uint8_t *b, float out[16]) {
+  float v[8]; v[0] = b[0]; v[1] = b[1];
+  if (b[0] > b[1]) for (int i = 1; i < 7; i++) v[i + 1] = ((7 - i) * b[0] + i * b[1]) / 7.f;
+  else { for (int i = 1; i < 5; i++) v[i + 1] = ((5 - i) * b[0] + i * b[1]) / 5.f; v[6] = 0; v[7] = 255; }
+  uint64_t bits = 0; for (int i = 0; i < 6; i++) bits |= (uint64_t)b[2 + i] << (8 * i);
+  for (int t = 0; t < 16; t++) out[t] = v[(bits >> (3 * t)) & 7] / 255.f;
+}
+static bool t_latc() {
+  if (!g_use_compat || !g_use_compat()) { std::printf("  no compatibility context\n"); return false; }
+  bool ok = true;
+  if (!ext("GL_EXT_texture_compression_latc")) { std::printf("  not exposed\n"); ok = false; }
+  const uint8_t A[8] = {220, 30, 0x88, 0xc6, 0xfa, 0x05, 0x39, 0x77};   // r0 > r1: 8-value mode
+  const uint8_t B[8] = {40, 200, 0x3f, 0xb1, 0x6d, 0xc8, 0x0e, 0x92};   // r0 <= r1: 6 values + 0, 255
+  const char *cs =
+      "#version 460 compatibility\nlayout(local_size_x=16) in;\n"
+      "layout(std430, binding=0) buffer O { vec4 o[]; };\n"
+      "uniform sampler2D t;\n"
+      "void main(){ uint i = gl_LocalInvocationID.x; o[i] = texelFetch(t, ivec2(i & 3u, i >> 2), 0); }";
+  GLuint p = ok ? program({{GL_COMPUTE_SHADER, cs}}) : 0;
+  if (!p) { g_use_core(); return false; }
+  float la[16], lb[16]; bc4_decode(A, la); bc4_decode(B, lb);
+  for (int pass = 0; pass < 2; pass++) {  // 0: LATC1 (block A), 1: LATC2 (L = block A, A = block B)
+    GLenum fmt = pass ? 0x8C72 /* COMPRESSED_LUMINANCE_ALPHA_LATC2 */ : 0x8C70 /* COMPRESSED_LUMINANCE_LATC1 */;
+    uint8_t data[16]; std::memcpy(data, A, 8); std::memcpy(data + 8, B, 8);
+    GLuint t; glCreateTextures(GL_TEXTURE_2D, 1, &t); glTextureStorage2D(t, 1, fmt, 4, 4);
+    glCompressedTextureSubImage2D(t, 0, 0, 0, 4, 4, fmt, pass ? 16 : 8, data);
+    glTextureParameteri(t, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTextureParameteri(t, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glBindTextureUnit(0, t);
+    std::vector<float> z(64, -1.f); GLuint b = ssbo(z.size() * 4, z.data(), 0);
+    glUseProgram(p); glDispatchCompute(1, 1, 1);
+    auto r = read<float>(b, 64); int bad = 0;
+    for (int i = 0; i < 16; i++) {
+      float want[4] = {la[i], la[i], la[i], pass ? lb[i] : 1.f};
+      for (int c = 0; c < 4; c++)
+        if (std::fabs(r[4 * i + c] - want[c]) > 0.006f) {
+          if (bad < 4) std::printf("  %s texel %d.%d got %.4f want %.4f\n", pass ? "LATC2" : "LATC1", i, c, r[4 * i + c], want[c]);
+          bad++;
+        }
+    }
+    std::printf("  %s: %d wrong of 64\n", pass ? "LATC2" : "LATC1", bad);
+    ok &= bad == 0;
+    glDeleteTextures(1, &t); glDeleteBuffers(1, &b);
+  }
+  glDeleteProgram(p); g_use_core();
+  return ok;
+}
+
+// ---- INTEL_shader_integer_functions2 in a compute (scalar) and a vertex (vec4) shader ------------
+static const char *kIntFn2Body =
+    "  uint x = a[i], y = b[i]; int sx = int(x), sy = int(y);\n"
+    "  r[12*i] = countLeadingZeros(x); r[12*i+1] = uint(countTrailingZeros(sy));\n"
+    "  r[12*i+2] = absoluteDifference(x, y); r[12*i+3] = absoluteDifference(sx, sy);\n"
+    "  r[12*i+4] = addSaturate(x, y); r[12*i+5] = uint(addSaturate(sx, sy));\n"
+    "  r[12*i+6] = subtractSaturate(x, y); r[12*i+7] = uint(subtractSaturate(sx, sy));\n"
+    "  r[12*i+8] = average(x, y); r[12*i+9] = uint(averageRounded(sx, sy));\n"
+    "  r[12*i+10] = multiply32x16(x, y); r[12*i+11] = uint(multiply32x16(sx, sy));\n";
+static std::vector<uint32_t> intfn2_ref(const std::vector<uint32_t> &a, const std::vector<uint32_t> &b) {
+  std::vector<uint32_t> r(a.size() * 12);
+  for (size_t i = 0; i < a.size(); i++) {
+    uint32_t x = a[i], y = b[i]; int32_t sx = (int32_t)x, sy = (int32_t)y; uint32_t *o = &r[12 * i];
+    o[0] = x ? __builtin_clz(x) : 32; o[1] = sy ? __builtin_ctz((uint32_t)sy) : 32;
+    o[2] = x > y ? x - y : y - x; o[3] = (uint32_t)(sx > sy ? (int64_t)sx - sy : (int64_t)sy - sx);
+    o[4] = (uint64_t)x + y > 0xffffffffu ? 0xffffffffu : x + y;
+    int64_t s = (int64_t)sx + sy; o[5] = (uint32_t)(int32_t)std::min<int64_t>(INT32_MAX, std::max<int64_t>(INT32_MIN, s));
+    o[6] = x > y ? x - y : 0;
+    int64_t d = (int64_t)sx - sy; o[7] = (uint32_t)(int32_t)std::min<int64_t>(INT32_MAX, std::max<int64_t>(INT32_MIN, d));
+    o[8] = (uint32_t)(((uint64_t)x + y) >> 1);
+    o[9] = (uint32_t)(int32_t)(((int64_t)sx + sy + 1) >> 1);
+    o[10] = x * (y & 0xffffu);
+    o[11] = (uint32_t)(sx * (int32_t)(int16_t)(sy & 0xffff));
+  }
+  return r;
+}
+static bool intfn2_run(bool vertex) {
+  if (!ext("GL_INTEL_shader_integer_functions2")) { std::printf("  (no GL_INTEL_shader_integer_functions2)\n"); return false; }
+  const int N = 1024;
+  std::vector<uint32_t> a(N), b(N); uint32_t s = 0x9e3779b9u;
+  auto nx = [&] { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; };
+  for (int i = 0; i < N; i++) {
+    a[i] = nx(); b[i] = nx();
+    switch (i & 7) {  // edge cases: zeros, saturation, sign extremes
+      case 1: a[i] = 0; break; case 2: b[i] = 0; break; case 3: a[i] = 0xffffffffu; break;
+      case 4: a[i] = 0x7fffffffu; b[i] = 1; break; case 5: a[i] = 0x80000000u; b[i] = 0xffffffffu; break;
+      default: break;
+    }
+  }
+  std::string head = "#version 460\n#extension GL_INTEL_shader_integer_functions2 : require\n"
+                     "layout(std430, binding=0) readonly buffer A { uint a[]; };\n"
+                     "layout(std430, binding=1) readonly buffer B { uint b[]; };\n"
+                     "layout(std430, binding=2) writeonly buffer R { uint r[]; };\n";
+  GLuint p;
+  if (vertex) {
+    std::string vs = head + "void main() { uint i = uint(gl_VertexID);\n" + kIntFn2Body + "  gl_Position = vec4(0); gl_PointSize = 1.0; }\n";
+    p = program({{GL_VERTEX_SHADER, vs.c_str()}});
+  } else {
+    std::string cs = head + "layout(local_size_x=64) in;\nvoid main() { uint i = gl_GlobalInvocationID.x;\n" + kIntFn2Body + "}\n";
+    p = program({{GL_COMPUTE_SHADER, cs.c_str()}});
+  }
+  if (!p) return false;
+  if (std::getenv("GLPROBE_COMPILE_ONLY")) { std::printf("  compiled only\n"); glDeleteProgram(p); return true; }
+  GLuint A = ssbo(N * 4, a.data(), 0), B = ssbo(N * 4, b.data(), 1), R = ssbo(N * 48, nullptr, 2);
+  glUseProgram(p);
+  if (vertex) {
+    GLuint vao; glCreateVertexArrays(1, &vao); glBindVertexArray(vao);
+    glEnable(GL_RASTERIZER_DISCARD); glDrawArrays(GL_POINTS, 0, N); glDisable(GL_RASTERIZER_DISCARD);
+  } else {
+    glDispatchCompute(N / 64, 1, 1);
+  }
+  auto r = read<uint32_t>(R, N * 12), ref = intfn2_ref(a, b);
+  static const char *fn[12] = {"clz", "ctz", "absdiff_u", "absdiff_i", "addsat_u", "addsat_i",
+                               "subsat_u", "subsat_i", "avg_u", "avground_i", "mul32x16_u", "mul32x16_i"};
+  int bad = 0, badfn[12] = {};
+  for (size_t i = 0; i < r.size(); i++) if (r[i] != ref[i]) {
+    if (bad < 4) std::printf("  [%zu] %s(0x%08x, 0x%08x) got 0x%08x want 0x%08x\n", i / 12, fn[i % 12], a[i / 12], b[i / 12], r[i], ref[i]);
+    bad++; badfn[i % 12]++;
+  }
+  if (bad) { std::printf("  wrong per function:"); for (int f = 0; f < 12; f++) if (badfn[f]) std::printf(" %s=%d", fn[f], badfn[f]); std::printf("\n"); }
+  glDeleteProgram(p); GLuint bs[3] = {A, B, R}; glDeleteBuffers(3, bs);
+  return bad == 0;
+}
+static bool t_intfn2_cs() { return intfn2_run(false); }
+static bool t_intfn2_vs() { return intfn2_run(true); }
+
 static bool t_limits() {  // capability dump for caps-<kit>.json: LIMIT name value...
   struct L { const char *n; GLenum e; } li[] = {
       {"MAX_TEXTURE_SIZE", GL_MAX_TEXTURE_SIZE},
@@ -841,6 +969,18 @@ int main(int argc, char **argv) {
                    EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
   EGLContext c = eglCtx(d, nc ? cfg : nullptr, EGL_NO_CONTEXT, attr);
   if (!c || !eglCur(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c)) { std::printf("RESULT no GL 4.6 context\n"); return 2; }
+  {  // compatibility-profile context sharing nothing, for compat-only tests (t_latc)
+    EGLint cattr[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 6,
+                      EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT, EGL_NONE};
+    EGLContext cc = eglCtx(d, nc ? cfg : nullptr, EGL_NO_CONTEXT, cattr);
+    g_use_compat = [=] {
+      if (!cc || !eglCur(d, EGL_NO_SURFACE, EGL_NO_SURFACE, cc)) return false;
+      GLuint f, r; glCreateFramebuffers(1, &f); glCreateRenderbuffers(1, &r);
+      glNamedRenderbufferStorage(r, GL_RGBA8, 1, 1); glNamedFramebufferRenderbuffer(f, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, r);
+      glBindFramebuffer(GL_FRAMEBUFFER, f); glViewport(0, 0, 1, 1); return true;
+    };
+    g_use_core = [=] { return (bool)eglCur(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c); };
+  }
 #define LOAD(T, n) n = (T)gpa(#n);
   GLF(LOAD)
   std::printf("GL %s | %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
@@ -849,7 +989,8 @@ int main(int argc, char **argv) {
       {"image1darray_vs", t_image1darray_vs}, {"image1darray_cs", t_image1darray_cs},
       {"sample_locations", t_sample_locations}, {"interlock", t_interlock},
       {"float_atomics", t_float_atomics}, {"meminfo", t_meminfo}, {"srgb_rg8", t_srgb_rg8}, {"tess", t_tess}, {"tex3d_offset", t_tex3d_offset}, {"fp64_indirect", t_fp64_indirect},
-      {"texoffset_vs", t_texoffset_vs}, {"texoffset_cs", t_texoffset_cs}, {"samplers64", t_samplers64}, {"farloop", t_farloop}, {"farloop_vs", t_farloop_vs}, {"limits", t_limits}};
+      {"texoffset_vs", t_texoffset_vs}, {"texoffset_cs", t_texoffset_cs}, {"samplers64", t_samplers64}, {"farloop", t_farloop}, {"farloop_vs", t_farloop_vs},
+      {"latc", t_latc}, {"intfn2_cs", t_intfn2_cs}, {"intfn2_vs", t_intfn2_vs}, {"limits", t_limits}};
   // surfaceless context has no default framebuffer: bind a 1x1 FBO so draws are valid
   GLuint fb, rb; glCreateFramebuffers(1, &fb); glCreateRenderbuffers(1, &rb);
   glNamedRenderbufferStorage(rb, GL_RGBA8, 1, 1); glNamedFramebufferRenderbuffer(fb, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);

@@ -1,0 +1,156 @@
+diff -ru a/src/intel/compiler/elk/elk_eu.h b/src/intel/compiler/elk/elk_eu.h
+--- a/src/intel/compiler/elk/elk_eu.h	2026-12-18 22:44:20
++++ b/src/intel/compiler/elk/elk_eu.h	2026-12-18 22:44:36
+@@ -1720,6 +1720,20 @@
+    return (p->next_insn_offset - start_offset) / sizeof(elk_inst) < max_insn;
+ }
+ 
++/**
++ * Whether emission may go on. Each jump is checked when its distance is set (elk_take_jump_overflow), so a
++ * program may be longer than the longest jump; this only stops a runaway program.
++ */
++static inline bool
++elk_program_may_continue(const struct elk_codegen *p, unsigned start_offset)
++{
++   if (p->devinfo->ver >= 8)
++      return true;
++
++   const unsigned max_insn = 8u * (INT16_MAX / elk_jump_scale(p->devinfo));
++   return (p->next_insn_offset - start_offset) / sizeof(elk_inst) < max_insn;
++}
++
+ void elk_barrier(struct elk_codegen *p, struct elk_reg src);
+ 
+ /* If/else/endif.  Works by manipulating the execution flags on each
+diff -ru a/src/intel/compiler/elk/elk_eu_emit.c b/src/intel/compiler/elk/elk_eu_emit.c
+--- a/src/intel/compiler/elk/elk_eu_emit.c	2026-12-18 22:44:20
++++ b/src/intel/compiler/elk/elk_eu_emit.c	2026-12-18 22:44:36
+@@ -11,6 +11,22 @@
+ 
+ #include "util/ralloc.h"
+ 
++static _Thread_local bool elk_jump_overflowed;
++
++void
++elk_note_jump_overflow(void)
++{
++   elk_jump_overflowed = true;
++}
++
++bool
++elk_take_jump_overflow(void)
++{
++   bool overflowed = elk_jump_overflowed;
++   elk_jump_overflowed = false;
++   return overflowed;
++}
++
+ /**
+  * Prior to Sandybridge, the SEND instruction accepted non-MRF source
+  * registers, implicitly moving the operand to a message register.
+diff -ru a/src/intel/compiler/elk/elk_fs_generator.cpp b/src/intel/compiler/elk/elk_fs_generator.cpp
+--- a/src/intel/compiler/elk/elk_fs_generator.cpp	2026-12-18 22:44:20
++++ b/src/intel/compiler/elk/elk_fs_generator.cpp	2026-12-18 22:49:14
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include "elk_eu.h"
++#include "util/log.h"
+ #include "elk_disasm_info.h"
+ #include "elk_fs.h"
+ #include "elk_cfg.h"
+@@ -1511,6 +1512,7 @@
+ 
+    int start_offset = p->next_insn_offset;
+    const int start_num_relocs = p->num_relocs;
++   elk_take_jump_overflow(); /* this program's jumps only */
+ 
+    int loop_count = 0, send_count = 0, nop_count = 0;
+    bool is_accum_used = false;
+@@ -1521,8 +1523,8 @@
+       if (inst->opcode == ELK_SHADER_OPCODE_UNDEF)
+          continue;
+ 
+-      /* Emit nothing more once a jump might not fit. */
+-      if (!elk_program_jumps_fit(p, start_offset))
++      /* Emit nothing more once the program runs away. */
++      if (!elk_program_may_continue(p, start_offset))
+          continue;
+ 
+       struct elk_reg src[4], dst;
+@@ -2167,7 +2169,19 @@
+       }
+    }
+ 
+-   if (!elk_program_jumps_fit(p, start_offset)) {
++   /* IF, ELSE and WHILE jumps are set during emission. BREAK, CONTINUE, HALT and ENDIF are resolved now, which
++    * reads the WHILE jumps to find each loop, so only when those fit.
++    */
++   const unsigned program_insns = (p->next_insn_offset - start_offset) / sizeof(elk_inst);
++   bool fits = elk_program_may_continue(p, start_offset) && !elk_take_jump_overflow();
++   if (fits) {
++      elk_set_uip_jip(p, start_offset);
++      fits = !elk_take_jump_overflow();
++   }
++   if (program_insns > 8192)
++      mesa_logi("Command: SIMD%d program of %u instructions, jumps %s", dispatch_width, program_insns,
++                fits ? "fit" : "do not fit");
++   if (!fits) {
+       elk_shader_perf_log(compiler, params->log_data,
+                           "SIMD%d shader too large to encode its jumps\n",
+                           dispatch_width);
+@@ -2196,8 +2210,6 @@
+       p->nr_insn = start_offset / sizeof(elk_inst);
+       return -1;
+    }
+-
+-   elk_set_uip_jip(p, start_offset);
+ 
+    /* end of program sentinel */
+    elk_disasm_new_inst_group(elk_disasm_info, p->next_insn_offset);
+diff -ru a/src/intel/compiler/elk/elk_inst.h b/src/intel/compiler/elk/elk_inst.h
+--- a/src/intel/compiler/elk/elk_inst.h	2026-12-18 22:44:20
++++ b/src/intel/compiler/elk/elk_inst.h	2026-12-18 22:44:49
+@@ -13,6 +13,7 @@
+ #pragma once
+ 
+ #include <assert.h>
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ #include "elk_eu_defines.h"
+@@ -24,6 +25,12 @@
+ extern "C" {
+ #endif
+ 
++/* Before Broadwell, JIP and UIP are 16-bit fields. A setter given a distance that does not fit notes it here
++ * (per thread), so the generator can drop that program instead of emitting a wrong jump.
++ */
++void elk_note_jump_overflow(void);
++bool elk_take_jump_overflow(void);
++
+ /* elk_context.h has a forward declaration of elk_inst, so name the struct. */
+ typedef struct elk_inst {
+    uint64_t data[2];
+@@ -280,8 +287,8 @@
+    if (devinfo->ver >= 8) {
+       elk_inst_set_bits(inst, 95, 64, (uint32_t)value);
+    } else {
+-      assert(value <= (1 << 16) - 1);
+-      assert(value > -(1 << 16));
++      if (value > INT16_MAX || value < INT16_MIN)
++         elk_note_jump_overflow();
+       elk_inst_set_bits(inst, 127, 112, (uint16_t)value);
+    }
+ }
+@@ -307,8 +314,8 @@
+    if (devinfo->ver >= 8) {
+       elk_inst_set_bits(inst, 127, 96, (uint32_t)value);
+    } else {
+-      assert(value <= (1 << 15) - 1);
+-      assert(value >= -(1 << 15));
++      if (value > INT16_MAX || value < INT16_MIN)
++         elk_note_jump_overflow();
+       elk_inst_set_bits(inst, 111, 96, (uint16_t)value);
+    }
+ }

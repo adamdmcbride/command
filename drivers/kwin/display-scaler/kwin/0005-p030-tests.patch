@@ -1,0 +1,159 @@
+KWin v6.6.2 + 0002-0004: unit test testP030Formats (autotests/test_p030_formats.cpp).
+
+Covers FormatInfo for P030, the per-plane versus whole-buffer import selection for NV12,
+P010, XYUV8888, P030 and XRGB8888, modifierListAccepts for Broadcom SAND modifiers with and
+without a column-height parameter (and non-SAND modifiers), and eglYuvHints for every
+coefficient and range. Apply after 0004: git apply 0005-p030-tests.patch
+
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index 680a773..baa883f 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -239,6 +239,17 @@ target_link_libraries(testColorspaces
+     lcms2::lcms2
+ )
+ add_test(NAME kwin-testColorspaces COMMAND testColorspaces)
++
++########################################################
++# Test P030 formats (Raspberry Pi 5 10-bit video)
++########################################################
++add_executable(testP030Formats test_p030_formats.cpp)
++target_link_libraries(testP030Formats
++    Qt::Test
++    kwin
++)
++add_test(NAME kwin-testP030Formats COMMAND testP030Formats)
++ecm_mark_as_test(testP030Formats)
+ ecm_mark_as_test(testColorspaces)
+ 
+ ########################################################
+diff --git a/autotests/test_p030_formats.cpp b/autotests/test_p030_formats.cpp
+new file mode 100644
+index 0000000..b61a654
+--- /dev/null
++++ b/autotests/test_p030_formats.cpp
+@@ -0,0 +1,124 @@
++/*
++    SPDX-FileCopyrightText: 2026 Command contributors
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++// P030 (Raspberry Pi 5 10-bit video) format handling: driver-converted YUV, EGL colour hints
++// and Broadcom SAND modifier matching (patches 0002-0004).
++
++#include <QTest>
++
++#include "core/colorspace.h"
++#include "opengl/eglbackend.h"
++#include "utils/drm_format_helper.h"
++
++using namespace KWin;
++
++class TestP030Formats : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void formatInfo();
++    void importSelection_data();
++    void importSelection();
++    void sandModifiers_data();
++    void sandModifiers();
++    void eglHints_data();
++    void eglHints();
++};
++
++void TestP030Formats::formatInfo()
++{
++    const auto info = FormatInfo::get(DRM_FORMAT_P030);
++    QVERIFY(info.has_value());
++    QCOMPARE(info->drmFormat, uint32_t(DRM_FORMAT_P030));
++    QCOMPARE(info->bitsPerColor, 10u);
++    QCOMPARE(info->alphaBits, 0u);
++    QVERIFY(!info->floatingPoint);
++}
++
++void TestP030Formats::importSelection_data()
++{
++    QTest::addColumn<uint32_t>("format");
++    QTest::addColumn<bool>("perPlane");
++    QTest::addColumn<bool>("driverConverted");
++
++    // NV12 and P010 keep KWin's per-plane import and its own shader conversion
++    QTest::addRow("NV12") << uint32_t(DRM_FORMAT_NV12) << true << false;
++    QTest::addRow("P010") << uint32_t(DRM_FORMAT_P010) << true << false;
++    QTest::addRow("XYUV8888") << uint32_t(DRM_FORMAT_XYUV8888) << true << false;
++    // P030 packs 3x10 bits in 32: only the EGL driver can convert it, as one image
++    QTest::addRow("P030") << uint32_t(DRM_FORMAT_P030) << false << true;
++    QTest::addRow("XRGB8888") << uint32_t(DRM_FORMAT_XRGB8888) << false << false;
++}
++
++void TestP030Formats::importSelection()
++{
++    QFETCH(uint32_t, format);
++    QFETCH(bool, perPlane);
++    QFETCH(bool, driverConverted);
++    const auto info = FormatInfo::get(format);
++    QVERIFY(info.has_value());
++    QCOMPARE(info->yuvConversion().has_value(), perPlane);
++    QCOMPARE(info->driverConvertedYuv(), driverConverted);
++    // a format is never both: the whole-buffer and per-plane paths are exclusive
++    QVERIFY(!(info->yuvConversion().has_value() && info->driverConvertedYuv()));
++}
++
++void TestP030Formats::sandModifiers_data()
++{
++    QTest::addColumn<QList<uint64_t>>("listed");
++    QTest::addColumn<uint64_t>("modifier");
++    QTest::addColumn<bool>("accepted");
++
++    const QList<uint64_t> vc4 = {DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_BROADCOM_SAND128};
++    QTest::addRow("exact SAND128") << vc4 << uint64_t(DRM_FORMAT_MOD_BROADCOM_SAND128) << true;
++    QTest::addRow("SAND128 column height 1088") << vc4 << uint64_t(DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(1088)) << true;
++    QTest::addRow("SAND128 column height 2176") << vc4 << uint64_t(DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(2176)) << true;
++    QTest::addRow("SAND256 not listed") << vc4 << uint64_t(DRM_FORMAT_MOD_BROADCOM_SAND256_COL_HEIGHT(1088)) << false;
++    QTest::addRow("SAND64 not listed") << vc4 << uint64_t(DRM_FORMAT_MOD_BROADCOM_SAND64_COL_HEIGHT(1088)) << false;
++    QTest::addRow("base not listed") << QList<uint64_t>{DRM_FORMAT_MOD_LINEAR} << uint64_t(DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(1088)) << false;
++    QTest::addRow("listed with height, exact") << QList<uint64_t>{DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(1088)} << uint64_t(DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(1088)) << true;
++    QTest::addRow("listed with other height") << QList<uint64_t>{DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(1088)} << uint64_t(DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(2176)) << false;
++    QTest::addRow("UIF exact") << QList<uint64_t>{DRM_FORMAT_MOD_BROADCOM_UIF} << uint64_t(DRM_FORMAT_MOD_BROADCOM_UIF) << true;
++    QTest::addRow("LINEAR not SAND") << vc4 << uint64_t(DRM_FORMAT_MOD_LINEAR) << true;
++    QTest::addRow("Intel Y tiled") << vc4 << uint64_t(I915_FORMAT_MOD_Y_TILED) << false;
++    QTest::addRow("invalid") << vc4 << uint64_t(DRM_FORMAT_MOD_INVALID) << false;
++}
++
++void TestP030Formats::sandModifiers()
++{
++    QFETCH(QList<uint64_t>, listed);
++    QFETCH(uint64_t, modifier);
++    QFETCH(bool, accepted);
++    QCOMPARE(modifierListAccepts(listed, modifier), accepted);
++}
++
++void TestP030Formats::eglHints_data()
++{
++    QTest::addColumn<YUVMatrixCoefficients>("coefficients");
++    QTest::addColumn<EncodingRange>("range");
++    QTest::addColumn<EGLint>("colorSpace");
++    QTest::addColumn<EGLint>("sampleRange");
++
++    QTest::addRow("HDR10 BT.2020 limited") << YUVMatrixCoefficients::BT2020 << EncodingRange::Limited << EGLint(EGL_ITU_REC2020_EXT) << EGLint(EGL_YUV_NARROW_RANGE_EXT);
++    QTest::addRow("SDR BT.709 limited") << YUVMatrixCoefficients::BT709 << EncodingRange::Limited << EGLint(EGL_ITU_REC709_EXT) << EGLint(EGL_YUV_NARROW_RANGE_EXT);
++    QTest::addRow("BT.709 full") << YUVMatrixCoefficients::BT709 << EncodingRange::Full << EGLint(EGL_ITU_REC709_EXT) << EGLint(EGL_YUV_FULL_RANGE_EXT);
++    QTest::addRow("BT.601 limited") << YUVMatrixCoefficients::BT601 << EncodingRange::Limited << EGLint(EGL_ITU_REC601_EXT) << EGLint(EGL_YUV_NARROW_RANGE_EXT);
++    QTest::addRow("identity: no colour space hint") << YUVMatrixCoefficients::Identity << EncodingRange::Full << EGLint(0) << EGLint(EGL_YUV_FULL_RANGE_EXT);
++}
++
++void TestP030Formats::eglHints()
++{
++    QFETCH(YUVMatrixCoefficients, coefficients);
++    QFETCH(EncodingRange, range);
++    QFETCH(EGLint, colorSpace);
++    QFETCH(EGLint, sampleRange);
++    const auto [space, sample] = eglYuvHints(coefficients, range);
++    QCOMPARE(space, colorSpace);
++    QCOMPARE(sample, sampleRange);
++}
++
++QTEST_GUILESS_MAIN(TestP030Formats)
++#include "test_p030_formats.moc"

@@ -1,0 +1,110 @@
+From: Command OS Intel GL lane
+Subject: [PATCH] i965: refuse JPEG layouts the Gen7.5 MFX cannot describe
+
+gen75_mfd.c picks the MFX_JPEG_PIC_STATE chroma type from sampling-factor ratios only, so
+layouts the hardware has no type for (FFmpeg's mjpeg yuvj444p writes every component 1x2;
+all-2x2 files) were decoded as 4:4:4 1x1 into garbage (Y PSNR 5 dB on the Iris).  New C++
+check (i965_jpeg_layout.cpp): accept grey and the seven three-component layouts MFX has
+(420, 422H_2Y, 444, 411, 422V_2Y, 422H_4Y, 422V_4Y with their exact factors), refuse the rest
+with VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT until a lossless CPU re-pack of the entropy data
+to a supported interleave exists.  Applies after 0002.
+
+diff --git a/src/i965_decoder_utils.c b/src/i965_decoder_utils.c
+index fcaadb70..0f79d90f 100644
+--- a/src/i965_decoder_utils.c
++++ b/src/i965_decoder_utils.c
+@@ -29,6 +29,7 @@
+ #include "i965_drv_video.h"
+ #include "i965_decoder_utils.h"
+ #include "i965_defines.h"
++#include "i965_jpeg_layout.h"
+ 
+ static const int fptype_to_picture_type[8][2] = {
+ 	{VC1_I_PICTURE, VC1_I_PICTURE},
+@@ -1449,7 +1450,8 @@ intel_decoder_sanity_check_input(VADriverContextP ctx,
+ 		break;
+ 
+ 	case VAProfileJPEGBaseline:
+-		vaStatus = VA_STATUS_SUCCESS;
++		vaStatus = i965_jpeg_check_layout(decode_state->pic_param ?
++			(VAPictureParameterBufferJPEGBaseline *)decode_state->pic_param->buffer : NULL);
+ 		break;
+ 
+ 	case VAProfileVP8Version0_3:
+diff --git a/src/meson.build b/src/meson.build
+index f25b6b89..5833ca86 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -69,6 +69,7 @@ sources = [
+   'i965_drv_video.c',
+   'i965_planar_image.cpp',
+   'i965_hybrid_vp8.cpp',
++  'i965_jpeg_layout.cpp',
+   'i965_encoder.c',
+   'i965_encoder_utils.c',
+   'i965_encoder_vp8.c',
+diff --git a/src/i965_jpeg_layout.cpp b/src/i965_jpeg_layout.cpp
+new file mode 100644
+index 00000000..49fc820d
+--- /dev/null
++++ b/src/i965_jpeg_layout.cpp
+@@ -0,0 +1,40 @@
++/*
++ * JPEG component layouts the Gen7.5 MFX JPEG decoder can describe.
++ *
++ * MFX_JPEG_PIC_STATE has eight fixed chroma types (gen7_mfd.h GEN7_YUV*), each with fixed
++ * sampling factors; the BSD object takes the MCU interleave from that type.  gen75_mfd.c picks
++ * the type by ratios only, so layouts such as all-components-1x2 (FFmpeg mjpeg yuvj444p) or
++ * all-2x2 were sent as 4:4:4 1x1 and decoded into garbage.  Accept exactly the layouts the
++ * hardware has; others are refused (UNSUPPORTED_RT_FORMAT) until a lossless CPU re-pack of the
++ * entropy data to a supported interleave exists.
++ */
++#include "i965_jpeg_layout.h"
++
++namespace {
++struct Layout { int h1, v1, h2, v2; };
++/* Y factors, then the (equal) Cb/Cr factors: 420, 422H_2Y, 444, 411, 422V_2Y, 422H_4Y, 422V_4Y */
++constexpr Layout kLayouts[] = {
++	{2, 2, 1, 1}, {2, 1, 1, 1}, {1, 1, 1, 1}, {4, 1, 1, 1},
++	{1, 2, 1, 1}, {2, 2, 1, 2}, {2, 2, 2, 1},
++};
++}
++
++extern "C" VAStatus
++i965_jpeg_check_layout(const VAPictureParameterBufferJPEGBaseline *pic)
++{
++	if (!pic)
++		return VA_STATUS_ERROR_INVALID_PARAMETER;
++	if (pic->num_components == 1)
++		return VA_STATUS_SUCCESS;
++	if (pic->num_components != 3)
++		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++	const auto &c = pic->components;
++	if (c[1].h_sampling_factor != c[2].h_sampling_factor ||
++	    c[1].v_sampling_factor != c[2].v_sampling_factor)
++		return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++	for (const Layout &l : kLayouts)
++		if (c[0].h_sampling_factor == l.h1 && c[0].v_sampling_factor == l.v1 &&
++		    c[1].h_sampling_factor == l.h2 && c[1].v_sampling_factor == l.v2)
++			return VA_STATUS_SUCCESS;
++	return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
++}
+diff --git a/src/i965_jpeg_layout.h b/src/i965_jpeg_layout.h
+new file mode 100644
+index 00000000..0f2aa38c
+--- /dev/null
++++ b/src/i965_jpeg_layout.h
+@@ -0,0 +1,13 @@
++/* JPEG component layouts the Gen7.5 MFX JPEG decoder can describe (MFX_JPEG_PIC_STATE). */
++#ifndef I965_JPEG_LAYOUT_H
++#define I965_JPEG_LAYOUT_H
++#include <va/va.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* VA_STATUS_SUCCESS when MFX decodes this layout as it is, else VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT. */
++VAStatus i965_jpeg_check_layout(const VAPictureParameterBufferJPEGBaseline *pic);
++#ifdef __cplusplus
++}
++#endif
++#endif

@@ -1,0 +1,63 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D picture;
+layout(binding = 1, rgba8) uniform writeonly image2D shownImage;
+layout(push_constant) uniform P { vec2 pixel; vec2 outSize; float sharpness; } pc;
+#define pixel pc.pixel
+#define sharpness pc.sharpness
+vec2 UV; vec4 COLOR;
+vec3 shown(vec3 c) { return c; }
+vec3 stored(vec3 c) { return c; }
+vec3 at(vec2 uv) { return textureLod(picture, uv, 0.0).rgb; }
+float lanczos(float x) {
+	float a = x - 4.0;
+	float b = x * a - a;
+	return b * a * a;
+}
+vec2 weigh(vec2 to, float c, float spread) {
+	float w = lanczos(dot(to, to) * 0.55 + clamp(abs(c) * spread, 0.0, 1.0));
+	return vec2(w, w * c);
+}
+float green(vec2 base, vec2 by) { return at((base + by) * pixel).g; }
+void fragment_() {
+	vec3 color = at(UV);
+	vec2 place = UV / pixel - 0.5;
+	vec2 whole = floor(place);
+	vec2 pl = place - whole;
+	vec2 base = whole + 0.5;
+	// (x0 y0 is the upper left of the four around; y: upwards of SGSR's lower row)
+	float f = green(base, vec2(0.0, 0.0));
+	float j = green(base, vec2(0.0, 1.0));
+	if (abs(f - j) + abs(color.g - j) + abs(color.g - f) > 8.0 / 255.0) {
+		float g = green(base, vec2(1.0, 0.0));
+		float k = green(base, vec2(1.0, 1.0));
+		float b = green(base, vec2(0.0, -1.0));
+		float c = green(base, vec2(1.0, -1.0));
+		float e = green(base, vec2(-1.0, 0.0));
+		float h = green(base, vec2(2.0, 0.0));
+		float i = green(base, vec2(-1.0, 1.0));
+		float l = green(base, vec2(2.0, 1.0));
+		float n = green(base, vec2(0.0, 2.0));
+		float o = green(base, vec2(1.0, 2.0));
+		float mean = (f + j + g + k) * 0.25;
+		float m = color.g - mean;
+		f -= mean; j -= mean; g -= mean; k -= mean; b -= mean; c -= mean; e -= mean; h -= mean; i -= mean; l -= mean; n -= mean; o -= mean;
+		float sum = abs(f) + abs(j) + abs(g) + abs(k) + abs(b) + abs(c) + abs(e) + abs(h) + abs(i) + abs(l) + abs(n) + abs(o);
+		float spread = 2.181818 / max(sum, 0.0001);
+		vec2 w = weigh(pl - vec2(0.0, -1.0), b, spread) + weigh(pl - vec2(1.0, -1.0), c, spread)
+				+ weigh(pl - vec2(-1.0, 0.0), e, spread) + weigh(pl, f, spread) + weigh(pl - vec2(1.0, 0.0), g, spread) + weigh(pl - vec2(2.0, 0.0), h, spread)
+				+ weigh(pl - vec2(-1.0, 1.0), i, spread) + weigh(pl - vec2(0.0, 1.0), j, spread) + weigh(pl - vec2(1.0, 1.0), k, spread) + weigh(pl - vec2(2.0, 1.0), l, spread)
+				+ weigh(pl - vec2(0.0, 2.0), n, spread) + weigh(pl - vec2(1.0, 2.0), o, spread);
+		float y = clamp((1.0 + 2.0 * sharpness) * w.y / w.x, min(min(f, j), min(g, k)), max(max(f, j), max(g, k)));
+		color = clamp(color + clamp(y - m, -23.0 / 255.0, 23.0 / 255.0), 0.0, 1.0);
+	}
+	COLOR = vec4(stored(color), 1.0);
+}
+
+void main() {
+	uvec2 g = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(g, uvec2(pc.outSize)))) return;
+	UV = (vec2(g) + 0.5) / pc.outSize;
+	fragment_();
+	imageStore(shownImage, ivec2(g), COLOR);
+}

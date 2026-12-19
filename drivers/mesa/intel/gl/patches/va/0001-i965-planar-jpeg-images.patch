@@ -1,0 +1,242 @@
+diff --git a/meson.build b/meson.build
+index 8e80cc31..e024af8c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1,5 +1,5 @@
+ project(
+-  'intel-vaapi-driver', 'c',
++  'intel-vaapi-driver', 'c', 'cpp',
+   version : '2.4.6.0',
+   meson_version : '>= 0.60.0',
+   default_options : [ 'warning_level=1',
+diff --git a/src/i965_drv_video.c b/src/i965_drv_video.c
+index 23033e1a..93a231fb 100644
+--- a/src/i965_drv_video.c
++++ b/src/i965_drv_video.c
+@@ -46,6 +46,7 @@
+ #include "intel_batchbuffer.h"
+ #include "i965_defines.h"
+ #include "i965_drv_video.h"
++#include "i965_planar_image.h"
+ #include "i965_decoder.h"
+ #include "i965_encoder.h"
+ 
+@@ -281,6 +282,12 @@ i965_image_formats_map[I965_MAX_IMAGE_FORMATS + 1] = {
+ 		I965_SURFACETYPE_YUV,
+ 		{ VA_FOURCC_P010, VA_LSB_FIRST, 24, }
+ 	},
++	/* JPEG decoder layouts (i965_planar_image.cpp) */
++	{ I965_SURFACETYPE_YUV, { VA_FOURCC_444P, VA_LSB_FIRST, 24, } },
++	{ I965_SURFACETYPE_YUV, { VA_FOURCC_422V, VA_LSB_FIRST, 16, } },
++	{ I965_SURFACETYPE_YUV, { VA_FOURCC_411P, VA_LSB_FIRST, 12, } },
++	{ I965_SURFACETYPE_YUV, { VA_FOURCC_IMC3, VA_LSB_FIRST, 12, } },
++	{ I965_SURFACETYPE_YUV, { VA_FOURCC_Y800, VA_LSB_FIRST, 8, } },
+ 	/* Secondary Formats */
+ 	{
+ 		/* [31:0] A:R:G:B 8:8:8:8 little endian */
+@@ -5076,6 +5083,9 @@ i965_CreateImage(VADriverContextP ctx,
+ 		image->data_size  = size * 2 + 2 * size2 * 2;
+ 		break;
+ 	default:
++		/* JPEG decoder layouts: 4:4:4, 4:2:2 V, 4:1:1, IMC3, grey */
++		if (i965_planar_image_layout(format->fourcc, awidth, aheight, image))
++			break;
+ 		goto error;
+ 	}
+ 
+@@ -5957,6 +5967,19 @@ i965_GetImage(VADriverContextP ctx,
+ 	rect.width = width;
+ 	rect.height = height;
+ 
++	if (obj_surface->fourcc == obj_image->image.format.fourcc &&
++		(i965_planar_image_format(obj_image->image.format.fourcc) ||
++		 obj_image->image.format.fourcc == VA_FOURCC_422H)) {
++		/* JPEG layouts: VPP cannot read them, copy the planes */
++		void *image_data = NULL;
++		va_status = i965_MapBuffer(ctx, obj_image->image.buf, &image_data);
++		if (va_status != VA_STATUS_SUCCESS)
++			return va_status;
++		va_status = i965_planar_get_image(obj_surface, obj_image, image_data, &rect);
++		VAStatus unmap = i965_UnmapBuffer(ctx, obj_image->image.buf);
++		return va_status != VA_STATUS_SUCCESS ? va_status : unmap;
++	}
++
+ 	if (HAS_ACCELERATED_GETIMAGE(i965))
+ 		va_status = i965_hw_getimage(ctx, obj_surface, obj_image, &rect);
+ 	else
+diff --git a/src/i965_drv_video.h b/src/i965_drv_video.h
+index c44c7674..957f3a96 100644
+--- a/src/i965_drv_video.h
++++ b/src/i965_drv_video.h
+@@ -52,7 +52,7 @@
+ #define I965_MAX_PROFILES                       20
+ #define I965_MAX_ENTRYPOINTS                    7
+ #define I965_MAX_CONFIG_ATTRIBUTES              32
+-#define I965_MAX_IMAGE_FORMATS                  11
++#define I965_MAX_IMAGE_FORMATS                  16
+ #define I965_MAX_SUBPIC_FORMATS                 6
+ #define I965_MAX_SUBPIC_SUM                     4
+ #define I965_MAX_SURFACE_ATTRIBUTES             32
+diff --git a/src/i965_planar_image.cpp b/src/i965_planar_image.cpp
+new file mode 100644
+index 00000000..a9b1e01c
+--- /dev/null
++++ b/src/i965_planar_image.cpp
+@@ -0,0 +1,122 @@
++/*
++ * Planar YUV VAImages for the JPEG decoder's surface layouts (Command OS, Haswell).
++ *
++ * The JPEG decoder writes 4:4:4, 4:2:2 (H and V), 4:1:1, 4:2:0 (IMC3) and grey
++ * surfaces (IMC3 for 4:2:0).  vaCreateImage only knew NV12/I420/YV12/422H/packed formats and vaGetImage
++ * only NV12/I420/YUY2 (the VEBOX/VPP path cannot read these layouts), so clients such as
++ * FFmpeg could not read a 4:4:4 or 4:2:2 JPEG decode back.  This adds the image layouts
++ * and a plane copy from the surface (the decode itself stays on the GPU).
++ *
++ * MIT licence, as the rest of intel-vaapi-driver.
++ */
++#include <cstdint>
++#include <cstring>
++
++extern "C" {
++#include "i965_drv_video.h"
++#include "i965_planar_image.h"
++}
++
++namespace {
++
++struct Sub { int cx, cy; bool chroma; };  // chroma width = w / cx, height = h / cy
++
++bool subsampling(uint32_t fourcc, Sub *s)
++{
++	switch (fourcc) {
++	case VA_FOURCC_444P: *s = {1, 1, true}; return true;
++	case VA_FOURCC_422H: *s = {2, 1, true}; return true;
++	case VA_FOURCC_422V: *s = {1, 2, true}; return true;
++	case VA_FOURCC_411P: *s = {4, 1, true}; return true;
++	case VA_FOURCC_IMC3: *s = {2, 2, true}; return true;
++	case VA_FOURCC_Y800: *s = {1, 1, false}; return true;
++	default: return false;
++	}
++}
++
++int div_up(int v, int d) { return (v + d - 1) / d; }
++
++void copy_plane(uint8_t *dst, int dst_pitch, const uint8_t *src, int src_pitch, int w, int h)
++{
++	for (int y = 0; y < h; y++)
++		std::memcpy(dst + (size_t)y * dst_pitch, src + (size_t)y * src_pitch, w);
++}
++
++} /* namespace */
++
++extern "C" bool
++i965_planar_image_format(uint32_t fourcc)
++{
++	Sub s;
++	return fourcc != VA_FOURCC_422H && subsampling(fourcc, &s);
++}
++
++extern "C" bool
++i965_planar_image_layout(uint32_t fourcc, int awidth, int aheight, VAImage *image)
++{
++	Sub s;
++	if (!subsampling(fourcc, &s))
++		return false;
++	const int size = awidth * aheight;
++	image->offsets[0] = 0;
++	image->pitches[0] = awidth;
++	if (!s.chroma) {
++		image->num_planes = 1;
++		image->data_size = size;
++		return true;
++	}
++	const int cw = awidth / s.cx, ch = aheight / s.cy, csize = cw * ch;
++	image->num_planes = 3;
++	image->pitches[1] = image->pitches[2] = cw;
++	image->offsets[1] = size;
++	image->offsets[2] = size + csize;
++	image->data_size = size + 2 * csize;
++	return true;
++}
++
++/* Copy rect of a JPEG-layout surface into an image of the same fourcc (CPU, through
++ * the GTT for tiled surfaces). */
++extern "C" VAStatus
++i965_planar_get_image(struct object_surface *obj_surface, struct object_image *obj_image,
++                      uint8_t *image_data, const VARectangle *rect)
++{
++	Sub s;
++	const VAImage &img = obj_image->image;
++	if (!obj_surface->bo || !subsampling(img.format.fourcc, &s) ||
++	    obj_surface->fourcc != img.format.fourcc)
++		return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
++	/* chroma-aligned rectangles only (what clients ask for: the whole picture) */
++	if (rect->x % s.cx || rect->y % s.cy)
++		return VA_STATUS_ERROR_INVALID_PARAMETER;
++
++	unsigned int tiling, swizzle;
++	dri_bo_get_tiling(obj_surface->bo, &tiling, &swizzle);
++	if (tiling != I915_TILING_NONE)
++		drm_intel_gem_bo_map_gtt(obj_surface->bo);
++	else
++		dri_bo_map(obj_surface->bo, 0);
++	const uint8_t *base = static_cast<const uint8_t *>(obj_surface->bo->virt);
++	if (!base)
++		return VA_STATUS_ERROR_INVALID_SURFACE;
++
++	const int pitch = obj_surface->width;
++	copy_plane(image_data + img.offsets[0] + rect->y * img.pitches[0] + rect->x, img.pitches[0],
++	           base + (size_t)rect->y * pitch + rect->x, pitch, rect->width, rect->height);
++	if (s.chroma) {
++		const int cx = rect->x / s.cx, cy = rect->y / s.cy;
++		const int cw = div_up(rect->width, s.cx), ch = div_up(rect->height, s.cy);
++		const int cpitch = obj_surface->cb_cr_pitch;
++		const uint8_t *p1 = base + (size_t)obj_surface->y_cb_offset * pitch;
++		const uint8_t *p2 = base + (size_t)obj_surface->y_cr_offset * pitch;
++		copy_plane(image_data + img.offsets[1] + cy * img.pitches[1] + cx, img.pitches[1],
++		           p1 + (size_t)cy * cpitch + cx, cpitch, cw, ch);
++		copy_plane(image_data + img.offsets[2] + cy * img.pitches[2] + cx, img.pitches[2],
++		           p2 + (size_t)cy * cpitch + cx, cpitch, cw, ch);
++	}
++
++	if (tiling != I915_TILING_NONE)
++		drm_intel_gem_bo_unmap_gtt(obj_surface->bo);
++	else
++		dri_bo_unmap(obj_surface->bo);
++	return VA_STATUS_SUCCESS;
++}
+diff --git a/src/i965_planar_image.h b/src/i965_planar_image.h
+new file mode 100644
+index 00000000..bd7788d9
+--- /dev/null
++++ b/src/i965_planar_image.h
+@@ -0,0 +1,17 @@
++/* Planar YUV VAImages for JPEG decoder surface layouts (i965_planar_image.cpp). MIT. */
++#ifndef I965_PLANAR_IMAGE_H
++#define I965_PLANAR_IMAGE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <va/va.h>
++
++struct object_surface;
++struct object_image;
++
++bool i965_planar_image_format(uint32_t fourcc);
++bool i965_planar_image_layout(uint32_t fourcc, int awidth, int aheight, VAImage *image);
++VAStatus i965_planar_get_image(struct object_surface *obj_surface, struct object_image *obj_image,
++                               uint8_t *image_data, const VARectangle *rect);
++
++#endif
+diff --git a/src/meson.build b/src/meson.build
+index 517c65ad..316da1fb 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -67,6 +67,7 @@ sources = [
+   'i965_decoder_utils.c',
+   'i965_device_info.c',
+   'i965_drv_video.c',
++  'i965_planar_image.cpp',
+   'i965_encoder.c',
+   'i965_encoder_utils.c',
+   'i965_encoder_vp8.c',

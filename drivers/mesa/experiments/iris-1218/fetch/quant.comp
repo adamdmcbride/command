@@ -1,0 +1,61 @@
+#version 460
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Nodes {vec4 quad[];} nodes;
+layout(set=0,binding=2,std430) buffer Out {uint sink[];} outv;
+layout(push_constant) uniform P { uvec2 unused; uint levels; uint walks; } p;
+// WIDE=2: 64-byte nodes, two slab tests, one level per step.
+// WIDE=4: 128-byte nodes, four slab tests, two levels per step. Same bytes.
+vec2 slab(vec4 a,vec4 b,vec3 o,vec3 inv){
+   vec3 t0=(a.xyz-o)*inv,t1=(vec3(a.w,b.xy)-o)*inv;
+   return vec2(max(max(min(t0.x,t1.x),min(t0.y,t1.y)),min(t0.z,t1.z)),
+               min(min(max(t0.x,t1.x),max(t0.y,t1.y)),max(t0.z,t1.z)));
+}
+void main(){
+   uint seed=gl_GlobalInvocationID.x*747796405u+2891336453u; float acc=0.0;
+   vec3 o=vec3(float(seed&255u),float((seed>>8)&255u),1.0), inv=vec3(1.0,0.5,0.25);
+   for(uint w=0u;w<p.walks;++w){
+      uint node=1u;
+#if WIDE==2
+      for(uint d=0u;d<p.levels;++d){
+         uint j=node*4u;
+         vec4 a=nodes.quad[j],b=nodes.quad[j+1u],c=nodes.quad[j+2u],e=nodes.quad[j+3u];
+         vec2 h0=slab(a,b,o,inv),h1=slab(vec4(b.zw,c.xy),vec4(c.zw,e.xy),o,inv);
+         uint pick=uint(h1.x<h0.x)^((floatBitsToUint(e.w)^seed)>>31);
+         seed=seed*1664525u+1013904223u; acc+=h0.y+h1.y;
+         node=node*2u+pick;
+      }
+#elif WIDE==5
+      // 64-byte node, four children, 8-bit quantized boxes (CWBVH-style): two levels per step, half the bytes of WIDE=4.
+      for(uint d=0u;d<p.levels;d+=2u){
+         uint j=node*4u;
+         vec4 h=nodes.quad[j],a=nodes.quad[j+1u],b=nodes.quad[j+2u],c=nodes.quad[j+3u];
+         uvec4 ua=floatBitsToUint(a); uvec2 ub=floatBitsToUint(b.xy);
+         float sc=abs(h.w)*(1.0/255.0)+1e-3;
+         uint best=0u; float bt=1e30; float s=0.0;
+         for(uint k=0u;k<4u;++k){
+            uint lo=(k<2u)?ua[k]:ua[k];
+            uint hi=(k==0u)?ua.z:(k==1u)?ua.w:(k==2u)?ub.x:ub.y;
+            vec3 bl=h.xyz+vec3(unpackUnorm4x8(lo).xyz)*255.0*sc;
+            vec3 bh=bl+vec3(unpackUnorm4x8(hi).xyz)*255.0*sc;
+            vec2 r=slab(vec4(bl,bh.x),vec4(bh.yz,0.0,0.0),o,inv);
+            s+=r.y; if(r.x<bt){bt=r.x;best=k;}
+         }
+         uint pick=best^((floatBitsToUint(c.w)^seed)>>30);
+         seed=seed*1664525u+1013904223u; acc+=s;
+         node=node*4u+(pick&3u);
+      }
+#else
+      for(uint d=0u;d<p.levels;d+=2u){
+         uint j=node*8u;
+         vec4 a=nodes.quad[j],b=nodes.quad[j+1u],c=nodes.quad[j+2u],e=nodes.quad[j+3u];
+         vec4 f=nodes.quad[j+4u],g=nodes.quad[j+5u],k=nodes.quad[j+6u],l=nodes.quad[j+7u];
+         vec2 h0=slab(a,b,o,inv),h1=slab(vec4(b.zw,c.xy),vec4(c.zw,e.xy),o,inv);
+         vec2 h2=slab(f,g,o,inv),h3=slab(vec4(g.zw,k.xy),vec4(k.zw,l.xy),o,inv);
+         uint pick=(uint(h1.x<h0.x)|(uint(h3.x<h2.x)<<1))^((floatBitsToUint(l.w)^seed)>>30);
+         seed=seed*1664525u+1013904223u; acc+=h0.y+h1.y+h2.y+h3.y;
+         node=node*4u+(pick&3u);
+      }
+#endif
+   }
+   outv.sink[gl_GlobalInvocationID.x]=floatBitsToUint(acc);
+}

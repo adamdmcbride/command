@@ -1,0 +1,103 @@
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 81402aa..ae3dba9 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -213,6 +213,7 @@ v3dv_job_destroy(struct v3dv_job *job)
+     * structs, so make sure we free those.
+     */
+    if (!job->is_clone) {
++      free(job->recorded_bo_handles);
+       switch (job->type) {
+       case V3DV_JOB_TYPE_GPU_CL:
+       case V3DV_JOB_TYPE_GPU_CL_INCOMPLETE:
+@@ -701,6 +702,23 @@ v3dv_cmd_buffer_finish_job(struct v3dv_cmd_buffer *cmd_buffer)
+       }
+    }
+ 
++   /* Device-address buffers arrive at submit, and suspended or secondary jobs
++    * can be patched later. Keep the regular gather path for those cases.
++    */
++   if (job->type == V3DV_JOB_TYPE_GPU_CL && job->bo_count &&
++       cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
++       !(cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) &&
++       !job->resuming && !job->suspending && !job->uses_buffer_device_address) {
++      job->recorded_bo_handles = malloc(sizeof(uint32_t) * job->bo_count);
++      if (job->recorded_bo_handles) {
++         set_foreach(job->bos, entry) {
++            const struct v3dv_bo *bo = entry->key;
++            job->recorded_bo_handles[job->recorded_bo_count++] = bo->handle;
++         }
++         assert(job->recorded_bo_count == job->bo_count);
++      }
++   }
++
+    bool suspending = job->suspending;
+    list_addtail(&job->list_link, &cmd_buffer->jobs);
+    cmd_buffer->state.job = NULL;
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index b2135a8..c7c885a 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -214,6 +214,9 @@ struct v3dv_job {
+     */
+    struct set *bos;
+    uint32_t bo_count;
++   /* Immutable snapshot for a reusable, complete primary graphics job. */
++   uint32_t *recorded_bo_handles;
++   uint32_t recorded_bo_count;
+    uint64_t bo_handle_mask;
+ 
+    struct v3dv_bo *tile_alloc;
+diff --git a/src/broadcom/vulkan/v3dv_queue.c b/src/broadcom/vulkan/v3dv_queue.c
+index 9cf4623..d45cea8 100644
+--- a/src/broadcom/vulkan/v3dv_queue.c
++++ b/src/broadcom/vulkan/v3dv_queue.c
+@@ -750,15 +750,22 @@ handle_cl_job(struct v3dv_queue *queue,
+    job_add_device_address_bos(job, queue);
+ 
+    submit.bo_handle_count = job->bo_count;
+-   uint32_t *bo_handles =
+-      (uint32_t *) malloc(sizeof(uint32_t) * submit.bo_handle_count);
+-   uint32_t bo_idx = 0;
+-   set_foreach(job->bos, entry) {
+-      struct v3dv_bo *bo = (struct v3dv_bo *)entry->key;
+-      bo_handles[bo_idx++] = bo->handle;
++   uint32_t *temporary_handles = NULL;
++   if (!job->is_clone && job->recorded_bo_handles &&
++       job->recorded_bo_count == job->bo_count) {
++      submit.bo_handles = (uintptr_t) job->recorded_bo_handles;
++   } else {
++      temporary_handles = malloc(sizeof(uint32_t) * job->bo_count);
++      if (!temporary_handles && job->bo_count)
++         return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++      uint32_t count = 0;
++      set_foreach(job->bos, entry) {
++         const struct v3dv_bo *bo = entry->key;
++         temporary_handles[count++] = bo->handle;
++      }
++      assert(count == submit.bo_handle_count);
++      submit.bo_handles = (uintptr_t) temporary_handles;
+    }
+-   assert(bo_idx == submit.bo_handle_count);
+-   submit.bo_handles = (uintptr_t)(void *)bo_handles;
+ 
+    submit.perfmon_id = job->perf ?
+       job->perf->kperfmon_ids[counter_pass_idx] : 0;
+@@ -806,7 +813,7 @@ handle_cl_job(struct v3dv_queue *queue,
+    enum v3d_queue wait_stage = needs_rcl_sync ? V3D_RENDER : V3D_BIN;
+    if (!set_multisync(&ms, sync_info, NULL, 0, NULL, queue, job,
+                      V3DV_QUEUE_CL, V3DV_QUEUE_CL, wait_stage)) {
+-      free(bo_handles);
++      free(temporary_handles);
+       return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 
+@@ -828,7 +835,7 @@ handle_cl_job(struct v3dv_queue *queue,
+       warned = true;
+    }
+ 
+-   free(bo_handles);
++   free(temporary_handles);
+    v3d_multisync_free(&ms);
+ 
+    queue->last_job_syncs.first[V3DV_QUEUE_CL] = false;

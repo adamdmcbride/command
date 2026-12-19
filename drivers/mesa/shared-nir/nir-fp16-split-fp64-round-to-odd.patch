@@ -1,0 +1,122 @@
+From: Command OS Intel GL lane
+Subject: [PATCH] nir/lower_fp16_casts: f64 -> f16 through a round-to-odd float (all rounding modes)
+
+split_f2f16_conversion narrowed the double with f2f32 (round to nearest) and
+patched the tie bit, which is only right for rtne and broke at the edges: an
+f64 beyond the float range became inf, the tie bit OR made it a NaN
+(OpenCL-CTS half vstore_half* double: 0x7c00 expected, 0xfe00 got), and rtz,
+ru and rd double-rounded.  Narrow with integer round-to-odd instead (as the
+Pi 5 Vulkan lane does in v3dv, claude/pi5-vk14 0047): a float with 13 bits
+more than a half, so the f32 -> f16 conversion with any mode rounds once.
+Only the f64 source path changes; f32 -> f16 is untouched.
+
+Host check: this narrowing followed by float_to_half_impl, against an exact
+reference, 80M doubles (random bit patterns, near half rounding boundaries,
+edges) x 4 modes: 0 wrong.
+
+diff --git a/src/compiler/nir/nir_lower_fp16_conv.c b/src/compiler/nir/nir_lower_fp16_conv.c
+index e0fabd3..db05ea3 100644
+--- a/src/compiler/nir/nir_lower_fp16_conv.c
++++ b/src/compiler/nir/nir_lower_fp16_conv.c
+@@ -166,62 +166,48 @@ float_to_half_impl(nir_builder *b, nir_def *src, nir_rounding_mode mode)
+    return nir_u2u16(b, nir_ior(b, fp16, nir_ushr_imm(b, sign, 16)));
+ }
+ 
++/* Narrow a double to a float with round-to-odd: truncate to 24 significant
++ * bits and OR the discarded (sticky) bits into the last bit.  The float keeps
++ * 13 bits more than a half, so converting it to half with any rounding mode
++ * (rtne, rtz, ru, rd) rounds once, as if from the double.  Plain f2f32 rounds
++ * to nearest first, which double-rounds (and some hardware, e.g. Haswell,
++ * does not honour other modes on f64 -> f32), so this is integer-only:
++ *  - beyond the float range: the largest odd float (sign kept), which
++ *    becomes inf or 65504 per mode, like the double would;
++ *  - nonzero below the float normal range: a tiny odd normal float
++ *    (2^-100 plus one ulp, sign kept), far below half's smallest
++ *    denormal, so it underflows per mode without meeting a denormal
++ *    flush; exact zeros stay signed zeros;
++ *  - inf stays inf and NaN stays a quiet NaN.
++ * The same step as the Pi 5 Vulkan lane's v3dv soft-fp64 lowering
++ * (claude/pi5-vk14 patch 0047), here for every driver using
++ * nir_lower_fp16_split_fp64.  f32 -> f16 conversions are untouched.
++ */
+ static nir_def *
+ split_f2f16_conversion(nir_builder *b, nir_def *src, nir_rounding_mode rnd)
+ {
+-   nir_def *tmp = nir_f2f32(b, src);
+-
+-   if (rnd == nir_rounding_mode_rtne) {
+-      /* We round down from double to half float by going through float in
+-       * between, but this can give us inaccurate results in some cases. One
+-       * such case is 0x40ee6a0000000001, which should round to 0x7b9b, but
+-       * going through float first turns into 0x7b9a instead. This is because
+-       * the first non-fitting bit is set, so we get a tie, but with the least
+-       * significant bit of the original number set, the tie should break
+-       * rounding up. The cast to float, however, turns into 0x47735000, which
+-       * when going to half still ties, but now we lost the tie-up bit, and
+-       * instead we round to the nearest even, which in this case is down.
+-       *
+-       * To fix this, we check if the original would have tied, and if the tie
+-       * would have rounded up, and if both are true, set the least
+-       * significant bit of the intermediate float to 1, so that a tie on the
+-       * next cast rounds up as well. If the rounding already got rid of the
+-       * tie, that set bit will just be truncated anyway and the end result
+-       * doesn't change.
+-       *
+-       * Another failing case is 0x40effdffffffffff. This one doesn't have the
+-       * tie from double to half, so it just rounds down to 0x7bff (65504.0),
+-       * but going through float first, it turns into 0x477ff000, which does
+-       * have the tie bit for half set, and when that one gets rounded it
+-       * turns into 0x7c00 (Infinity).
+-       * The fix for that one is to make sure the intermediate float does not
+-       * have the tie bit set if the original didn't have it.
+-       *
+-       * For the RTZ case, we don't need to do anything, as the intermediate
+-       * float should be ok already.
+-       */
+-      int significand_bits16 = 10;
+-      int significand_bits32 = 23;
+-      int significand_bits64 = 52;
+-      int f64_to_16_tie_bit = significand_bits64 - significand_bits16 - 1;
+-      int f32_to_16_tie_bit = significand_bits32 - significand_bits16 - 1;
+-      uint64_t f64_rounds_up_mask = ((1ULL << f64_to_16_tie_bit) - 1);
+-
+-      nir_def *would_tie = nir_iand_imm(b, src, 1ULL << f64_to_16_tie_bit);
+-      nir_def *would_rnd_up = nir_iand_imm(b, src, f64_rounds_up_mask);
+-
+-      nir_def *tie_up = nir_b2i32(b, nir_ine_imm(b, would_rnd_up, 0));
+-
+-      nir_def *break_tie = nir_bcsel(b,
+-                                     nir_ine_imm(b, would_tie, 0),
+-                                     nir_imm_int(b, ~0),
+-                                     nir_imm_int(b, ~(1U << f32_to_16_tie_bit)));
+-
+-      tmp = nir_ior(b, tmp, tie_up);
+-      tmp = nir_iand(b, tmp, break_tie);
+-   }
+-
+-   return tmp;
++   (void)rnd;
++   nir_def *lo = nir_unpack_64_2x32_split_x(b, src);
++   nir_def *hi = nir_unpack_64_2x32_split_y(b, src);
++   nir_def *sign = nir_iand_imm(b, hi, 0x80000000u);
++   nir_def *exp = nir_iand_imm(b, nir_ushr_imm(b, hi, 20), 0x7ff);
++   nir_def *man_hi = nir_iand_imm(b, hi, 0xfffff);
++   nir_def *e32 = nir_iadd_imm(b, exp, 127 - 1023);
++   nir_def *man32 = nir_ior(b, nir_ishl_imm(b, man_hi, 3), nir_ushr_imm(b, lo, 29));
++   nir_def *sticky = nir_b2i32(b, nir_ine_imm(b, nir_iand_imm(b, lo, 0x1fffffff), 0));
++   nir_def *normal = nir_ior(b, nir_ior(b, sign, nir_ishl_imm(b, e32, 23)),
++                             nir_ior(b, man32, sticky));
++   nir_def *man_nonzero = nir_ine_imm(b, nir_ior(b, man_hi, lo), 0);
++
++   nir_def *r = nir_bcsel(b, nir_ige_imm(b, e32, 255),
++                          nir_ior_imm(b, sign, 0x7f7fffffu), normal);
++   nir_def *tiny = nir_bcsel(b, nir_ior(b, nir_ine_imm(b, exp, 0), man_nonzero),
++                             nir_ior_imm(b, sign, (27u << 23) | 1u), sign);
++   r = nir_bcsel(b, nir_ile_imm(b, e32, 0), tiny, r);
++   nir_def *nan_inf = nir_ior(b, nir_ior_imm(b, sign, 0x7f800000u),
++                              nir_bcsel(b, man_nonzero, nir_imm_int(b, 0x400000),
++                                        nir_imm_int(b, 0)));
++   return nir_bcsel(b, nir_ieq_imm(b, exp, 0x7ff), nan_inf, r);
+ }
+ 
+ static bool

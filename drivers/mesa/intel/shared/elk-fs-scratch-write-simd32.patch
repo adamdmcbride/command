@@ -1,0 +1,27 @@
+From: Command OS Intel GL lane
+Subject: [PATCH] intel/elk: SIMD32 NoMask scratch writes in two 16-wide halves
+
+A force_writemask_all spill in a SIMD32 shader took lower_size = 32 and built a
+32-wide MRF region (elk_uvec_mrf(32)), which asserts in elk_vecn_reg ("Invalid
+register width"): OpenCL-CTS subgroups/subgroup_functions_extended_types on
+Haswell. Write it as two 16-wide halves like the non-NoMask case.
+
+diff --git a/src/intel/compiler/elk/elk_fs_generator.cpp b/src/intel/compiler/elk/elk_fs_generator.cpp
+index 587223b..cc1fb79 100644
+--- a/src/intel/compiler/elk/elk_fs_generator.cpp
++++ b/src/intel/compiler/elk/elk_fs_generator.cpp
+@@ -1272,10 +1272,11 @@ elk_fs_generator::generate_scratch_write(elk_fs_inst *inst, struct elk_reg src)
+    /* The 32-wide messages only respect the first 16-wide half of the channel
+     * enable signals which are replicated identically for the second group of
+     * 16 channels, so we cannot use them unless the write is marked
+-    * force_writemask_all.
++    * force_writemask_all.  Even then the payload MOV into the MRF cannot be
++    * wider than 16 (there is no 32-wide register region), so a SIMD32
++    * NoMask spill is written as two 16-wide halves.
+     */
+-   const unsigned lower_size = inst->force_writemask_all ? inst->exec_size :
+-                               MIN2(16, inst->exec_size);
++   const unsigned lower_size = MIN2(16, inst->exec_size);
+    const unsigned block_size = 4 * lower_size / REG_SIZE;
+    assert(inst->mlen != 0);
+ 
