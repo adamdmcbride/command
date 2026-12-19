@@ -185,3 +185,10 @@ Not a fault: `ces.exe` "disappearing" was the first install failing on a folder 
   check, tool events and uninstall all passed.
 - PC, after publishing: a real 0.3.0 install downloaded from GitHub found 0.3.1, downloaded and verified it, switched on restart
   (the launcher too), reported no further update, played a game and uninstalled. The 0.3.1 Setup from GitHub matched `SHA256SUMS`.
+
+## Packaging needs the engine kit's Godot revision
+
+`studio-package` refuses to package an engine with no record of the Godot it was built from. It reads
+`STUDIO_GODOT_REVISION`, or else a `godot_revision` file beside the engine (`--engine`), and that revision must match
+`tools/command-godot/GodotRevision`. The Windows kit build writes the file. 0.3.0 and 0.3.1 were packaged before this check
+existed: their `kit_godot` is empty. Their kit was built from `13c17c4d7`, the pin.

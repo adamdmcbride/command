@@ -52,13 +52,16 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// The source this release is made from is not behind (R-0693).
-fn freshness(studio: &Path) -> Result<Value, String> {
+fn freshness(studio: &Path, engine: &Path) -> Result<Value, String> {
     let head = git(&["rev-parse", "HEAD"], studio)?;
     let main = git(&["rev-parse", "main"], studio)?;
     let has_main = Command::new("git").args(["merge-base", "--is-ancestor", "main", "HEAD"]).current_dir(studio).status().map_err(|e| e.to_string())?.success();
     let dirty = !git(&["status", "--porcelain", "--untracked-files=no"], studio)?.is_empty();
     let pin = std::fs::read_to_string(studio.join("../tools/command-godot/GodotRevision")).unwrap_or_default().trim().to_string();
-    let kit_pin = std::env::var("STUDIO_GODOT_REVISION").unwrap_or_default();
+    // which Godot the engine was built from: STUDIO_GODOT_REVISION, else the godot_revision file beside the engine
+    let beside = engine.parent().map(|dir| dir.join("godot_revision")).unwrap_or_default();
+    let kit_pin = std::env::var("STUDIO_GODOT_REVISION").ok().filter(|r| !r.trim().is_empty())
+        .or_else(|| std::fs::read_to_string(&beside).ok()).unwrap_or_default().trim().to_string();
     let mut problems = Vec::new();
     if !has_main {
         problems.push(format!("HEAD {head} does not contain main {main}: merge main first"));
@@ -66,7 +69,9 @@ fn freshness(studio: &Path) -> Result<Value, String> {
     if dirty {
         problems.push("uncommitted changes in the checkout: commit what is packaged".to_string());
     }
-    if !kit_pin.is_empty() && kit_pin != pin {
+    if kit_pin.is_empty() {
+        problems.push(format!("no record of which Godot the engine was built from: set STUDIO_GODOT_REVISION or write it to {}", beside.display()));
+    } else if !pin.starts_with(&kit_pin) && !kit_pin.starts_with(&pin) {
         problems.push(format!("the engine kit was built from Godot {kit_pin}, the pin is {pin}"));
     }
     Ok(json!({ "head": head, "main": main, "contains_main": has_main, "dirty": dirty, "godot_pin": pin, "kit_godot": kit_pin, "problems": problems }))
@@ -93,7 +98,7 @@ fn run() -> Result<(), String> {
     if !studio.join("app/main.gd").is_file() {
         return Err("run this in the studio folder (studio/)".into());
     }
-    let fresh = freshness(&studio)?;
+    let fresh = freshness(&studio, &engine)?;
     let problems = fresh["problems"].as_array().cloned().unwrap_or_default();
     if !problems.is_empty() && !allow_behind {
         return Err(format!("the source is not current:\n  {}", problems.iter().map(|p| p.as_str().unwrap_or("")).collect::<Vec<_>>().join("\n  ")));
