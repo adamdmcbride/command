@@ -7,6 +7,15 @@ through the studio's own tools. The engine exists for four things:
 - **The best quality**: modern lighting (ray and path tracing, global illumination), effects and animation, chosen automatically for each machine.
 - **The newest technology**: built on the latest engine, graphics and AI work, kept current.
 - **Making games easy to build**: one program, no editor needed; describe the game, and the AI does the building, testing and packaging.
+- **Any device, any platform**: from a Raspberry Pi to a gaming PC, on Mac, Windows, Linux, phones and the web.
+
+**How it adapts.** A new adaptive graph measures what each machine's hardware can do. It then picks the renderers, effects and
+techniques that give the best picture while holding the frame rate, and it keeps adjusting as the game runs.
+
+**Open source first, the fastest driver when it is better.** Everything runs through an open-source Mesa Vulkan layer. Where a native
+driver (Metal, DirectX 12 or another) gives better quality or fps, the layer hands that work to it. The goal is to do this in
+real time, with both running at once, even within the same frame. Today the Mesa path runs on Windows (through DirectX 12) and on
+the Mac; handing work to native drivers within one frame is in progress.
 
 **Windows**: download the Setup file from [Releases](../../releases). It updates itself. It asks before sending anonymous
 performance and crash logs, and never sends your prompts, games or files.
