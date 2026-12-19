@@ -1,5 +1,18 @@
 # Command Engine Studio
 
+**An AI-first game engine.** You say what you want; an AI (Claude, Codex or another agent) builds, plays, checks and fixes the game
+through the studio's own tools. The engine exists for four things:
+
+- **The best frame rate**: 60 fps is the floor on every machine, from a Raspberry Pi to a desktop, with quality adjusting itself to hold it.
+- **The best quality**: modern lighting (ray and path tracing, global illumination), effects and animation, chosen automatically for each machine.
+- **The newest technology**: built on the latest engine, graphics and AI work, kept current.
+- **Making games easy to build**: one program, no editor needed; describe the game, and the AI does the building, testing and packaging.
+
+**Windows**: download the Setup file from [Releases](../../releases). It updates itself. It asks before sending anonymous
+performance and crash logs, and never sends your prompts, games or files.
+
+## For developers
+
 One program, `ces`: a game engine that an AI drives. Plan: `docs/COMMAND_ENGINE_STUDIO_PLAN.md`.
 
 - `src/` (Rust): `tools/` (an MCP server, `ces mcp`, and the same tools on the command line, `ces play '{"steps":[...]}'`),
@@ -28,9 +41,9 @@ If `ces` itself runs in a sandbox, that one holds its games in place of this. Wi
 Limits today: the studio runs on macOS on Apple Silicon; its games also on iPhone, iPad, Apple TV, Windows and in browsers. Physics does not sit behind Godot's body nodes (those use Jolt:
 `physics/3d/physics_engine="Jolt Physics"`).
 
-Known fault in the Godot fork (9ff4d4b22, also the 5e9eb3201 build): on Metal with Forward+, a scene of one sun, a floor and a
+Known fault in our Godot build (9ff4d4b22, also the 5e9eb3201 build): on Metal with Forward+, a scene of one sun, a floor and a
 box gets no sun shadow. Stock Godot, the Mobile renderer and Vulkan draw it. New games turn the ray-traced sun off
-(`rendering/lights_and_shadows/directional_shadow/ray_traced=false`) until the fork is fixed.
+(`rendering/lights_and_shadows/directional_shadow/ray_traced=false`) until that is fixed.
 
 Licence: the GNU GPL, version 3 or any later one (`LICENSE`), with others' work as `THIRD_PARTY.md` lists. Code that is GPL "v2 or later" (Command's
 `sim/`, Recoil's) may come in; code that is version 2 alone may not, as some of what is already here (Apache-2.0) does not go with it.
