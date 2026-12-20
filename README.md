@@ -92,9 +92,23 @@ following commands create a separate checkout from the local Git objects.
 The destination must be new.
 
 ```sh
+# Requires Rust, Git, Python, SCons, CMake, Bun, Xcode and LLVM with wasm32.
+rustup target add wasm32-unknown-unknown
+cargo fetch --locked --manifest-path studio/Cargo.toml
+cargo fetch --locked --manifest-path studio/engine/host/Cargo.toml
+git clone https://github.com/godotengine/godot-cpp.git ../studio-cpp
+git -C ../studio-cpp checkout --detach 7d69bf214ce5f4bd2a75ce9047f606bdd536e679
+export GODOT_CPP="$PWD/../studio-cpp"
+export GODOT_API="$GODOT_CPP/gdextension/extension_api-4-8.json"
+export CLANG="$(brew --prefix llvm)/bin/clang"
 rustc --edition 2021 tools/command-godot/checkout.rs -o ../checkout-godot
 ../checkout-godot ../studio-godot
 root="$PWD"
+# The first Mac kit extracts the link command before the binding exists.
+export COMMAND_LIBS="$(mktemp -d)"
+for lib in command_binding command godot-cpp; do
+  ar rcs "$COMMAND_LIBS/lib$lib.a"
+done
 (cd ../studio-godot && "$root/studio/engine/kit.sh" mac)
 KIT="$root/../studio-godot/bin/kit" studio/build.sh mac
 ```
