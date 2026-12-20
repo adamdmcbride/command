@@ -475,7 +475,7 @@ pub fn tile_pass(project: &Path, renderer: &str) -> Vec<String> {
 
 // Even graphics=keep must select the requested backend. Mesa owns the cache on
 // this route because loading the engine pipeline cache crashed V3DV on restart.
-fn route_cfg(method: &str) -> String {
+pub(super) fn route_cfg(method: &str) -> String {
     format!(r#"; made by ces build pi
 [rendering]
 renderer/rendering_method="{method}"

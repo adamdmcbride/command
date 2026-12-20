@@ -299,12 +299,55 @@ pub fn linux(project: &Path, kind: &str) -> Result<Value, String> {
     linux_from(project, kind, &program)
 }
 
+// The ARM64 package targets Pi 5. Mobile leaves only one varying for
+// custom shaders, while the One renderer packs them before its own.
+fn renderer_lines(text: &str) -> Vec<&str> {
+    let mut rendering = false;
+    text.lines().filter_map(|line| {
+        let line = line.trim();
+        if line.starts_with('[') { rendering = line == "[rendering]"; }
+        let line = if rendering { line } else { line.strip_prefix("rendering/")? };
+        let key = line.split_once('=')?.0.trim();
+        (key == "renderer/rendering_method" || key.starts_with("renderer/rendering_method.")).then_some(line)
+    }).collect()
+}
+
+fn arm_settings(project: &Path) -> Result<Option<String>, String> {
+    let overrides = project.join("override.cfg");
+    if overrides.exists() {
+        let text = own::read_text(&overrides).map_err(|e| e.to_string())?;
+        let lines = renderer_lines(&text);
+        if !lines.is_empty() {
+            return Ok(Some(format!("[rendering]\n{}\n", lines.join("\n"))));
+        }
+    }
+    let text = own::read_text(&project.join("project.godot")).map_err(|e| e.to_string())?;
+    Ok(renderer_lines(&text).is_empty().then(|| pi::route_cfg("one")))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn default_one(project: &Path) -> bool {
+    matches!(arm_settings(project), Ok(Some(cfg)) if cfg == pi::route_cfg("one"))
+}
+
 fn linux_from(project: &Path, kind: &str, program: &Path) -> Result<Value, String> {
     let (folder, bench, end, mut problems) = start(project, kind)?;
     let out = bench.path("out");
     let profile = if kind == "linux-arm" { "a76" } else { "avx2" };
     let profiles = stage_linux(program, &out.join("Game"), &end.join("Game"), profile)?;
-    pack(project, &folder, &out.join("Game.pck"), &[], &mut problems)?;
+    let mut more = Vec::new();
+    let settings = if kind == "linux-arm" { arm_settings(project)? } else { None };
+    if let Some(settings) = settings {
+        // CPU profile launchers pass --main-pack, so an override.cfg inside
+        // the pack may be skipped. Apply defaults to the packed project only.
+        let file = folder.join("linux-arm-project.cfg");
+        let mut text = own::read_text(&project.join("project.godot")).map_err(|e| e.to_string())?;
+        text.push('\n');
+        text.push_str(&settings);
+        own::write(&file, text)?;
+        more.push(("project.godot", file));
+    }
+    pack(project, &folder, &out.join("Game.pck"), &more, &mut problems)?;
     own::copy_all(&out, &end)?;
     profiles.check(&end.join("Game"))?;
     Ok(json!({"folder": end, "problems": problems}))
@@ -481,6 +524,22 @@ mod tests {
         executable(&b.path("other/linux-arm/game.portable"), "abc");
         symlink("game.portable", b.path("other/linux-arm/game")).unwrap();
         assert!(linux_program(&b.path("other"), "linux-arm").is_err());
+    }
+
+    #[test]
+    fn pi_renderer_is_only_a_default() {
+        let b = Bench::new().unwrap();
+        let p = b.path("demo");
+        own::write(&p.join("project.godot"), "[rendering]\n").unwrap();
+        assert_eq!(arm_settings(&p).unwrap(), Some(pi::route_cfg("one")));
+        own::write(&p.join("project.godot"), "[rendering]\nrenderer/rendering_method=\"mobile\"\n").unwrap();
+        assert!(arm_settings(&p).unwrap().is_none());
+        own::write(&p.join("project.godot"), "[rendering]\n").unwrap();
+        own::write(&p.join("override.cfg"), "[display]\nwindow/size/viewport_width=800\n").unwrap();
+        assert_eq!(arm_settings(&p).unwrap(), Some(pi::route_cfg("one")));
+        let cfg = "[rendering]\nrenderer/rendering_method.linux = \"mobile\"\n";
+        own::write(&p.join("override.cfg"), cfg).unwrap();
+        assert_eq!(arm_settings(&p).unwrap().as_deref(), Some(cfg));
     }
 
     #[test]

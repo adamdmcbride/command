@@ -782,6 +782,10 @@ impl Game {
         if options.headless {
             start.arg("--headless");
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !options.headless && super::kits::default_one(project) {
+            start.args(["--rendering-method", "one"]);
+        }
         if !options.live {
             start.args(["--fixed-fps", "60", "--disable-vsync"]);
         }

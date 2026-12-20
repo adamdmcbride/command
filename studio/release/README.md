@@ -20,7 +20,7 @@ and on Debian install the newer package with apt. Remove the Debian package with
 Use `ces help` to see the tools, `ces mcp` for agent access and `ces build` in a project
 to export for this computer. JavaScript projects can also export a browser page with
 `ces build '{"kind":"page"}'`. Other targets require separate kits. The ARM64 package
-builds ordinary Linux ARM64 games. Pi-specific cooking and V3DV verification use the
+uses the One renderer for ARM64 exports unless a project explicitly selects a renderer. Pi-specific cooking and V3DV verification use the
 separate pi kit. The Pi window needs X11 or Xwayland and a working Vulkan driver. Windows uses the computer's Vulkan driver. Mac exports preserve the
 app-local Mesa kit.
 
