@@ -71,6 +71,16 @@ fn switch_all_platforms() {
         let main = fs::read_to_string(root.join("main/main.cpp")).unwrap();
         assert_eq!(mode.contains("Iris(R) Graphics 5100 (HSW GT3)"), target == "linux");
         assert_eq!(main.contains("OneMode::allow_default_method()"), target == "linux");
+        assert_eq!(main.contains("inferred_vulkan_method"), target == "pi");
+        if target == "pi" {
+            // Driver validation needs a concrete method. Resolve the project's
+            // One renderer only after active feature overrides are registered.
+            let infer = main.find("inferred_vulkan_method = rendering_driver == \"vulkan\"").unwrap();
+            let defaults = main.find("GLOBAL_DEF_RST_BASIC(\"rendering/renderer/rendering_method.mobile\"").unwrap();
+            let project = main.find("if (inferred_vulkan_method && String(GLOBAL_GET(\"rendering/renderer/rendering_method\")) == \"one\")").unwrap();
+            let recover = main.find("GraphicsRecovery::begin(").unwrap();
+            assert!(infer < defaults && defaults < project && project < recover);
+        }
         let shader =
             fs::read_to_string(rd.join("shaders/effects/rt_shadow_denoiser.glsl")).unwrap();
         let allocator = fs::read_to_string(rd.join("effects/rt_shadow_denoiser.cpp")).unwrap();

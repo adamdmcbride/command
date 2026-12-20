@@ -1,4 +1,4 @@
-# Studio 0.5.0 desktop preview
+# Studio 0.5.1 desktop release
 
 Download the package for your computer from [GitHub Releases](https://github.com/adamdmcbride/command/releases).
 Compare the file's SHA-256 with the release checksums before installing. Use trusted projects only.
@@ -8,14 +8,14 @@ The Windows and Linux editions run game code with your account's permissions.
 | --- | --- | --- |
 | Windows x64 | Run the Setup executable. The separate ZIP is the updater payload. | Start Command Engine Studio. The CLI is ces.exe in the version folder. |
 | Apple Silicon, macOS 27.2+ | Open the disk image and drag the app to Applications. | Open Command Engine Studio. Its executable in Contents/MacOS doubles as the CLI. |
-| Debian x86-64, Haswell or newer | Run `sudo apt install ./command-engine-studio_0.5.0-1_amd64.deb` | Open the desktop entry or run `ces`. |
-| Debian 13 ARM64, Cortex-A76 including Pi 5 | Run `sudo apt install ./command-engine-studio_0.5.0_arm64.deb` | Open the desktop entry or run `ces`. |
+| Debian x86-64, Haswell or newer | Run `sudo apt install ./command-engine-studio_0.5.1_amd64.deb` | Open the desktop entry or run `ces`. |
+| Debian 13 ARM64, Cortex-A76 including Pi 5 | Run `sudo apt install ./command-engine-studio_0.5.1_arm64.deb` | Open the desktop entry or run `ces`. |
 
-The Windows preview is unsigned. The Mac preview is ad hoc signed and lacks Apple notarization.
-Managed computers or operating system policy may prevent launching either preview.
+The Windows package is unsigned. The Mac package is ad hoc signed and lacks Apple notarization.
+Managed computers or operating system policy may prevent launching either package.
 Windows checks the stable GitHub feed. Install previews manually. On macOS replace the app,
 and on Debian install the newer package with apt. Remove the Debian package with
-`sudo apt remove command-engine-studio`. The preview has no log upload endpoint.
+`sudo apt remove command-engine-studio`. The release has no log upload endpoint.
 
 Use `ces help` to see the tools, `ces mcp` for agent access and `ces build` in a project
 to export for this computer. JavaScript projects can also export a browser page with
@@ -25,11 +25,12 @@ separate pi kit. The Pi window needs X11 or Xwayland and a working Vulkan driver
 app-local Mesa kit.
 
 On a Pi 5, start an exported ARM64 game with `./Game`. The default 3D starter uses
-One lean. Passing only `--rendering-driver vulkan` overrides the project renderer
-and can trigger a Mobile shader error. To select Vulkan explicitly for that starter,
-pass `--rendering-method one --rendering-driver vulkan` together.
+One lean. With 0.5.1, `./Game --rendering-driver vulkan` also keeps the project's
+One renderer. Re-export games made with an earlier version to update the player.
+On a standard Debian installation, an explicit `--rendering-method` still takes precedence.
+A managed Command OS graphics configuration may require One and Vulkan.
 
-The Debian revision `0.5.0-1` applies only to x86-64. On Intel Iris 5100 with a
+On Linux x86-64 with an Intel Iris 5100 and a
 working HasVK Vulkan driver, the default renderer automatically uses lean lighting.
 Re-export games to include the new player. The package does not install a custom driver.
 
@@ -97,12 +98,12 @@ C++ profiles use [studio/inference](../inference) and the checkpoint list there.
 
 ## Mac graphics
 
-This preview uses the Vulkan SDK 1.4.363.1 loader and the Apple Silicon build of
+This release uses the Vulkan SDK 1.4.363.1 loader and the Apple Silicon build of
 [Mesa KosmicKrisp](../../drivers/mesa/mac-windows-forks/README.md) at 2a27efacd09.
 The driver's minimum OS sets the minimum for the disk image. Use the
 [Mac kit instructions](../engine/MAC_MESA.md) with the matching graph, development
 ICD and distribution notices. Preserve the signed graphics libraries when exporting
-the Studio window. The preview uses a single arm64 executable. It does not change
+the Studio window. The release uses a single arm64 executable. It does not change
 the local development selector or its CPU profile requirements.
 
 ## Build the Linux packages
@@ -145,8 +146,6 @@ cargo run --locked --offline --release --manifest-path release/launcher/Cargo.to
   --bin studio-linux -- "$target" "target/$target/ces" "$COMMAND_KITS/$target/game" "stage-$target"
 ```
 
-For the x86-64 Debian revision, change only the `Version` line of
-`stage-linux/DEBIAN/control` from `0.5.0` to `0.5.0-1`. Leave the ARM64 version at `0.5.0`.
 On Debian, preserve the symlink and modes when transferring the stage directory and run
 `dpkg-deb --root-owner-group --build stage-linux .` or substitute stage-pi. Verify the
 package after extraction as an ordinary user, including the window, project check,
@@ -177,5 +176,5 @@ release/launcher/target/release/studio-package \
   --engine "$COMMAND_KITS/windows/game.exe" \
   --tools "$PWD/target/x86_64-pc-windows-gnu/release/command-tools.exe" \
   --launcher "$PWD/release/launcher/target/x86_64-pc-windows-gnu/release/command-studio.exe" \
-  --out "$PWD/dist/preview-0.5.0" --version 0.5.0 --kits "$COMMAND_KITS"
+  --out "$PWD/dist/0.5.1" --version 0.5.1 --kits "$COMMAND_KITS"
 ```

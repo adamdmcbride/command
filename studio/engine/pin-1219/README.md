@@ -54,6 +54,16 @@ To check all eight targets against a clean checkout, run
 `COMMAND_FORK_SOURCE=/path/to/fork cargo test --locked --offline --manifest-path studio/engine/host/Cargo.toml --test pin -- --ignored`
 from the repository root.
 
+## Pi 5 Vulkan selection
+
+The Pi patch preserves a project's One renderer when only the Vulkan driver
+is specified. It leaves explicit renderer choices intact. To test, export
+the default 3D starter from the ARM64 package. Run its player once without
+renderer arguments and again with only `--rendering-driver vulkan`. Require
+the V3D Vulkan device, `One mode: lean core`, clean exits and no shader or
+pipeline errors on both launches. An explicit Mobile selection should
+remain Mobile. The Studio window can use Mobile for its 2D interface.
+
 ## Composition and rollback
 
 The port reconciles the integrated RT fork with the fully patched old

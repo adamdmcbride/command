@@ -62,8 +62,12 @@ build still uses the graphics card's own Vulkan driver. On top of that, our Mesa
   - batching Vulkan submissions into single Metal commits
   - a GPU-picking service
 
-**Windows**: download the Setup file from [Releases](https://github.com/adamdmcbride/command/releases). It updates itself. It asks before sharing
-performance and crash logs, and never sends your prompts, games or files.
+## Install Studio
+
+Choose a [Studio release](https://github.com/adamdmcbride/command/releases)
+for Windows x64, Apple Silicon, Debian x86-64 or Debian ARM64 including Raspberry Pi 5.
+Windows Setup includes the updater. See the [desktop guide](studio/release/README.md)
+for installation, graphics requirements and optional AI tools.
 
 **Full feature list:** [`docs/STUDIO_FEATURES.md`](docs/STUDIO_FEATURES.md).
 

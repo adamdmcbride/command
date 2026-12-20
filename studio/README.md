@@ -126,7 +126,7 @@ build still uses the graphics card's own Vulkan driver. On top of that, our Mesa
   - a GPU-picking service
 
 See [desktop packages](release/README.md) for installation, platform limits and build instructions.
-The Windows updater checks stable GitHub releases. The preview has no log upload endpoint.
+The Windows updater checks stable GitHub releases. The release has no log upload endpoint.
 
 ## For developers
 
