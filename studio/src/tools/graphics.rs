@@ -112,6 +112,12 @@ impl Kit {
 // The trusted exporter build pins each copied executable independently.
 // No project, kit metadata or runtime environment can supply these digests.
 pub(super) fn export_windows(program: &Path, output: &Path) -> Result<(), String> {
+    // The public Windows tools are built after the system-Vulkan player.
+    // Its digest is part of the tools binary, never read from the install.
+    #[cfg(windows)]
+    if let Some(pin) = option_env!("COMMAND_WINDOWS_SYSTEM_VULKAN_SHA256") {
+        return system_player(program, output, pin);
+    }
     let release = [
         ("standalone", option_env!("COMMAND_WINDOWS_STANDALONE_SHA256").unwrap_or("")),
         ("launcher", option_env!("COMMAND_WINDOWS_LAUNCHER_SHA256").unwrap_or("")),
@@ -123,6 +129,16 @@ pub(super) fn export_windows(program: &Path, output: &Path) -> Result<(), String
         ("vulkan_dzn.dll", "4ef5defbf2ddedfd891d44ef5b7773fb69aea4bfd60cd08b0e21051a009af0e9"),
     ];
     stage_windows(program, output, &release, pins)
+}
+
+#[cfg(any(windows, test))]
+fn system_player(program: &Path, output: &Path, pin: &str) -> Result<(), String> {
+    for file in [program.with_added_extension("profiles"), program.with_file_name("dzn"), output.with_file_name("dzn")] {
+        if file.try_exists().map_err(|e| e.to_string())? {
+            return Err("system Vulkan requires a standalone player without a Dozen kit".into());
+        }
+    }
+    verify_digest(output, &Value::from(pin), "system Vulkan player")
 }
 
 fn stage_windows(program: &Path, output: &Path, release: &[(&str, &str)], pins: [(&str, &str); 2]) -> Result<(), String> {
@@ -198,6 +214,17 @@ mod tests {
 
     fn player(version: &str) -> String {
         format!("MZ{version}.custom_build CES_DOZEN_V1 refused: ONE_FRAME_REFUSED {} {}", PAIR[0].1, PAIR[1].1)
+    }
+
+    #[test]
+    fn system_vulkan_pins_the_copied_standalone_player() {
+        let (_bench, kit, out) = fixture();
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(system_player(&kit, &out, sha).is_err());
+        own::write(&out, "abc").unwrap();
+        system_player(&kit, &out, sha).unwrap();
+        provision(&kit);
+        assert!(system_player(&kit, &out, sha).is_err());
     }
 
     #[test]

@@ -125,8 +125,8 @@ build still uses the graphics card's own Vulkan driver. On top of that, our Mesa
   - batching Vulkan submissions into single Metal commits
   - a GPU-picking service
 
-**Windows**: download the Setup file from [Releases](../../releases). It updates itself. It asks before sending anonymous
-performance and crash logs, and never sends your prompts, games or files.
+See [desktop packages](release/README.md) for installation, platform limits and build instructions.
+The Windows updater checks stable GitHub releases. The preview has no log upload endpoint.
 
 ## For developers
 
@@ -153,9 +153,9 @@ A game that `ces` runs (`play`, `check`, `model`, an import) is shut in by macOS
 its own folder only (not its notes to agents, nor links), and Metal's cache of shaders; read that, the system and no one's files; start no programs; talk to this Mac only.
 Not shut in: a game that `build` made, as any app; what a game uses up of the machine's time and memory; other servers on this Mac, which it can reach; what it shows or says (what a person playing says
 is asked by `ces` itself, in a window of the system's). `ces`'s own reading and writing goes through no link in a game (`src/tools/own.rs`).
-If `ces` itself runs in a sandbox, that one holds its games in place of this. Windows and phones only run built games.
+If `ces` itself runs in a sandbox, that one holds its games in place of this. Only open trusted projects on Windows and Linux, where game code runs with your permissions.
 
-Limits today: the studio runs on macOS on Apple Silicon; its games also on iPhone, iPad, Apple TV, Windows and in browsers. Physics does not sit behind Godot's body nodes (those use Jolt:
+The Studio desktop targets are Apple Silicon, Windows x64 and Linux x86-64 and ARM64. Apple mobile and TV targets require separate export kits. Physics does not sit behind Godot's body nodes (those use Jolt:
 `physics/3d/physics_engine="Jolt Physics"`).
 
 Known fault in our Godot build (9ff4d4b22, also the 5e9eb3201 build): on Metal with Forward+, a scene of one sun, a floor and a

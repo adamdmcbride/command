@@ -177,12 +177,14 @@ pub(super) fn app(project: &Path, runtime: &Path, target: Option<(&str, &str)>, 
         return Err("Mac profile roster changed during export".into());
     }
     let name_xml = xml(&name);
+    // The Apple Silicon Mesa driver shipped with 0.4 targets macOS 27.2.
+    let minimum = if arch == "arm64" && graphics.is_some() { "27.2" } else { "13.0" };
     let (version, id) = (xml(&version(project)), id(&name));
     own::write(&contents.join("Info.plist"), format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
         <plist version=\"1.0\"><dict>\n<key>CFBundleExecutable</key><string>{name_xml}</string>\n<key>CFBundleName</key><string>{name_xml}</string>\n\
         <key>CFBundleIdentifier</key><string>{id}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n\
         <key>CFBundleShortVersionString</key><string>{version}</string>\n<key>CFBundleVersion</key><string>{version}</string>\n\
-        <key>LSMinimumSystemVersion</key><string>13.0</string>\n<key>NSHighResolutionCapable</key><true/>\n\
+        <key>LSMinimumSystemVersion</key><string>{minimum}</string>\n<key>NSHighResolutionCapable</key><true/>\n\
         <key>LSApplicationCategoryType</key><string>public.app-category.games</string>\n</dict></plist>\n"))?;
     // signed for this machine only: to give it to others without a warning takes the maker's Apple account
     for entry in std::fs::read_dir(&libraries).into_iter().flatten().flatten() {

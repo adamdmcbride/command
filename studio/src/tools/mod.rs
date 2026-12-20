@@ -24,6 +24,7 @@ mod parts;
 mod person;
 mod reference;
 
+#[cfg(unix)]
 use own::Real;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};

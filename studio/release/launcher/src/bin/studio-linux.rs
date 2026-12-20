@@ -8,6 +8,23 @@ use std::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(unix)]
+fn normalize(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755))?;
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let kind = item.file_type()?;
+        if kind.is_dir() {
+            normalize(&item.path())?;
+        } else if kind.is_file() {
+            let executable = item.file_name() == "ces" || item.file_name() == "game";
+            fs::set_permissions(item.path(), fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }))?;
+        }
+    }
+    Ok(())
+}
+
 fn check_elf(path: &Path, machine: u16) -> io::Result<()> {
     let mut header = [0u8; 20];
     fs::File::open(path)?.read_exact(&mut header)?;
@@ -23,7 +40,7 @@ fn check_elf(path: &Path, machine: u16) -> io::Result<()> {
 
 #[cfg(unix)]
 fn stage(root: &Path, target: &str, author: &Path, player: &Path, out: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
     let (arch, machine, kit, libc) = match target {
         "linux" => ("amd64", 62, "linux", "2.36"),
         "pi" => ("arm64", 183, "linux-arm", "2.41"),
@@ -51,7 +68,6 @@ fn stage(root: &Path, target: &str, author: &Path, player: &Path, out: &Path) ->
     }
     for (exe, to) in [(author, app.join("ces")), (player, kits.join("game"))] {
         fs::copy(exe, &to)?;
-        fs::set_permissions(to, fs::Permissions::from_mode(0o755))?;
     }
     symlink("../lib/command-engine-studio/ces", out.join("usr/bin/ces"))?;
     for name in ["main.gd", "release.gd", "main.tscn", "project.godot"] {
@@ -67,8 +83,8 @@ fn stage(root: &Path, target: &str, author: &Path, player: &Path, out: &Path) ->
     fs::write(desktop.join("command-engine-studio.desktop"),
         "[Desktop Entry]\nType=Application\nName=Command Engine Studio\nExec=/usr/bin/ces\nTerminal=false\nCategories=Development;Game;\n")?;
     fs::write(out.join("DEBIAN/control"), format!(
-        "Package: command-engine-studio\nVersion: {VERSION}\nArchitecture: {arch}\nSection: devel\nPriority: optional\nMaintainer: Command Engine Studio <2616962+adamdmcbride@users.noreply.github.com>\nDepends: libc6 (>= {libc}), libvulkan1, libx11-6, libxext6, libxcursor1, libxi6, libxrandr2, libxinerama1, libxrender1, libxkbcommon0, zlib1g\nDescription: Command Engine Studio with CLI, MCP and local game exports\n"))?;
-    Ok(())
+        "Package: command-engine-studio\nVersion: {VERSION}\nArchitecture: {arch}\nSection: devel\nPriority: optional\nMaintainer: Command Engine Studio <2616962+adamdmcbride@users.noreply.github.com>\nDepends: libc6 (>= {libc}), libvulkan1, libx11-6, libxext6, libxcursor1, libxi6, libxrandr2, libxinerama1, libxrender1, libxkbcommon0, libfontconfig1, fonts-dejavu-core, zlib1g\nDescription: Command Engine Studio with CLI, MCP and local game exports\n"))?;
+    normalize(out)
 }
 
 #[cfg(unix)]

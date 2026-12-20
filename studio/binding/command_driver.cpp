@@ -67,6 +67,10 @@
 #include <memory>
 #include <thread>
 #include <vector>
+#ifdef __linux__
+#include <cerrno>
+#include <unistd.h>
+#endif
 
 using namespace godot;
 
@@ -1631,8 +1635,17 @@ void register_command_driver() {
 	// the engine ends when ces does, or lets go of it, however stuck the game is: ces holds the other end of its stdin
 	if (std::getenv("COMMAND_PORT") != nullptr || std::getenv("COMMAND_JOB") != nullptr) {
 		std::thread([] {
+#ifdef __linux__
+			// A blocked fgetc holds the stream lock that glibc takes on exit.
+			char byte;
+			ssize_t count;
+			do {
+				count = ::read(STDIN_FILENO, &byte, 1);
+			} while (count > 0 || (count < 0 && errno == EINTR));
+#else
 			while (std::fgetc(stdin) != EOF) {
 			}
+#endif
 			std::_Exit(1);
 		}).detach();
 	}
