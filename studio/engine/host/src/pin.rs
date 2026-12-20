@@ -85,6 +85,7 @@ fn sources(engine: &Path, name: &str, action: &str) -> io::Result<()> {
     stages.push("lean-taa");
     match key {
         "mac" => stages.push("mac-launch"),
+        "linux" => stages.push("iris"),
         "windows" => stages.push("windows-launch"),
         _ => {}
     }

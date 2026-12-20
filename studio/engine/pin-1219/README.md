@@ -32,6 +32,28 @@ older kit by renaming it. The ordinary standalone Godot link can report
 missing Studio symbols while extracting the kit. Require the final Studio
 link and tests.
 
+## Intel Iris 5100 on Linux
+
+On Linux x86-64, HasVK can reject the full fragment shader with
+`Shader too large to encode its jumps`. The player can still exit successfully.
+The Linux kit checks the selected Intel Iris 5100 (HSW GT3) device. With
+the default Forward+ method or automatic One mode it uses the lean core
+and lean lighting. Explicit renderer choices and One mode overrides take
+precedence. Other GPUs keep the existing selection rules.
+
+Test the packaged window and its exported 3D starter separately. Unset
+`GODOT_ONE_MODE` and `GODOT_ONE_LEAN_LIT` and omit `--rendering-method`.
+On this device the logs should identify the Iris 5100 and print
+`One mode: lean core`. Reject shader and pipeline errors regardless of
+exit status. An explicit Mobile launch must not activate the lean core.
+
+The extra patch follows lean TAA on Linux only. All kit receipts cover
+the shared recipe list and host implementation. Rebuild stale kits with
+`kit.sh` before linking, even on targets whose source tree is unchanged.
+To check all eight targets against a clean checkout, run
+`COMMAND_FORK_SOURCE=/path/to/fork cargo test --locked --offline --manifest-path studio/engine/host/Cargo.toml --test pin -- --ignored`
+from the repository root.
+
 ## Composition and rollback
 
 The port reconciles the integrated RT fork with the fully patched old

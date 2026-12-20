@@ -1,0 +1,87 @@
+diff --git a/main/main.cpp b/main/main.cpp
+--- a/main/main.cpp
++++ b/main/main.cpp
+@@ -2560,6 +2560,32 @@
+ 	}
+ #endif
+ 
++	// Remember whether a renderer was chosen before a driver-only option
++	// infers Forward+ and before the project defaults are registered.
++	if (rendering_method.is_empty() && !globals->has_setting("rendering/renderer/rendering_method")) {
++		// Feature overrides can exist without a base setting. Match any
++		// active suffix, including project-specific tags, as ProjectSettings does.
++		bool overridden = false;
++		List<PropertyInfo> settings;
++		globals->get_property_list(&settings);
++		for (const PropertyInfo &setting : settings) {
++			if (setting.name.begins_with("rendering/renderer/rendering_method.")) {
++				const Vector<String> parts = setting.name.split(".");
++				for (int i = 1; i < parts.size(); i++) {
++					if (OS::get_singleton()->has_feature(parts[i].strip_edges())) {
++						overridden = true;
++						break;
++					}
++				}
++			}
++			if (overridden) {
++				break;
++			}
++		}
++		if (!overridden) {
++			OneMode::allow_default_method();
++		}
++	}
+ 	if (OneFrame::required && display_driver != NULL_DISPLAY_DRIVER) {
+ 		rendering_method = "one";
+ 		rendering_driver = "vulkan";
+diff --git a/servers/rendering/renderer_rd/one_mode.h b/servers/rendering/renderer_rd/one_mode.h
+--- a/servers/rendering/renderer_rd/one_mode.h
++++ b/servers/rendering/renderer_rd/one_mode.h
+@@ -13,11 +13,21 @@
+ class OneMode {
+ 	static inline int state = -1; // 0 off, 1 full, 2 lean.
+ 	static inline bool asked = false;
++	static inline bool default_method = false;
+ 
++	// HasVK on Iris 5100 rejects the full fragment shader because its
++	// branches exceed the hardware jump range. Check the selected device.
++	static bool iris_5100() {
++		const RD *rd = RD::get_singleton();
++		return rd && OS::get_singleton()->get_current_rendering_method() == "forward_plus" &&
++				rd->get_device_vendor_name() == "Intel" &&
++				rd->get_device_name().contains("Iris(R) Graphics 5100 (HSW GT3)");
++	}
++
+ 	static int _find() {
+ 		String want = OS::get_singleton()->get_environment("GODOT_ONE_MODE");
+ 		if (want.is_empty()) {
+-			if (!asked) {
++			if (!asked && !(default_method && iris_5100())) {
+ 				return 0;
+ 			}
+ 			want = ProjectSettings::get_singleton()->get_setting("rendering/one_mode/core", "auto");
+@@ -25,13 +35,14 @@
+ 		if (want == "lean") {
+ 			return 2;
+ 		}
+-		if (want == "auto" && RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) < 48) {
++		if (want == "auto" && (iris_5100() || RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) < 48)) {
+ 			return 2;
+ 		}
+ 		return want == "off" ? 0 : 1;
+ 	}
+ 
+ public:
++	static void allow_default_method() { default_method = true; }
+ 	static void ask() { asked = true; }
+ 	static bool enabled() {
+ 		if (state < 0) {
+@@ -55,7 +66,7 @@
+ 		}
+ 		if (want == "auto") {
+ 			const String name = RD::get_singleton()->get_device_name().to_lower();
+-			return name.contains("v3d") || name.contains("videocore");
++			return iris_5100() || name.contains("v3d") || name.contains("videocore");
+ 		}
+ 		return want == "1" || want == "true" || want == "on";
+ 	}

@@ -8,7 +8,7 @@ The Windows and Linux editions run game code with your account's permissions.
 | --- | --- | --- |
 | Windows x64 | Run the Setup executable. The separate ZIP is the updater payload. | Start Command Engine Studio. The CLI is ces.exe in the version folder. |
 | Apple Silicon, macOS 27.2+ | Open the disk image and drag the app to Applications. | Open Command Engine Studio. Its executable in Contents/MacOS doubles as the CLI. |
-| Debian x86-64, Haswell or newer | Run `sudo apt install ./command-engine-studio_0.5.0_amd64.deb` | Open the desktop entry or run `ces`. |
+| Debian x86-64, Haswell or newer | Run `sudo apt install ./command-engine-studio_0.5.0-1_amd64.deb` | Open the desktop entry or run `ces`. |
 | Debian 13 ARM64, Cortex-A76 including Pi 5 | Run `sudo apt install ./command-engine-studio_0.5.0_arm64.deb` | Open the desktop entry or run `ces`. |
 
 The Windows preview is unsigned. The Mac preview is ad hoc signed and lacks Apple notarization.
@@ -23,6 +23,15 @@ to export for this computer. JavaScript projects can also export a browser page 
 uses the One renderer for ARM64 exports unless a project explicitly selects a renderer. Pi-specific cooking and V3DV verification use the
 separate pi kit. The Pi window needs X11 or Xwayland and a working Vulkan driver. Windows uses the computer's Vulkan driver. Mac exports preserve the
 app-local Mesa kit.
+
+On a Pi 5, start an exported ARM64 game with `./Game`. The default 3D starter uses
+One lean. Passing only `--rendering-driver vulkan` overrides the project renderer
+and can trigger a Mobile shader error. To select Vulkan explicitly for that starter,
+pass `--rendering-method one --rendering-driver vulkan` together.
+
+The Debian revision `0.5.0-1` applies only to x86-64. On Intel Iris 5100 with a
+working HasVK Vulkan driver, the default renderer automatically uses lean lighting.
+Re-export games to include the new player. The package does not install a custom driver.
 
 ## Set up AI
 
@@ -136,6 +145,8 @@ cargo run --locked --offline --release --manifest-path release/launcher/Cargo.to
   --bin studio-linux -- "$target" "target/$target/ces" "$COMMAND_KITS/$target/game" "stage-$target"
 ```
 
+For the x86-64 Debian revision, change only the `Version` line of
+`stage-linux/DEBIAN/control` from `0.5.0` to `0.5.0-1`. Leave the ARM64 version at `0.5.0`.
 On Debian, preserve the symlink and modes when transferring the stage directory and run
 `dpkg-deb --root-owner-group --build stage-linux .` or substitute stage-pi. Verify the
 package after extraction as an ordinary user, including the window, project check,

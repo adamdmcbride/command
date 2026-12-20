@@ -65,6 +65,12 @@ fn switch_all_platforms() {
         pin(&root, "verify", target, true);
         // The storage image in the compute shader must match the texture on Vulkan.
         let rd = root.join("servers/rendering/renderer_rd");
+        // The x86 Linux kit alone handles the HasVK shader jump limit.
+        // Keep the Pi and desktop kits on their own device policies.
+        let mode = fs::read_to_string(rd.join("one_mode.h")).unwrap();
+        let main = fs::read_to_string(root.join("main/main.cpp")).unwrap();
+        assert_eq!(mode.contains("Iris(R) Graphics 5100 (HSW GT3)"), target == "linux");
+        assert_eq!(main.contains("OneMode::allow_default_method()"), target == "linux");
         let shader =
             fs::read_to_string(rd.join("shaders/effects/rt_shadow_denoiser.glsl")).unwrap();
         let allocator = fs::read_to_string(rd.join("effects/rt_shadow_denoiser.cpp")).unwrap();
