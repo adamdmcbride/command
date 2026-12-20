@@ -61,6 +61,8 @@ var _update: Button
 
 
 func _ready() -> void:
+	if OS.get_name() == "Windows" and ces.get_file().to_lower() == "ces-engine.exe":
+		ces = ces.get_base_dir().path_join("ces.exe")
 	if place == "":
 		var home := OS.get_environment("HOME")
 		if home == "":
@@ -391,16 +393,21 @@ func _show(at: String) -> void:
 		foot.size_flags_stretch_ratio = 1.4
 		_page.add_child(foot)
 	if ais.is_empty():
-		_state.text = "Get Claude Code or Codex, and sign in to it, to make games by asking."
+		_wish.visible = not there
+		_wish.placeholder_text = "Game name"
+		_state.text = "Edit the game files directly or connect an MCP agent." if there else "Start with a playable 3D project."
 	_write()
-	_wish.grab_focus()
+	if _wish.visible:
+		_wish.grab_focus()
 
 
 func _write() -> void:
 	var now: Work = work.get(game)
 	var busy := now != null and now.on()
 	_go.text = "Stop" if busy else ("Change it" if FileAccess.file_exists(game.path_join("project.godot")) else "Make it")
-	_go.disabled = ais.is_empty()
+	if ais.is_empty():
+		_go.visible = game.is_empty()
+		_go.text = "Create game"
 	if not now:
 		return
 	if busy:
@@ -421,8 +428,26 @@ func _told(words: PackedStringArray) -> Variant:
 	return JSON.parse_string(out[0]) if OS.execute(ces, words, out) == 0 else null
 
 
+# OS.execute uses a double-quoted shell argument on Unix. create_process
+# passes argv directly there. Windows quotes both with the same convention.
+static func _argument(args: Dictionary, capture: bool = true) -> String:
+	var text := JSON.stringify(args)
+	if OS.get_name() == "Windows":
+		var quoted := ""
+		var slashes := 0
+		for character in text:
+			if character == '"':
+				quoted += "\\".repeat(slashes + 1)
+			quoted += character
+			slashes = slashes + 1 if character == "\\" else 0
+		return quoted
+	if not capture:
+		return text
+	return text.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$").replace(String.chr(96), "\\" + String.chr(96))
+
+
 func _do(what: String, args: Dictionary) -> void:
-	OS.create_process(ces, [what, JSON.stringify(args)])
+	OS.create_process(ces, [what, _argument(args, false)])
 
 
 func _play() -> void:
@@ -434,7 +459,7 @@ func _build() -> void:
 	_state.text = "Making it an app…"
 	var out := []
 	var thread := Thread.new()
-	thread.start(func() -> int: return OS.execute(ces, ["build", JSON.stringify({"project": at})], out))
+	thread.start(func() -> int: return OS.execute(ces, ["build", _argument({"project": at})], out))
 	while thread.is_alive():
 		await get_tree().create_timer(0.2).timeout
 	var failed: int = thread.wait_to_finish()
@@ -457,7 +482,19 @@ func _ask() -> void:
 		_write()
 		return
 	var wish := _wish.text.strip_edges()
-	if wish == "" or ais.is_empty():
+	if wish == "":
+		_state.text = "Enter a game name." if ais.is_empty() else "Describe your game."
+		return
+	if ais.is_empty():
+		if not at.is_empty():
+			return
+		at = _new(wish)
+		var output := []
+		if OS.execute(ces, ["new_game", _argument({"project": at, "name": wish, "kind": "3d"})], output, true) == 0:
+			_show(at)
+		else:
+			_state.text = "Could not create the game in " + at
+			_state.tooltip_text = str(output.front()) if output else ""
 		return
 	if at == "":
 		at = _new(wish)
