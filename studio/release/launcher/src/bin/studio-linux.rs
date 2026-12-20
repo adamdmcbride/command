@@ -83,7 +83,7 @@ fn stage(root: &Path, target: &str, author: &Path, player: &Path, out: &Path) ->
     fs::write(desktop.join("command-engine-studio.desktop"),
         "[Desktop Entry]\nType=Application\nName=Command Engine Studio\nExec=/usr/bin/ces\nTerminal=false\nCategories=Development;Game;\n")?;
     fs::write(out.join("DEBIAN/control"), format!(
-        "Package: command-engine-studio\nVersion: {VERSION}\nArchitecture: {arch}\nSection: devel\nPriority: optional\nMaintainer: Command Engine Studio <2616962+adamdmcbride@users.noreply.github.com>\nDepends: libc6 (>= {libc}), libvulkan1, libx11-6, libxext6, libxcursor1, libxi6, libxrandr2, libxinerama1, libxrender1, libxkbcommon0, libfontconfig1, fonts-dejavu-core, zlib1g\nDescription: Command Engine Studio with CLI, MCP and local game exports\n"))?;
+        "Package: command-engine-studio\nVersion: {VERSION}\nArchitecture: {arch}\nSection: devel\nPriority: optional\nMaintainer: Command Engine Studio <2616962+adamdmcbride@users.noreply.github.com>\nDepends: libc6 (>= {libc}), libvulkan1, libx11-6, libxext6, libxcursor1, libxi6, libxrandr2, libxinerama1, libxrender1, libxkbcommon0, libfontconfig1, fonts-dejavu-core, fonts-noto-cjk, zlib1g\nDescription: Command Engine Studio with CLI, MCP and local game exports\n"))?;
     normalize(out)
 }
 
