@@ -65,7 +65,10 @@ fn frame(mut out: impl Write, mut header: Value, data: &[u8]) -> std::io::Result
     }
     out.write_all(&(header.len() as u32).to_le_bytes())?;
     out.write_all(header.as_bytes())?;
-    out.write_all(data)
+    out.write_all(data)?;
+    // The native launcher returns to C without Rust's usual stdout cleanup.
+    // Binary replies can end with a partial line, including error headers.
+    out.flush()
 }
 
 fn receive(mut input: impl Read, limit: usize) -> Result<(Value, Vec<u8>), String> {
@@ -210,6 +213,19 @@ pub(super) fn worker() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn media_reply_reaches_the_pipe_before_native_exit() {
+        let mut pipe = std::io::BufWriter::new(Vec::new());
+        frame(&mut pipe, json!({"error":"missing model"}), &[]).unwrap();
+        let (header, _) = receive(pipe.get_ref().as_slice(), 0).unwrap();
+        assert_eq!(header["error"], "missing model");
+
+        let mut pipe = std::io::BufWriter::new(Vec::new());
+        let data = b"RIFF\nlast bytes";
+        frame(&mut pipe, json!({}), data).unwrap();
+        assert_eq!(receive(pipe.get_ref().as_slice(), data.len()).unwrap().1, data);
+    }
+
     #[test]
     fn only_explicit_media_inputs_cross_the_connection() {
         let a = Asked {
