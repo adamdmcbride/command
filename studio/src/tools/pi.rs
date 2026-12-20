@@ -318,11 +318,12 @@ pub fn varying_numbers(source: &str) -> (String, u32) {
         if words.next() != Some("varying") {
             continue;
         }
-        let mut rest: Vec<&str> = words.collect();
-        // (a precision word)
-        if rest.first().is_some_and(|word| ["lowp", "mediump", "highp"].contains(word)) {
-            rest.remove(0);
+        // Godot places interpolation after "varying", before precision.
+        // The bundled grass shader defines HALF as mediump or empty.
+        while matches!(words.peek(), Some(&("flat" | "smooth" | "lowp" | "mediump" | "highp" | "HALF"))) {
+            words.next();
         }
+        let rest: Vec<&str> = words.collect();
         let Some((&what, names)) = rest.split_first() else { continue };
         let each = match what.trim_end_matches(';') {
             "float" | "int" | "uint" | "bool" | "vec2" | "ivec2" | "uvec2" | "bvec2" | "vec3" | "ivec3" | "uvec3" | "bvec3" | "vec4" | "ivec4" | "uvec4" | "bvec4" => 1,
@@ -991,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_spatial_shaders_fit_mobile_on_v3d() {
+    fn terrain_shaders_fit_mobile_on_v3d() {
         // The project scanner only sees shader files. These are embedded in the player.
         for (name, source) in [
             ("earth", include_str!("../../binding/command_earth.cpp")),
@@ -1003,9 +1004,42 @@ mod tests {
     }
 
     #[test]
+    fn embedded_materials_need_the_one_renderer_on_v3d() {
+        // Both folders feed graphics/embed.py. Count source declarations
+        // across all branches, including mutually exclusive water variants.
+        // The final packed GPU layout still needs a device test.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("graphics");
+        let world = [
+            ("blip", 2), ("finish", 4), ("ghost", 2), ("grass", 5), ("ground", 2), ("icon", 2), ("model", 4),
+            ("outline", 1), ("plant", 2), ("puff", 0), ("ring", 1), ("under", 0), ("veil", 0), ("water", 5),
+        ];
+        let effects = [
+            ("debris", 2), ("fall", 3), ("flame", 6), ("ground", 0), ("haze", 4), ("line", 5),
+            ("orb", 8), ("scar", 7), ("shield", 9), ("sprite", 6), ("trail", 4),
+        ];
+        for (folder, expected) in [("world/native/shaders", &world[..]), ("effects/shaders", &effects[..])] {
+            let mut remaining: std::collections::BTreeMap<_, _> = expected.iter().copied().collect();
+            for file in std::fs::read_dir(root.join(folder)).unwrap() {
+                let path = file.unwrap().path();
+                if path.extension().is_none_or(|ext| ext != "gdshader") { continue; }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let (kind, used) = varying_numbers(&text);
+                assert_eq!(kind, "spatial", "{}", path.display());
+                assert!(engine_varyings(&kind, "one") + used <= VARYINGS, "{} uses {used} slots", path.display());
+                let name = path.file_stem().unwrap().to_str().unwrap();
+                assert_eq!(remaining.remove(name), Some(used), "{}", path.display());
+            }
+            assert!(remaining.is_empty(), "{folder} missing {remaining:?}");
+        }
+        let (_, finish) = varying_numbers(include_str!("../../graphics/world/native/shaders/finish.gdshader"));
+        assert!(engine_varyings("spatial", "mobile") + finish > VARYINGS);
+    }
+
+    #[test]
     fn varyings_are_counted() {
         let (kind, all) = varying_numbers("shader_type spatial;\nvarying vec3 a, b;\nflat varying mat3 m; // x\nvarying float w[4];\nvoid vertex() {}\n");
         assert_eq!((kind.as_str(), all), ("spatial", 2 + 3 + 4));
+        assert_eq!(varying_numbers("varying flat mediump vec3 a[4];\nvarying smooth highp mat3 b;").1, 7);
     }
 
     #[test]
