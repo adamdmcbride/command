@@ -108,7 +108,7 @@ pub fn list() -> Vec<Value> {
             json!({"file": {"type": "string", "description": "For example models/tree.gd; or several, with spaces between"},
                 "do": {"type": "string", "description": "Change it first: calls of CommandGarage, one a line (parts() tells its parts). Saved as a new version; undo() brings the last back"},
                 "headless": {"type": "boolean", "description": "No window and no picture: only its size, triangles and mistakes"}})),
-        tool("make", "Have this Mac's own AI make a model, picture, sound or whole world for the game. A model is for all that has character (a creature, a hero's ship, a statue, a worn old chest): it looks \
+        tool("make", "Make worlds locally. AI media needs the Mac makers or a configured Studio media host. A model is for all that has character (a creature, a hero's ship, a statue, a worn old chest): it looks \
             far better than shapes in code, and takes about two minutes after its turn, in which you can write on, and faces -z; simple and exact shapes: a CommandModel script. A world (hills, sea, villages, woods, sky, \
             from a sentence) streams to CommandMap.watch from local kits", json!({"what": {"type": "string", "enum": ["model", "picture", "sound", "world"]},
                 "words": {"type": "string", "description": "What it is: \"a wooden treasure chest with iron bands, closed\"; a world: \"a fishing village on a jungle island\". Say what there is: it does not hear \"no\""},
@@ -118,6 +118,7 @@ pub fn list() -> Vec<Value> {
                 "picture": {"type": "string", "description": "A model of what is in this picture of the game's, in place of words"},
                 "size": {"type": "number", "description": "A model's longest side in metres (1)"},
                 "faces": {"type": "integer", "description": "About how many triangles a model has (20000)"},
+                "headless": {"type": "boolean", "description": "Validate a model without rendering a preview"},
                 "clear": {"type": "boolean", "description": "A picture of one thing, with nothing behind it"},
                 "seconds": {"type": "number", "description": "How long a sound is (3; over 10 it may come out shorter: music is better made 8 long and repeated)"},
                 "models": {"type": "integer", "description": "0 streams a native world (default). Request up to 30 new architectural landmarks with local llama.cpp and Qwen3. Explicit building names and story counts guide the first landmark"},
@@ -573,25 +574,14 @@ fn make_one(args: &Value) -> Reply {
     }
     let start = std::time::Instant::now();
     let (file, (mut value, picture, wrong)) = match args["what"].as_str().unwrap_or("") {
-        "model" => {
-            let size = args["size"].as_f64().unwrap_or(1.0).clamp(0.01, 10000.0);
-            let faces = args["faces"].as_u64().unwrap_or(20000).clamp(500, 200_000);
-            let file = if let Some(generator) = args["generator"].as_str() {
-                make::native_model(&asked, from.as_deref(), size, faces, generator, args["resolution"].as_u64().unwrap_or(512))?
-            } else {
-                make::model(&asked,from.as_deref(),size,faces)?
+        what @ ("model" | "picture" | "sound") => {
+            let (file, lasts) = super::media::make(&asked, from.as_deref(), args)?;
+            let shown = match what {
+                "model" => one_model(&project, &file, "", args["headless"].as_bool().unwrap_or(false))?,
+                "picture" => (json!({}), Some(project.join(&file)), false),
+                _ => (json!({"lasts": format!("{lasts:.1} s")}), None, false),
             };
-            let shown = one_model(&project, &file, "", false)?;
             (file, shown)
-        }
-        "picture" => {
-            let file = make::picture(&asked, args["clear"].as_bool().unwrap_or(false))?;
-            let shown = project.join(&file);
-            (file, (json!({}), Some(shown), false))
-        }
-        "sound" => {
-            let (file, lasts) = make::sound(&asked, args["seconds"].as_f64().unwrap_or(3.0).clamp(1.0, 30.0))?;
-            (file, (json!({"lasts": format!("{lasts:.1} s")}), None, false))
         }
         "world" => {
             let options = super::world::Options::read(args)?;

@@ -4,7 +4,10 @@
 use super::own;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,15 +17,24 @@ const AIS: [&str; 2] = ["claude", "codex"];
 
 /// Where programs are: an app opened from the Finder is told little of it.
 fn places() -> Vec<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let mut all: Vec<PathBuf> = [".local/bin", ".claude/local", ".bun/bin"].iter().map(|place| home.join(place)).collect();
-    all.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    let mut all = Vec::new();
+    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+        all.extend([".local/bin", ".claude/local", ".bun/bin"].map(|place| Path::new(&home).join(place)));
+    }
+    #[cfg(unix)]
+    all.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    #[cfg(windows)]
+    if let Some(app) = std::env::var_os("LOCALAPPDATA") {
+        all.push(Path::new(&app).join("Microsoft/WinGet/Links"));
+    }
     all.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    all.retain(|dir| dir.is_absolute());
     all
 }
 
 pub fn program(name: &str) -> Option<PathBuf> {
-    places().into_iter().map(|place| place.join(name)).find(|path| path.is_file())
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    places().into_iter().map(|place| place.join(&file)).find(|path| path.metadata().is_ok_and(|m| own::runnable(&m)))
 }
 
 pub fn main(args: &[String]) -> i32 {
@@ -43,11 +55,23 @@ pub fn main(args: &[String]) -> i32 {
 /// In a window of the Terminal's: the AI's own way to sign in, which is between the person and it.
 fn sign_in(who: &str) -> i32 {
     let words: &[&str] = if who == "claude" { &["auth", "login"] } else { &["login"] };
-    let Some(program) = program(who).filter(|_| AIS.contains(&who)) else { return 1 };
+    if !AIS.contains(&who) { return 1; }
+    let Some(program) = program(who) else { return 1 };
+    #[cfg(windows)]
+    {
+        // CREATE_NEW_CONSOLE gives login its own terminal, without a command shell.
+        Command::new(program).args(words).creation_flags(0x10).spawn().map_or(1, |_| 0)
+    }
     #[cfg(target_os = "linux")]
     {
-        return Command::new("x-terminal-emulator").arg("-e").arg(program).args(words)
-            .status().map_or(1, |status| i32::from(!status.success()));
+        for (name, flag) in [("x-terminal-emulator", "-e"), ("konsole", "-e"), ("gnome-terminal", "--"), ("xterm", "-e")] {
+            if let Some(terminal) = self::program(name) {
+                return Command::new(terminal).arg(flag).arg(&program).args(words)
+                    .spawn().map_or(1, |_| 0);
+            }
+        }
+        eprintln!("Run {who} {} in your terminal", words.join(" "));
+        1
     }
     #[cfg(target_os = "macos")]
     {
@@ -86,16 +110,26 @@ fn run(who: &str, folder: &Path) -> Result<(), String> {
             "-c", "mcp_servers.engine.args=[\"mcp\"]", "-c", "mcp_servers.engine.default_tools_approval_mode=\"approve\"", "-c", "mcp_servers.engine.tool_timeout_sec=900", "--", &prompt(&folder, &wish)]);
     }
     let paths = std::env::join_paths(places()).map_err(|error| error.to_string())?;
-    let mut ai = ai.env("PATH", paths).current_dir(&folder).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+    #[cfg(unix)]
+    ai.process_group(0);
+    #[cfg(windows)]
+    ai.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let mut ai = ai.env("PATH", paths).current_dir(&folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|error| format!("{who}: {error}"))?;
 
     // whoever asked may stop it: the AI, its tools and the game they run are one group
     let stopped = Arc::new(AtomicBool::new(false));
-    let (stop, group) = (Arc::clone(&stopped), format!("-{}", ai.id()));
+    let (stop, id) = (Arc::clone(&stopped), ai.id());
     std::thread::spawn(move || {
         let _ = std::io::stdin().read_to_end(&mut Vec::new());
         stop.store(true, Ordering::Relaxed);
-        let _ = Command::new("/bin/kill").args(["-TERM", "--", &group]).status();
+        #[cfg(unix)]
+        let _ = Command::new("/bin/kill").args(["-TERM", "--", &format!("-{id}")]).status();
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let _ = Command::new(Path::new(&root).join("System32/taskkill.exe"))
+                .args(["/PID", &id.to_string(), "/T", "/F"]).creation_flags(0x08000000).output();
+        }
     });
     let wrong = ai.stderr.take();
     let wrong = std::thread::spawn(move || {
@@ -121,14 +155,17 @@ fn run(who: &str, folder: &Path) -> Result<(), String> {
     if stopped.load(Ordering::Relaxed) {
         return Err("Stopped.".into());
     }
+    let diagnostic = wrong.join().unwrap_or_default();
+    if !good && trouble.is_none() {
+        trouble = Some(if diagnostic.is_empty() { format!("{who} stopped without a message") } else { diagnostic });
+    }
     match trouble {
         Some(trouble) if signed_out(&trouble) => {
             tell(&json!({"sign_in": who}));
             Err("You are not signed in yet.".into())
         }
         Some(trouble) => Err(plain(&trouble)),
-        None if good => Ok(()),
-        None => Err(wrong.join().unwrap_or_default()),
+        None => Ok(()),
     }
 }
 
@@ -143,7 +180,9 @@ fn prompt(folder: &Path, wish: &str) -> String {
 }
 
 fn signed_out(text: &str) -> bool {
-    ["Not logged in", "Please run /login", "OAuth token has expired", "401 Unauthorized"].iter().any(|words| text.contains(words))
+    let text = text.to_ascii_lowercase();
+    ["not logged in", "please run /login", "oauth token has expired", "401 unauthorized", "codex login", "claude auth login"]
+        .iter().any(|words| text.contains(words))
 }
 
 /// What went wrong, out of the JSON it may come in.
@@ -209,6 +248,9 @@ mod tests {
         assert!(super::heard(&json!({"type": "user"})).is_empty());
         assert_eq!(super::went_wrong(&json!({"type": "result", "is_error": true, "result": "no credit"})).as_deref(), Some("no credit"));
         assert_eq!(super::plain(r#"{"error":{"message":"no such model"}}"#), "no such model");
+        assert!(super::signed_out("Please run codex login"));
+        assert!(super::signed_out("NOT LOGGED IN"));
+        assert!(!super::signed_out("no credits"));
         assert!(super::signed_out("Not logged in · Please run /login"));
         assert!(super::went_wrong(&json!({"type": "result", "is_error": false, "result": "fine"})).is_none());
     }

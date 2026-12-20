@@ -1,5 +1,4 @@
 //! Command Engine's tools, for AI agents over MCP and for anyone on the command line.
-#[cfg(unix)]
 mod ask;
 mod build;
 mod game;
@@ -14,6 +13,7 @@ mod list;
 mod local;
 mod landmark;
 mod make;
+mod media;
 mod own;
 mod stood;
 mod usage;
@@ -49,21 +49,15 @@ pub fn main() -> Option<i32> {
     };
     match first.as_str() {
         "mcp" => Some(mcp()),
+        "media-worker" => Some(media::worker()),
         "addon" => Some(match gameplay::manage(&args[1..]) {
             Ok(value) => { println!("{value}"); 0 }
             Err(error) => { eprintln!("{error}"); 1 }
         }),
         #[cfg(unix)]
         "keep" => Some(keep::main(&args[1..])),
-        #[cfg(unix)]
         "ask" => Some(ask::main(&args[1..])),
-        #[cfg(target_os = "macos")]
-        "local" => Some(local::main(&args[1..])),
-        // not on Windows yet (sign-in to an AI, this machine's own AIs, a kept game): an empty answer, never the engine starting instead
-        #[cfg(not(unix))]
-        "ask" => { println!("[]"); Some(0) }
-        #[cfg(not(target_os = "macos"))]
-        "local" => { println!("{}", json!({"suits": []})); Some(0) }
+        "local" => Some(landmark::local(&args[1..])),
         #[cfg(not(unix))]
         "keep" => { eprintln!("keep: not on Windows yet"); Some(1) }
         "help" => Some(help(args.get(1).map(String::as_str))),

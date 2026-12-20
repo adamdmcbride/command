@@ -34,10 +34,8 @@ fn makers_home(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
             return path.into();
         }
     }
-    if cfg!(windows) {
-        return PathBuf::from(get("LOCALAPPDATA").unwrap_or_default()).join("CommandAssetStudio");
-    }
-    PathBuf::from(get("HOME").unwrap_or_default()).join("Library/Application Support/CommandAssetStudio")
+    own::support().join("CommandAssetStudio")
+
 }
 
 /// Room for one that takes up to 18 GB (8 on a Mac of 16, which has smaller ones), and no other running.
@@ -310,7 +308,7 @@ mod tests {
         }.into()));
         assert_eq!(home("/override", "/studio"), Path::new("/override"));
         assert_eq!(home("", "/studio"), Path::new("/studio"));
-        assert_eq!(home("", ""), Path::new("/user/Library/Application Support/CommandAssetStudio"));
+        assert_eq!(home("", ""), own::support().join("CommandAssetStudio"));
     }
 
     #[test]

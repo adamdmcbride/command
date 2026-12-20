@@ -55,6 +55,8 @@ var _go: Button
 var _who: OptionButton
 var _local: Button
 var _far: Label
+var _landmarks: Button
+var _download_error := ""
 var getting := Work.new()           # the AIs that make pictures, models and sounds on this Mac
 var release: Node                   # the installed studio's logs, updates and reports (release.gd); null when not installed
 var _update: Button
@@ -193,6 +195,10 @@ func _lay() -> void:
 	_local = _button("", _get, false, "local_ai")
 	_local.hide()
 	column.add_child(_local)
+	_landmarks = _button("Get AI landmarks (640 MB)", _get.bind(true), false, "landmark_ai")
+	_landmarks.tooltip_text = "Download Qwen3 from Hugging Face. Requires llama-completion on PATH."
+	_landmarks.hide()
+	column.add_child(_landmarks)
 	column.add_child(_button("Open a game…", _open))
 	column.add_child(_button("Gameplay add-ons…", func() -> void: OS.create_process(ces, ["addon", "window"])))
 	if release:
@@ -578,24 +584,18 @@ func _here() -> void:
 		return
 	_far.show()
 	_local.hide()
-	if here.suits.is_empty():
-		_far.hide()
-	elif here.get("media_ready", here.get("ready", false)):
-		_far.text = "Media installed"
-		_far.tooltip_text = "Installed files for %s" % _and(here.suits)
-		if not here.get("world_ready", false):
-			_far.text += "\nNative worlds available"
-			_far.tooltip_text += "\nNative generation uses local kits. The optional AI maker needs " + ", ".join(here.get("world_missing", []))
-		elif not here.world_model_missing.is_empty():
-			_far.text += "\nNative worlds available"
-			_far.tooltip_text += "\nNative generation uses local kits. To make new models, install " + str(here.world_model_missing[0])
-		else:
-			_far.text += "\nNative worlds and AI maker available"
-	elif not here.room:
-		_far.text = "No room for local AI"
-		_far.tooltip_text = "It takes %d GB on the disk" % int(here.gb)
-	else:
-		_far.hide()
+	var needs: Array = here.get("world_model_missing", [])
+	_landmarks.visible = "models/Qwen3-0.6B-Q8_0.gguf" in needs
+	_far.text = "Native worlds available" if needs else "AI landmarks available"
+	_far.tooltip_text = "Install " + ", ".join(needs) if needs else "Use make with models to design new landmarks."
+	if here.get("media_host") != null:
+		_far.text = "Media via " + str(here.media_host) + "\n" + _far.text
+	elif here.get("media_ready", false):
+		_far.text = "Media installed\n" + _far.text
+	elif not here.suits.is_empty() and not here.room:
+		_far.text += "\nNo room for AI media"
+		_far.tooltip_text += "\nMedia needs %d GB on disk." % int(here.gb)
+	elif not here.suits.is_empty():
 		_local.show()
 		_local.text = "Get AI media (%d GB)" % int(here.gb)
 		_local.tooltip_text = "Chosen for this Mac's %d GB of memory. Installs files for %s. World tools are separate." % [int(here.memory), _and(here.missing)]
@@ -605,13 +605,16 @@ func _and(words: Array) -> String:
 	return ", ".join(words.slice(0, -1)) + " and " + str(words[-1]) if words.size() > 1 else str(words[0])
 
 
-func _get() -> void:
+func _get(world := false) -> void:
 	if getting.on():
 		getting.pipe.close()
 		return
-	var run := OS.execute_with_pipe(ces, ["local", "get"], false)
+	var run := OS.execute_with_pipe(ces, ["local", "get", "world"] if world else ["local", "get"], false)
 	if run.is_empty():
 		return
+	_download_error = ""
+	_landmarks.hide()
+	_local.show()
 	getting.pid = run.pid
 	getting.pipe = run.stdio
 	getting.errors = run.stderr
@@ -619,24 +622,25 @@ func _get() -> void:
 	_far.show()
 	_far.text = "Getting local AI…"
 	_far.tooltip_text = ""
-	_local.text = "Stop"
-	_local.tooltip_text = "What has come is kept"
+	_local.text = "Downloading…" if world else "Stop"
+	_local.disabled = world
+	_local.tooltip_text = "Verifying the model before installation" if world else "What has come is kept"
 
 
 func _got() -> void:
 	var ended := not OS.is_process_running(getting.pid)
-	var wrong := ""
 	for line in getting.lines():
 		if line.has("now"):
 			_far.text = "Getting local AI: %d%%" % int(float(line.far) * 100.0)
 			_far.tooltip_text = "What makes %s" % line.now
 		elif line.get("failed"):
-			wrong = str(line.end)
+			_download_error = str(line.end)
 	if ended:
 		getting.pid = 0
+		_local.disabled = false
 		getting.pipe.close()
 		_here()
-		if wrong and wrong != "Stopped.":
+		if _download_error and _download_error != "Stopped.":
 			_far.show()
 			_far.text = "It did not come whole"
-			_far.tooltip_text = wrong
+			_far.tooltip_text = _download_error

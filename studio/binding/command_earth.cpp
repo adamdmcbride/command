@@ -43,8 +43,8 @@ uniform sampler2D bump_2 : hint_normal, filter_linear_mipmap_anisotropic, repeat
 uniform sampler2D orm_0 : filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D orm_1 : filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D orm_2 : filter_linear_mipmap_anisotropic, repeat_enable;
-varying vec3 place;
-varying vec3 up;
+// Mobile has one free varying on V3D. The triplanar material has no UV texture.
+varying vec4 terrain_point;
 
 // from godot_voxel's guide (MIT): how blocks of two finenesses meet
 vec3 stitched(vec3 at, vec4 data) {
@@ -56,8 +56,8 @@ vec3 stitched(vec3 at, vec4 data) {
 }
 void vertex() {
 	VERTEX = stitched(VERTEX, CUSTOM0);
-	place = VERTEX + NODE_POSITION_WORLD;
-	up = NORMAL;
+	terrain_point = vec4(VERTEX + NODE_POSITION_WORLD, NORMAL.z);
+	UV = NORMAL.xy;
 }
 // A picture laid in hexagons, each from another place in it, so that no square is seen again and again: Morten Mikkelsen's hex-tiling (MIT).
 void hexed(sampler2D color, sampler2D orm, sampler2D bump, vec2 at, vec2 dx, vec2 dy, out vec3 c, out vec3 o, out vec2 b) {
@@ -104,7 +104,8 @@ vec4 sides(sampler2D of, vec3 p, vec3 w) {
 	return texture(of, p.zy) * w.x + texture(of, p.xz) * w.y + texture(of, p.xy) * w.z;
 }
 void fragment() {
-	vec3 n = normalize(up);
+	vec3 place = terrain_point.xyz;
+	vec3 n = normalize(vec3(UV, terrain_point.w));
 	vec3 w = pow(abs(n), vec3(6.0));
 	w /= w.x + w.y + w.z;
 	vec4 wave = sides(color_2, place * times.z * 0.13, w);

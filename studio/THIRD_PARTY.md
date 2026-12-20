@@ -2,10 +2,12 @@
 
 | What | Where | Version | Licence |
 | --- | --- | --- | --- |
+| [uv](https://github.com/astral-sh/uv) | Mac media environment installer | 0.12.5 | MIT or Apache-2.0 |
+| [MLX Swift](https://github.com/ml-explore/mlx-swift) and [Swift Numerics](https://github.com/apple/swift-numerics) | Mac Hunyuan3D media worker and MLX 0.31 Metal kernels | 0.31.4 and 1.1.1 | MIT and Apache-2.0 with Runtime Library Exception, bundled notices |
 | [MLX](https://github.com/ml-explore/mlx) | Optional local C++ image-to-3D maker, Metal library and shaders | 0.32.5 | MIT |
 | [libpng](https://libpng.org) | Image input and output in that maker | 1.6.59 | libpng |
 | [meshoptimizer](https://github.com/zeux/meshoptimizer) | Triangle reduction in that maker | 1.1 | MIT |
-| [Hunyuan3D-Swift](https://github.com/ZimengXiong/Hunyuan3D-Swift) | Numerical reference for the C++ shape and RGB Paint port | 292331f4d26ddb80b9dcea6bcb5629ff82f12b82 with local experiments | MIT, `inference/LICENSE-Hy3D` |
+| [Hunyuan3D-Swift](https://github.com/ZimengXiong/Hunyuan3D-Swift) | Mac media worker with the [serve patch](../tools/asset_studio/hy3d/serve.patch) and numerical reference for the C++ shape and RGB Paint port | 292331f4d26ddb80b9dcea6bcb5629ff82f12b82 with local experiments | MIT, `inference/LICENSE-Hy3D` |
 | trellis2mlx | Numerical reference for DINOv3, flow, dual grids and texture | 449bfbc011401fe03d684a01f0b1068bfe8f6ceb | MIT, `inference/LICENSE-trellmlx` |
 | [ComfyUI](https://github.com/Comfy-Org/ComfyUI) | Reference for the Pixal3D projection and NAF math | 9d1abc0aca81b7fc0fe8a7e8817560910e83ffac | GPL-3.0 |
 | Hunyuan3D, TRELLIS, TRELLIS.2, DINOv3 and Pixal3D | Optional local checkpoint data, never included with a game | [Exact inputs](inference/checkpoints.sha256) | Separate upstream model terms, including Tencent Hunyuan and Meta DINOv3 |

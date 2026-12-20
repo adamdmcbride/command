@@ -991,6 +991,18 @@ mod tests {
     }
 
     #[test]
+    fn embedded_spatial_shaders_fit_mobile_on_v3d() {
+        // The project scanner only sees shader files. These are embedded in the player.
+        for (name, source) in [
+            ("earth", include_str!("../../binding/command_earth.cpp")),
+            ("detail", include_str!("../../binding/command_detail.cpp")),
+        ] {
+            let (_, used) = varying_numbers(source);
+            assert!(engine_varyings("spatial", "mobile") + used <= VARYINGS, "{name} uses {used} extra slots");
+        }
+    }
+
+    #[test]
     fn varyings_are_counted() {
         let (kind, all) = varying_numbers("shader_type spatial;\nvarying vec3 a, b;\nflat varying mat3 m; // x\nvarying float w[4];\nvoid vertex() {}\n");
         assert_eq!((kind.as_str(), all), ("spatial", 2 + 3 + 4));

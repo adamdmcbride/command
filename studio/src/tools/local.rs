@@ -84,7 +84,7 @@ fn ours(file: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn state() -> Value {
+pub(super) fn state() -> Value {
     let (place, memory) = (make::place(), make::system("hw.memsize") >> 30);
     inventory(&place, memory, free(&place))
 }
@@ -109,45 +109,10 @@ fn tell(line: &Value) {
     let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
-pub fn main(args: &[String]) -> i32 {
-    if args.first().is_none_or(|word| word != "get") {
-        tell(&state());
-        return 0;
-    }
-    let failed = if args.get(1).is_some_and(|s| s == "world") { world_model() } else { get() }.err();
-    tell(&json!({"end": failed.clone().unwrap_or_default(), "failed": failed.is_some()}));
-    i32::from(failed.is_some())
-}
-
-// Optional landmark weights only. Never download anything from a game's make request.
-fn world_model() -> Result<(), String> {
-    const SOURCE: &str = "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf";
-    let place = make::place();
-    let dest = place.join(super::landmark::MODEL);
-    let folder = place.join("models");
-    own::make_folder(&folder)?;
-    let lock = own::lock(&place.join("getting.lock"))?;
-    lock.try_lock().map_err(|_| "Another download is in progress")?;
-    let check = super::landmark::verify;
-    if dest.exists() {
-        return check(&dest);
-    }
-    let bench = own::Bench::in_folder(&folder)?;
-    let file = bench.path("weights");
-    let status = Command::new("/usr/bin/curl").env_clear()
-        .args(["-q", "--proto", "=https", "--fail", "--silent", "--show-error", "--location", "--max-time", "600", "--output"])
-        .arg(&file).arg(SOURCE).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("Qwen3 download failed ({status})"));
-    }
-    check(&file)?;
-    own::copy(&file, &dest)
-}
-
 /// The group of what runs now.
 static RUNS: AtomicU32 = AtomicU32::new(0);
 
-fn get() -> Result<(), String> {
+pub(super) fn get() -> Result<(), String> {
     let place = make::place();
     let state = state();
     if state["room"] == false {

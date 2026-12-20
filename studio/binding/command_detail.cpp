@@ -366,10 +366,14 @@ uniform float cutout = 0.0;
 uniform vec3 scale = vec3(1.0);
 uniform vec3 move = vec3(0.0);
 uniform float sharp = 1.0;
-varying vec3 place;
-varying vec3 sides;
+#ifdef SIDES
+// Triplanar mapping can use UV for two weights. Keep UV2 for lightmaps.
+varying vec4 detail_point;
+#endif
 vec4 look_at(sampler2D map, vec2 uv) {
 #ifdef SIDES
+	vec3 place = detail_point.xyz;
+	vec3 sides = vec3(uv, detail_point.w);
 	return texture(map, place.xy) * sides.z + texture(map, place.xz) * sides.y + texture(map, place.zy * vec2(-1.0, 1.0)) * sides.x;
 #else
 	return texture(map, uv);
@@ -379,13 +383,15 @@ void vertex() {
 #ifdef SIDES
 #ifdef WORLD
 	vec3 n = normalize(MODEL_NORMAL_MATRIX * NORMAL);
-	place = ((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz * scale + move) * vec3(1.0, -1.0, 1.0);
+	vec3 place = ((MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz * scale + move) * vec3(1.0, -1.0, 1.0);
 #else
 	vec3 n = NORMAL;
-	place = (VERTEX * scale + move) * vec3(1.0, -1.0, 1.0);
+	vec3 place = (VERTEX * scale + move) * vec3(1.0, -1.0, 1.0);
 #endif
-	sides = pow(abs(n), vec3(sharp));
+	vec3 sides = pow(abs(n), vec3(sharp));
 	sides /= dot(sides, vec3(1.0));
+	detail_point = vec4(place, sides.z);
+	UV = sides.xy;
 	TANGENT = normalize(vec3(0.0, 0.0, -1.0) * abs(NORMAL.x) + vec3(1.0, 0.0, 0.0) * abs(NORMAL.y) + vec3(1.0, 0.0, 0.0) * abs(NORMAL.z));
 	BINORMAL = normalize(vec3(0.0, 1.0, 0.0) * abs(NORMAL.x) + vec3(0.0, 0.0, -1.0) * abs(NORMAL.y) + vec3(0.0, 1.0, 0.0) * abs(NORMAL.z));
 #else

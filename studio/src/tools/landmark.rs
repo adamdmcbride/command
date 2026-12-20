@@ -1,13 +1,12 @@
 //! A language model chooses a bounded architectural plan. No generated commands,
 //! file names or geometry are accepted from the model.
-use super::{make::Asked, stood, world};
+use super::{make::{self, Asked}, own, stood, world};
 use serde_json::json;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 pub(super) const MODEL: &str = "models/Qwen3-0.6B-Q8_0.gguf";
-const RUNNERS: [&str; 2] = ["/opt/homebrew/bin/llama-completion", "/usr/local/bin/llama-completion"];
 #[path = "district.rs"]
 mod district;
 const KINDS: [&str; 16] = [
@@ -30,8 +29,62 @@ const KINDS: [&str; 16] = [
 ];
 const COLORS: [&str; 6] = ["red", "jade", "slate", "sand", "snow", "ebony"];
 
-fn runner() -> Option<&'static str> {
-    RUNNERS.into_iter().find(|p| Path::new(p).metadata().is_ok_and(|m| super::own::runnable(&m)))
+fn runner() -> Option<std::path::PathBuf> {
+    super::ask::program("llama-completion")
+}
+
+pub(super) fn local(args: &[String]) -> i32 {
+    if args.first().is_none_or(|word| word != "get") {
+        #[cfg(target_os = "macos")]
+        let state = super::local::state();
+        #[cfg(not(target_os = "macos"))]
+        let state = json!({"suits": [], "media_ready": false, "native_world_ready": true, "world_ready": true,
+            "world_missing": [], "world_model_missing": missing(&make::place()), "ready": false});
+        let mut state = state;
+        state["media_host"] = json!(super::media::host().ok().flatten());
+        println!("{state}");
+        return 0;
+    }
+    let result = match args.get(1).map(String::as_str) {
+        Some("world") => world_model(),
+        #[cfg(target_os = "macos")]
+        None => super::local::get(),
+        _ => Err("Use ces local get world to install the Qwen3 landmark model".into()),
+    };
+    println!("{}", json!({"end": result.as_ref().err().map_or("", String::as_str), "failed": result.is_err()}));
+    i32::from(result.is_err())
+}
+
+// Optional landmark weights only. Never download anything from a game's make request.
+fn world_model() -> Result<(), String> {
+    const SOURCE: &str = "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf";
+    let place = make::place();
+    let dest = place.join(super::landmark::MODEL);
+    let folder = place.join("models");
+    own::make_folder(&folder)?;
+    let lock = own::lock(&place.join("getting.lock"))?;
+    lock.try_lock().map_err(|_| "Another download is in progress")?;
+    let check = super::landmark::verify;
+    if dest.exists() {
+        return check(&dest);
+    }
+    let bench = own::Bench::in_folder(&folder)?;
+    let file = bench.path("weights");
+    #[cfg(unix)]
+    let curl = "/usr/bin/curl";
+    #[cfg(windows)]
+    let curl = std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("Missing SystemRoot")?).join("System32/curl.exe");
+    let mut download = Command::new(curl);
+    #[cfg(unix)]
+    download.env_clear();
+    let status = download
+        .args(["-q", "--proto", "=https", "--proto-redir", "=https", "--max-filesize", "639446688", "--fail", "--silent", "--show-error", "--location", "--max-time", "600", "--output"])
+        .arg(&file).arg(SOURCE).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("Qwen3 download failed ({status})"));
+    }
+    check(&file)?;
+    own::copy(&file, &dest)
 }
 
 pub(super) fn missing(home: &Path) -> Vec<&'static str> {
@@ -177,14 +230,22 @@ pub(super) fn infer(home: &Path, asked: &Asked, count: usize, revision: &std::fs
         .take(384)
         .collect();
     let prompt=format!("<|im_start|>system\nDesign {count} distinct landmarks for a miniature world. For each, write one line: kind, stories, wall color, roof color, bays. Match requested colors. Use contrasting walls and roofs.<|im_end|>\n<|im_start|>user\n{words} /no_think<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
-    let mut child = Command::new(runner().ok_or("install llama.cpp")?)
-        .env_clear()
+    let mut command = Command::new(runner().ok_or("install llama.cpp")?);
+    command.env_clear();
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
+    let mut child = command
         .env("HOME", home)
         .args([
             "--offline",
             "--no-conversation",
             "--no-display-prompt",
             "--simple-io",
+            // With stderr on NUL, Windows llama.cpp can auto-enable ANSI codes
+            // even on a redirected stdout. Only accept unformatted designs.
+            "--color", "off",
             "--no-warmup",
             "--no-perf",
             "--temp",
@@ -623,6 +684,8 @@ mod tests {
         let row = "hall 2 slate red 3";
         assert!(parse(row, 2).is_err());
         assert!(parse(&format!("{row}\n{row} [end of text]\n"), 2).is_ok());
+        assert!(parse("pagoda 1 red red 3 [end of text]\r\n\r\n", 1).is_ok());
+        assert!(parse("\x1b[33mpagoda 1 red red 3", 1).is_err());
         for answer in [
             "../thing 1 red jade 4",
             "hall 0 red jade 3",

@@ -1,4 +1,4 @@
-# Studio 0.4.0 desktop preview
+# Studio 0.5.0 desktop preview
 
 Download the package for your computer from [GitHub Releases](https://github.com/adamdmcbride/command/releases).
 Compare the file's SHA-256 with the release checksums before installing. Use trusted projects only.
@@ -8,8 +8,8 @@ The Windows and Linux editions run game code with your account's permissions.
 | --- | --- | --- |
 | Windows x64 | Run the Setup executable. The separate ZIP is the updater payload. | Start Command Engine Studio. The CLI is ces.exe in the version folder. |
 | Apple Silicon, macOS 27.2+ | Open the disk image and drag the app to Applications. | Open Command Engine Studio. Its executable in Contents/MacOS doubles as the CLI. |
-| Debian x86-64, Haswell or newer | Run `sudo apt install ./command-engine-studio_0.4.0_amd64.deb` | Open the desktop entry or run `ces`. |
-| Debian 13 ARM64, Cortex-A76 including Pi 5 | Run `sudo apt install ./command-engine-studio_0.4.0_arm64.deb` | Open the desktop entry or run `ces`. |
+| Debian x86-64, Haswell or newer | Run `sudo apt install ./command-engine-studio_0.5.0_amd64.deb` | Open the desktop entry or run `ces`. |
+| Debian 13 ARM64, Cortex-A76 including Pi 5 | Run `sudo apt install ./command-engine-studio_0.5.0_arm64.deb` | Open the desktop entry or run `ces`. |
 
 The Windows preview is unsigned. The Mac preview is ad hoc signed and lacks Apple notarization.
 Managed computers or operating system policy may prevent launching either preview.
@@ -21,9 +21,70 @@ Use `ces help` to see the tools, `ces mcp` for agent access and `ces build` in a
 to export for this computer. JavaScript projects can also export a browser page with
 `ces build '{"kind":"page"}'`. Other targets require separate kits. The ARM64 package
 builds ordinary Linux ARM64 games. Pi-specific cooking and V3DV verification use the
-separate pi kit. Windows uses the computer's Vulkan driver. Mac exports preserve the
-app-local Mesa kit. Local Apple AI is unavailable on Linux and Windows. Windows also
-lacks the built-in AI sign-in flow. External agents can use MCP.
+separate pi kit. The Pi window needs X11 or Xwayland and a working Vulkan driver. Windows uses the computer's Vulkan driver. Mac exports preserve the
+app-local Mesa kit.
+
+## Set up AI
+
+Run `ces ask` to list installed Claude Code and Codex agents. Put their executables
+on PATH or in `~/.local/bin` and reopen Studio. Windows uses native `codex.exe` and
+`claude.exe` and also checks the WinGet links directory. A batch file alone will
+not be detected. Use the sign-in button or run `codex login` or `claude auth login`
+in a terminal. Sign in separately on each computer. Other agents can use `ces mcp`.
+
+Native worlds work offline. For AI landmarks, install the CPU build of llama.cpp
+with `llama-completion` on PATH. Use **Get AI landmarks** or `ces local get world`
+to download Qwen3-0.6B-Q8_0 (640 MB) from Hugging Face. Studio verifies the
+checksum before saving. Run `ces local` to see missing files. In a project, try
+`ces make '{"what":"world","name":"bay","words":"a red pagoda on an island","models":1}'`.
+
+### Optional media host
+
+Apple Silicon Macs with enough memory can install the local picture, sound and
+model tools with **Get AI media**. The native image-to-3D profiles additionally
+need their own workers and weights. To use these tools from another desktop,
+install this same Studio version in `/Applications` on your Mac. Check that the
+desired model runs locally first. Set up a trusted OpenSSH host alias with
+noninteractive login and verify its host key independently. From the client,
+check `ssh -oBatchMode=yes -oStrictHostKeyChecking=yes studio-mac true`.
+
+Set `COMMAND_STUDIO_AI_HOST=studio-mac` in the environment that starts Studio
+(PowerShell uses `$env:COMMAND_STUDIO_AI_HOST = "studio-mac"`). This explicitly
+routes all media requests, including agent requests, to that Mac. The service
+receives the prompt, media options and any selected model input PNG (32 MiB
+maximum). It returns one generated asset (128 MiB maximum). World generation
+stays on the client. Only use your own trusted host and projects. An unset
+variable disables this feature. The status line shows the configured host,
+without testing the connection or model availability.
+
+## Mac media helpers
+
+The Apple Silicon app includes the existing Vision cutout helper, Hunyuan3D
+worker, MLX Metal library and uv. The app keeps them in `Contents/Resources/makers`.
+It installs model weights separately into the user's CommandAssetStudio directory.
+AI models and worker binaries stay out of exported games. See
+[third-party notices](../THIRD_PARTY.md) for the upstream software and model terms.
+
+To rebuild the optional helpers, run these commands from the repository root on
+an Apple Silicon Mac with Xcode. Use an empty build directory outside the checkout.
+
+```sh
+src="$PWD"
+: "${BUILD:?Set BUILD to your build directory}"
+mkdir -p "$BUILD/makers"
+swiftc -O -parse-as-library tools/asset_studio/apple/command_apple_ai.swift -o "$BUILD/makers/command-apple-ai"
+git clone https://github.com/ZimengXiong/Hunyuan3D-Swift "$BUILD/shape"
+cd "$BUILD/shape"
+git checkout --detach 292331f4d26ddb80b9dcea6bcb5629ff82f12b82
+git apply "$src/tools/asset_studio/hy3d/serve.patch"
+swift package resolve --force-resolved-versions
+swift build -c release --build-system native --product hy3d --disable-automatic-resolution
+cp .build/release/hy3d "$BUILD/makers/"
+```
+
+Use the matching MLX 0.31 series Metal library and a native Apple Silicon uv.
+The package includes third-party notices alongside these helpers. The separate
+C++ profiles use [studio/inference](../inference) and the checkpoint list there.
 
 ## Mac graphics
 
@@ -105,5 +166,5 @@ release/launcher/target/release/studio-package \
   --engine "$COMMAND_KITS/windows/game.exe" \
   --tools "$PWD/target/x86_64-pc-windows-gnu/release/command-tools.exe" \
   --launcher "$PWD/release/launcher/target/x86_64-pc-windows-gnu/release/command-studio.exe" \
-  --out "$PWD/dist/preview-0.4.0" --version 0.4.0 --kits "$COMMAND_KITS"
+  --out "$PWD/dist/preview-0.5.0" --version 0.5.0 --kits "$COMMAND_KITS"
 ```
