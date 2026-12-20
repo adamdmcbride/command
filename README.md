@@ -79,7 +79,7 @@ Everything needed to build the studio, with no private inputs:
 | `dispatcher/` | The native work dispatcher the graphics use. | GPL-3.0-or-later, as the studio |
 | `drivers/` | The graphics drivers and libraries we built (Mesa for the Pi 5 and Intel Haswell, ray queries, OpenGL 4.6 and Vulkan 1.4 on V3D, OpenCL, kernel V3D memory, Gamescope, haswell-graphics), shared with Command OS. Details: [`drivers/README.md`](drivers/README.md). | MIT / GPL-2.0 / BSD-2 per upstream |
 | `tools/command-godot/` | The engine pin (`GodotRevision`) and its lineage (`GodotSource`). | |
-| `scripts/`, `docs/`, `godot/foundation/` | The few scripts, docs and one shader-limits table the studio build reads from beside it. | |
+| `scripts/`, `docs/`, `godot/foundation/` | Build scripts, documentation, shader limits and the shared asset graph for the Mac graphics kit. | |
 
 Game art and game data are not included. Scenarios in `sim/scenarios` name data folders (`data.nosync`) that you supply yourself.
 
@@ -94,6 +94,7 @@ The destination must be new.
 ```sh
 # Requires Rust, Git, Python, SCons, CMake, Bun, Xcode and LLVM with wasm32.
 rustup target add wasm32-unknown-unknown
+python3 -B scripts/verify-studio-release.py
 cargo fetch --locked --manifest-path studio/Cargo.toml
 cargo fetch --locked --manifest-path studio/engine/host/Cargo.toml
 git clone https://github.com/godotengine/godot-cpp.git ../studio-cpp
@@ -119,7 +120,9 @@ before running the build. Use the same kit prefix for other targets.
 Replace `mac` with `windows`, `linux` or `pi` in both build commands
 and supply the platform toolchain. See [the pin guide](studio/engine/pin-1219/README.md)
 for recovery and checks. Windows is cross-built on a Mac with llvm-mingw.
-See [Windows packaging](docs/STUDIO_WINDOWS_RELEASE.md).
+See [Windows packaging](docs/STUDIO_WINDOWS_RELEASE.md). For the Mac kit, set
+`GRAPH="$PWD/godot/foundation/render_graph_v1.gd"` from the repository root.
+See the [desktop guide](studio/release/README.md) for installation and AI setup.
 
 ## Changes since the 0.3.1 Windows installer
 

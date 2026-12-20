@@ -11,16 +11,16 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-TREES = ("studio", "sim", "dispatcher", "tools/asset_studio", "godot/tools/asset_studio")
+TREES = ("studio", "sim", "dispatcher", "tools/asset_studio", "godot/foundation", "godot-engine", "tools/command-godot", "drivers")
 REQUIRED = (
     "studio/app/main.tscn", "studio/app/main.gd", "studio/app/icon.icns",
     "studio/src/tools/ask.rs", "studio/src/tools/local.rs", "studio/src/tools/graphics.rs",
     "studio/src/tools/target.rs", "studio/binding/command_steady.cpp",
     "studio/graphics/world/tests/far.gd", "studio/tests/web/far.mjs",
-    "tools/asset_studio/studiod/recipes.py", "tools/asset_studio/studiod/stages/map/live.py",
-    "tools/asset_studio/studiod/stages/map/worldplan.py", "tools/asset_studio/studiod/stages/map/erosion.py",
-    "godot/tools/asset_studio/asset_studio_client_v1.gd", "godot/foundation/render_graph_v1.gd",
-    "godot/foundation/world_resolution_v1.gd", "godot/bridge/tools/far_sheets_bake_v1.gd",
+    "tools/asset_studio/apple/command_apple_ai.swift", "tools/asset_studio/hy3d/serve.patch",
+    "studio/src/tools/media.rs", "studio/engine/mesa_kit.py", "studio/release/launcher/Cargo.toml",
+    "godot/foundation/render_graph_v1.gd", "godot/foundation/shader_targets_v1.json",
+    "tools/command-godot/GodotCommit", "tools/command-godot/checkout.rs",
     "scripts/studio-runtime.py", "scripts/godot-bin.sh", "tools/command-godot/GodotRevision",
 )
 GRAPHICS = ("Frameworks/libvulkan.1.dylib", "Frameworks/libvulkan_kosmickrisp.dylib",
@@ -43,13 +43,15 @@ def source():
     missing = [p for p in REQUIRED if p not in names or not (ROOT / p).is_file()]
     require(not missing, f"missing committed Studio components {missing}")
     dirty = git("status", "--porcelain", "--untracked-files=normal", "--", *TREES,
-                "godot/foundation", "godot/bridge/tools", "tools/command-godot/GodotRevision",
-                "scripts/verify-studio-release.py", "scripts/check-studio-intake.py",
-                "scripts/godot-bin.sh", "scripts/studio-runtime.py", "docs/STUDIO_INTAKE.md")
+                "scripts/verify-studio-release.py", "scripts/godot-bin.sh", "scripts/studio-runtime.py")
     require(not dirty, f"uncommitted package inputs\n{dirty[:700]}")
-    subprocess.run([sys.executable, "-B", ROOT / "scripts/check-studio-intake.py", head, "--counts"], check=True)
+    commit = "tools/command-godot/GodotCommit"
+    pin = git("show", head + ":tools/command-godot/GodotRevision")
+    require(git("hash-object", "-t", "commit", commit) == pin, "Godot commit differs from revision")
+    require(git("show", head + ":" + commit).splitlines()[0] == "tree " + git("rev-parse", head + ":godot-engine"),
+            "published Godot sources differ from pinned tree")
     return dict(central_source=head, trees={p: git("rev-parse", head + ":" + p) for p in TREES},
-                external_fork_candidate=git("show", head + ":tools/command-godot/GodotRevision"))
+                external_fork_candidate=pin)
 
 
 def check_pin(actual, pin):
