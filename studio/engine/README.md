@@ -44,7 +44,7 @@ Build a trusted `studio-host` from this revision outside the workspace. Use a ph
 absolute, whitespace-free workspace owned by one builder. It must contain exactly these entries.
 
 * `godot`, `godot_voxel` and `godot-cpp` are clean full local checkouts at
-  `13c17c4d7`, `44ef4bf1e` and `7d69bf214` respectively.
+  `bf7a302aa`, `44ef4bf1e` and `7d69bf214` respectively.
 * `src` is an Engine checkout containing exactly the tracked `studio`, `sim` and
   `dispatcher` trees. Each checkout needs its own local `.git` directory, original LF
   bytes and executable bits. Omit extra files and directories, including ignored files.
@@ -159,9 +159,12 @@ and launcher tests. These checks do not build the release or measure FPS.
 
 ### Native world size and Pi pacing
 
-The native governor starts at native size. Its own reductions and CommandDrawing's
-upscale choices preserve both 1280×720 minima at the current aspect ratio. Smaller
-outputs stay native. A resize rechecks the size. Calibration skips unsupported
+The governor starts at native size. Its reductions and CommandDrawing preserve
+the aspect ratio. The default minimum is 1280×720. For the low shader tier
+and Pi Vulkan tiers (R-0675), outputs up to 720 lines stay native. Larger
+outputs can scale down to 960×540 when both axes fit. A 1920×1080 output can
+therefore use 0.5. Leave PI_FIXED_SCALE unset for adaptive play. A resize
+rechecks both dimensions. Calibration skips unsupported
 scales and discards interrupted trials. A changed scale or scaling mode belongs
 to the game. The HUD remains on the output canvas.
 
@@ -194,23 +197,19 @@ SubViewport calibration, resize restoration and game ownership.
 
 ### Studio 4.8 stable Pi kit
 
-Use a dedicated fork at `13c17c4d7f4fdf66e2e5888fff2754c79e7f0b2e` with no concurrent builds.
-From its root, run `python3 -B /absolute/path/to/studio/engine/test_pi_overlay.py -v` before `kit.sh pi`.
-The Pi step checks ten source files and seven patches, applies overwrite, guard, rows, marker, transparency, audio shutdown and the uniform allocator,
-then restores their prior contents on normal exit or build failure. Start mixed platform builds from clean inputs.
-An exact prepatched Pi source set is accepted for private Pi-only rebuilds. Partial or unknown edits fail closed.
-After a hard interruption use `pi_overlay.py verify` via Python to check state. Preserve partial edits for review.
+Use [the pinned Studio build](pin-1219/README.md) for all eight targets.
+The Pi delta and shared overlays are verified and restored together.
+The historical Python overlay tests cover 13c17c4d7 only.
 
 The Pi allocator skips a contiguous prefix of occupied shader uniform slots. Freeing a global
 or instance rewinds that cursor so subsequent allocations can reuse the earliest hole.
 When the buffer fills, a failed allocation leaves the instance ID available for a later retry.
 Only successful reservations and releases change the allocation version.
-On fork `13c17c4d7` each rewind follows the matching slot clear inside the nonnegative index guard.
+On fork `bf7a302aa` each rewind follows the matching slot clear inside the nonnegative index guard.
 Keep the old slot write in the patch hunk so a line shift cannot insert the rewind before its index exists.
 Run the host compiler test as well as the overlay round trip when changing the fork. A matching hash alone can preserve a misplaced write.
-Both generic and Cortex-A76 kits must be rebuilt because the receipt covers allocator.patch.
-From the fork root run `python3 -B /absolute/path/to/studio/engine/test_pi_allocator.py`
-with a host C++17 compiler to check capacity and reuse independently of the renderer.
+Both generic and Cortex-A76 kits must be rebuilt because the receipt covers the Pi delta.
+The allocator regression harness uses the old fork to exercise the original delta.
 
 One keeps its packed color buffer for opaque views. Transparent 3D views such as tree
 atlas bakes need an RGBA intermediate to retain transparent pixels through tonemapping.
@@ -236,8 +235,8 @@ Run `python3 -B studio/engine/check_audio_shutdown.py /path/to/Studio` with both
 
 ### Completed resource loads
 
-All kit targets at `13c17c4d7` apply `same-worker.patch` during the inner engine
-step together with the PSO patch. A queued task that finds its scene already
+All kit targets include the same-worker and PSO changes in the shared
+patch. A queued task that finds its scene already
 loaded or failed on the same worker follows the existing completion path.
 In-progress recursive loads and cancellation retain the engine's handling.
 Mac builds also apply both hunks of `transparent.patch` in this step to retain
@@ -257,11 +256,12 @@ must be reacquired. Before release, draw one shared MultiMesh in both
 views on Studio Vulkan, activate motion, replace the buffer and redraw.
 Verify that 2D rebinds and matches the control pixels, 3D keeps drawing,
 and validation is clean through shutdown.
-The inner overlay checks all 22 source files together on each target
-and restores the exact input on exit. Rebuild Pi kits after a change to
-`pipeline_overlay.py`, which participates in the Pi recipe digest. Start with
-the unmodified loader and avoid concurrent builds in that checkout.
-
-Set `COMMAND_FORK_SOURCE` to the clean fork and run
-`python3 -IB studio/engine/test_pipeline_overlay.py -v` from the Studio source
-root to verify every target and restoration on success and failure.
+Each target also applies `glyph-atlas.patch` to `rendering_server_default.h`
+(godotengine/godot#122206). A texture create or update queued for the drawing
+thread keeps a copy of its Image, sharing the pixels, not the caller's own. The
+font atlas keeps writing new glyphs into its own Image; before this the drawing
+thread could read pixels that the next glyph freed (the Pi 5 far-zoom crash,
+`--render-thread separate`). Calls made on the drawing thread are unchanged.
+`tests/glyph_race/run.sh` reproduces it with a player built with `opengl3=yes`.
+Use the source cycle in [the pin guide](pin-1219/README.md) to check
+the full tree, restoration and rejection of edits during a build.

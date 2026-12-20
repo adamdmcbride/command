@@ -20,6 +20,11 @@ PLACEHOLDER_PATCH = "deafa0fbaf4f050c12960a6c3e49814bd3f62bdc04b58a281bba8f297d9
 PLACEHOLDER_FILE = "scene/resources/texture_rd.cpp"
 PLACEHOLDER_BASE = "b0d2e9fc6efc1115a95b6d56832a2d010946988ceda2432490400f3818583f92"
 PLACEHOLDER_FIXED = "ee8c5de9cf8155d0d788468c5bbcfb4eaa0fdd6eac849d59b52e65bc196bc83d"
+# Texture uploads queue a copy of their Image, not the caller's own (a font atlas still being written): godotengine/godot#122206
+GLYPH_PATCH = "9373c54d382bba86f84e4ee6e0dca65df2d63500b68386e5e254a7f4d8101703"
+GLYPH_FILE = "servers/rendering/rendering_server_default.h"
+GLYPH_BASE = "fe650c7111a8de28ecde206e69c981fb997537ae7dcb8baa909627d740e868fa"
+GLYPH_FIXED = "76eba55750a25f0de21718f681e6c9251b2fed740cc3a586a266f1a7fbcff83c"
 MOTION_FILE = "servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp"
 MOTION_FIXED = "0279c49d7d2d54bb459ce3717403d79a7aad676d029de459b28537262072436c"
 PREPASS_FILE = "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp"
@@ -137,6 +142,74 @@ COPY_DIGESTS = {
 }
 
 
+# SGSR 1 (Snapdragon Game Super Resolution, a spatial 3D scaling mode) goes on last, over every other delta.
+SGSR_PATCH = "ce9fec821f56968470e3a34968da78c80cd33a8a249c2e161ffacd9d7e87598b"
+SGSR_FILES = (
+    "COPYRIGHT.txt",
+    "doc/classes/ProjectSettings.xml",
+    "doc/classes/RenderingServer.xml",
+    "doc/classes/Viewport.xml",
+    "scene/main/viewport.cpp",
+    "scene/main/viewport.h",
+    "servers/rendering/rendering_server.cpp",
+    "servers/rendering/rendering_server_enums.h",
+    "thirdparty/README.md",
+)
+SGSR_BASE = (
+    "d80d216c8d07adefe0acd3016830bf484de39841e7e41efd9e495c33744278f1",
+    "6944f7207720c2a12711cf3bdce523f582c46e65c520a51d51312920ae319838",
+    "785a5118afde11b6798a0390fb23b5ba9f4666dc8c88ae02e49932ec903d616c",
+    "4d35797c4bd3427d7b3fb5896ce0a9c62946f013f4e0711e1e86eb5d614c3983",
+    "b45dd170444127bc45ceccfc16b86e451c1a40c49b939f32d3ce2f144eda4771",
+    "6065de32b6f722ef0f9a1b70a39b7b1dc1a6c07c769a1f9c28e4f7fb61933977",
+    "4775ab8ebaa781d20b7be231510aa47e4a2dc9f27263569004d598914c9a5882",
+    "ec72290b2a25b99640f5c72c7fb97562609a73355863231780037e5584f362d1",
+    "b8b450a1765e3174019e15ec4dfc606b0e5f2e384533901d0f5d5b6b5bfde0c9",
+)
+SGSR_FIXED = (
+    "74dce0257f83f6d85126457e2a9849f656510a3836b51967cd9bc69ada46e666",
+    "5ecc907a6c3bc1240608719eca52067da7419fcc8a34c1eddffaa1e3ea62e02c",
+    "ca58e80de2753569bc67389151b63555502cf9b924879dbcfeac1314b41f7903",
+    "21cea62efa01502dce1f653bb3056c1a470e52ce99579f6d59e3c37736abe46a",
+    "c40a29042855a3af39e910c0934aeea898f81efb02c76b8fc14da4b8c5b1b621",
+    "47a86546d6825c44e6042108186716ea59635a7f053806a6991c389c913460cf",
+    "151bb176b972c70e334930ecc0011fc7824b0da9c829be5594c18057dd9bd392",
+    "9040e00447b72e3fb367e4e94f8436941e266eb2d1c1c5830d0b0afdf80bb875",
+    "fdbabee41f659330e928b2c69ecf2aa8ff2e8e9749c22fa6312b55a064e1df97",
+)
+# Files the patch adds: absent before apply, removed again by restore.
+SGSR_NEW = (
+    ("servers/rendering/renderer_rd/effects/sgsr.cpp", "68dc54ed448cdf63207215812faabde8e605d115749adc465cc4252cb4c352c2"),
+    ("servers/rendering/renderer_rd/effects/sgsr.h", "7cdadfe99e5432b05895b7c709c51ac84090863aeda47bdf679c72812ecf40d7"),
+    ("servers/rendering/renderer_rd/shaders/effects/sgsr1_inc.glsl", "43238eb465643c0589209bac7eb210d17da598976a77bcba996cc480a5c7d59d"),
+    ("servers/rendering/renderer_rd/shaders/effects/sgsr1_upscale.glsl", "296abb1e48efc5f4db8757eff0e5ab569f23e4f50d2e351fd7fd54c9261966c0"),
+    ("servers/rendering/renderer_rd/shaders/effects/sgsr1_upscale_raster.glsl", "7ce5fac2474a2c24fcac99c31b2333014720e5712448fadfe572d8b61cc749a2"),
+    ("thirdparty/snapdragon-gsr/LICENSE", "bc496633d3db8c6ca1362216ec382d361b69c7d5518acd6bbfd91503febfb3ef"),
+)
+# Folders the patch adds. Restore removes them when they are empty again.
+SGSR_DIRS = ("thirdparty/snapdragon-gsr",)
+# The scene renderer and viewport are already overlaid: map each platform's overlaid digest to its SGSR digest.
+SGSR_DIGESTS = {
+    "a6a16b32f7feb1c027a2cf3d9be4120920fe2c05594aa52ab63e63c21ba0b4af": "8b9ec3567e69e496062976e51d10264acbfcf77fdd4489b54cfcce11ca7cc5e4",
+    "e7c7266ffd2c83fa763af45dfd6721a509f8a31f790991b6d577663bcc5686ce": "88d262af089a2afe7087275b5aaa25b75b661ac6f43cf85ad19d16b24bf36cf1",
+    "cbafd27713ed997d6e7019094bac06711ad5b869ab15acbb721370ed7b285eb7": "8f2c57443eb75a2dfcd842cb04d42db86d23bef98c9719d1f5a4f7678f34c705",
+    "7cddeb77dbe8cabe0e66033b18fee81562091aa188dc297792bcb5c904c14028": "d78f7a522ae275eaaf846bc22f9946392edb7fc74b87ab565c719198e5fa9651",
+    "2ee32cc744d2a78cd9b34e0e4f30a8ef55de04674546a38bb39e7debb5d62b07": "4162d795a2b8b02d4f89bd9b3a4203e713661e824dd9a7d3ff30e065dd3912c0",
+    "c8fc44665f1c6f225275fb546676f2755fa50a10936fbb3517f9bff55ba1314e": "81b5eca39bc81d39130bbf48c1890907f1f9270ca3cfb0c863aac52562ef0f9e",
+}
+
+# TAA writes the colour buffer from a compute shader, so it needs storage-capable render buffers. The One renderer's
+# lean mode (the Pi) and Mobile have none: there TAA stays off instead of failing every frame. Goes on after SGSR.
+LEAN_TAA_PATCH = "fa4427d6b5516088372645d7e96d50f89847f73baa5484efae4023dddcb44e44"
+# Scene buffers and viewport after SGSR, with matching resolve and jitter guards.
+LEAN_TAA_DIGESTS = {
+    "81b5eca39bc81d39130bbf48c1890907f1f9270ca3cfb0c863aac52562ef0f9e": "54f2b26f9e579838277cc28b6aa7ba35de9dcf7a10f9a5e9ccdb1af5d1120a6a",
+    "4162d795a2b8b02d4f89bd9b3a4203e713661e824dd9a7d3ff30e065dd3912c0": "2c213c2ef94ca1b2bf459d75c228e843bd8f3ea6f38cf7e3b279b19f1dfe708b",
+    "593848520fd6b92a4ee35fe8ce6ee7380ff2aca6f85ab067c1d0f33056a227f0": "f9f693658831a5d9f6fb224d7b592344823265824f354a1ae9d367cbd449ea18",
+    "e07898eb483379c47e31c8ee1c8010d22d18eb3a993633e02d398fb5258c12a9": "d2f311af29b232d571cb6ffac06ab3fd2cca4e5b3e8dea62e8125a17ab9117cb",
+}
+
+
 def copy_digests(digests):
     return tuple(COPY_DIGESTS.get(digest, digest) for digest in digests)
 
@@ -167,6 +240,12 @@ def change(action, platform):
     files += (PLACEHOLDER_FILE,)
     previous += (PLACEHOLDER_FIXED if reverse else PLACEHOLDER_BASE,)
     expected += (PLACEHOLDER_BASE if reverse else PLACEHOLDER_FIXED,)
+    glyphs = Path(__file__).with_name("glyph-atlas.patch").read_bytes().replace(b"\r\n", b"\n")
+    check(hashlib.sha256(glyphs).hexdigest() == GLYPH_PATCH, "glyph atlas digest")
+    patch += glyphs
+    files += (GLYPH_FILE,)
+    previous += (GLYPH_FIXED if reverse else GLYPH_BASE,)
+    expected += (GLYPH_BASE if reverse else GLYPH_FIXED,)
     # The pinned fork includes the MultiMesh fix. Check it without reapplying it.
     files += (MOTION_FILE,)
     previous += (MOTION_FIXED,)
@@ -222,14 +301,46 @@ def change(action, platform):
             previous = tuple(SCREEN_DIGESTS.get(d, d) for d in previous)
         else:
             expected = tuple(SCREEN_DIGESTS.get(d, d) for d in expected)
+    sgsr = Path(__file__).with_name("sgsr1.patch").read_bytes().replace(b"\r\n", b"\n")
+    check(hashlib.sha256(sgsr).hexdigest() == SGSR_PATCH, "SGSR patch digest")
+    deltas += (sgsr,)
+    files += SGSR_FILES
+    if reverse:
+        previous = tuple(SGSR_DIGESTS.get(d, d) for d in previous) + SGSR_FIXED
+        expected += SGSR_BASE
+    else:
+        previous += SGSR_BASE
+        expected = tuple(SGSR_DIGESTS.get(d, d) for d in expected) + SGSR_FIXED
+    lean_taa = Path(__file__).with_name("lean-taa.patch").read_bytes().replace(b"\r\n", b"\n")
+    check(hashlib.sha256(lean_taa).hexdigest() == LEAN_TAA_PATCH, "lean TAA patch digest")
+    deltas += (lean_taa,)
+    if reverse:
+        previous = tuple(LEAN_TAA_DIGESTS.get(d, d) for d in previous)
+    else:
+        expected = tuple(LEAN_TAA_DIGESTS.get(d, d) for d in expected)
     root = Path.cwd()
     paths = [root / f for f in files]
     for path in paths:
         check(path.resolve() == path and path.is_file() and path.stat().st_nlink == 1, str(path))
+    new_names = tuple(name for name, _ in SGSR_NEW)
+    new_paths = [root / name for name in new_names]
+    new_digests = tuple(digest for _, digest in SGSR_NEW)
+    folders = [root / name for name in SGSR_DIRS]
+    for path in new_paths:
+        check(path.resolve() == path, str(path))
+        if reverse:
+            check(path.is_file() and path.stat().st_nlink == 1, str(path))
+        else:
+            check(not path.exists() and not path.is_symlink(), str(path) + " already exists")
+            check(path.parent.is_dir() or path.parent in folders, str(path.parent))
+    for folder in folders:
+        check(folder.resolve() == folder and (folder.is_dir() or not folder.exists()), str(folder))
     original = [p.read_bytes() for p in paths]
     check(tuple(hashlib.sha256(b).hexdigest() for b in original) == previous, "modified source or wrong platform")
+    added = [p.read_bytes() for p in new_paths] if reverse else []
+    check(tuple(hashlib.sha256(b).hexdigest() for b in added) == (new_digests if reverse else ()), "modified SGSR source")
     with tempfile.TemporaryDirectory() as tmp:
-        for name, data in zip(files, original):
+        for name, data in zip(files + new_names, original + added):
             path = Path(tmp) / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
@@ -239,18 +350,64 @@ def change(action, platform):
                            env={**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
                                 "GIT_CEILING_DIRECTORIES": str(Path(tmp).parent)})
         updated = [(Path(tmp) / f).read_bytes() for f in files]
+        if reverse:
+            check(not any((Path(tmp) / f).exists() for f in new_names), "SGSR files left by restore")
+            created = []
+        else:
+            created = [(Path(tmp) / f).read_bytes() for f in new_names]
     check(tuple(hashlib.sha256(b).hexdigest() for b in updated) == expected, "result digest")
+    check(tuple(hashlib.sha256(b).hexdigest() for b in created) == (() if reverse else new_digests), "SGSR result digest")
     touched = []
+    # SGSR folders and files this run added (apply) or took away (restore), for rollback.
+    moved_dirs = []
+    moved_files = []
     try:
         for path, old, new in zip(paths, original, updated):
             check(path.read_bytes() == old, "concurrent edit")
             touched.append((path, old, new))
             path.write_bytes(new)
+        if reverse:
+            for path, old in zip(new_paths, added):
+                check(path.read_bytes() == old, "concurrent edit")
+                moved_files.append((path, old))
+                path.unlink()
+            for folder in folders:
+                if folder.is_dir() and not any(folder.iterdir()):
+                    folder.rmdir()
+                    moved_dirs.append(folder)
+        else:
+            for folder in folders:
+                if not folder.exists():
+                    folder.mkdir()
+                    moved_dirs.append(folder)
+            for path, new in zip(new_paths, created):
+                with path.open("xb") as out:
+                    moved_files.append((path, new))
+                    out.write(new)
         check([p.read_bytes() for p in paths] == updated, "postcondition")
+        if reverse:
+            check(not any(p.exists() or p.is_symlink() for p in new_paths), "postcondition")
+        else:
+            check([p.read_bytes() for p in new_paths] == created, "postcondition")
     except BaseException:
         for path, old, new in touched:
             if path.read_bytes() == new:
                 path.write_bytes(old)
+        if reverse:
+            for folder in moved_dirs:
+                if not folder.exists():
+                    folder.mkdir()
+            for path, old in moved_files:
+                if not path.exists():
+                    path.write_bytes(old)
+        else:
+            # Each was created exclusively by this run, so remove it even if its write was cut short.
+            for path, new in moved_files:
+                if path.is_file() and not path.is_symlink():
+                    path.unlink()
+            for folder in moved_dirs:
+                if folder.is_dir() and not any(folder.iterdir()):
+                    folder.rmdir()
         raise
     if not reverse:
         print("mac" if platform == "mac" else key)

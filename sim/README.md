@@ -8,6 +8,34 @@ test against (the "oracle") and as the source of BAR's resolved unit data.
 The movement rules here are ported from Recoil's source (GPL v2 or later), so
 this code is GPL v2 or later as well. Each file says so in its header.
 
+## Comparing simulation recordings
+
+Build the Rust tool once with Cargo 1.89 or newer. Run it from the checkout root. The command examples below use the default Cargo target directory.
+
+```sh
+cargo test --release --locked --manifest-path sim/oracle/compare/Cargo.toml
+cargo build --release --locked --manifest-path sim/oracle/compare/Cargo.toml
+compare=sim/oracle/compare/target/release/compare
+"$compare" --help
+```
+
+Check weapon data after exporting the Lua weapon definitions, combat definitions and unit files.
+Set `data` to the export directory when comparing a different snapshot.
+
+```sh
+data=sim/data.nosync
+"$compare" stockpile "$data/lua/lua_weapondefs.json" sim/game_ext/src/command_stockpile_limit.inc
+"$compare" shields "$data" sim/game_ext/src/command_shield_power.inc
+```
+
+Both commands compare by default. Exit 1 means the generated table differs. Exit 2 means
+the input or command was invalid. Append `--write` to regenerate the named table, then
+inspect the source diff and repeat the check. The retained comparison simulator uses the same table names under `sim/command/src`.
+
+Use `air`, `los` or `pieces` with a native trace followed by the reference trace. The reference frame equals the native frame plus `--shift`. Aircraft default to one. Visibility chooses the fewest differing rows and grids across offsets zero to two, preferring one on ties. Pieces choose the offset with the smallest worst unit position error. Use `paths` with two path files and optional requests, or `smooth_mesh` with a dump directory.
+
+Aircraft, pieces and terrain return 1 on differences. Paths and visibility report differences and return 0 for completed comparisons. Invalid input returns 2. Missing aligned aircraft or visibility samples, incomplete route counts and absent terrain pairs no longer count as matches. Only the initial terrain frame can lack a native dump. The separate whole-trace comparison remains in `compare_traces.py`.
+
 ## Layout
 
 | Path | What it is |
@@ -68,6 +96,46 @@ cmake -S sim -B sim/build.nosync -G Ninja && cmake --build sim/build.nosync
 sim/build.nosync/barsim_tests
 sim/build.nosync/barsim_run sim/scenarios/flat_smoke.json trace.jsonl
 ```
+
+## Projectile interpolation
+
+Engine's bridge and Deck clients use `MotionBatch.shifted_instances` through
+`frame_shift_v1.gd`. For each moving row the C++ binding subtracts velocity
+times the remaining fraction of the simulation step from the three translation
+values. The published buffer stays unchanged. The script implementation supports
+comparison runs without the extension and clients with older bindings.
+
+Run the C++ checks from the repository root with a C++20 compiler.
+
+```sh
+c++ -std=c++20 -O3 -ffp-contract=off sim/tests/test_frame_shift.cpp -o tmp/test_frame_shift
+tmp/test_frame_shift
+```
+
+After rebuilding the extension run the existing headless
+`res://foundation/tests/motion_v1_test.gd` suite. For a before/after comparison
+use the previous script from Engine `50a6ca535` and the current helper in the same
+player. Compare complete float buffers as bytes, including trailing partial rows,
+and check the original again after changing the result.
+
+On M5 Max, Studio `bf7a302aa` matched all 180 headless cases per configuration
+with the new binding, the old binding and no binding. The cases used strides
+12, 16 and 20, ten sizes from 0 to 4096 and six fractions from 0 to 1.
+For timing, use complete rows and one velocity per row with every fifth velocity
+stationary. Alternate call order over nine pairs after one warmup pair.
+
+| Floats per row | Rows | Original µs per call | C++ via script µs per call |
+| --- | ---: | ---: | ---: |
+| 16 | 1 | 0.389 | 0.388 |
+| 20 | 1 | 0.379 | 0.392 |
+| 16 | 800 | 74.90 | 2.67 |
+| 20 | 800 | 72.52 | 2.86 |
+| 16 | 2000 | 183.40 | 5.50 |
+| 20 | 2000 | 180.54 | 6.34 |
+
+The one-row case is sensitive to dispatch overhead. These timings exclude
+rendering and do not establish frame-rate changes. The separately pinned Game
+client does not call this helper.
 
 ## Determinism
 
@@ -299,7 +367,7 @@ builds at the piece its script names. The script engine is a port of Recoil's
 | `core/src/sim_scripts.cpp` | The Sim's side: creating a unit's script, the host, hashing. |
 | `tests/test_cob.cpp` | `barsim_cob_tests`: hand-assembled bytecode, then every BAR script (skipped without the data). |
 | `oracle/export_scripts.py` | Copies the `.cob` files and writes every model's piece tree from the BAR package into `data.nosync/`, and records in `scripts_index.json` which Lua script BAR runs for a unit definition, if any. No engine run. |
-| `oracle/compare_pieces.py` | Compares piece matrices of a native and a Recoil trace. |
+| `compare pieces` | Compares piece matrices of a native and a Recoil trace. |
 
 A `Sim` only has scripts after `SetScriptLibrary()`; without it nothing changes,
 the state hash included. With it, a unit gets its script at creation and
@@ -331,7 +399,7 @@ python3 sim/oracle/export_scripts.py          # scripts and piece trees -> sim/d
 python3 sim/oracle/run_oracle.py trace sim/scenarios/script_walk.json   # "pieces": true records piece matrices
 sim/build.nosync/barsim_run tmp/sim-oracle/traces/script_walk/native_scenario.json \
     tmp/sim-oracle/traces/script_walk/native_trace.jsonl
-python3 sim/oracle/compare_pieces.py tmp/sim-oracle/traces/script_walk/native_trace.jsonl \
+"$compare" pieces tmp/sim-oracle/traces/script_walk/native_trace.jsonl \
     tmp/sim-oracle/traces/script_walk/oracle_trace.jsonl
 ```
 
@@ -1998,7 +2066,7 @@ position of the synced random stream.
 | `core/src/weapon_dgun.cpp` | `CDGunWeapon::FireImpl`, `CFireBallProjectile::Update` (its sparks: only their number and remaining time is synced), and what Lua does to a projectile in flight: `Sim::SetProjectilePosition` / `SetProjectileVelocity` / `SetProjectileCollision` / `DeleteProjectile`. |
 | `core/src/weapon_starburst.cpp` | `CStarburstLauncher::FireImpl`, `CStarburstProjectile` (constructor, `Update`, `UpdateTargeting`, `UpdateTrajectory`: up for `uptime`, the turn, the flight, out of fuel). |
 | `core/src/mobile_attack_cai.cpp` | `CMD_MANUALFIRE` (105) through `ExecuteAttack` / `ExecuteObjectAttack` / `ExecuteGroundAttack` and `CCommandAI::AllowedCommand`; `CCommandAI::ExecuteAttack` (structures), `CMobileCAI::ExecuteAttack` / `ExecuteObjectAttack` / `ExecuteGroundAttack`, `GenerateAttackCmd`, `IsValidTarget`, `CGameHelper::GetClosestValidTarget`, the weapon halves of `ExecuteFight`, `CCommandAI::WeaponFired`, `CGroundMoveType::KeepPointingTo` / `SetMainHeading`. The rest of the order code (`builder_cai.cpp`) lets ATTACK through, drops targets on STOP and clears target locks as `CCommandAI` does. |
-| `game_ext/src/command_frame_gadgets.cpp`, `command_continuous_aim.inc`, `command_stockpile_limit.inc` | `BarFrameGadgets` (`barsim/command_frame_gadgets.h`), installed with `Sim::SetGameHooks`: stand-ins for BAR gadgets that act inside a frame, at Recoil's call-in: `map_geofix`, `unit_preaim` (`autoTargetRangeBoost = max(20, range / 10, preaim_range - range)`), `unit_continuous_aim` (`reaimTime` per unit definition; table from `oracle/export_weapon_gadgets.py <BAR source>`), `unit_dgun_behaviour` (below), `unit_stockpile_limit` / `unit_stockpile_script` (table from `oracle/export_stockpile_limits.py`). On with the scenario's `barGadgets` names. |
+| `game_ext/src/command_frame_gadgets.cpp`, `command_continuous_aim.inc`, `command_stockpile_limit.inc` | `BarFrameGadgets` (`barsim/command_frame_gadgets.h`), installed with `Sim::SetGameHooks`: stand-ins for BAR gadgets that act inside a frame, at Recoil's call-in: `map_geofix`, `unit_preaim` (`autoTargetRangeBoost = max(20, range / 10, preaim_range - range)`), `unit_continuous_aim` (`reaimTime` per unit definition; table from `oracle/export_weapon_gadgets.py <BAR source>`), `unit_dgun_behaviour` (below), `unit_stockpile_limit` / `unit_stockpile_script` (table from `compare stockpile`). On with the scenario's `barGadgets` names. |
 
 **Order in a frame** (`CUnitHandler::Update`): after every unit's `Update`,
 `UpdateWeaponVectors` for all units (the error vector, and the aim-from and
@@ -2213,7 +2281,7 @@ elmo, so "0.000" is "under 0.0005".
 | `core/src/weapon_stockpile.cpp` | `CWeapon::UpdateStockpile`, `CMD_STOCKPILE` (100: SHIFT x5, CONTROL x20, right mouse takes off; a state order, never queued), `Spring.Get/SetUnitStockpile`, `GetProjectileTarget`. BAR's `unit_stockpile_limit` and `unit_stockpile_script`: `BarFrameGadgets` (`game_ext`). |
 | `core/src/intercept_handler.cpp` | `CInterceptHandler`, `CWeapon::UpdateInterceptTarget`, `CWeaponProjectile::UpdateInterception`. Hitscan interceptors are not in (no BAR weapon is one). |
 | `core/src/weapon_lightning.cpp`, `weapon_flame.cpp`, `weapon_torpedo.cpp` | `CLightningCannon` / `CLightningProjectile` (only its draws are synced), `CFlameThrower` / `CFlameProjectile`, `CTorpedoLauncher` / `CTorpedoProjectile`; `CWeaponProjectile::UpdateGroundBounce` (all classes). |
-| `core/src/weapon_shield.cpp`, `game_ext/src/command_shield_power.inc` | `CPlasmaRepulser`, `CheckShieldCollisions`, `TraceRayShields`, the quad field's repulser lists. Not in: shields that bounce projectiles or reflect beams (no BAR definition without the "bounce" mod options). The starting power is not in the Lua export; it comes from the unit files (`oracle/export_shield_defs.py`). |
+| `core/src/weapon_shield.cpp`, `game_ext/src/command_shield_power.inc` | `CPlasmaRepulser`, `CheckShieldCollisions`, `TraceRayShields`, the quad field's repulser lists. Not in: shields that bounce projectiles or reflect beams (no BAR definition without the "bounce" mod options). The starting power is not in the Lua export; it comes from the unit files (`compare shields`). |
 | `core/src/weapon_missile.cpp` | `CMissileLauncher::HaveFreeLineOfFire` along the pursuit curve (it was the straight line). |
 | `core/src/weapon_base.cpp` | decloak on fire (`SensorDef::decloakOnFire`, `ScriptDecloak`). |
 | `core/src/feature_damage.cpp` | `CFeature::StartFire` (the draw, the burning time, the end), a wreck's smoke time. |
@@ -2463,7 +2531,7 @@ the same as with it off (checked on nine recordings, see below).
 | `core/src/cloak.cpp` | `CUnit::SlowUpdateCloak`, `GetNewCloakState`, `ScriptDecloak`, `SetUnitCloak`. |
 | `lua/src/api_los.cpp` | The `Spring.*` calls and call-ins below. |
 | `oracle/export_sensor_defs.py` | Writes `data.nosync/sensor_defs.json` from `lua/lua_unitdefs.json` and the mod rules (no engine run). |
-| `tools/barsim_run_los.h`, `oracle/compare_los.py` | The runner's `"los"` key and trace rows; their comparison. |
+| `tools/barsim_run_los.h`, `compare los` | The runner's `"los"` key and trace rows; their comparison. |
 
 ```cpp
 LosConfig config;                       // BAR: mip levels 3 / 4 / 3, see sensor_defs.json "modRules"
@@ -2582,7 +2650,7 @@ Record with `"spectate": true`: a spectator reads every ally team's view.
 python3 sim/oracle/export_sensor_defs.py
 python3 sim/oracle/run_oracle.py trace sim/scenarios/los_radar.json --out tmp/sim-oracle/traces-los/los_radar
 sim/build.nosync/barsim_run tmp/sim-oracle/traces-los/los_radar/native_scenario.json tmp/sim-oracle/traces-los/los_radar/native_trace.jsonl
-python3 sim/oracle/compare_los.py tmp/sim-oracle/traces-los/los_radar/native_trace.jsonl tmp/sim-oracle/traces-los/los_radar/oracle_trace.jsonl
+"$compare" los tmp/sim-oracle/traces-los/los_radar/native_trace.jsonl tmp/sim-oracle/traces-los/los_radar/oracle_trace.jsonl
 ```
 
 Results (Recoil 2026.06.08, BAR test-30013, Angel Crossing 1.4; ally teams
@@ -2769,8 +2837,8 @@ ground, the smoothed height mesh is on (divider 2, smoothing radius 40).
 
 `tools/barsim_run_air.h` writes the aircraft rows (`"av"`: state, position,
 velocity, the three direction vectors, bank, pitch, wanted height, goal,
-orders) that `oracle/compare_air.py` compares as floats, and the mesh dump for
-`oracle/compare_smooth_mesh.py`. Tests: `tests/test_air.inc`.
+orders) that `compare air` compares as floats, and the mesh dump for
+`compare smooth_mesh`. Tests: `tests/test_air.inc`.
 
 Two engine quirks are kept on purpose. `CSolidObject::GetMapPos(position)`
 ignores its argument, so a strafing aircraft looking for a landing spot tests
@@ -3172,7 +3240,7 @@ again with the Lua gadget in its place.
 | --- | --- | --- | --- |
 | `unit_reclaim_fix`, `unit_mex_upgrade_reclaimer`, `unit_factory_unblocking`, `unit_refund_on_lab_reclaimed`, `unit_prevent_lab_hax2` | the five that had stand-ins in `command_gadgets.cpp` | all 74 recordings, the five in Lua and their stand-ins off, against the same run with stand-ins | the comparison output of every recording is byte for byte the one with stand-ins; no Lua error, no API gap |
 | `unit_death_animations` | a dying bot is taken off the blocking map, given a STOP and handed to `MoveCtrl` | `fac_stop`, `fac_reclaimed`, `fac_destroyed` | the 2 + 4, 1 + 2 and 1 + 2 rows that differed are equal: all three recordings are exact |
-| `game_energy_conversion` | energy converters: `SetUnitResourcing`, `MMStatus` on the unit's COB script, team rules params | new recording `lua_makr` (two `armmakr`, surplus, then four of five solar collectors removed) | team resources: 0 of 1,099 frames differ (1,039 without the gadget); unit resources equal; every piece of all eight units equal on every frame (`compare_pieces.py --shift 1`; without the gadget both converters differ) |
+| `game_energy_conversion` | energy converters: `SetUnitResourcing`, `MMStatus` on the unit's COB script, team rules params | new recording `lua_makr` (two `armmakr`, surplus, then four of five solar collectors removed) | team resources: 0 of 1,099 frames differ (1,039 without the gadget); unit resources equal; every piece of all eight units equal on every frame (`compare pieces --shift 1`; without the gadget both converters differ) |
 | `cmd_mex_denier`, `api_resource_spot_finder`, `api_build_blocking` | an extractor may only be ordered on a metal spot without an allied extractor | new recording `lua_mex_denier` (two orders off a spot, one on it, a solar collector) | exact: both off-spot orders refused in both runs, units created on frames 45 and 1,035 with the engine's ids, team rows, build rows and the synced random stream equal on every frame (without the gadgets 1,653 team rows differ: the first extractor is built) |
 | `game_team_resources` | start resources and storage from mod options | `barsim_lua_tests`: the team's values after `GameStart` against Recoil's on frames 0 to 3 (`lua_constants.json`, `startmetal = startenergy = 10000`) | equal: 10,000 of 10,000 metal and energy, share levels 0.99 and 0.95; with no options 1,000 of 1,000 |
 | the map's `FP_featureplacer` (LuaGaia) and `map_geofix` | create the map's 1,180 features 5 elmos up; put the six geothermal vents on the ground on frame 0 | `--lua-gaia` on `lua_mex_denier` | 1,180 of 1,180 features equal to the recorded list in definition, position and heading; the comparison is unchanged but for the vents, which now exist 5 elmos up before frame 0 as they do in Recoil (the recording first sees them on the ground) |

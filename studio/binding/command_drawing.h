@@ -45,10 +45,15 @@ protected:
 public:
 	// Inspect the frame callback's graph without starting a dispatcher or a measurement.
 	static godot::Dictionary graph();
+	static godot::Dictionary capabilities(godot::Vector2i size);
 	static godot::Variant match_frame(godot::Node *owner, double target_ms, int64_t revision);
 	static godot::Variant match_tasks(godot::Node *owner, double target_ms, int64_t revision, const godot::Dictionary &allowed);
 	static godot::Dictionary device_graph();
 	static godot::Viewport::Scaling3DMode route(godot::Viewport *view, float scale);
+	// Viewport::SCALING_3D_MODE_SGSR (Snapdragon GSR 1) in our Godot 4.8 fork. godot-cpp made from an
+	// older extension_api.json has no name for it, so the engine is asked whether it has the mode.
+	static constexpr godot::Viewport::Scaling3DMode SGSR = godot::Viewport::Scaling3DMode(7);
+	static bool has_sgsr();
 	static void release_route(godot::Viewport *view);
 	CommandDrawing();
 	~CommandDrawing() override;

@@ -49,13 +49,14 @@
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/texture_storage.h"
 
+#ifdef RD_ENABLED
+#include "servers/rendering/renderer_rd/effects/frame_between.h"
+#endif
+
 #ifndef XR_DISABLED
 #include "servers/xr/xr_interface.h"
 #include "servers/xr/xr_server.h"
 
-#ifdef RD_ENABLED
-#include "servers/rendering/renderer_rd/effects/frame_between.h"
-#endif
 #endif // XR_DISABLED
 
 #ifdef STREAMLINE_ENABLED
@@ -1477,6 +1478,7 @@ void RendererViewport::viewport_set_transparent_background(RID p_viewport, bool 
 
 	RSG::texture_storage->render_target_set_transparent(viewport->render_target, p_enabled);
 	viewport->transparent_bg = p_enabled;
+	_configure_3d_render_buffers(viewport);
 }
 
 void RendererViewport::viewport_set_global_canvas_transform(RID p_viewport, const Transform2D &p_transform) {

@@ -34,6 +34,7 @@
 #include "core/io/resource_loader.h"
 #include "core/object/class_db.h"
 #include "scene/resources/bit_map.h"
+#include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server.h"
 
 Error CompressedTexture2D::_load_data(const String &p_path, int &r_width, int &r_height, Ref<Image> &image, bool &r_request_3d, bool &r_request_normal, bool &r_request_roughness, int &mipmap_limit) {
@@ -133,11 +134,11 @@ Image::Format CompressedTexture2D::get_format() const {
 }
 
 int CompressedTexture2D::get_mipmap_count() const {
-	return mipmaps ? Image::get_image_required_mipmaps(w, h, format) : 0;
+	return stored_mipmaps;
 }
 
 bool CompressedTexture2D::has_mipmaps() const {
-	return mipmaps;
+	return stored_mipmaps > 0;
 }
 
 Error CompressedTexture2D::load(const String &p_path) {
@@ -151,6 +152,28 @@ Error CompressedTexture2D::load(const String &p_path) {
 	int mipmap_limit;
 
 	RETURN_IF_ERROR(_load_data(p_path, lw, lh, image, request_3d, request_normal, request_roughness, mipmap_limit));
+	// Imported textures can exceed the physical device limit even when the import succeeded.
+	// Keep the resource's logical size; the existing size override below preserves atlas UVs.
+	RenderingDevice *device = RS::get_singleton()->get_rendering_device();
+	if (device) {
+		const int limit = device->limit_get(RenderingDevice::LIMIT_MAX_TEXTURE_SIZE_2D);
+		if (limit > 0 && MAX(image->get_width(), image->get_height()) > limit) {
+			while (MAX(image->get_width(), image->get_height()) > limit) {
+				const int previous_size = MAX(image->get_width(), image->get_height());
+				if (image->has_mipmaps()) {
+					image->shrink_x2();
+				} else {
+					if (image->is_compressed()) {
+						RETURN_IF_ERROR(image->decompress());
+					}
+					image->resize(MAX(image->get_width() / 2, 1), MAX(image->get_height() / 2, 1), Image::INTERPOLATE_BILINEAR);
+				}
+				ERR_FAIL_COND_V_MSG(MAX(image->get_width(), image->get_height()) >= previous_size, ERR_UNAVAILABLE, vformat("Cannot reduce %s to the texture size supported by this device.", p_path));
+			}
+			print_verbose(vformat("Imported texture %s uses %dx%d on a device limited to %d.", p_path, image->get_width(), image->get_height(), limit));
+		}
+	}
+
 
 	if (texture.is_valid()) {
 		RID new_texture = RS::get_singleton()->texture_2d_create(image);
@@ -166,7 +189,7 @@ Error CompressedTexture2D::load(const String &p_path) {
 	h = lh;
 	path_to_file = p_path;
 	format = image->get_format();
-	mipmaps = image->has_mipmaps();
+	stored_mipmaps = image->get_mipmap_count();
 
 	if (get_path().is_empty()) {
 		//temporarily set path if no path set for resource, helps find errors

@@ -34,17 +34,6 @@ static Ref<Image> plain_image(const PackedByteArray &data, uint32_t which, int s
 	return image;
 }
 
-static Ref<ImageTexture> picture(const PackedByteArray &data, uint32_t which, int side) {
-	if (packed_ok()) {
-		return ImageTexture::create_from_image(Image::create_from_data(side, side, true, which == 1 ? Image::FORMAT_RGTC_RG : Image::FORMAT_BPTC_RGBA, data));
-	}
-	Ref<Image> image = plain_image(data, which, side);
-	if (RenderingServer::get_singleton()->has_os_feature("etc2")) {
-		image->compress_from_channels(Image::COMPRESS_ETC2, which == 1 ? Image::USED_CHANNELS_RG : Image::USED_CHANNELS_RGB);
-	}
-	return ImageTexture::create_from_image(image);
-}
-
 // The name a surface is baked under (`ces build pi` makes it, the pack carries it): all that makes one surface unlike another.
 static String baked_name(const String &name, const Color &color, double worn, int seed, int side) {
 	return (name + color.to_html() + String::num(worn, 4) + "-" + itos(seed) + "-" + itos(side) + "-etc2").validate_filename();
@@ -92,8 +81,8 @@ static Ref<ORMMaterial3D> dressed(Ref<ImageTexture> pictures[4], double metres) 
 	return material;
 }
 
-// Makes one surface as ETC2 for a graphics chip that reads no BC7 (a Raspberry Pi's), into `folder`; the file's name, or empty when it could not be made.
-String CommandSurface::bake(const String &name, const Color &color, double worn, int seed, int side, const String &folder) {
+// Makes one surface for a graphics chip that reads no BC7 (a Raspberry Pi's), into `folder`; the file's name, or empty when it could not be made.
+String CommandSurface::bake(const String &name, const Color &color, double worn, int seed, int side, const String &folder, bool etc2) {
 	const CharString n = name.utf8();
 	const double own[] = { color.r, color.g, color.b };
 	Surface *surface = cf_make_plain(n.get_data(), n.length(), color.a > 0 ? own : nullptr, worn, seed, side);
@@ -113,7 +102,10 @@ String CommandSurface::bake(const String &name, const Color &color, double worn,
 		if (!data.is_empty()) {
 			cf_read(surface, i, data.ptrw());
 			Ref<Image> image = plain_image(data, i, side);
-			image->compress_from_channels(Image::COMPRESS_ETC2, i == 1 ? Image::USED_CHANNELS_RG : Image::USED_CHANNELS_RGB);
+			if (etc2 && (image->compress_from_channels(Image::COMPRESS_ETC2, i == 1 ? Image::USED_CHANNELS_RG : Image::USED_CHANNELS_RGB) != OK || !image->is_compressed())) {
+				cf_free(surface);
+				return String();
+			}
 			data = image->get_data();
 			file->store_32(uint32_t(image->get_format()) + 1);
 		} else {
@@ -124,40 +116,45 @@ String CommandSurface::bake(const String &name, const Color &color, double worn,
 	}
 	file->store_32(0x53757242);
 	cf_free(surface);
-	return file_name;
+	file->flush();
+	return file->get_error() == OK ? file_name : String();
 }
 
-// What `bake` made, from the pack; null when this surface was not baked.
-static Ref<ORMMaterial3D> baked(const String &name, const Color &color, double worn, int seed, int side) {
+// Keep map layers on the CPU until CommandGround builds the two texture
+// arrays. A regular material needs all four images as individual textures.
+static double baked(const String &name, const Color &color, double worn, int seed, int side, Ref<Image> *images, uint32_t count) {
 	Ref<FileAccess> file = FileAccess::open(String("res://.command_surfaces/") + baked_name(name, color, worn, seed, side), FileAccess::READ);
-	if (file.is_null()) {
-		return Ref<ORMMaterial3D>();
-	}
+	if (file.is_null())
+		return 0;
 	const double metres = file->get_double();
-	Ref<ImageTexture> pictures[4];
 	for (uint32_t i = 0; i < 4; i++) {
 		const uint32_t format = file->get_32();
 		const uint32_t many = file->get_32();
-		if (many > file->get_length()) {
-			return Ref<ORMMaterial3D>();
+		if (many > file->get_length() - file->get_position())
+			return 0;
+		if (i >= count) {
+			file->seek(file->get_position() + many);
+			continue;
 		}
 		const PackedByteArray data = file->get_buffer(many);
-		if (format > 0) {
-			pictures[i] = ImageTexture::create_from_image(Image::create_from_data(side, side, true, Image::Format(format - 1), data));
+		if (format > 0 && format <= Image::FORMAT_MAX) {
+			images[i] = Image::create_from_data(side, side, true, Image::Format(format - 1), data);
+			if (images[i].is_null() || images[i]->is_empty())
+				return 0;
+		} else if (format || many || i < 3) {
+			return 0;
 		}
 	}
-	if (file->get_32() != 0x53757242 || metres <= 0) {
-		return Ref<ORMMaterial3D>();
-	}
-	return dressed(pictures, metres);
+	return file->get_32() == 0x53757242 && metres > 0 ? metres : 0;
 }
 
-Ref<ORMMaterial3D> CommandSurface::made(const String &name, const Color &color, double worn, int seed, int side) {
+static double read_images(const String &name, const Color &color, double worn, int seed, int side, Ref<Image> *images, uint32_t count) {
 	if (!packed_ok()) {
-		Ref<ORMMaterial3D> ready = baked(name, color, worn, seed, side);
-		if (ready.is_valid()) {
+		const double ready = baked(name, color, worn, seed, side, images, count);
+		if (ready > 0)
 			return ready;
-		}
+		for (uint32_t i = 0; i < count; i++)
+			images[i].unref();
 	}
 	const String place = kept().path_join((name + color.to_html() + String::num(worn, 4) + "-" + itos(seed) + "-" + itos(side) + (packed_ok() ? "" : "-plain")).validate_filename());
 	PackedByteArray data[4];
@@ -186,7 +183,7 @@ Ref<ORMMaterial3D> CommandSurface::made(const String &name, const Color &color, 
 				}
 				names += (i > 0 ? ", " : "") + String::utf8(at, many);
 			}
-			ERR_FAIL_V_MSG(Ref<ORMMaterial3D>(), "no surface \"" + name + "\": there are " + names);
+			ERR_FAIL_V_MSG(0, "no surface \"" + name + "\": there are " + names);
 		}
 		metres = cf_metres(surface);
 		for (uint32_t i = 0; i < 4; i++) {
@@ -206,11 +203,32 @@ Ref<ORMMaterial3D> CommandSurface::made(const String &name, const Color &color, 
 			file->store_32(0x53757266);
 		}
 	}
+	for (uint32_t i = 0; i < count; i++) {
+		if (!data[i].is_empty()) {
+			// ETC2 sampling does not imply a runtime encoder. Dynamic
+			// surfaces without an exported copy keep their original texels.
+			images[i] = packed_ok() ? Image::create_from_data(side, side, true, i == 1 ? Image::FORMAT_RGTC_RG : Image::FORMAT_BPTC_RGBA, data[i]) : plain_image(data[i], i, side);
+		}
+	}
+	return metres;
+}
+
+CommandSurface::Grain CommandSurface::grain(const String &name) {
+	Ref<Image> images[2];
+	if (read_images(name, Color(1, 1, 1, 0), 0.5, 1, 1024, images, 2) <= 0)
+		return {};
+	return { images[0], images[1] };
+}
+
+Ref<ORMMaterial3D> CommandSurface::made(const String &name, const Color &color, double worn, int seed, int side) {
+	Ref<Image> images[4];
+	const double metres = read_images(name, color, worn, seed, side, images, 4);
+	if (metres <= 0)
+		return {};
 	Ref<ImageTexture> pictures[4];
 	for (uint32_t i = 0; i < 4; i++) {
-		if (!data[i].is_empty()) {
-			pictures[i] = picture(data[i], i, side);
-		}
+		if (images[i].is_valid())
+			pictures[i] = ImageTexture::create_from_image(images[i]);
 	}
 	return dressed(pictures, metres);
 }

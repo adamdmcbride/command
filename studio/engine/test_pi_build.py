@@ -100,7 +100,7 @@ cat bin/kit-pi.log
                 shutil.copyfile(overlay.HERE/name, recipe/name)
             with patch.object(overlay, "HERE", recipe):
                 overlay.kit_receipt("check-kit", kit, wrappers)
-                for name in ("streaming-prepass.patch", "texture-placeholder.patch", "allocator.patch", "effect-provider.patch", "shadow-raster.patch", "gather.patch", "present.patch"):
+                for name in ("streaming-prepass.patch", "texture-placeholder.patch", "allocator.patch", "effect-provider.patch", "shadow-raster.patch", "gather.patch", "present.patch", "sgsr1.patch", "lean-taa.patch"):
                     source = recipe/name
                     saved = source.read_bytes()
                     source.write_bytes(b"old")

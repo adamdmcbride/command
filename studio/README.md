@@ -9,6 +9,69 @@ through the studio's own tools. The engine exists for four things:
 - **Making games easy to build**: one program, no editor needed; describe the game, and the AI does the building, testing and packaging.
 - **Any device, any platform**: from a Raspberry Pi to a gaming PC, on Mac, Windows, Linux, phones and the web.
 
+## World Builder
+
+See the [Studio technology guide](../docs/STUDIO_TECHNOLOGIES.md) for the editor, Flight, Cesium, Terrain3D, Sky3D and the project API index.
+
+Create an editable 256 m world in Studio. The Rust generator plans paths and building sites before drawing the first terrain. A native C++ scene watches the published folder, groups repeated meshes into spatial batches and lets you change individual placements. Use the same `ces` binary for all steps. Run these commands in a fresh parent directory with `ces` on your path.
+
+```sh
+ces new_game '{"project":"Cove","kind":"world"}'
+cd Cove
+ces make '{"what":"world","name":"main","words":"Japanese seaside island town","seed":7,"detail":"terrain"}'
+ces make '{"what":"world","name":"main","words":"Japanese seaside island town","seed":7,"detail":"settlement"}'
+ces make '{"what":"world","name":"main","words":"Japanese seaside island town","seed":7,"detail":"full","triangle_limit":6000000}'
+ces play '{"steps":[{"until":"report().ready","most":3600},{"eval":"frame(1)"},{"wait":20},{"eval":"report()"}],"picture":"district"}'
+ces stop
+ces --path "$PWD"
+```
+
+You can start with full detail. A terrain preview skips models, settlement adds buildings and props, and full adds vegetation and rocks. Keep the prompt, seed and landmark budget fixed to compare stages. Local kits and project overrides supply the art. Check `missing_kits` for unavailable items. Generating a reduced preview over an existing full world is blocked. Use a different name for variants and call `open_world("variant")` in a Play step.
+
+| Input | Action |
+| --- | --- |
+| Space | Cycle overview, district and close cameras |
+| 1 through 4, H | Colour, instances, normals, depth. H hides controls |
+| O | Object mode. Click to select and drag to orbit |
+| Wheel, middle drag | Zoom, pan |
+| T, then Tab | Cycle raise, lower, level and smooth |
+| F in the editor | Fly around the current focus on the edited terrain. F or Esc restores the camera. During a match F recruits instead. |
+| B, then Tab | Cycle meadow, sand, rock and snow |
+| D | Grade and paint a road along a freehand path |
+| Left drag, right drag in a brush mode | Draw one stroke on release, orbit |
+| [ and ], minus and plus | Brush radius in metres, sculpt strength |
+| P, G | Play the current map, toggle startup between Play and Editor |
+| Tab or Shift+Tab, Shift+click | Choose a model and place a copy |
+| Right click, R, Delete | Move, rotate 15 degrees, remove |
+| Z, Esc, S | Undo one edit, leave the current tool or discard unsaved edits in object mode, save |
+
+The preview line follows the ground. Draw a road at least a metre long. Its width is twice the brush radius. A road grades the earth and changes the surface. It can run underwater and does not build a bridge. Biome painting changes colour and material weights and leaves hand-placed models intact. Stroke data lives in the manifest. The map, battle and static export reuse the same underlying metre grid. The renderer adds fine rock detail.
+
+### Play a skirmish
+
+Press **P** even with unsaved edits. **G** followed by **S** makes the world open directly into a match. To generate a playable starting project from scratch, run the following in a fresh directory.
+
+```sh
+ces new_game '{"project":"Frontier","kind":"world"}'
+cd Frontier
+ces make '{"what":"world","name":"main","words":"green valley","seed":19,"detail":"full","skirmish":true}'
+ces --path "$PWD"
+```
+
+The generator looks for two dry starting areas at least 64 metres apart with space for tanks and a connected route. If no route exists, open in Editor mode and reshape the terrain. The match uses CommandBattle at 30 simulation ticks per second. Scenery in the deployment corridor is hidden during play and restored on exit. Other props are decorative.
+
+Blue starts with four tanks selected. Click one to select it or press **A** for all. Right-click dry ground to fight along the way, or right-click an enemy to focus fire. Capture the three gold depots by bringing a tank within 10 metres. Each uncontested depot pays two extra supplies per second until captured by the other team. **F** spends 30 supplies to deploy a tank near HQ if there is room. The cap is 20 tanks per side. Destroy the red HQ and defend yours. **Space** centres the view. **P** or **Esc** leaves the match and preserves the map. Start a new match with **P**.
+
+For automation use `stroke("road", PackedVector2Array([Vector2(-20,0),Vector2(20,5)]), 3)`, `skirmish()`, `orders(report().battle.enemy)`, `recruit()` and `leave_match()`. The winner field is -1 during play, 0 for blue, 1 for red or 2 for a draw.
+
+Save keeps the previous manifest in `worlds/main/.versions`. A saved edit protects that world from regeneration. To recover a revision, close the editor, keep a copy of the current manifest and restore the chosen backup as `world.json` before reopening. Use `ces build '{"world":"main","kind":"glb"}'` for a static export. Keep the project folder for future editing.
+
+For comparisons, reuse the same camera number and picture size for every revision. `report()` counts base model triangles once per mesh and once per placement. It reports terrain separately under `ground`. The optional generation limit applies to the placed model count in triangles. Use a live Play profile for GPU time. Models and batches alone cannot tell you frame time or draw calls.
+
+The workflow draws on [Newzil's MIT-licensed 3DWorldBuilding.skill](https://github.com/Newzil-git/3DWorldBuilding.skill) for progressive previews, asset reuse and matched views. Studio uses its own generator, editor and renderer. No Blender installation is needed.
+
+After building Studio, run `COMMAND_TEST_STUDIO="$PWD/dist/ces" cargo test --release --test world_builder -- --ignored` from `studio/` for a headless edit, save, reopen and export check.
+
 ## How it picks the best picture for each machine
 
 **The adaptive graph** (`binding/adaptive_graph.h`, `binding/geometry_choice.h`) runs inside every game while it plays.

@@ -1,0 +1,56 @@
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -146,0 +147,23 @@
++	// A queued call keeps its Image until the drawing thread runs it, and the caller may still be writing that Image (a font
++	// atlas: godotengine/godot#122206). Queue a copy of the Image instead: it shares the pixels, so the caller's next write
++	// copies them rather than freeing the ones being read.
++	template <typename T>
++	static const T &_queued(const T &p_value) { return p_value; }
++	static Ref<Image> _queued(const Ref<Image> &p_image) {
++		if (p_image.is_null()) {
++			return p_image;
++		}
++		Ref<Image> copy;
++		copy.instantiate();
++		copy->copy_internals_from(p_image);
++		return copy;
++	}
++	static Vector<Ref<Image>> _queued(const Vector<Ref<Image>> &p_images) {
++		Vector<Ref<Image>> copies;
++		copies.resize(p_images.size());
++		for (int i = 0; i < p_images.size(); i++) {
++			copies.write[i] = _queued(p_images[i]);
++		}
++		return copies;
++	}
++
+@@ -153 +176 @@
+-			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, p1); \
++			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, _queued(p1)); \
+@@ -164 +187 @@
+-			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, p1, p2); \
++			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, _queued(p1), p2); \
+@@ -208 +231 @@
+-			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, p1, p2, p3, p4, p5, p6); \
++			command_queue.push(RSG::texture_storage, &RendererTextureStorage::m_type##_initialize, ret, p1, p2, p3, p4, p5, _queued(p6)); \
+@@ -227,2 +250,18 @@
+-	FUNC3(texture_2d_update, RID, const Ref<Image> &, int)
+-	FUNC2(texture_3d_update, RID, const Vector<Ref<Image>> &)
++	virtual void texture_2d_update(RID p_texture, const Ref<Image> &p_image, int p_layer) override {
++		WRITE_ACTION
++		if (ASYNC_COND_PUSH) {
++			command_queue.push(RSG::texture_storage, &RendererTextureStorage::texture_2d_update, p_texture, _queued(p_image), p_layer);
++		} else {
++			command_queue.flush_if_pending();
++			RSG::texture_storage->texture_2d_update(p_texture, p_image, p_layer);
++		}
++	}
++	virtual void texture_3d_update(RID p_texture, const Vector<Ref<Image>> &p_data) override {
++		WRITE_ACTION
++		if (ASYNC_COND_PUSH) {
++			command_queue.push(RSG::texture_storage, &RendererTextureStorage::texture_3d_update, p_texture, _queued(p_data));
++		} else {
++			command_queue.flush_if_pending();
++			RSG::texture_storage->texture_3d_update(p_texture, p_data);
++		}
++	}

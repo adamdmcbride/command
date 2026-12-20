@@ -80,7 +80,9 @@ protected:
 
 private:
 	static constexpr int HEAD = 6; // texels of state a copy
-	enum Draw { CLOSE, BETWEEN, DISTANT, PARTIAL, OUTLINED, PARTIAL_FAR, TINY, DRAWS }; // (NEAR and FAR are Windows' own)
+	// CAST: the shadows of DISTANT copies, cast by the simplest model. The sun's bands may draw a caster twice, and a shadow that
+	// small looks the same.
+	enum Draw { CLOSE, BETWEEN, DISTANT, PARTIAL, OUTLINED, PARTIAL_FAR, TINY, CAST, DRAWS }; // (NEAR and FAR are Windows' own)
 	struct Turned { // a part posed by hand
 		int part;
 		Pose pose;

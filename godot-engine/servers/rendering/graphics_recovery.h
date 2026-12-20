@@ -68,4 +68,11 @@ public:
 	// Does not come back where the game starts again; returns where recovery is off.
 	static void device_lost(const char *p_why);
 	static void end();
+
+	// A renderer or driver saved in the game's own file of settings (application/config/project_settings_override)
+	// that this engine does not have or that does not start: taken out of that file, so it is tried once only.
+	// GODOT_GRAPHICS_FORGOT tells scripts what it was.
+	static bool forget_saved_choice();
+	static bool is_saved_choice_dropped();
+	static String get_usual_driver(); // For Forward+ and Mobile, on this system.
 };

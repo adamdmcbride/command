@@ -17,8 +17,8 @@
 #include <spawn.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
-#endif
 #include <unistd.h>
+#endif
 
 #include "barsim/json.h"
 #include "barsim/sim.h"
@@ -74,8 +74,13 @@ AiLink::~AiLink() {
 	if (Running()) Stop(/* RELEASE_GAME_END in spirit: the match is going */ 0);
 	aih_defs::ForgetLink(this);
 	aih_link::ForgetLink(this);
-	if (toHost_ >= 0) ::close(toHost_);
-	if (fromHost_ >= 0 && fromHost_ != toHost_) ::close(fromHost_);
+#ifdef _WIN32
+	const auto close_fd = ::_close;
+#else
+	const auto close_fd = ::close;
+#endif
+	if (toHost_ >= 0) close_fd(toHost_);
+	if (fromHost_ >= 0 && fromHost_ != toHost_) close_fd(fromHost_);
 }
 
 int AiLink::AllyTeam() const { return sim_.AllyTeamOf(config_.team); }

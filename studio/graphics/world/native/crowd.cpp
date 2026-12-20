@@ -348,7 +348,7 @@ bool CommandCrowd::build(Kind *k, Node3D *middle, Node3D *far) {
 		m->set_shader_parameter("parts", int(k->rig.names.size()));
 		m->set_shader_parameter("build_span", Vector2(k->box.position.y, k->box.get_end().y));
 	}
-	const Ref<ArrayMesh> drawn_as[DRAWS] = { k->mesh[0], k->mesh[1], k->mesh[2], half_made[0], k->mesh[1], half_made[2], k->mesh[3] };
+	const Ref<ArrayMesh> drawn_as[DRAWS] = { k->mesh[0], k->mesh[1], k->mesh[2], half_made[0], k->mesh[1], half_made[2], k->mesh[3], k->mesh[3] };
 	for (int d = 0; d < DRAWS; d++) {
 		k->draw[d].make(this, drawn_as[d], Batch::needs_colours(), true, d == OUTLINED ? Ref<Material>(outline) : Ref<Material>());
 	}
@@ -1153,6 +1153,12 @@ void CommandCrowd::draw_all() {
 			f = k->draw[which].custom(f);
 			f[0] = float(c.slot & 1023), f[1] = fade, f[2] = float(c.slot >> 10), f[3] = 0;
 			drawn[which]++;
+			if (which == DISTANT && shadows) {
+				f = k->draw[CAST].next();
+				Batch::place(f, c.place);
+				f = k->draw[CAST].custom(f);
+				f[0] = float(c.slot & 1023), f[1] = 0, f[2] = float(c.slot >> 10), f[3] = 0;
+			}
 			if (c.outline && fade <= 0.5f) {
 				f = k->draw[OUTLINED].next();
 				Batch::place(f, c.place);
@@ -1285,14 +1291,16 @@ void CommandCrowd::set_team_floor(double v) {
 }
 void CommandCrowd::set_shadows(bool v) {
 	shadows = v;
+	dirty = true; // CAST is filled or emptied on the next draw
 	for (Kind *k : kinds) {
 		casts(k);
 	}
 }
 void CommandCrowd::casts(Kind *k) {
 	for (int d = 0; d < DRAWS; d++) {
-		const bool cast = shadows && d != OUTLINED && d != TINY;
-		k->draw[d].node->set_cast_shadows_setting(cast ? GeometryInstance3D::SHADOW_CASTING_SETTING_ON : GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
+		const bool cast = shadows && d != OUTLINED && d != TINY && d != DISTANT;
+		k->draw[d].node->set_cast_shadows_setting(d == CAST ? GeometryInstance3D::SHADOW_CASTING_SETTING_SHADOWS_ONLY
+				: cast ? GeometryInstance3D::SHADOW_CASTING_SETTING_ON : GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
 	}
 }
 

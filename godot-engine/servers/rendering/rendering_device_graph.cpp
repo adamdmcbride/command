@@ -1150,10 +1150,13 @@ void RenderingDeviceGraph::_wait_for_secondary_command_buffer_tasks() {
 
 void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level) {
 	driver->command_group_begin(r_command_buffer);
+	using C = RecordedCommand;
+	uint32_t counts[C::TYPE_MAX] = {};
 	for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
 		const uint32_t command_index = p_sorted_commands[i].index;
 		const uint32_t command_data_offset = command_data_offsets[command_index];
 		const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
+		counts[command->type]++;
 		_run_label_command_change(r_command_buffer, command->label_index, p_level, false, true, &p_sorted_commands[i], p_sorted_commands_count - i, r_current_label_index, r_current_label_level);
 
 		switch (command->type) {
@@ -1321,6 +1324,18 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 		}
 	}
 	driver->command_group_end(r_command_buffer);
+	auto &tasks = driver->tasks;
+	const uint32_t control = counts[C::TYPE_FULL_BARRIER] + counts[C::TYPE_CAPTURE_TIMESTAMP];
+	const uint32_t ray = counts[C::TYPE_RAYTRACING_LIST] + counts[C::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD] +
+			counts[C::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_UPDATE] + counts[C::TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD] +
+			counts[C::TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_UPDATE] + counts[C::TYPE_ACCELERATION_STRUCTURE_BUILD_BATCH] + counts[C::TYPE_ACCELERATION_STRUCTURE_COMPACT];
+	const uint32_t transfer = p_sorted_commands_count - control - ray - counts[C::TYPE_DRAW_LIST] - counts[C::TYPE_COMPUTE_LIST] - counts[C::TYPE_DRIVER_CALLBACK];
+	if (counts[C::TYPE_DRAW_LIST]) tasks.draw.add(counts[C::TYPE_DRAW_LIST]);
+	if (counts[C::TYPE_COMPUTE_LIST]) tasks.compute.add(counts[C::TYPE_COMPUTE_LIST]);
+	if (counts[C::TYPE_DRIVER_CALLBACK]) tasks.callback.add(counts[C::TYPE_DRIVER_CALLBACK]);
+	if (ray) tasks.ray.add(ray);
+	if (transfer) tasks.transfer.add(transfer);
+	if (control) tasks.control.add(control);
 }
 
 void RenderingDeviceGraph::_run_label_command_change(RDD::CommandBufferID p_command_buffer, int32_t p_new_label_index, int32_t p_new_level, bool p_ignore_previous_value, bool p_use_label_for_empty, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, int32_t &r_current_label_index, int32_t &r_current_label_level) {

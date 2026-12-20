@@ -106,7 +106,9 @@ RTSunShadow::RTSunShadow(bool p_sky_array) {
 	ao_modes.push_back("\n#define MODE_TRACE\n");
 	ao_modes.push_back("\n#define MODE_FILTER\n");
 	ao_modes.push_back("\n#define MODE_TRACE\n#define RT_QUERY_LOOP\n");
-	ao_shader.initialize(ao_modes);
+	Vector<String> traced_ao_modes = ao_modes;
+	traced_ao_modes.push_back("\n#define MODE_TEMPORAL\n"); // R-0434
+	ao_shader.initialize(traced_ao_modes);
 	ao_version = ao_shader.version_create();
 	RID ao_trace = ao_shader.version_get_shader(ao_version, 0);
 	RID ao_filter = ao_shader.version_get_shader(ao_version, 1);
@@ -117,6 +119,10 @@ RTSunShadow::RTSunShadow(bool p_sky_array) {
 	RID ao_trace_query = ao_shader.version_get_shader(ao_version, 2);
 	if (ao_trace_query.is_valid()) {
 		ao_trace_query_pipeline = RD::get_singleton()->compute_pipeline_create(ao_trace_query);
+	}
+	RID ao_temporal = ao_shader.version_get_shader(ao_version, 3);
+	if (ao_temporal.is_valid()) {
+		ao_temporal_pipeline = RD::get_singleton()->compute_pipeline_create(ao_temporal);
 	}
 	ao_initialized = initialized && ao_trace_pipeline.is_valid() && ao_filter_pipeline.is_valid();
 
@@ -134,21 +140,29 @@ RTSunShadow::RTSunShadow(bool p_sky_array) {
 		local_filter_pipeline = RD::get_singleton()->compute_pipeline_create(local_filter);
 	}
 
-	// Reflections: RT-FAST's opaque rays (0) and intersection_query (1) only (GODOT-28: not the sun trace's
-	// heatmap and sparse variants).
-	Vector<String> reflection_modes;
-	reflection_modes.push_back("");
-	reflection_modes.push_back("\n#define RT_QUERY_LOOP\n");
-	reflections_shader.initialize(reflection_modes);
+	// R-0434: 0 trace (opaque rays), 1 the same through intersection_query, 2 temporal, 3 resolve. The sky's
+	// radiance map is an array where the sky keeps its roughness levels in layers (sky.cpp's choice).
+	Vector<String> refl_modes;
+	refl_modes.push_back("\n#define MODE_TRACE\n");
+	refl_modes.push_back("\n#define MODE_TRACE\n#define RT_QUERY_LOOP\n");
+	refl_modes.push_back("\n#define MODE_TEMPORAL\n");
+	refl_modes.push_back("\n#define MODE_RESOLVE\n");
+	reflections_shader.initialize(refl_modes, sky_array ? "\n#define USE_RADIANCE_OCTMAP_ARRAY\n" : ""); // (sky_array: as the renderer made the sky)
 	reflections_version = reflections_shader.version_create();
 	RID refl = reflections_shader.version_get_shader(reflections_version, 0);
 	RID refl_query = reflections_shader.version_get_shader(reflections_version, 1);
+	RID refl_temporal = reflections_shader.version_get_shader(reflections_version, 2);
+	RID refl_resolve = reflections_shader.version_get_shader(reflections_version, 3);
 	if (initialized && refl_query.is_valid()) {
 		reflections_query_pipeline = RD::get_singleton()->compute_pipeline_create(refl_query);
 	}
+	if (initialized && refl_temporal.is_valid() && refl_resolve.is_valid()) {
+		reflections_temporal_pipeline = RD::get_singleton()->compute_pipeline_create(refl_temporal);
+		reflections_resolve_pipeline = RD::get_singleton()->compute_pipeline_create(refl_resolve);
+	}
 	if (initialized && refl.is_valid()) {
 		reflections_pipeline = RD::get_singleton()->compute_pipeline_create(refl);
-		reflections_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(float) * (16 * 3 + 4 * 6));
+		reflections_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(float) * REFLECTIONS_UBO_FLOATS);
 		probe_shader.initialize(modes);
 		probe_version = probe_shader.version_create();
 		RID probe = probe_shader.version_get_shader(probe_version, 0);
@@ -303,6 +317,9 @@ RTSunShadow::~RTSunShadow() {
 		alpha_singleton = nullptr;
 	}
 	_alpha_clear();
+	if (motion_buffer.is_valid()) {
+		rd->free_rid(motion_buffer);
+	}
 	for (KeyValue<void *, BLASEntry> &e : blas_cache) {
 		if (rd->acceleration_structure_is_valid(e.value.blas)) {
 			rd->free_rid(e.value.blas);
@@ -436,8 +453,12 @@ void RTSunShadow::begin_scene(uint64_t p_frame) {
 	if (compact) {
 		flags.set_flag(RD::ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT);
 	}
-	if (flags != blas_flags || compact != compaction) {
+	// RT-REVISIT-B: rendering/raytracing/blas_lod > 0 builds the casters' BLASes from that mesh LOD (smaller trees
+	// for rays on the shader cores, M1 and M2).
+	const uint32_t lod = uint32_t(MAX(0, GLOBAL_GET_CACHED(int, "rendering/raytracing/blas_lod")));
+	if (flags != blas_flags || compact != compaction || lod != blas_lod) {
 		_clear_blas_cache();
+		blas_lod = lod;
 		blas_flags = flags;
 		compaction = compact;
 	}
@@ -510,7 +531,7 @@ RID RTSunShadow::get_surface_blas(void *p_surface, Transform3D &r_decompress) {
 	}
 	RenderingDevice *rd = RD::get_singleton();
 	MeshStorage::RTSurfaceGeometry g;
-	if (!MeshStorage::get_singleton()->mesh_surface_get_rt_geometry(p_surface, g)) {
+	if (!MeshStorage::get_singleton()->mesh_surface_get_rt_geometry(p_surface, g, blas_lod)) {
 		stats.skipped_surfaces++;
 		return RID();
 	}
@@ -876,6 +897,9 @@ RD::AccelerationStructureInstance RTSunShadow::_empty_slot(const Vector3 &p_at) 
 void RTSunShadow::_clear_slots() {
 	slot_groups.clear();
 	slot_instances.clear();
+	slot_motion.clear();
+	slot_motion_frame.clear();
+	slot_unknown_frame.clear();
 	free_slots.clear();
 	slots_live = 0;
 	slots_handed_out = 0;
@@ -909,7 +933,11 @@ const uint32_t *RTSunShadow::get_slots(uint64_t p_key, uint32_t p_count) {
 		} else {
 			slot = slot_instances.size();
 			slot_instances.push_back(_empty_slot(Vector3()));
+			slot_motion.push_back(Transform3D());
+			slot_motion_frame.push_back(0);
+			slot_unknown_frame.push_back(0);
 		}
+		slot_unknown_frame[slot] = frame;
 		g->slots.push_back(slot);
 		slots_live++;
 		slots_handed_out++;
@@ -940,6 +968,13 @@ void RTSunShadow::set_slot(uint32_t p_slot, RID p_blas, const Transform3D &p_tra
 	_caster_instance(want, p_alpha_record, p_albedo_index);
 	if (inst.blas == p_blas && inst.mask == p_mask && inst.transform == place && inst.flags == want.flags && inst.id == want.id) {
 		return;
+	}
+	if (inst.blas == p_blas && inst.mask == p_mask) {
+		// The same caster moved: where its points were last frame (the denoiser's object motion).
+		slot_motion[p_slot] = inst.transform * p_transform.affine_inverse();
+		slot_motion_frame[p_slot] = frame;
+	} else {
+		slot_unknown_frame[p_slot] = frame;
 	}
 	inst.blas = p_blas;
 	inst.mask = p_mask;
@@ -1027,6 +1062,43 @@ bool RTSunShadow::_end_scene_slots() {
 	slots_built_count = slot_instances.size();
 	tlas_build_count++;
 	return rd->tlas_build(tlas, span) == OK;
+}
+
+RID RTSunShadow::get_instance_motion() {
+	if (!slots_enabled || !initialized || slot_instances.is_empty()) {
+		return RID();
+	}
+	RenderingDevice *rd = RD::get_singleton();
+	if (motion_uploaded_frame == frame && motion_buffer.is_valid()) {
+		return motion_buffer;
+	}
+	const uint32_t count = slot_instances.size();
+	motion_rows.resize(count * 12);
+	float *w = motion_rows.ptr();
+	for (uint32_t i = 0; i < count; i++, w += 12) {
+		if (slot_unknown_frame[i] == frame) {
+			memset(w, 0, sizeof(float) * 12);
+			continue;
+		}
+		const Transform3D m = slot_motion_frame[i] == frame ? slot_motion[i] : Transform3D();
+		for (int r = 0; r < 3; r++) {
+			w[r * 4 + 0] = m.basis.rows[r][0];
+			w[r * 4 + 1] = m.basis.rows[r][1];
+			w[r * 4 + 2] = m.basis.rows[r][2];
+			w[r * 4 + 3] = m.origin[r];
+		}
+	}
+	const uint32_t bytes = count * 12 * sizeof(float);
+	if (motion_buffer.is_null() || motion_buffer_size < bytes) {
+		if (motion_buffer.is_valid()) {
+			rd->free_rid(motion_buffer);
+		}
+		motion_buffer_size = Math::next_power_of_2(MAX(bytes, 4096u));
+		motion_buffer = rd->storage_buffer_create(motion_buffer_size);
+	}
+	rd->buffer_update(motion_buffer, 0, bytes, motion_rows.ptr());
+	motion_uploaded_frame = frame;
+	return motion_buffer;
 }
 
 bool RTSunShadow::end_scene() {
@@ -1377,7 +1449,15 @@ void RTSunShadow::accumulate(RID p_depth_texture, RID p_filtered, RID p_history_
 	rd->compute_list_end();
 }
 
-void RTSunShadow::trace_ao(RID p_depth_texture, RID p_traced, RID p_output, const Projection &p_projection, const Transform3D &p_camera, float p_radius, float p_intensity, float p_power, uint32_t p_frame) {
+static void _rt_store_matrix(const Projection &p_m, float *r_out) {
+	for (int c = 0; c < 4; c++) {
+		for (int r = 0; r < 4; r++) {
+			r_out[c * 4 + r] = p_m.columns[c][r];
+		}
+	}
+}
+
+void RTSunShadow::trace_ao(const AOInputs &p_in) {
 	ERR_FAIL_COND(!ao_initialized || tlas.is_null());
 	RenderingDevice *rd = RD::get_singleton();
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
@@ -1385,22 +1465,24 @@ void RTSunShadow::trace_ao(RID p_depth_texture, RID p_traced, RID p_output, cons
 
 	Projection correction;
 	correction.set_depth_correction(true);
-	Projection proj = correction * p_projection;
+	Projection proj = correction * p_in.projection;
 	Projection inv = proj.inverse();
 	const float c2w = inv.columns[2][3];
+	const bool temporal = p_in.history_out.is_valid() && ao_temporal_pipeline.is_valid();
 
-	PushConstant pc = {};
+	AOPushConstant pc = {};
 	pc.proj[0] = 1.0f / proj.columns[0][0];
 	pc.proj[1] = 1.0f / proj.columns[1][1];
 	pc.proj[2] = proj.columns[2][0];
 	pc.proj[3] = proj.columns[2][1];
 	pc.depth_sun[0] = Math::abs(c2w) > 1e-12f ? Math::abs(inv.columns[3][2] / c2w) : 1.0f;
 	pc.depth_sun[1] = Math::abs(c2w) > 1e-12f ? inv.columns[3][3] / c2w : 0.0f;
-	pc.depth_sun[2] = MAX(p_radius, 0.01f);
-	// The same rays every frame: without a history to average them in, turning them would flicker.
-	pc.depth_sun[3] = 0.0f;
-	const Basis &b = p_camera.basis;
-	const Vector3 &o = p_camera.origin;
+	pc.depth_sun[2] = MAX(p_in.radius, 0.01f);
+	// Without a history to average them in, the same rays every frame (turning them would flicker); with
+	// one, they turn each frame and add up (R-0434).
+	pc.depth_sun[3] = temporal ? float(p_in.frame % 64) : 0.0f;
+	const Basis &b = p_in.camera.basis;
+	const Vector3 &o = p_in.camera.origin;
 	float *rows[3] = { pc.cam_row0, pc.cam_row1, pc.cam_row2 };
 	for (int r = 0; r < 3; r++) {
 		rows[r][0] = b.rows[r][0];
@@ -1408,34 +1490,60 @@ void RTSunShadow::trace_ao(RID p_depth_texture, RID p_traced, RID p_output, cons
 		rows[r][2] = b.rows[r][2];
 		rows[r][3] = o[r];
 	}
-	RD::TextureFormat tf = rd->texture_get_format(p_output);
-	pc.light_dir_bias[0] = p_intensity;
-	pc.light_dir_bias[1] = p_power;
+	RD::TextureFormat tf = rd->texture_get_format(p_in.output);
+	pc.light_dir_bias[0] = p_in.intensity;
+	pc.light_dir_bias[1] = p_in.power;
 	pc.light_dir_bias[2] = tf.width;
 	pc.light_dir_bias[3] = tf.height;
-	RD::TextureFormat htf = rd->texture_get_format(p_traced);
+	pc.rays[0] = float(CLAMP(p_in.rays, 1u, 8u));
+	RD::TextureFormat htf = rd->texture_get_format(p_in.traced);
 
 	RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID linear = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	const bool ao_query = !use_opaque_intersector() && ao_trace_query_pipeline.is_valid();
 	RID trace_rd = ao_shader.version_get_shader(ao_version, ao_query ? 2 : 0);
 	RID filter_rd = ao_shader.version_get_shader(ao_version, 1);
 
 	RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
-	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_depth_texture }));
-	RD::Uniform u_traced_out(RD::UNIFORM_TYPE_IMAGE, 2, p_traced);
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_in.depth }));
+	RD::Uniform u_traced_out(RD::UNIFORM_TYPE_IMAGE, 2, p_in.traced);
 	RD::ComputeListID cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, ao_query ? ao_trace_query_pipeline : ao_trace_pipeline);
 	rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(trace_rd, 0, u_tlas, u_depth, u_traced_out), 0);
-	rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
+	rd->compute_list_set_push_constant(cl, &pc, sizeof(AOPushConstant));
 	rd->compute_list_dispatch_threads(cl, htf.width, htf.height, 1);
 	rd->compute_list_end();
 
-	RD::Uniform u_traced(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_traced }));
-	RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 2, p_output);
+	RID filtered_from = p_in.traced;
+	if (temporal) {
+		AOTemporalPushConstant tpc = {};
+		_rt_store_matrix(p_in.reproject, tpc.reproject);
+		memcpy(tpc.proj, pc.proj, sizeof(tpc.proj));
+		tpc.depth_ab[0] = pc.depth_sun[0];
+		tpc.depth_ab[1] = pc.depth_sun[1];
+		tpc.depth_ab[2] = float(MAX(p_in.max_frames, 1u));
+		tpc.depth_ab[3] = p_in.history_valid ? 1.0f : 0.0f;
+		tpc.shape[2] = tf.width;
+		tpc.shape[3] = tf.height;
+		RID temporal_rd = ao_shader.version_get_shader(ao_version, 3);
+		RD::Uniform t_traced(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_in.traced }));
+		RD::Uniform t_history(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear, p_in.history_in }));
+		RD::Uniform t_out(RD::UNIFORM_TYPE_IMAGE, 2, p_in.history_out);
+		cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, ao_temporal_pipeline);
+		rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(temporal_rd, 0, t_traced, t_history, t_out), 0);
+		rd->compute_list_set_push_constant(cl, &tpc, sizeof(AOTemporalPushConstant));
+		rd->compute_list_dispatch_threads(cl, htf.width, htf.height, 1);
+		rd->compute_list_end();
+		filtered_from = p_in.history_out;
+	}
+
+	RD::Uniform u_traced(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, filtered_from }));
+	RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 2, p_in.output);
 	cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, ao_filter_pipeline);
 	rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(filter_rd, 0, u_traced, u_depth, u_out), 0);
-	rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
+	rd->compute_list_set_push_constant(cl, &pc, sizeof(AOPushConstant));
 	rd->compute_list_dispatch_threads(cl, tf.width, tf.height, 1);
 	rd->compute_list_end();
 }
@@ -1504,15 +1612,7 @@ void RTSunShadow::trace_local_shadows(RID p_depth_texture, RID p_traced, RID p_o
 	rd->compute_list_end();
 }
 
-static void _rt_store_matrix(const Projection &p_m, float *r_out) {
-	for (int c = 0; c < 4; c++) {
-		for (int r = 0; r < 4; r++) {
-			r_out[c * 4 + r] = p_m.columns[c][r];
-		}
-	}
-}
-
-void RTSunShadow::trace_reflections(RID p_depth_texture, RID p_normal_roughness, RID p_last_frame, RID p_output, const Projection &p_projection, const Transform3D &p_camera, const Projection &p_world_to_last_clip, float p_max_distance, bool p_shade_hits, const Vector3 &p_to_light_world, const Color &p_sun_color, const Color &p_ambient, float p_intensity) {
+void RTSunShadow::trace_reflections(const ReflectionInputs &p_in) {
 	ERR_FAIL_COND(!initialized || reflections_pipeline.is_null() || tlas.is_null());
 	RenderingDevice *rd = RD::get_singleton();
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
@@ -1520,11 +1620,12 @@ void RTSunShadow::trace_reflections(RID p_depth_texture, RID p_normal_roughness,
 
 	Projection correction;
 	correction.set_depth_correction(true);
-	Projection proj = correction * p_projection;
+	Projection proj = correction * p_in.projection;
 	Projection inv = proj.inverse();
 	const float c2w = inv.columns[2][3];
-	RD::TextureFormat tf = rd->texture_get_format(p_output);
-	RD::TextureFormat lf = rd->texture_get_format(p_last_frame);
+	RD::TextureFormat tf = rd->texture_get_format(p_in.output);
+	RD::TextureFormat lf = rd->texture_get_format(p_in.last_frame);
+	const bool half_size = p_in.trace_color.is_valid() && reflections_temporal_pipeline.is_valid();
 
 	// The materials' albedo (by the index in the custom index's bits 12-23), and the texture averages still to make.
 	const uint32_t albedo_bytes = MAX(albedo_table.size(), 4u) * sizeof(float);
@@ -1535,15 +1636,15 @@ void RTSunShadow::trace_reflections(RID p_depth_texture, RID p_normal_roughness,
 		instance_albedo_capacity = MAX(Math::next_power_of_2(albedo_bytes), 16384u);
 		instance_albedo_buffer = rd->storage_buffer_create(instance_albedo_capacity);
 	}
-	if (p_shade_hits && !albedo_table.is_empty()) {
+	if (p_in.shade_hits && !albedo_table.is_empty()) {
 		rd->buffer_update(instance_albedo_buffer, 0, albedo_table.size() * sizeof(float), albedo_table.ptr());
 		_run_probes();
 	}
 
-	float data[16 * 3 + 4 * 6] = {};
-	_rt_store_matrix(Projection(p_camera), data);
-	_rt_store_matrix(Projection(p_camera.affine_inverse()), data + 16);
-	_rt_store_matrix(p_world_to_last_clip, data + 32);
+	float data[REFLECTIONS_UBO_FLOATS] = {};
+	_rt_store_matrix(Projection(p_in.camera), data);
+	_rt_store_matrix(Projection(p_in.camera.affine_inverse()), data + 16);
+	_rt_store_matrix(p_in.world_to_last_clip, data + 32);
 	float *v = data + 48;
 	v[0] = 1.0f / proj.columns[0][0];
 	v[1] = 1.0f / proj.columns[1][1];
@@ -1551,41 +1652,101 @@ void RTSunShadow::trace_reflections(RID p_depth_texture, RID p_normal_roughness,
 	v[3] = proj.columns[2][1];
 	v[4] = Math::abs(c2w) > 1e-12f ? Math::abs(inv.columns[3][2] / c2w) : 1.0f;
 	v[5] = Math::abs(c2w) > 1e-12f ? inv.columns[3][3] / c2w : 0.0f;
-	v[6] = p_max_distance;
+	v[6] = p_in.max_distance;
 	v[7] = float(MAX(lf.mipmaps, 1u));
 	v[8] = tf.width;
 	v[9] = tf.height;
-	v[10] = p_shade_hits ? 1.0f : 0.0f;
-	v[12] = p_to_light_world.x;
-	v[13] = p_to_light_world.y;
-	v[14] = p_to_light_world.z;
-	v[16] = p_sun_color.r;
-	v[17] = p_sun_color.g;
-	v[18] = p_sun_color.b;
-	v[20] = p_ambient.r;
-	v[21] = p_ambient.g;
-	v[22] = p_ambient.b;
-	v[11] = CLAMP(p_intensity, 0.0f, 1.0f); // (RENDER-PLAN-1: the drawing controller fades them in and out)
+	v[10] = p_in.shade_hits ? 1.0f : 0.0f;
+	v[11] = half_size ? 2.0f : 1.0f;
+	v[12] = p_in.to_light.x;
+	v[13] = p_in.to_light.y;
+	v[14] = p_in.to_light.z;
+	v[15] = float(p_in.frame % 4096);
+	v[16] = p_in.sun_color.r;
+	v[17] = p_in.sun_color.g;
+	v[18] = p_in.sun_color.b;
+	v[19] = p_in.max_roughness_lod;
+	v[20] = p_in.ambient.r;
+	v[21] = p_in.ambient.g;
+	v[22] = p_in.ambient.b;
+	v[23] = p_in.scene_data_ubo.is_valid() && p_in.radiance.is_valid() ? 1.0f : 0.0f;
+	v[24] = p_in.roughness_cutoff;
+	v[25] = p_in.min_history_weight;
+	v[26] = p_in.history_valid ? 1.0f : 0.0f;
+	v[27] = p_in.camera_cut ? 1.0f : 0.0f;
+	v[28] = CLAMP(p_in.intensity, 0.0f, 1.0f); // (RENDER-PLAN-1: the drawing controller fades them in and out)
 	rd->buffer_update(reflections_ubo, 0, sizeof(data), data);
 
 	RID nearest = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID linear = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID mipmapped = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	const bool refl_query = !use_opaque_intersector() && reflections_query_pipeline.is_valid();
 	RID shader_rd = reflections_shader.version_get_shader(reflections_version, refl_query ? 1 : 0);
+	RID trace_out = half_size ? p_in.trace_color : p_in.output;
+	// (full size: the aux image is not written; any rg32f image of ours stands in)
+	RID trace_aux = half_size ? p_in.trace_aux : p_in.dummy_aux;
+	RID scene_ubo = p_in.scene_data_ubo;
+	ERR_FAIL_COND_MSG(scene_ubo.is_null(), "Traced reflections need the scene's data buffer.");
+	RID radiance = p_in.radiance;
+	if (radiance.is_null()) {
+		TextureStorage *texture_storage = TextureStorage::get_singleton();
+		radiance = texture_storage->texture_rd_get_default(sky_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	}
 	RD::Uniform u_tlas(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas);
-	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_depth_texture }));
-	RD::Uniform u_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest, p_normal_roughness }));
-	RD::Uniform u_last(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ mipmapped, p_last_frame }));
-	RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 4, p_output);
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_in.depth }));
+	RD::Uniform u_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest, p_in.normal_roughness }));
+	RD::Uniform u_last(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ mipmapped, p_in.last_frame }));
+	RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 4, trace_out);
 	RD::Uniform u_data(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, reflections_ubo);
 	RD::Uniform u_albedo(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, instance_albedo_buffer);
 	RD::Uniform u_averages(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, material_average_buffer);
+	RD::Uniform u_scene(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 8, scene_ubo);
+	RD::Uniform u_radiance(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, Vector<RID>({ mipmapped, radiance }));
+	RD::Uniform u_aux(RD::UNIFORM_TYPE_IMAGE, 10, trace_aux);
 
+	RD::TextureFormat trace_tf = rd->texture_get_format(trace_out);
 	RD::ComputeListID cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, refl_query ? reflections_query_pipeline : reflections_pipeline);
-	rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(shader_rd, 0, u_tlas, u_depth, u_normal, u_last, u_out, u_data, u_albedo, u_averages), 0);
-	rd->compute_list_dispatch_threads(cl, tf.width, tf.height, 1);
+	rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(shader_rd, 0, u_tlas, u_depth, u_normal, u_last, u_out, u_data, u_albedo, u_averages, u_scene, u_radiance, u_aux), 0);
+	rd->compute_list_dispatch_threads(cl, trace_tf.width, trace_tf.height, 1);
 	rd->compute_list_end();
+	if (!half_size) {
+		return;
+	}
+
+	// Temporal: last frame's accumulation (history_in) onto this frame's rays, into history_out.
+	{
+		RID sh = reflections_shader.version_get_shader(reflections_version, 2);
+		RD::Uniform t_cur(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_in.trace_color }));
+		RD::Uniform t_cur_aux(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_in.trace_aux }));
+		RD::Uniform t_hist(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ linear, p_in.history_color_in }));
+		RD::Uniform t_hist_aux(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest, p_in.history_aux_in }));
+		RD::Uniform t_out(RD::UNIFORM_TYPE_IMAGE, 4, p_in.history_color_out);
+		RD::Uniform t_data(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, reflections_ubo);
+		RD::Uniform t_out_aux(RD::UNIFORM_TYPE_IMAGE, 6, p_in.history_aux_out);
+		RD::Uniform t_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ nearest, p_in.depth }));
+		RD::Uniform t_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, Vector<RID>({ nearest, p_in.normal_roughness }));
+		cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, reflections_temporal_pipeline);
+		rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(sh, 0, t_cur, t_cur_aux, t_hist, t_hist_aux, t_out, t_data, t_out_aux, t_depth, t_normal), 0);
+		rd->compute_list_dispatch_threads(cl, trace_tf.width, trace_tf.height, 1);
+		rd->compute_list_end();
+	}
+	// Resolve: up to full size into SSR's output.
+	{
+		RID sh = reflections_shader.version_get_shader(reflections_version, 3);
+		RD::Uniform r_acc(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest, p_in.history_color_out }));
+		RD::Uniform r_acc_aux(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, p_in.history_aux_out }));
+		RD::Uniform r_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest, p_in.depth }));
+		RD::Uniform r_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest, p_in.normal_roughness }));
+		RD::Uniform r_out(RD::UNIFORM_TYPE_IMAGE, 4, p_in.output);
+		RD::Uniform r_data(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, reflections_ubo);
+		cl = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(cl, reflections_resolve_pipeline);
+		rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(sh, 0, r_acc, r_acc_aux, r_depth, r_normal, r_out, r_data), 0);
+		rd->compute_list_dispatch_threads(cl, tf.width, tf.height, 1);
+		rd->compute_list_end();
+	}
 }
 
 // RT-VOL: volumes.
@@ -1942,7 +2103,7 @@ void RTSunShadow::_prune() {
 	}
 }
 
-Color RTSunShadow::material_albedo(RID p_material) {
+Color RTSunShadow::material_albedo(RID p_material, bool p_coverage) {
 	const Color fallback(0.5, 0.5, 0.5, -1.0);
 	if (p_material.is_null() || !initialized) {
 		return fallback;
@@ -2032,13 +2193,15 @@ Color RTSunShadow::material_albedo(RID p_material) {
 			const RID rd_tex = find_texture(texture_name);
 			{
 				if (rd_tex.is_valid()) {
-					int *slot = texture_slots.getptr(rd_tex);
+					// (a cut-out material's average is by coverage: its empty texels are not black leaves)
+					const Pair<RID, bool> key(rd_tex, p_coverage);
+					int *slot = texture_slots.getptr(key);
 					if (slot) {
 						entry.slot = *slot;
 					} else if (next_material_slot < MAX_MATERIAL_SLOTS && probe_pipeline.is_valid()) {
 						entry.slot = int(next_material_slot++);
-						texture_slots.insert(rd_tex, entry.slot);
-						pending_probes.push_back(Pair<int, RID>(entry.slot, rd_tex));
+						texture_slots.insert(key, entry.slot);
+						pending_probes.push_back(Probe{ entry.slot, rd_tex, p_coverage });
 					}
 				}
 			}
@@ -2054,11 +2217,11 @@ Color RTSunShadow::material_albedo(RID p_material) {
 	return Color(entry.color.r, entry.color.g, entry.color.b, float(entry.slot));
 }
 
-uint32_t RTSunShadow::material_albedo_index(RID p_material) {
+uint32_t RTSunShadow::material_albedo_index(RID p_material, bool p_coverage) {
 	if (p_material.is_null() || !initialized) {
 		return 0;
 	}
-	const Color c = material_albedo(p_material);
+	const Color c = material_albedo(p_material, p_coverage);
 	MaterialEntry *e = materials.getptr(p_material);
 	if (e == nullptr) {
 		return 0;
@@ -2099,18 +2262,18 @@ void RTSunShadow::_run_probes() {
 	// A few each frame, so a new map does not stall one.
 	uint32_t done = 0;
 	while (!pending_probes.is_empty() && done < 64) {
-		Pair<int, RID> p = pending_probes[pending_probes.size() - 1];
+		Probe p = pending_probes[pending_probes.size() - 1];
 		pending_probes.resize(pending_probes.size() - 1);
-		if (!rd->texture_is_valid(p.second)) {
+		if (!rd->texture_is_valid(p.texture)) {
 			continue;
 		}
-		RD::TextureFormat tf = rd->texture_get_format(p.second);
+		RD::TextureFormat tf = rd->texture_get_format(p.texture);
 		if (tf.texture_type != RD::TEXTURE_TYPE_2D) {
 			continue;
 		}
-		RD::Uniform u_tex(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ linear, p.second }));
+		RD::Uniform u_tex(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ linear, p.texture }));
 		RD::Uniform u_out(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, material_average_buffer);
-		uint32_t pc[4] = { uint32_t(p.first), 0, 0, 0 };
+		uint32_t pc[4] = { uint32_t(p.slot), p.coverage ? 1u : 0u, 0, 0 };
 		rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(shader_rd, 0, u_tex, u_out), 0);
 		rd->compute_list_set_push_constant(cl, pc, sizeof(pc));
 		rd->compute_list_dispatch(cl, 1, 1, 1);

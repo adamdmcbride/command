@@ -302,6 +302,16 @@ For 2D use the engine's own 2D nodes.
 `part_grass([hero])` each frame, `wave_at(Vector2)` to float boats on.
 Other heights: `set_heights(heights, wide, high, metres)`, its corner at the node.
 
+## CommandWorldBuilder
+
+Press F in the editor for a 12 second CommandFlight orbit around the current focus. Click first to pick a subject. F or Esc stops the flight. Edits, map reloads and skirmishes wait until the camera returns. In a skirmish F still recruits a tank.
+
+Terrain (T) raises, lowers, levels or smooths. Biomes (B) paint meadow, sand, rock or snow. Tab cycles the brush. D draws a graded road. Drag, then release to apply. Brackets resize, minus and plus adjust strength. O returns to objects. Middle drag pans. Use stroke("road", PackedVector2Array([Vector2(-30,0),Vector2(30,0)]), 3) for a six metre road.
+
+P plays the current land. G then S changes whether the saved map starts in Play or Editor. A selects all tanks, left click selects one, right click orders an attack or advance, F recruits for 30 supplies. Hold the three gold depots for income. Destroy the enemy HQ. P or Esc returns to the editor. Use make with skirmish=true to launch straight into battle. report().battle includes home, enemy, depots, owners, tanks and winner (-1 running, 0 blue, 1 red, 2 draw).
+
+Use new_game kind=world, then make what=world name=main with words and seed. Advance detail from terrain to settlement to full, keeping the same seed and words. triangle_limit checks all placed model triangles. Use play and wait for report().ready. Space cycles cameras, 1 through 4 show colour, instances, normals and depth. Click to select, Tab to change brush, Shift-click to place, right click to move. R rotates, Delete removes, Z undoes, S saves, Esc reloads and H hides controls. The Map child exposes CommandMap. Use open_world(name) for another version.
+
 ## CommandMap
 
 `CommandMap`: a whole world, made from a sentence by the `make` tool (`"what": "world"`), with its villages, woods, sea and sky: `map.open("res://worlds/NAME")`, `height(Vector2)`, `places("house")` (where each stands),

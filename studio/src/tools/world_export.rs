@@ -212,7 +212,18 @@ pub(super) fn build(project: &Path, args: &Value, kind: &str) -> Result<Value, S
         }
     }
     let mut scene = Scene::default();
-    for (key, image) in [("terrain", Some(read("ground.png")?)), ("water", None)] {
+    let mut texture = read("ground.png")?;
+    if about["strokes"].as_array().is_some_and(|s| !s.is_empty()) {
+        use crate::world_land::{apply, PIXELS};
+        let (_, stride, height, rows) = super::inference::rgb_rows(&texture).ok_or("invalid ground texture")?;
+        if stride != PIXELS*3+1 || height != PIXELS || rows.chunks_exact(stride).any(|r|r[0]!=0) {
+            return Err("expected Studio RGB ground texture".into());
+        }
+        let mut rgb: Vec<u8> = rows.chunks_exact(stride).flat_map(|r|r[1..].iter().copied()).collect();
+        apply(&mut land,&about["strokes"],&mut rgb,&mut []).ok_or("invalid terrain edit")?;
+        texture=super::world::png(PIXELS,3,&rgb)?;
+    }
+    for (key, image) in [("terrain", Some(texture)), ("water", None)] {
         if image.is_none() && about["water"] != true {
             continue;
         }

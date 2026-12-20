@@ -8,6 +8,8 @@
 #include "barsim/los_handler.h"
 
 #include <cmath>
+#include <cstring>
+#include <functional>
 #include <map>
 
 namespace barsim {
@@ -24,7 +26,6 @@ struct int2 {
 	bool operator!=(const int2& o) const { return x != o.x || y != o.y; }
 	int2 operator-() const { return int2(-x, -y); }
 	int2 operator+(const int2& o) const { return int2(x + o.x, y + o.y); }
-	int2 operator-(const int2& o) const { return int2(x - o.x, y - o.y); }
 };
 
 // SRectangle::Inside(int2): min inclusive, max exclusive
@@ -34,18 +35,6 @@ struct Rect {
 };
 
 inline int Round(float f) { return int(std::floor(f + 0.5f)); }
-
-std::vector<float> RADIUS_ISQRT_TABLE;
-std::vector<float> RAYCAST_ANGLE_TABLE;
-std::vector<char> LOSRAY_SQUARE_TABLE;   // visible squares per instance
-
-float isqrtTableLookup(unsigned r) { return RADIUS_ISQRT_TABLE[r]; }
-
-void isqrtTableExpand(unsigned r) {
-	for (unsigned i = unsigned(RADIUS_ISQRT_TABLE.size()); i <= r; ++i) {
-		RADIUS_ISQRT_TABLE.push_back(ISqrt(float(std::max(i, 1u))));
-	}
-}
 
 // Midpoint circle algorithm; func() only gets called for the lower top right
 // octant, the others come by mirroring.
@@ -181,7 +170,7 @@ LosTable GetLosRays(int radius) {
 
 // (a cache of pure functions of the radius: not simulation state)
 const LosTable& GenerateForLosSize(int losSize) {
-	static std::map<int, LosTable> losTables;
+	static thread_local std::map<int, LosTable> losTables;
 	auto it = losTables.find(losSize);
 	if (it == losTables.end()) it = losTables.emplace(losSize, GetLosRays(losSize)).first;
 	return it->second;
@@ -192,28 +181,20 @@ inline size_t ToAngleMapIdx(const int2 p, int radius) {
 	return size_t((p.y + radius) * (2 * radius + 1) + (p.x + radius));
 }
 
-inline void CastLos(float* prvAngle, float* maxAngle, const int2& off, std::vector<char>& losRaySquares,
-                    std::vector<float>& raycastAngles, int losRadius) {
-	const size_t oidx = ToAngleMapIdx(off, losRadius);
+// Each ray has its own horizon. A square hidden on any ray stays hidden.
+struct Horizon {
+	float previous = -1e7f;
+	float highest = -1e7f;
 
-	// angle to square is smaller than current max-angle, so not visible
-	if (raycastAngles[oidx] < *maxAngle) {
-		losRaySquares[oidx] = false;
-		return;
+	void Cast(size_t i, float bonus, char* visible, const float* angles) {
+		const float angle = angles[i];
+		// Only the first descending step past a visible peak updates the horizon.
+		if (!(angle < highest) && angle < previous) highest = previous - bonus;
+		const bool hidden = angle < highest;
+		visible[i] &= !hidden;
+		previous = hidden ? previous : angle;
 	}
-
-	if (raycastAngles[oidx] < *prvAngle) {
-		const float invR = isqrtTableLookup(unsigned(off.x * off.x + off.y * off.y));
-		const float angle = *prvAngle - LOS_BONUS_HEIGHT * invR;
-
-		if (raycastAngles[oidx] < (*maxAngle = angle)) {
-			losRaySquares[oidx] = false;
-			return;
-		}
-	}
-
-	*prvAngle = raycastAngles[oidx];
-}
+};
 
 }  // namespace
 
@@ -276,205 +257,114 @@ void CLosMap::LosAdd(SLosInstance& li) const {
 		return size_t(iy * mapx + ix);
 	};
 
-	const Rect fullRect{0, 0, sizeX, sizeY};
-	const Rect safeRect{li.radius, li.radius, sizeX - li.radius, sizeY - li.radius};
-	const int2 basePos(li.basePosX, li.basePosY);
+	const int2 pos(li.basePosX, li.basePosY);
+	const Rect bounds{0, 0, sizeX, sizeY};
+	const bool inside = bounds.Inside(pos);
+	if (inside && li.baseHeight <= (*ctrHeightMap)[MAP_SQUARE_FULLRES(pos.x, pos.y)]) return;
 
-	if (fullRect.Inside(basePos) && li.baseHeight <= (*ctrHeightMap)[MAP_SQUARE_FULLRES(li.basePosX, li.basePosY)]) return;
+	// Independent matches can cast at the same time. Keep the working set local to the calling thread.
+	static thread_local std::vector<float> inverse, angles;
+	static thread_local std::vector<char> visible;
+	const int radius = li.radius;
+	const int stride = 2 * radius + 1;
+	const size_t count = size_t(stride) * stride;
+	angles.assign(count, -1e8f);
+	visible.assign(count, false);
+	const unsigned limit = unsigned((radius + 1) * (radius + 1));
+	for (unsigned i = unsigned(inverse.size()); i <= limit; ++i)
+		inverse.push_back(ISqrt(float(std::max(i, 1u))));
 
-	// add all squares within the instance's sight radius
-	if (safeRect.Inside(basePos)) {
-		// we aren't touching the map borders
-		UnsafeLosAdd(li);
-	} else {
-		// we need to check each square if it's outside of the map boundaries
-		SafeLosAdd(li);
+	// Clip once per scanline, including when the observer is outside the map.
+	const auto* inv = inverse.data();
+	auto* seen = visible.data();
+	auto* slope = angles.data();
+	bool level = true;
+	float ground = -1.0f;
+	MidpointCircleAlgoPerLine(radius, [&](int width, int y) {
+		const int row = pos.y + y;
+		if (row < 0 || row >= sizeY) return;
+		const int left = std::max(-width, -pos.x);
+		const int right = std::min(width, sizeX - pos.x - 1);
+		if (left > right) return;
+		size_t i = ToAngleMapIdx(int2(left, y), radius);
+		size_t cell = size_t(row * sizeX + pos.x + left);
+		if (ground < 0.0f) ground = std::max(0.0f, (*mipHeightMap)[cell]);
+		for (int x = left; x <= right; ++x, ++i, ++cell) {
+			if (x == 0 && y == 0) continue;
+			const float h = std::max(0.0f, (*mipHeightMap)[cell]);
+			level &= (h == ground);
+			const float dh = h - li.baseHeight;
+			slope[i] = (dh + LOS_BONUS_HEIGHT) * inv[x * x + y * y];
+			seen[i] = true;
+		}
+	});
+
+	const int center = radius * stride + radius;
+	if (inside) seen[center] = true;
+	// With one nonpositive height difference, every ray's angles rise or stay equal.
+	// Check the actual inverse table (including its rounding) and the initial horizon.
+	const float delta = (ground - li.baseHeight) + LOS_BONUS_HEIGHT;
+	if (level && delta <= 0 && delta * inv[0] >= -1e7f &&
+	    std::is_sorted(inv, inv + limit + 1, std::greater<float>{})) {
+		AddSquaresToInstance(li, visible);
+		return;
 	}
+
+	const auto& table = GenerateForLosSize(radius);
+	const Rect interior{radius, radius, sizeX - radius, sizeY - radius};
+	if (interior.Inside(pos)) {
+		// Four rotations share the distance. Opposite squares are symmetric about the center.
+		for (const auto& ray : table) {
+			Horizon a, b, c, d;
+			for (const auto& p : ray) {
+				const float bonus = LOS_BONUS_HEIGHT * inv[p.x * p.x + p.y * p.y];
+				const int offset = p.y * stride + p.x;
+				const int rotated = p.y - p.x * stride;
+				a.Cast(center + offset, bonus, seen, slope);
+				b.Cast(center - offset, bonus, seen, slope);
+				c.Cast(center + rotated, bonus, seen, slope);
+				d.Cast(center - rotated, bonus, seen, slope);
+			}
+		}
+	} else {
+		for (const auto& ray : table) {
+			const auto cast = [&](auto rotate) {
+				Horizon horizon;
+				for (const auto& square : ray) {
+					const int2 p = rotate(square);
+					if (!bounds.Inside(pos + p)) {
+						if (inside) break;
+						continue;
+					}
+					const float bonus = LOS_BONUS_HEIGHT * inv[p.x * p.x + p.y * p.y];
+					horizon.Cast(ToAngleMapIdx(p, radius), bonus, seen, slope);
+				}
+			};
+			cast([](int2 p) { return p; });
+			cast([](int2 p) { return -p; });
+			cast([](int2 p) { return int2(p.y, -p.x); });
+			cast([](int2 p) { return int2(-p.y, p.x); });
+		}
+	}
+	AddSquaresToInstance(li, visible);
 }
 
 void CLosMap::AddSquaresToInstance(SLosInstance& li, const std::vector<char>& losRaySquares) const {
 	const int radius = li.radius;
-	const char* ptr = &losRaySquares[0];
-	auto& losSquares = li.squares;
-
-	for (int y = -radius; y <= radius; ++y) {
-		SLosInstance::RLE rle = {(li.basePosY + y) * sizeX + (li.basePosX - radius), 0};
-
-		for (int x = -radius; x <= radius; ++x) {
-			if (*(ptr++)) {
-				++rle.length;
-			} else {
-				if (rle.length > 0) losSquares.push_back(rle);
-
-				rle.start += int(rle.length + 1);
-				rle.length = 0;
-			}
-		}
-
-		if (rle.length > 0) losSquares.push_back(rle);
-	}
-}
-
-void CLosMap::UnsafeLosAdd(SLosInstance& li) const {
-	// We spawn rays (CLosTableHelper's) and cast them on the heightmap: the
-	// angle to each square is compared with the highest one so far on that
-	// ray. Only hilltops are kept in maxAng, and only when the square after
-	// the hilltop is checked.
-	const int2 pos(li.basePosX, li.basePosY);
-	const int radius = li.radius;
-	const float losHeight = li.baseHeight;
-
-	std::vector<char>& losRaySquares = LOSRAY_SQUARE_TABLE;
-	std::vector<float>& raycastAngles = RAYCAST_ANGLE_TABLE;
-
-	const LosTable& table = GenerateForLosSize(radius);
-
-	losRaySquares.clear();
-	losRaySquares.resize(size_t((2 * radius + 1) * (2 * radius + 1)), false);
-	raycastAngles.clear();
-	raycastAngles.resize(size_t((2 * radius + 1) * (2 * radius + 1)), -1e8f);
-
-	isqrtTableExpand(unsigned((radius + 1) * (radius + 1)));
-
-	// precalculate all angles
-	MidpointCircleAlgoPerLine(radius, [&](int width, int y) {
-		const int y_ = pos.y + y;
-		const int sx = pos.x - width;
-		const int ex = pos.x + width + 1;
-
-		size_t oidx = ToAngleMapIdx(int2(sx - pos.x, y), radius);
-		int idx = y_ * sizeX + sx;
-
-		for (int x_ = sx; x_ < ex; ++x_, ++oidx) {
-			const int2 off(x_ - pos.x, y);
-
-			if (off == int2(0, 0)) {
-				++idx;
-				continue;
-			}
-
-			const float invR = isqrtTableLookup(unsigned(off.x * off.x + off.y * off.y));
-			const float dh = std::max(0.0f, (*mipHeightMap)[size_t(idx++)]) - losHeight;
-
-			raycastAngles[oidx] = (dh + LOS_BONUS_HEIGHT) * invR;
-			losRaySquares[oidx] = true;
-		}
-	});
-
-	// cast the rays
-	losRaySquares[ToAngleMapIdx(int2(0, 0), radius)] = true;
-
-	for (const LosLine& ray : table) {
-		float maxAngles[4] = {-1e7f, -1e7f, -1e7f, -1e7f};
-		float prvAngles[4] = {-1e7f, -1e7f, -1e7f, -1e7f};
-
-		for (const int2& square : ray) {
-			CastLos(&prvAngles[0], &maxAngles[0], square, losRaySquares, raycastAngles, radius);
-			CastLos(&prvAngles[1], &maxAngles[1], -square, losRaySquares, raycastAngles, radius);
-			CastLos(&prvAngles[2], &maxAngles[2], int2(square.y, -square.x), losRaySquares, raycastAngles, radius);
-			CastLos(&prvAngles[3], &maxAngles[3], int2(-square.y, square.x), losRaySquares, raycastAngles, radius);
+	const int stride = radius * 2 + 1;
+	const char* row = losRaySquares.data();
+	for (int y = -radius; y <= radius; ++y, row += stride) {
+		const int base = (li.basePosY + y) * sizeX + li.basePosX - radius;
+		const char* end = row + stride;
+		const char* p = row;
+		while (p < end) {
+			const auto* first = static_cast<const char*>(std::memchr(p, 1, end - p));
+			if (!first) break;
+			const auto* next = static_cast<const char*>(std::memchr(first, 0, end - first));
+			p = next ? next : end;
+			li.squares.push_back({base + int(first - row), unsigned(p - first)});
 		}
 	}
-
-	// translate visible square indices to map square idx + RLE
-	AddSquaresToInstance(li, losRaySquares);
-}
-
-void CLosMap::SafeLosAdd(SLosInstance& li) const {
-	// see above
-	const int2 pos(li.basePosX, li.basePosY);
-	const int radius = li.radius;
-	const float losHeight = li.baseHeight;
-
-	std::vector<char>& losRaySquares = LOSRAY_SQUARE_TABLE;
-	std::vector<float>& raycastAngles = RAYCAST_ANGLE_TABLE;
-
-	const LosTable& table = GenerateForLosSize(radius);
-
-	losRaySquares.clear();
-	losRaySquares.resize(size_t((2 * radius + 1) * (2 * radius + 1)), false);
-	raycastAngles.clear();
-	raycastAngles.resize(size_t((2 * radius + 1) * (2 * radius + 1)), -1e8f);
-
-	const Rect safeRect{0, 0, sizeX, sizeY};
-
-	isqrtTableExpand(unsigned((radius + 1) * (radius + 1)));
-
-	// precalc all angles
-	MidpointCircleAlgoPerLine(radius, [&](int width, int y) {
-		const int y_ = pos.y + y;
-
-		if (y_ >= 0 && y_ < sizeY) {
-			const int sx = std::clamp(pos.x - width, 0, sizeX);
-			const int ex = std::clamp(pos.x + width + 1, 0, sizeX);
-			if (sx == ex) return;
-
-			size_t oidx = ToAngleMapIdx(int2(sx - pos.x, y), radius);
-			int idx = y_ * sizeX + sx;
-
-			for (int x_ = sx; x_ < ex; ++x_, ++oidx) {
-				const int2 off(x_ - pos.x, y);
-
-				if (off == int2(0, 0)) {
-					++idx;
-					continue;
-				}
-
-				const float invR = isqrtTableLookup(unsigned(off.x * off.x + off.y * off.y));
-				const float dh = std::max(0.0f, (*mipHeightMap)[size_t(idx++)]) - losHeight;
-
-				raycastAngles[oidx] = (dh + LOS_BONUS_HEIGHT) * invR;
-				losRaySquares[oidx] = true;
-			}
-		}
-	});
-
-	// cast the rays
-	if (safeRect.Inside(pos)) {
-		losRaySquares[ToAngleMapIdx(int2(0, 0), radius)] = true;
-
-		for (const LosLine& ray : table) {
-			float maxAngles[4] = {-1e7f, -1e7f, -1e7f, -1e7f};
-			float prvAngles[4] = {-1e7f, -1e7f, -1e7f, -1e7f};
-
-			for (const int2& square : ray) {
-				if (!safeRect.Inside(pos + square)) break;
-				CastLos(&prvAngles[0], &maxAngles[0], square, losRaySquares, raycastAngles, radius);
-			}
-			for (const int2& square : ray) {
-				if (!safeRect.Inside(pos - square)) break;
-				CastLos(&prvAngles[1], &maxAngles[1], -square, losRaySquares, raycastAngles, radius);
-			}
-			for (const int2& square : ray) {
-				if (!safeRect.Inside(pos + int2(square.y, -square.x))) break;
-				CastLos(&prvAngles[2], &maxAngles[2], int2(square.y, -square.x), losRaySquares, raycastAngles, radius);
-			}
-			for (const int2& square : ray) {
-				if (!safeRect.Inside(pos + int2(-square.y, square.x))) break;
-				CastLos(&prvAngles[3], &maxAngles[3], int2(-square.y, square.x), losRaySquares, raycastAngles, radius);
-			}
-		}
-	} else {
-		// emit position outside the map
-		for (const LosLine& ray : table) {
-			float maxAngles[4] = {-1e7f, -1e7f, -1e7f, -1e7f};
-			float prvAngles[4] = {-1e7f, -1e7f, -1e7f, -1e7f};
-
-			for (const int2& square : ray) {
-				if (safeRect.Inside(pos + square))
-					CastLos(&prvAngles[0], &maxAngles[0], square, losRaySquares, raycastAngles, radius);
-				if (safeRect.Inside(pos - square))
-					CastLos(&prvAngles[1], &maxAngles[1], -square, losRaySquares, raycastAngles, radius);
-				if (safeRect.Inside(pos + int2(square.y, -square.x)))
-					CastLos(&prvAngles[2], &maxAngles[2], int2(square.y, -square.x), losRaySquares, raycastAngles, radius);
-				if (safeRect.Inside(pos + int2(-square.y, square.x)))
-					CastLos(&prvAngles[3], &maxAngles[3], int2(-square.y, square.x), losRaySquares, raycastAngles, radius);
-			}
-		}
-	}
-
-	// translate visible square indices to map square idx + RLE
-	AddSquaresToInstance(li, losRaySquares);
 }
 
 // CReadMap::UpdateMipHeightmaps. As in Recoil a level is only redone where

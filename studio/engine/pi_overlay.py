@@ -95,8 +95,8 @@ def change(action):
     return old
 
 
-KIT_RECIPE = ["kit.sh", "pi_overlay.py", "pipeline_overlay.py", "pipeline_cache.patch", "screen-copy.patch", "effect-provider.patch", "shadow-raster.patch", "gather.patch", "present.patch",
-              "same-worker.patch", "streaming-prepass.patch", "texture-placeholder.patch", "pi-wrappers.sh", "config.py", "SCsub", "register_types.cpp",
+KIT_RECIPE = ["kit.sh", "pi_overlay.py", "pipeline_overlay.py", "pipeline_cache.patch", "screen-copy.patch", "effect-provider.patch", "shadow-raster.patch", "gather.patch", "present.patch", "sgsr1.patch", "lean-taa.patch",
+              "same-worker.patch", "streaming-prepass.patch", "texture-placeholder.patch", "glyph-atlas.patch", "pi-wrappers.sh", "config.py", "SCsub", "register_types.cpp",
               "register_types.h", "adapter_count.h", *(name+".patch" for name in PATCHES)]
 
 

@@ -263,7 +263,7 @@ void ReSTIR::di_process(Ref<RenderSceneBuffersRD> p_render_buffers, const DIInpu
 	if (denoise) {
 		// AMD's denoiser at half size, on the half-size depth (its own history: restir_di_denoise). The light's
 		// penumbra is not the sun's, so no ray is trusted as it is.
-		denoiser->denoise(rb, half_depth, traced, denoised, p_projection, p_camera, 0.0f, p_frame, 0.0f);
+		denoiser->denoise(rb, half_depth, traced, denoised, p_projection, p_camera, 0.0f, p_frame, 1, RID(), RID(), 0.0f);
 		visibility = denoised;
 	}
 	{

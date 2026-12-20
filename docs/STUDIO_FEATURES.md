@@ -1,5 +1,8 @@
 # Command Engine Studio: what it adds
 
+The current source uses `bf7a302aab` and the reviewed [platform recipes](../studio/engine/pin-1219/README.md). The release history below describes earlier builds. See [Studio](../studio/README.md) for World Builder, Flight and BSP support.
+
+
 This list covers what Command Engine Studio adds beyond stock Godot 4.x, Blender and three.js.
 Each line points to where it can be checked.
 

@@ -5,9 +5,11 @@
 #VERSION_DEFINES
 
 // Ray-traced ambient occlusion for Forward+, in place of SSAO, against the sun shadow's TLAS.
-// MODE_TRACE: at half resolution, four cosine-weighted rays per pixel no longer than the AO radius;
-// writes the occlusion and the linear depth. MODE_FILTER: a depth-aware blur that upsamples it into
-// the full-resolution AO texture the scene shader reads (SSAO's).
+// MODE_TRACE: at half resolution, N cosine-weighted rays per pixel no longer than the AO radius;
+// writes the occlusion and the linear depth. MODE_TEMPORAL (R-0434): with fewer rays, they turn each
+// frame and last frame's result is reprojected onto this frame's (a depth test drops what was not there),
+// so N rays a frame add up to many. MODE_FILTER: a depth-aware blur that upsamples it into the
+// full-resolution AO texture the scene shader reads (SSAO's).
 
 #ifdef MODE_TRACE
 #extension GL_EXT_ray_query : require
@@ -28,12 +30,25 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
 layout(set = 0, binding = 1) uniform sampler2D depth_buffer;
 layout(rg16f, set = 0, binding = 2) uniform restrict writeonly image2D traced; // Occlusion, linear depth.
+#elif defined(MODE_TEMPORAL)
+layout(set = 0, binding = 0) uniform sampler2D traced; // This frame's.
+layout(set = 0, binding = 1) uniform sampler2D history; // Last frame's: occlusion, linear depth, frames.
+layout(rgba16f, set = 0, binding = 2) uniform restrict writeonly image2D history_out;
 #else
 layout(set = 0, binding = 0) uniform sampler2D traced;
 layout(set = 0, binding = 1) uniform sampler2D depth_buffer;
 layout(r8, set = 0, binding = 2) uniform restrict writeonly image2D output_ao;
 #endif
 
+#ifdef MODE_TEMPORAL
+layout(push_constant, std430) uniform Params {
+	mat4 reproject; // This frame's view to last frame's clip (corrected).
+	vec4 proj; // 1/P00, 1/P11, P20, P21 (corrected projection).
+	vec4 depth_ab; // z_lin = x / (depth + y); z = most frames accumulated; w = 1 when last frame's is valid.
+	vec4 shape; // zw = full-resolution size.
+}
+params;
+#else
 layout(push_constant, std430) uniform Params {
 	vec4 proj; // 1/P00, 1/P11, P20, P21 (corrected projection).
 	vec4 depth_ab; // z_lin = x / (depth + y); z = radius; w = frame index.
@@ -41,12 +56,16 @@ layout(push_constant, std430) uniform Params {
 	vec4 cam_row1;
 	vec4 cam_row2;
 	vec4 shape; // x = intensity, y = power, zw = full-resolution size.
+	vec4 rays; // x = rays per pixel (1 to 8).
 }
 params;
+#endif
 
+#ifndef MODE_TEMPORAL
 float linear_depth(ivec2 p_pixel) {
 	return params.depth_ab.x / (texelFetch(depth_buffer, p_pixel, 0).r + params.depth_ab.y);
 }
+#endif
 
 #ifdef MODE_TRACE
 
@@ -100,9 +119,11 @@ void main() {
 	float frame = params.depth_ab.w;
 	float n0 = fract(52.9829189 * fract(dot(vec2(half_pixel) + frame * 5.588238, vec2(0.06711056, 0.00583715))));
 	float occlusion = 0.0;
-	for (int i = 0; i < 4; i++) {
-		// Four strata of the hemisphere, turned per pixel and per frame.
-		float u0 = fract(n0 + float(i) * 0.25);
+	const int rays = clamp(int(params.rays.x), 1, 8);
+	const float stratum = 1.0 / float(rays);
+	for (int i = 0; i < rays; i++) {
+		// Strata of the hemisphere, turned per pixel and (with the temporal pass) per frame.
+		float u0 = fract(n0 + float(i) * stratum);
 		float u1 = fract(n0 * 1.61803398875 + float(i) * 0.38196601125 + frame * 0.7548776662);
 		float r = sqrt(u0);
 		float a = u1 * 6.28318530718;
@@ -117,7 +138,55 @@ void main() {
 			occlusion += 1.0 - t * t;
 		}
 	}
-	imageStore(traced, half_pixel, vec4(occlusion * 0.25, -vp.z, 0.0, 0.0));
+	imageStore(traced, half_pixel, vec4(occlusion * stratum, -vp.z, 0.0, 0.0));
+}
+
+#elif defined(MODE_TEMPORAL)
+
+void main() {
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 half_size = textureSize(traced, 0);
+	if (any(greaterThanEqual(pixel, half_size))) {
+		return;
+	}
+	vec2 t = texelFetch(traced, pixel, 0).rg;
+	if (t.y >= 1e5) {
+		imageStore(history_out, pixel, vec4(0.0, t.y, 0.0, 0.0));
+		return;
+	}
+	// This frame's 3x3 range at the same depth (what the history may still be, with some slack).
+	float lo = t.x;
+	float hi = t.x;
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			vec2 q = texelFetch(traced, clamp(pixel + ivec2(x, y), ivec2(0), half_size - 1), 0).rg;
+			if (abs(q.y - t.y) < t.y * 0.04 + 0.5) {
+				lo = min(lo, q.x);
+				hi = max(hi, q.x);
+			}
+		}
+	}
+	float result = t.x;
+	float frames = 1.0;
+	if (params.depth_ab.w > 0.5) {
+		ivec2 size = ivec2(params.shape.zw);
+		vec2 ndc = (vec2(pixel * 2) + 0.5) / vec2(size) * 2.0 - 1.0;
+		vec3 vp = vec3((ndc + params.proj.zw) * params.proj.xy * t.y, -t.y);
+		vec4 last = params.reproject * vec4(vp, 1.0);
+		if (last.w > 0.0) {
+			vec2 uv = last.xy / last.w * 0.5 + 0.5;
+			if (all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
+				vec3 h = texture(history, uv).rgb;
+				if (abs(h.y - last.w) < last.w * 0.03 + 0.5) {
+					float slack = (hi - lo) * 0.5 + 0.05;
+					float hx = clamp(h.x, lo - slack, hi + slack);
+					frames = min(h.z + 1.0, params.depth_ab.z);
+					result = mix(hx, t.x, 1.0 / frames);
+				}
+			}
+		}
+	}
+	imageStore(history_out, pixel, vec4(result, t.y, frames, 0.0));
 }
 
 #else

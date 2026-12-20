@@ -1581,7 +1581,15 @@ bool MaterialStorage::free(RID p_rid) {
 /* GLOBAL SHADER UNIFORM API */
 
 int32_t MaterialStorage::_global_shader_uniform_allocate(uint32_t p_elements) {
-	int32_t idx = 0;
+	// A wave of newly visible units otherwise starts every allocation at slot zero.
+	while (global_shader_uniforms.occupied_prefix < global_shader_uniforms.buffer_size) {
+		const uint32_t elements = global_shader_uniforms.buffer_usage[global_shader_uniforms.occupied_prefix].elements;
+		if (elements == 0) {
+			break;
+		}
+		global_shader_uniforms.occupied_prefix += elements;
+	}
+	int32_t idx = global_shader_uniforms.occupied_prefix;
 	while (idx + p_elements <= global_shader_uniforms.buffer_size) {
 		if (global_shader_uniforms.buffer_usage[idx].elements == 0) {
 			bool valid = true;
@@ -1878,6 +1886,7 @@ void MaterialStorage::global_shader_parameter_remove(const StringName &p_name) {
 
 	if (gv.buffer_index >= 0) {
 		global_shader_uniforms.buffer_usage[gv.buffer_index].elements = 0;
+		global_shader_uniforms.occupied_prefix = MIN(global_shader_uniforms.occupied_prefix, uint32_t(gv.buffer_index));
 		global_shader_uniforms.must_update_buffer_materials = true;
 	} else {
 		global_shader_uniforms.must_update_texture_materials = true;
@@ -2110,6 +2119,7 @@ void MaterialStorage::global_shader_parameters_instance_free(RID p_instance) {
 	int32_t pos = global_shader_uniforms.instance_buffer_pos[p_instance];
 	if (pos >= 0) {
 		global_shader_uniforms.buffer_usage[pos].elements = 0;
+		global_shader_uniforms.occupied_prefix = MIN(global_shader_uniforms.occupied_prefix, uint32_t(pos));
 	}
 	global_shader_uniforms.instance_buffer_pos.erase(p_instance);
 	global_shader_uniforms.instance_version++;

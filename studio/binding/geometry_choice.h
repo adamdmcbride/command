@@ -126,7 +126,11 @@ private:
 		// A depth load/store, sky pass or gather is a fraction of the viewport.
 		// Accept a smaller gain if both clocks and both orders
 		// independently agree and even the slowest frame does not regress.
-		if (!selected && (task == Task::Atlas || task == Task::SsilGather || task == Task::SsaoGather || task == Task::Sky)) {
+		const bool layout = task == Task::Atlas || task == Task::SsilGather || task == Task::SsaoGather || task == Task::Sky;
+		const bool native = task == Task::NativeShadow || task == Task::Trace || task == Task::Integrate ||
+				task == Task::ReflectionHistory || task == Task::FogMetal || task == Task::MetalCopy;
+		bool confirm_native = false;
+		if ((!selected && (layout || native)) || (native && confirming)) {
 			const auto consistent = [](Cost candidate, Cost baseline) {
 				const double noise = std::max({ 0.05, baseline.middle * 0.005,
 						3 * baseline.deviation, 3 * candidate.deviation });
@@ -141,7 +145,11 @@ private:
 						!regresses(costs[1], costs[0]) && !regresses(costs[2], costs[3]) &&
 						std::max(costs[1].tail, costs[2].tail) <= std::max(costs[0].tail, costs[3].tail);
 			};
-			selected = improved(results) && improved(draws);
+			// Small native wins must repeat in a fresh comparison on both clocks,
+			// even if the second trial alone would clear the usual 5% threshold.
+			const bool repeatable = improved(results) && improved(draws);
+			confirm_native = native && !confirming && repeatable;
+			selected = repeatable && !confirm_native;
 		}
 		// A handoff may move work to the CPU or add queue waits. Reject a
 		// faster shader if delivered frames regress outside measurement noise.
@@ -152,7 +160,7 @@ private:
 		// One extra independent comparison for a small layout saving obscured
 		// by jitter. Never retry a reversal or a regression. Hold dependent
 		// trials until the fresh windows pass the same test or fail closed.
-		if (!selected && !confirming && !veto && (task == Task::Sky || task == Task::Atlas)) {
+		if (confirm_native || (!selected && !confirming && !veto && (task == Task::Sky || task == Task::Atlas))) {
 			const auto promising = [](const auto &costs) {
 				return costs[1].middle < costs[0].middle && costs[2].middle < costs[3].middle &&
 						costs[0].middle + costs[3].middle - costs[1].middle - costs[2].middle > 0.1 &&

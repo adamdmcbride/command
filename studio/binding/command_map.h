@@ -9,10 +9,13 @@
 #include <godot_cpp/classes/multi_mesh_instance3d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 
+#include "command_surface.h"
+#include <map>
 #include <vector>
 
 class CommandMap : public godot::Node3D {
 	GDCLASS(CommandMap, godot::Node3D);
+	friend class CommandWorldBuilder;
 
 	struct Model {
 		godot::Ref<godot::Mesh> mesh;
@@ -26,20 +29,29 @@ class CommandMap : public godot::Node3D {
 	command::CommandGround *ground = nullptr;
 	godot::Dictionary about;
 	std::vector<std::pair<godot::String, Model>> models;
-	godot::PackedFloat32Array heights;
+	std::map<godot::String, CommandSurface::Grain> grains;
+	godot::PackedFloat32Array heights, metres;
+	godot::PackedFloat32Array original_heights;
+	godot::Ref<godot::Image> original_ground, original_mask;
+	std::vector<godot::Vector2> corridor;
+	bool touring = false;
 	int wide = 0;
 	double cell = 1, side = 0;
 
-	void land(const godot::String &folder);
+	bool landscape(const godot::PackedFloat32Array &read, const godot::Array &strokes);
+	bool redraw(const godot::Array &strokes);
+	void land(const godot::String &folder, const godot::Ref<godot::Image> &picture, const godot::Ref<godot::Image> &kinds);
 	void edge(double low);
 	void stand(const godot::String &folder, bool streaming);
 	void clear_world();
+	void update_watch(bool initial);
 	bool load_world(const godot::String &folder, bool streaming);
 	void sky();
 	void dress(Model &model);
+	godot::Array placements() const;
 	Model *find(const godot::String &name);
 	godot::String opened, shown, watched;
-	godot::String revision;
+	godot::String revision, manifest_text;
 	bool preview = false, pending = false, incomplete = false;
 	int64_t land_made = 0, world_made = 0;
 	double looked = 0;

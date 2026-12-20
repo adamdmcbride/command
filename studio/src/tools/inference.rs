@@ -18,6 +18,11 @@ pub(super) fn asset(
 // Read one RGB8 PNG up to its checked IEND. Sparse models have a second,
 // equally sized RGB8 image carrying glTF roughness and metallic channels.
 fn checked_png(png: &[u8]) -> Option<(usize, usize, usize)> {
+    let (end,stride,h,_) = rgb_rows(png)?;
+    Some((end,stride,h))
+}
+
+pub(super) fn rgb_rows(png: &[u8]) -> Option<(usize, usize, usize, Vec<u8>)> {
     #[link(name = "z")]
     extern "C" {
         fn uncompress(dst: *mut u8, size: *mut usize, src: *const u8, len: usize) -> i32;
@@ -64,7 +69,7 @@ fn checked_png(png: &[u8]) -> Option<(usize, usize, usize)> {
         )
     };
     (status == 0 && len == rows.len() && rows.chunks_exact(stride).all(|row| row[0] <= 4))
-        .then_some((png.len() - bytes.len(), stride, h))
+        .then_some((png.len() - bytes.len(), stride, h, rows))
 }
 
 fn unpack(data: &[u8], generator: &str, seed: u64, grid: u64) -> Option<Vec<u8>> {

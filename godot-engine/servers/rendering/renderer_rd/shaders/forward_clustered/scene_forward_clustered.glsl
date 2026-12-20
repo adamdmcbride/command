@@ -1740,6 +1740,7 @@ void fragment_shader(in SceneData scene_data) {
 	vec3 indirect_specular_light = vec3(0.0, 0.0, 0.0);
 	vec3 diffuse_light = vec3(0.0, 0.0, 0.0);
 	vec3 ambient_light = vec3(0.0, 0.0, 0.0);
+	vec3 gi_added = vec3(0.0); // (RT-GI2 debug: the light the GI prototypes add, alone)
 #ifndef MODE_UNSHADED
 	// Used in regular draw pass and when drawing SDFs for SDFGI and materials for VoxelGI.
 	emission *= scene_data.emissive_exposure_normalization;
@@ -2156,12 +2157,17 @@ void fragment_shader(in SceneData scene_data) {
 #endif // !ONE_LEAN
 #endif // !USE_LIGHTMAP
 
+	float ssao_specular = 1.0; // R-0434: XeGTAO's specular occlusion from its bent normals.
 #ifndef ONE_LEAN
 	if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO)) {
 #ifdef USE_MULTIVIEW
 		float ssao = texture(sampler2DArray(ao_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex)).r;
 #else
-		float ssao = texture(sampler2D(ao_buffer, SAMPLER_LINEAR_CLAMP), screen_uv).r;
+		vec2 ssao_rg = texture(sampler2D(ao_buffer, SAMPLER_LINEAR_CLAMP), screen_uv).rg;
+		float ssao = ssao_rg.r;
+		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO_SPECULAR)) {
+			ssao_specular = ssao_rg.g;
+		}
 #endif
 		ao = min(ao, ssao);
 		ao_light_affect = mix(ao_light_affect, max(ao_light_affect, implementation_data.ssao_light_affect), implementation_data.ssao_ao_affect);
@@ -2331,6 +2337,7 @@ void fragment_shader(in SceneData scene_data) {
 		specular_occlusion = max(min(reflective_f * specular_occlusion * 10.0, 1.0), specular_occlusion);
 		indirect_specular_light *= specular_occlusion;
 #endif // BENT_NORMAL_MAP_USED
+		indirect_specular_light *= ssao_specular;
 #endif // SPECULAR_OCCLUSION_DISABLED
 		ambient_light *= albedo.rgb;
 
@@ -2347,17 +2354,31 @@ void fragment_shader(in SceneData scene_data) {
 
 		// Screen-space radiance cascades (RT-GI): light from the frame's glowing effects and lit steep surfaces.
 		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RC)) {
-			ambient_light += textureLod(sampler2D(rc_irradiance_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0).rgb * albedo.rgb;
+			vec3 rc_light = textureLod(sampler2D(rc_irradiance_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0).rgb * albedo.rgb;
+			ambient_light += rc_light;
+			gi_added += rc_light;
 		}
 
 		// World-space radiance cache (RT-GI): traced diffuse light, gathered per cache cell.
 		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_WC)) {
-			ambient_light += textureLod(sampler2D(wc_irradiance_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0).rgb * albedo.rgb;
+			vec3 wc_light = textureLod(sampler2D(wc_irradiance_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0).rgb * albedo.rgb;
+			ambient_light += wc_light;
+			gi_added += wc_light;
+		}
+
+		// DDGI probes (RT-GI2): traced diffuse light from a probe grid.
+		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_DDGI)) {
+			vec4 ddgi = textureLod(sampler2D(ddgi_irradiance_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
+			ambient_light *= ddgi.a; // (1 unless sky_occlusion: the probes' share of rays reaching the sky)
+			ambient_light += ddgi.rgb * albedo.rgb;
+			gi_added += ddgi.rgb * albedo.rgb;
 		}
 
 		// ReSTIR GI (RT-RESTIR): one bounce of the last picture's light, resampled over frames and neighbours.
 		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR_GI)) {
-			ambient_light += textureLod(sampler2D(restir_gi_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0).rgb * albedo.rgb;
+			vec3 restir_light = textureLod(sampler2D(restir_gi_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0).rgb * albedo.rgb;
+			ambient_light += restir_light;
+			gi_added += restir_light; // (in the GI added-light debug view too)
 		}
 
 		//process ssr
@@ -3371,6 +3392,13 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 	diffuse_buffer = vec4(emission + diffuse_light + ambient_light, sss_strength);
 	specular_buffer = vec4(direct_specular_light + indirect_specular_light, metallic);
+	if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_GI_DEBUG)) {
+		diffuse_buffer.rgb = gi_added; // (RT-GI2 debug: only the light the GI prototypes add)
+		specular_buffer.rgb = vec3(0.0);
+#ifndef FOG_DISABLED
+		fog = vec4(0.0, 0.0, 0.0, 1.0);
+#endif
+	}
 #endif
 
 #ifndef FOG_DISABLED
@@ -3391,6 +3419,12 @@ void fragment_shader(in SceneData scene_data) {
 #else
 	frag_color = vec4(emission + ambient_light + diffuse_light + direct_specular_light + indirect_specular_light, alpha);
 //frag_color = vec4(1.0);
+	if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_GI_DEBUG)) {
+		frag_color.rgb = gi_added; // (RT-GI2 debug: only the light the GI prototypes add)
+#ifndef FOG_DISABLED
+		fog = vec4(0.0, 0.0, 0.0, 1.0);
+#endif
+	}
 #endif //USE_NO_SHADING
 
 #ifndef FOG_DISABLED

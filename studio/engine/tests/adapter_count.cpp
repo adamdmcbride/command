@@ -24,3 +24,12 @@ constexpr bool matrix() {
 	return true;
 }
 static_assert(matrix());
+
+constexpr auto command_icd = "/opt/command-os/mesa-command/share/vulkan/icd.d/broadcom_icd.aarch64.json";
+static_assert(CommandAdapter::command_mesa("", command_icd));
+static_assert(CommandAdapter::command_mesa("default", command_icd));
+static_assert(CommandAdapter::command_mesa("command", ""));
+static_assert(!CommandAdapter::command_mesa("27", command_icd));
+static_assert(!CommandAdapter::command_mesa("26.2.8", command_icd));
+static_assert(!CommandAdapter::command_mesa("default", "/opt/command-os/mesa27/share/vulkan/icd.d/broadcom_icd.aarch64.json"));
+static_assert(!CommandAdapter::command_mesa("", ""));

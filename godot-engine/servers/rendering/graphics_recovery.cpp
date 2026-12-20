@@ -79,6 +79,7 @@ struct State {
 	int fault_below = 99;
 	int frames = 0;
 	List<String> arguments;
+	bool dropped = false; // The saved choice, in this start.
 	String cwd;
 } state;
 
@@ -181,7 +182,65 @@ String driver_stamp() {
 	return text;
 }
 
+// The saved renderer and driver, where they are not what the engine takes by itself ("": none). Their keys in `r_keys`.
+String saved_choice(Ref<ConfigFile> &r_file, String &r_path, Vector<String> &r_keys) {
+	r_path = GLOBAL_GET("application/config/project_settings_override");
+	r_file.instantiate();
+	if (r_path.is_empty() || bool(GLOBAL_GET("application/config/disable_project_settings_override")) || r_file->load(r_path) != OK || !r_file->has_section("rendering")) {
+		return String();
+	}
+	String told;
+	for (const String &key : r_file->get_section_keys("rendering")) {
+		if (!key.begins_with("renderer/rendering_method") && !key.begins_with("rendering_device/driver") && !key.begins_with("gl_compatibility/driver")) {
+			continue;
+		}
+		r_keys.push_back(key);
+		const String value = r_file->get_value("rendering", key);
+		if (value != "forward_plus" && value != GraphicsRecovery::get_usual_driver()) {
+			told += (told.is_empty() ? "" : " ") + value;
+		}
+	}
+	return told;
+}
+
 } // namespace
+
+String GraphicsRecovery::get_usual_driver() {
+#if defined(METAL_ENABLED) && defined(__aarch64__)
+	return "metal";
+#elif defined(VULKAN_ENABLED)
+	return "vulkan";
+#elif defined(D3D12_ENABLED)
+	return "d3d12";
+#elif defined(METAL_ENABLED)
+	return "metal";
+#else
+	return String();
+#endif
+}
+
+bool GraphicsRecovery::is_saved_choice_dropped() {
+	return state.dropped;
+}
+
+bool GraphicsRecovery::forget_saved_choice() {
+	Ref<ConfigFile> file;
+	String path;
+	Vector<String> keys;
+	const String told = saved_choice(file, path, keys);
+	if (told.is_empty()) {
+		return false;
+	}
+	for (const String &key : keys) {
+		file->erase_section_key("rendering", key);
+	}
+	if (file->save(path) != OK) {
+		return false; // (it would be there again at the next start)
+	}
+	OS::get_singleton()->set_environment("GODOT_GRAPHICS_FORGOT", told);
+	print_line(vformat("Graphics recovery: the saved choice (%s) did not work and is forgotten.", told));
+	return true;
+}
 
 void GraphicsRecovery::remember_command_line(int p_argc, char *p_argv[]) {
 	state.arguments.clear();
@@ -195,6 +254,9 @@ void GraphicsRecovery::begin(String &r_rendering_method, const String &p_renderi
 	OS *os = OS::get_singleton();
 	const bool restarted = os->get_environment("GODOT_GRAPHICS_RESTARTS").to_int() > 0;
 	os->set_environment("GODOT_GRAPHICS_RECOVERED", "");
+	if (!restarted) {
+		os->set_environment("GODOT_GRAPHICS_FORGOT", "");
+	}
 	// (a renderer asked for on the command line is what it is to be, whatever happens)
 	if (!p_enabled || !r_rendering_method.is_empty() || !p_rendering_driver.is_empty() || os->get_environment("GODOT_GRAPHICS_RECOVERY") == "off") {
 		return;
@@ -224,7 +286,14 @@ void GraphicsRecovery::begin(String &r_rendering_method, const String &p_renderi
 		if (starting > 0 && starting != own_pid() && !is_alive(starting)) {
 			state.deaths++;
 			if (state.good != state.step || state.deaths >= 2) {
-				told = simpler("start") || told;
+				// (a saved choice is the first thing to go, before anything gets simpler)
+				if (forget_saved_choice()) {
+					state.dropped = true;
+					state.good = -1;
+					state.deaths = 0;
+				} else {
+					told = simpler("start") || told;
+				}
 			}
 		}
 	}
@@ -278,7 +347,8 @@ void GraphicsRecovery::frame_drawn() {
 			}
 		}
 	}
-	if (!state.started && state.frames >= GOOD_FRAMES) {
+	// (frames drawn to a window that has shown none of them are no sign of a start that worked)
+	if (!state.started && state.frames >= GOOD_FRAMES && (state.window_worked || state.window_failures == 0)) {
 		state.started = true;
 		state.good_at = OS::get_singleton()->get_ticks_usec();
 		start_done.set();
@@ -336,7 +406,8 @@ void GraphicsRecovery::device_lost(const char *p_why) {
 	OS *os = OS::get_singleton();
 	const int restarts = os->get_environment("GODOT_GRAPHICS_RESTARTS").to_int() + 1;
 	fprintf(stderr, "Graphics recovery: %s at step %d, frame %d.\n", p_why, state.step, state.frames);
-	const bool can = simpler(p_why) && restarts <= MOST_RESTARTS;
+	// (before any picture was drawn, a saved choice is the first thing to go)
+	const bool can = restarts <= MOST_RESTARTS && ((!state.started && forget_saved_choice()) || simpler(p_why));
 	if (can) {
 		save(0);
 		os->set_environment("GODOT_GRAPHICS_RESTARTS", itos(restarts));

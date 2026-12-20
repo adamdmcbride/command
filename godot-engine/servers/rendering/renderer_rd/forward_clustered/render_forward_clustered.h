@@ -46,6 +46,7 @@
 #include "servers/rendering/renderer_rd/effects/xegtao.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/effects/world_cache.h"
+#include "servers/rendering/renderer_rd/effects/ddgi.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_raytracing.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
@@ -68,6 +69,9 @@
 #define RB_WC_LAST SNAME("last")
 #define RB_WC_QUERY SNAME("query")
 #define RB_WC_IRRADIANCE SNAME("irradiance")
+#define RB_SCOPE_DDGI SNAME("ddgi")
+#define RB_DDGI_LAST SNAME("last")
+#define RB_DDGI_IRRADIANCE SNAME("irradiance")
 #define RB_RC_OPAQUE SNAME("opaque")
 #define RB_RC_EMISSION SNAME("emission")
 #define RB_RC_FIELD SNAME("field")
@@ -184,6 +188,14 @@ public:
 		// World cache (RT-GI): the frame the kept picture was captured in.
 		Projection wc_last_world_to_clip;
 		bool wc_last_valid = false;
+		// DDGI (RT-GI2): the frame the kept picture was captured in.
+		Projection ddgi_last_world_to_clip;
+		bool ddgi_last_valid = false;
+
+		// R-0434: the frame the traced reflections and AO last accumulated (their history is last frame's only then).
+		uint64_t rt_refl_last_frame = 0;
+		uint64_t rt_ao_last_frame = 0;
+		Projection rt_ao_last_world_to_clip;
 
 		enum DepthFrameBufferType {
 			DEPTH_FB,
@@ -405,6 +417,9 @@ protected:
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR_GI = (1 << 11),
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SKY = (1 << 12),
 		SCREEN_SPACE_EFFECTS_FLAGS_RT_SUN_WITH_MAPS = (1 << 13), // (bit 12: the traced sky occlusion)
+		SCREEN_SPACE_EFFECTS_FLAGS_USE_DDGI = (1 << 14), // RT-GI2 (bit 11 on rt-gi2)
+		SCREEN_SPACE_EFFECTS_FLAGS_GI_DEBUG = (1 << 15), // RT-GI2 (bit 12 on rt-gi2)
+		SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO_SPECULAR = (1 << 16), // R-0434: the AO texture's g is XeGTAO's specular occlusion (bit 9 on rt-revisit-a).
 	};
 
 	struct SceneState {
@@ -939,6 +954,13 @@ protected:
 	bool _wc_wanted(const RenderDataRD *p_render_data);
 	void _wc_capture(RenderDataRD *p_render_data);
 	bool _wc_compute(RenderDataRD *p_render_data, RID p_normal_roughness);
+
+	// DDGI probes (RT-GI2 prototype; render_forward_clustered_ddgi.cpp).
+	RendererRD::DDGI *ddgi = nullptr;
+	bool ddgi_ready = false;
+	bool _ddgi_wanted(const RenderDataRD *p_render_data);
+	void _ddgi_capture(RenderDataRD *p_render_data);
+	bool _ddgi_compute(RenderDataRD *p_render_data, RID p_normal_roughness);
 	// The directional light whose shadow is traced in the frame being rendered, or null.
 	RID rt_sun_light;
 	bool _rt_sun_shadow_wanted(const RenderDataRD *p_render_data) const;
@@ -1002,6 +1024,7 @@ protected:
 
 	/* XeGTAO (Intel, MIT) in place of SSAO where AO is not traced */
 	RendererRD::XeGTAO *xegtao = nullptr;
+	RID xegtao_so_texture; // R-0434: this frame's AO and specular occlusion (RG8), when XeGTAO made them.
 	void _xegtao_process(RenderDataRD *p_render_data, RID p_normal_roughness);
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
@@ -1021,7 +1044,7 @@ protected:
 	/* Volumetric fog */
 	RID shadow_sampler;
 
-	void _update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, const RendererRD::Fog::VolumetricFogRayQueryShadows *p_ray_query_shadows = nullptr);
+	void _update_volumetric_fog(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const Projection &p_cam_projection, const Transform3D &p_cam_transform, const Transform3D &p_prev_cam_inv_transform, RID p_shadow_atlas, int p_directional_light_count, bool p_use_directional_shadows, int p_positional_light_count, int p_voxel_gi_count, const PagedArray<RID> &p_fog_volumes, const RendererRD::Fog::VolumetricFogRayQueryShadows *p_ray_query_shadows = nullptr, bool p_reduce_grid = false);
 
 	/* Render shadows */
 

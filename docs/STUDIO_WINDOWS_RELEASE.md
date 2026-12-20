@@ -127,7 +127,7 @@ Rust's `x86_64-pc-windows-gnu` target with llvm-mingw needs `libgcc.a` and `libg
 - Code signing: without it, Windows SmartScreen warns on first open. A certificate costs money, which the private-use rule rules out for now.
 - Not on Windows yet: `ask`/sign-in, local AI `make`, game sandboxing, and `build` for other platforms.
 
-## PC test, 2026-12-19 (test builds 0.3.0 and 0.3.1, GTX 1070 Ti / Arc B580 / Radeon PC)
+## PC test, 2026-12-19 (test builds 0.3.0 and 0.3.1, GTX 1070 Ti / Arc B580 / Radeon PC, `C:\Users\adamd\command-build\claude-studio-win\t1`)
 
 These steps were run on the PC.
 

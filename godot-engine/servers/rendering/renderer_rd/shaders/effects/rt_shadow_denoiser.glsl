@@ -1,6 +1,6 @@
 #[compute]
 
-#version 450
+#version 460
 
 #VERSION_DEFINES
 
@@ -52,6 +52,23 @@
 //    strategy camera), there is no noise to remove, and AMD's clamp to the neighbourhood's mean would fade
 //    those few-pixel shadows while they move: the current ray is trusted there (alpha 1, variance 0).
 //  - No wave intrinsics: group-wide votes use shared memory (AMD's own fallback for non-64-lane waves).
+// RT-REVISIT-B (R-0434):
+//  - Fewer rays (ray_traced_denoiser_ray_divisor 2 or 4): a pixel not traced this frame never uses its old
+//    ray (that was what left dark trails behind moving units). PREPARE fills it from this frame's rays in its
+//    3 x 3 that lie on the same surface (MODE_PREPARE's out_filled); CLASSIFY keeps its reprojected history,
+//    clamped as AMD's, adds no sample to its moments and trusts no contact shadow there.
+//  - Object motion (MODE_CLASSIFY_MOTION, ray_traced_denoiser_object_motion): where the camera's
+//    reprojection fails the depth test, a ray along the view finds the TLAS instance under the pixel; its
+//    transform last frame (RTSunShadow's stable slots) gives where that point was, so moving units keep
+//    their history instead of restarting it every frame.
+//  - Penumbra-limited filter (ray_traced_denoiser_penumbra_filter): CLASSIFY estimates the penumbra's width
+//    from the blockers' distances around the pixel (as PCSS); the a-trous taps reach no further than half
+//    of it (at least a pixel), so contact shadows stay as sharp as the sun makes them.
+
+#if defined(MODE_CLASSIFY_MOTION)
+#define MODE_CLASSIFY
+#extension GL_EXT_ray_query : require
+#endif
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -64,6 +81,7 @@ layout(set = 0, binding = 1) uniform sampler2D depth_buffer;
 layout(r32f, set = 0, binding = 2) uniform restrict writeonly image2D out_linear_depth;
 layout(rgba8_snorm, set = 0, binding = 3) uniform restrict writeonly image2D out_normal;
 layout(r32ui, set = 0, binding = 4) uniform restrict writeonly uimage2D out_mask;
+layout(rg16f, set = 0, binding = 6) uniform restrict writeonly image2D out_filled; // Visibility, hit distance; untraced pixels filled.
 #define DATA_BINDING 5
 #elif defined(MODE_CLASSIFY)
 layout(r32ui, set = 0, binding = 0) uniform restrict readonly uimage2D mask;
@@ -75,16 +93,25 @@ layout(set = 0, binding = 5) uniform sampler2D prev_moments;
 layout(rg16f, set = 0, binding = 6) uniform restrict writeonly image2D out_reprojection;
 layout(rgba16f, set = 0, binding = 7) uniform restrict writeonly image2D out_moments;
 layout(r32ui, set = 0, binding = 8) uniform restrict writeonly uimage2D out_tile_meta;
-layout(set = 0, binding = 10) uniform sampler2D traced; // Visibility, hit distance.
+layout(set = 0, binding = 10) uniform sampler2D traced; // Visibility, hit distance (PREPARE's out_filled).
+layout(r16f, set = 0, binding = 11) uniform restrict writeonly image2D out_penumbra; // Penumbra half-width, pixels.
+#if defined(MODE_CLASSIFY_MOTION)
+layout(set = 0, binding = 12) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 13, std430) restrict readonly buffer InstanceMotion {
+	vec4 rows[]; // Per TLAS instance, 3 rows: this frame's world to the last frame's; all zero: unknown.
+}
+instance_motion;
+#endif
 #define DATA_BINDING 9
 #else // MODE_FILTER, MODE_FILTER_FINAL
 layout(set = 0, binding = 0) uniform sampler2D filter_input; // Shadow, variance.
 layout(set = 0, binding = 1) uniform sampler2D linear_depth;
 layout(set = 0, binding = 2) uniform sampler2D normals;
 layout(r32ui, set = 0, binding = 3) uniform restrict readonly uimage2D tile_meta;
+layout(set = 0, binding = 6) uniform sampler2D penumbra; // CLASSIFY's out_penumbra.
 #if defined(MODE_FILTER_FINAL)
 layout(r8, set = 0, binding = 4) uniform restrict writeonly image2D out_shadow;
-layout(set = 0, binding = 6) uniform sampler2D traced; // Visibility; a lit ray's second channel: the clouds' light.
+layout(set = 0, binding = 7) uniform sampler2D traced; // The trace's output: visibility; a lit ray's second channel: the clouds' light.
 #else
 layout(rg16f, set = 0, binding = 4) uniform restrict writeonly image2D out_filtered;
 #endif
@@ -99,7 +126,15 @@ layout(set = 0, binding = DATA_BINDING, std140) uniform Data {
 	vec4 reproj_row2;
 	vec4 depth; // z_lin = x / (depth + y); z: 1 on the first frame (no history); w: depth similarity (relative).
 	vec4 size; // Width, height, 1 / width, 1 / height.
-	vec4 sun; // x: tan of the sun's half angle (0: hard shadows); y: penumbra in pixels below which the ray is trusted.
+	vec4 sun; // x: tan of the sun's half angle (0: hard shadows); y: penumbra in pixels below which the ray is trusted; z: AMD's variance remap; w: the clamp window holds the pixel's own fresh ray.
+	vec4 sparse; // x: rays per pixel divisor (1, 2, 4); y: the trace's turn (frame % 64); z: object motion; w: penumbra-limited filter.
+	vec4 cam_row0; // This frame's view to world, rows (object motion).
+	vec4 cam_row1;
+	vec4 cam_row2;
+	vec4 prev_view_row0; // World to the last frame's view, rows (object motion).
+	vec4 prev_view_row1;
+	vec4 prev_view_row2;
+	vec4 pad; // x: the contact trust also takes lit rays, each blended by half (unbiased).
 }
 data;
 
@@ -118,6 +153,22 @@ ivec2 image_size() {
 vec3 view_position(vec2 p_pixel, float p_z_lin) {
 	vec2 ndc = (p_pixel + 0.5) * data.size.zw * 2.0 - 1.0;
 	return vec3((ndc + data.proj.zw) * data.proj.xy * p_z_lin, -p_z_lin);
+}
+
+// Whether the trace pass cast this pixel's ray this frame (RTSunShadow's MODE_CHECKERBOARD and MODE_QUARTER).
+bool traced_this_frame(ivec2 p_pixel) {
+	int divisor = int(data.sparse.x);
+	uint turn = uint(data.sparse.y);
+	if (divisor == 2) {
+		return (uint(p_pixel.x) & 1u) == ((uint(p_pixel.y) + turn) & 1u);
+	}
+	if (divisor == 4) {
+		uint t = turn & 3u;
+		uint ox = (t == 1u || t == 2u) ? 1u : 0u;
+		uint oy = (t == 1u || t == 3u) ? 1u : 0u;
+		return (uint(p_pixel.x) & 1u) == ox && (uint(p_pixel.y) & 1u) == oy;
+	}
+	return true;
 }
 
 #if defined(MODE_PREPARE)
@@ -165,7 +216,51 @@ void main() {
 		imageStore(out_linear_depth, pixel, vec4(z_lin));
 		imageStore(out_normal, pixel, vec4(n_view, 0.0));
 
-		bool lit = texelFetch(traced, pixel, 0).r > 0.5;
+		vec2 value = texelFetch(traced, pixel, 0).rg;
+		float own = value.x; // (this pixel's last ray, stale when not traced this frame)
+		if (!receiver) {
+			value = vec2(1.0, 0.0);
+		} else if (!traced_this_frame(pixel)) {
+			// Not traced this frame: its last ray may be stale (a unit moved). From this frame's rays in the
+			// 3 x 3 on the same surface (depth within 2 %), else from the nearest in depth.
+			float sum = 0.0;
+			float hit_sum = 0.0;
+			float hit_count = 0.0;
+			float count = 0.0;
+			vec2 nearest = vec2(1.0, 0.0);
+			float nearest_difference = 1e30;
+			for (int y = -1; y <= 1; y++) {
+				for (int x = -1; x <= 1; x++) {
+					ivec2 q = pixel + ivec2(x, y);
+					if ((x == 0 && y == 0) || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size)) || !traced_this_frame(q)) {
+						continue;
+					}
+					float qd = texelFetch(depth_buffer, q, 0).r;
+					if (qd <= 0.0) {
+						continue;
+					}
+					vec2 v = texelFetch(traced, q, 0).rg;
+					float difference = abs(linearize(qd) - z_lin) / z_lin;
+					if (difference < 0.02) {
+						sum += v.x;
+						count += 1.0;
+						if (v.x < 0.5) {
+							hit_sum += v.y;
+							hit_count += 1.0;
+						}
+					}
+					if (difference < nearest_difference) {
+						nearest_difference = difference;
+						nearest = v;
+					}
+				}
+			}
+			value = count > 0.0 ? vec2(sum / count, hit_count > 0.0 ? hit_sum / hit_count : 0.0) : nearest;
+		}
+		imageStore(out_filled, pixel, vec4(value, 0.0, 0.0));
+		// The mask (CLASSIFY's tiles and neighbourhood) keeps an untraced pixel's own last ray: from the fill, a
+		// shadow a pixel or two wide vanished on the frames its pixels had no ray (a tile all in light is cleared).
+		bool lit = (receiver && !traced_this_frame(pixel) ? own : value.x) > 0.5;
 		if (lit) {
 			uvec2 local = gl_LocalInvocationID.xy;
 			atomicOr(s_mask[local.y / 4u], 1u << ((local.y % 4u) * 8u + local.x));
@@ -240,6 +335,7 @@ float horizontal_sum(int p_x, int p_y) {
 void clear_targets(ivec2 p_pixel, float p_value, bool p_receiver) {
 	imageStore(out_reprojection, p_pixel, vec4(p_value, 0.0, 0.0, 0.0));
 	imageStore(out_moments, p_pixel, vec4(p_value, 0.0, p_receiver ? 1.0 : 0.0, 0.0));
+	imageStore(out_penumbra, p_pixel, vec4(0.0));
 }
 
 void main() {
@@ -309,7 +405,28 @@ void main() {
 		return;
 	}
 
-	float shadow = lit_at(pixel) ? 1.0 : 0.0;
+	bool fresh = traced_this_frame(pixel);
+	vec2 filled = texelFetch(traced, pixel, 0).rg;
+	float shadow = fresh ? (lit_at(pixel) ? 1.0 : 0.0) : filled.x;
+	float footprint = z_lin * abs(data.proj.y) * 2.0 * data.size.w;
+
+	// The penumbra's half-width in pixels, from the blockers' mean distance round the pixel (as PCSS).
+	float half_width = 0.0;
+	if (data.sparse.w > 0.0 || data.pad.x > 0.0) {
+		float hit_sum = 0.0;
+		float hit_count = 0.0;
+		for (int y = -4; y <= 4; y += 2) {
+			for (int x = -4; x <= 4; x += 2) {
+				vec2 t = texelFetch(traced, clamp(pixel + ivec2(x, y), ivec2(0), size - 1), 0).rg;
+				if (t.x < 0.5 && t.y > 0.0) {
+					hit_sum += t.y;
+					hit_count += 1.0;
+				}
+			}
+		}
+		half_width = hit_count > 0.0 ? (hit_sum / hit_count) * data.sun.x / max(footprint, 1e-6) : 0.0;
+	}
+	imageStore(out_penumbra, pixel, vec4(data.sparse.w > 0.0 ? half_width : 0.0));
 
 	// Reprojection by the cameras, and disocclusion by the last frame's linear depth.
 	vec3 vp = view_position(vec2(pixel), z_lin);
@@ -334,17 +451,82 @@ void main() {
 		float tolerance = mix(1e-2, 1e-1, z_alignment);
 		disoccluded = prev_linear <= 0.0 || difference >= tolerance;
 	}
+#if defined(MODE_CLASSIFY_MOTION)
+	if (disoccluded && !first_frame && data.sparse.z > 0.0) {
+		// Moved with its instance? A short ray along the view to the surface finds the instance (RTSunShadow's
+		// slot), whose transform last frame says where this point was.
+		vec3 cam = vec3(data.cam_row0.w, data.cam_row1.w, data.cam_row2.w);
+		vec3 wp = vec3(dot(data.cam_row0, v4), dot(data.cam_row1, v4), dot(data.cam_row2, v4));
+		vec3 to_point = wp - cam;
+		float dist = length(to_point);
+		float slack = footprint * 4.0 + dist * 0.002;
+		rayQueryEXT rq;
+		rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT, 0x01, cam, max(dist - slack, 0.0), to_point / dist, dist + slack);
+		while (rayQueryProceedEXT(rq)) {
+		}
+		if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+			int instance = rayQueryGetIntersectionInstanceIdEXT(rq, true);
+			int count_rows = instance_motion.rows.length();
+			if (instance * 3 + 2 < count_rows) {
+				vec4 m0 = instance_motion.rows[instance * 3];
+				vec4 m1 = instance_motion.rows[instance * 3 + 1];
+				vec4 m2 = instance_motion.rows[instance * 3 + 2];
+				if (dot(abs(m0) + abs(m1) + abs(m2), vec4(1.0)) > 0.0) {
+					vec4 w4 = vec4(wp, 1.0);
+					vec4 prev_world = vec4(dot(m0, w4), dot(m1, w4), dot(m2, w4), 1.0);
+					vec3 mv = vec3(dot(data.prev_view_row0, prev_world), dot(data.prev_view_row1, prev_world), dot(data.prev_view_row2, prev_world));
+					float mz = -mv.z;
+					if (mz > 0.0) {
+						vec2 muv = (mv.xy / (mz * data.prev_proj.xy) - data.prev_proj.zw) * 0.5 + 0.5;
+						if (all(greaterThan(muv, vec2(0.0))) && all(lessThan(muv, vec2(1.0)))) {
+							ivec2 mpixel = ivec2(muv * data.size.xy);
+							float prev_linear = texelFetch(prev_linear_depth, mpixel, 0).r;
+							if (prev_linear > 0.0 && abs(prev_linear - mz) / mz < 2e-2) {
+								disoccluded = false;
+								on_screen = true;
+								prev_uv = muv;
+								history_pixel = mpixel;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+#endif
 
 	vec3 previous_moments = disoccluded ? vec3(0.0) : texelFetch(prev_moments, history_pixel, 0).xyz;
 	float old_m = previous_moments.x;
 	float old_s = previous_moments.y;
-	float count = min(previous_moments.z + 1.0, 1023.0);
-	float new_m = old_m + (shadow - old_m) / count;
-	float new_s = old_s + (shadow - old_m) * (shadow - new_m);
+	float count;
+	float new_m;
+	float new_s;
+	float stored_count;
+	if (fresh) {
+		count = min(previous_moments.z + 1.0, 1023.0);
+		new_m = old_m + (shadow - old_m) / count;
+		new_s = old_s + (shadow - old_m) * (shadow - new_m);
+		stored_count = count;
+	} else {
+		// No ray here this frame: the moments carry on unchanged (a new surface starts from the fill).
+		count = previous_moments.z;
+		new_m = disoccluded ? shadow : old_m;
+		new_s = disoccluded ? 0.0 : old_s;
+		stored_count = count;
+	}
 	float variance = count > 1.0 ? new_s / (count - 1.0) : 1.0;
 
 	float prev_shadow = (!first_frame && on_screen) ? textureLod(prev_history, prev_uv, 0.0).r : shadow;
-	float shadow_clamped = clamp(prev_shadow, mean - 0.5 * std_dev, mean + 0.5 * std_dev);
+	float clamp_lo = mean - 0.5 * std_dev;
+	float clamp_hi = mean + 0.5 * std_dev;
+	// (ray_traced_denoiser_clamp_own_ray) The 17 x 17 neighbourhood's mean is grey for a lit pixel beside a shadow, so
+	// AMD's window pulled its history below its own lit ray every frame: a grey haze several pixels wide round
+	// every shadow, far wider than the sun's penumbra. A fresh ray is a sample of this pixel, so the window holds it.
+	if (fresh && data.sun.w > 0.0) {
+		clamp_lo = min(clamp_lo, shadow);
+		clamp_hi = max(clamp_hi, shadow);
+	}
+	float shadow_clamped = clamp(prev_shadow, clamp_lo, clamp_hi);
 
 	// Temporal discontinuity: the history far outside the neighbourhood counts for less.
 	float discontinuity = (prev_shadow - mean) / max(0.5 * std_dev, 0.001);
@@ -358,20 +540,42 @@ void main() {
 
 	float history_weight = sqrt(max(8.0 - count, 0.0) / 8.0);
 	float alpha = mix(0.05, 1.0, history_weight);
+	// Fewer rays: a pixel blends a new ray every divisor frames, so it takes the blend of that many frames at once
+	// and keeps the time constant of full rays (with alpha alone, a swaying tree's shadow trailed divisor times as
+	// long).
+	if (fresh && data.sparse.x > 1.0) {
+		alpha = 1.0 - pow(1.0 - alpha, data.sparse.x);
+	}
 
 	// A shadowing ray whose penumbra here is under data.sun.y pixels: trusted as it is (see the top).
-	if (shadow == 0.0 && data.sun.y > 0.0) {
-		float hit = texelFetch(traced, pixel, 0).g;
-		float footprint = z_lin * abs(data.proj.y) * 2.0 * data.size.w;
+	if (fresh && data.pad.x > 0.0 && data.sun.y > 0.0) {
+		// Both outcomes alike: where the penumbra is under a pixel the ray is a fair sample of the edge's coverage,
+		// so a blend of a half for lit and shadowing rays keeps the mean right (taking only shadowing rays at once
+		// drew those edges dark) and still follows a moving caster within a few frames.
+		// (a lit ray has no hit distance: the blockers' mean distance round the pixel stands in, as for the filter)
+		float penumbra_px = shadow == 0.0 ? filled.y * data.sun.x * 2.0 / max(footprint, 1e-6) : 2.0 * half_width;
+		float trust = clamp(data.sun.y + 0.5 - penumbra_px, 0.0, 1.0);
+		alpha = max(alpha, 0.5 * trust);
+	} else if (fresh && shadow == 0.0 && data.sun.y > 0.0) {
+		float hit = filled.y;
 		float penumbra_px = hit * data.sun.x * 2.0 / max(footprint, 1e-6);
 		float trust = clamp(data.sun.y + 0.5 - penumbra_px, 0.0, 1.0);
 		alpha = max(alpha, trust);
 		variance *= 1.0 - trust;
 	}
+	// No ray here this frame and a history to keep: the fill (this frame's rays round it, a set that changes each
+	// frame) is not blended in, and the clamp is three times as wide, since the neighbourhood lacks this pixel's own
+	// ray: AMD's narrow clamp made shadows a pixel or two wide flicker at the divisor's period, none at all left a
+	// dark halo where a swaying tree's shadow had been (in light the neighbourhood's spread is nil, so the wide
+	// clamp still clears it).
+	if (!fresh && !disoccluded && !first_frame && on_screen) {
+		alpha = 0.0;
+		shadow_clamped = clamp(prev_shadow, mean - 1.5 * std_dev, mean + 1.5 * std_dev);
+	}
 	shadow_clamped = mix(shadow_clamped, shadow, alpha);
 
 	imageStore(out_reprojection, pixel, vec4(shadow_clamped, variance, 0.0, 0.0));
-	imageStore(out_moments, pixel, vec4(new_m, new_s, count, 0.0));
+	imageStore(out_moments, pixel, vec4(new_m, new_s, stored_count, 0.0));
 }
 
 #else // MODE_FILTER, MODE_FILTER_FINAL
@@ -414,7 +618,8 @@ float cloud_light(ivec2 p_pixel) {
 void store(ivec2 p_pixel, vec2 p_result) {
 #if defined(MODE_FILTER_FINAL)
 	// AMD's remap: low variance keeps the mean; high variance darkens the penumbra a little.
-	float remap = max(1.2 - p_result.y, 1.0);
+	// (ray_traced_denoiser_variance_remap off: the filtered mean as it is.) Lit pixels take the clouds' light.
+	float remap = data.sun.z > 0.0 ? max(1.2 - p_result.y, 1.0) : 1.0;
 	float shadow = pow(abs(p_result.x), remap);
 	imageStore(out_shadow, p_pixel, vec4(shadow > 0.0 ? shadow * cloud_light(p_pixel) : 0.0));
 #else
@@ -467,6 +672,8 @@ void main() {
 	}
 	float std_dev = sqrt(max(variance + 1e-9, 0.0));
 
+	// Penumbra-limited (data.sparse.w): taps no further than the penumbra's half-width, at least a pixel.
+	float reach = data.sparse.w > 0.0 ? max(texelFetch(penumbra, pixel, 0).r, 1.0) : 1e6;
 	const float kernel[3] = { 1.0, 2.0 / 3.0, 1.0 / 6.0 };
 	float depth_sigma = max(data.depth.w * point_c.w * -point_c.z, 1e-4);
 	float weight_sum = 1.0;
@@ -483,6 +690,7 @@ void main() {
 			}
 			vec2 input_n = s_input[s.x][s.y];
 			float w = kernel[abs(x)] * kernel[abs(y)];
+			w *= clamp(reach + 1.0 - float(params.step_size * max(abs(x), abs(y))), 0.0, 1.0);
 			w *= exp(-abs(center.x - input_n.x) / std_dev);
 			w *= exp(-abs(dot(normal_c, point_n.xyz - point_c.xyz)) / depth_sigma);
 			w *= pow(clamp(dot(normal_c, s_normal[s.x][s.y]), 0.0, 1.0), 32.0);

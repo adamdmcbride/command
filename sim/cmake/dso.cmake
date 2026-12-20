@@ -14,6 +14,14 @@ elseif(COMMAND_ZIG_NO_CRT)
 endif()
 
 function(command_check_dso target)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND target MATCHES "^(barsim|barplanet)_gdextension$")
+        # Each extension owns its godot-cpp state. Coalescing the class bindings
+        # across dylibs crashes the second initializer. Game renames the entry
+        # point, but both clients use the same source stamp.
+        target_link_options(${target} PRIVATE
+            "LINKER:-exported_symbol,_*_library_init"
+            "LINKER:-exported_symbol,_command_lib_sources_${target}")
+    endif()
     if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$"))
         return()
     endif()

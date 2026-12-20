@@ -664,24 +664,86 @@ fn reserve(land: &mut Land, houses: &mut Vec<Item>, budget: usize) -> usize {
 
 // Staging is beside the destination so that even a regeneration replaces the
 // old folder in one operation. A watcher can follow the work before that.
+#[derive(Clone, Copy, Default)]
+pub(super) enum Detail {
+    Terrain,
+    Settlement,
+    #[default]
+    Full,
+}
+
+#[derive(Default)]
+pub(super) struct Options {
+    pub models: usize,
+    detail: Detail,
+    triangle_limit: Option<u64>,
+    skirmish: bool,
+}
+
+impl Options {
+    pub fn read(args: &Value) -> Result<Self, String> {
+        let detail = match args.get("detail").and_then(Value::as_str).unwrap_or("full") {
+            "terrain" => Detail::Terrain,
+            "settlement" => Detail::Settlement,
+            "full" => Detail::Full,
+            _ => return Err("choose terrain, settlement or full detail".into()),
+        };
+        let models = args["models"].as_u64().unwrap_or(0).min(30) as usize;
+        if models > 0 && matches!(detail, Detail::Terrain) {
+            return Err("landmarks require settlement or full detail".into());
+        }
+        let triangle_limit = args.get("triangle_limit").map(|v| v.as_u64().ok_or("triangle_limit must be nonnegative")).transpose()?;
+        let skirmish = args.get("skirmish").map(|v| v.as_bool().ok_or("skirmish must be true or false")).transpose()?.unwrap_or(false);
+        Ok(Self { models, detail, triangle_limit, skirmish })
+    }
+}
+
+// All world meshes pass through stood::pack. Index counts describe base geometry,
+// before visibility, LOD and shadow passes. Terrain has its own live cost.
+fn triangles(model: &[u8]) -> Option<u64> {
+    let end = 20 + super::stood::word(model, 12)?;
+    let doc: Value = serde_json::from_slice(model.get(20..end)?).ok()?;
+    let count = doc["accessors"][3]["count"].as_u64()?;
+    (count > 0 && count % 3 == 0).then_some(count / 3)
+}
+
+fn geometry(about: &Value) -> Value {
+    let models = &about["models"];
+    let places = about["places"].as_array().unwrap();
+    let unique: u64 = models.as_object().unwrap().values().map(|m| m["triangles"].as_u64().unwrap()).sum();
+    let placed: u64 = places.iter().map(|p| models[p[0].as_str().unwrap()]["triangles"].as_u64().unwrap()).sum();
+    json!({"models":models.as_object().unwrap().len(), "placements":places.len(),
+        "unique_triangles":unique, "placed_triangles":placed})
+}
+
 pub(super) fn generate(
     asked: &Asked,
     home: &Path,
-    budget: usize,
+    options: Options,
     mut observe: impl FnMut(&Path) -> Result<(), String>,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(String, Vec<String>, Value), String> {
+    let budget = options.models;
     let parent = asked.project.join("worlds");
     own::make_folder(&parent)?;
     let to = parent.join(asked.name);
     let mut populated = false;
     let mut unavailable = Vec::new();
+    let mut adding_landscape = false;
     let old = if to.exists() {
         let bytes = own::read(&to.join("world.json")).map_err(|e| e.to_string())?;
         let previous: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         populated = previous["models"].as_object().is_some_and(|m| !m.is_empty());
+        adding_landscape = previous["detail"] == "settlement" && matches!(options.detail, Detail::Full);
         unavailable = previous["missing_kits"].as_array().cloned().unwrap_or_default();
         if previous["schema"] != "command.world.v1" {
             return Err(format!("{} is not a world", to.display()));
+        }
+        if previous["edited"] == true {
+            return Err("saved edits in this world. Use a new name to keep both versions".into());
+        }
+        if populated && (matches!(options.detail, Detail::Terrain)
+            || matches!(options.detail, Detail::Settlement) && previous["detail"] != "settlement") {
+            return Err("use a new name for a reduced preview of a populated world".into());
         }
         Some(bytes)
     } else {
@@ -718,12 +780,23 @@ pub(super) fn generate(
     let mut about = json!({"schema":"command.world.v1","name":asked.name,"sentence":asked.words,"seed":asked.seed,
         "points":land.wide,"metres":256,"sky":plan.sky,"light":plan.light,"water":low<0.,"sea":plan.island||plan.coast,
         "low":low,"high":high,"lava":plan.sky=="volcanic","surfaces":[soil,"dirt","stone","snow"],"models":{},"places":[]});
+    about["focus"] = json!(houses.iter().find(|h| !h.floating()).map_or([0.,0.], |h| h.at));
+    about["detail"] = json!(match options.detail {
+        Detail::Terrain => "terrain",
+        Detail::Settlement => "settlement",
+        Detail::Full => "full",
+    });
     let mut steps = vec![];
     let library = match home.join("kits").real() {
         Ok(path) => Some(path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.to_string()),
     };
+    if options.skirmish {
+        let route = crate::world_land::route(&land.heights).ok_or("No connected dry starts. Choose a gentler seed or edit in World Builder.")?;
+        about["skirmish"] = json!(true);
+        steps.push(format!("two bases joined by a {} m route", (route.len()-1)*4));
+    }
     let landscape = checksum(format!("{}-{:?}-{}", checksum(&bytes), paint_hash, about).as_bytes());
     let result = (|| {
         let mut show = |about: &mut Value, stage: &str| -> Result<(), String> {
@@ -738,10 +811,17 @@ pub(super) fn generate(
         };
         show(&mut about, "terrain")?;
         steps.push(format!("terrain, {} m across", land.wide - 1));
-        let plants = wild(&plan, &land, &houses, &mut state);
+        let plants = if matches!(options.detail, Detail::Full) { wild(&plan, &land, &houses, &mut state) } else { vec![] };
         let sites = houses.split_off(houses.len() - count);
+        if matches!(options.detail, Detail::Terrain) {
+            houses.clear();
+        }
         let mut missing = Vec::new();
+        let mut lost_kit = false;
         for (stage, items) in [("settlement", houses), ("landscape", plants)] {
+            if items.is_empty() {
+                continue;
+            }
             let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
             for item in items {
                 groups.entry(item.key()).or_default().push(item);
@@ -766,6 +846,11 @@ pub(super) fn generate(
                         Some(Ok(data)) => data,
                         Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{asset}: {e}")),
                         _ => {
+                            // The first landscape pass can discover missing vegetation
+                            // without losing anything from the settlement preview.
+                            if !(unavailable.iter().any(|v| v.as_str() == Some(asset)) || adding_landscape && stage == "landscape") {
+                                lost_kit = true;
+                            }
                             missing.push(asset);
                             continue;
                         }
@@ -774,7 +859,8 @@ pub(super) fn generate(
                 };
                 let file = format!("models/{name}.glb");
                 own::write(&work.join(&file), &model)?;
-                about["models"][&name] = json!({"file":file,"kind":kind,"wide":first.size,"revision":checksum(&model)});
+                let faces = triangles(&model).ok_or_else(|| format!("invalid mesh {name}"))?;
+                about["models"][&name] = json!({"file":file,"kind":kind,"wide":first.size,"revision":checksum(&model),"triangles":faces,"floating":first.floating(),"sink":first.sink});
                 if let Some(bytes) = custom {
                     use sha2::{Digest, Sha256};
                     about["models"][&name]["source"] = json!({"file":local,"sha256":format!("{:x}",Sha256::digest(&bytes))});
@@ -795,7 +881,7 @@ pub(super) fn generate(
             }
             steps.push(format!("{stage}, {} placements so far", about["places"].as_array().unwrap().len()));
         }
-        if populated && missing.iter().any(|name| !unavailable.iter().any(|v| v.as_str() == Some(name))) {
+        if populated && lost_kit {
             return Err(format!("missing {}, kept the previous world", missing.join(", ")));
         }
         if !missing.is_empty() {
@@ -812,11 +898,19 @@ pub(super) fn generate(
                 let name = format!("world_village_{}_ai_{i}", design.kind);
                 let file = format!("models/{name}.glb");
                 own::write(&work.join(&file), &model)?;
-                about["models"][&name] = json!({"file":file,"kind":design.kind,"wide":8.6,"revision":checksum(&model),"design":design.description()});
+                let faces = triangles(&model).ok_or_else(|| format!("invalid mesh {name}"))?;
+                about["models"][&name] = json!({"file":file,"kind":design.kind,"wide":8.6,"revision":checksum(&model),"design":design.description(),"triangles":faces,"floating":item.floating(),"sink":item.sink});
                 about["places"].as_array_mut().unwrap().push(json!([name,item.at[0],item.at[1],item.turn,0,item.sink,1.0]));
                 show(&mut about, "settlement")?;
             }
             steps.push(format!("{count} locally designed landmarks (budget {budget})"));
+        }
+        about["geometry"] = geometry(&about);
+        if let Some(limit) = options.triangle_limit {
+            let placed = about["geometry"]["placed_triangles"].as_u64().unwrap();
+            if placed > limit {
+                return Err(format!("{placed} placed model triangles exceed limit {limit}. World not published"));
+            }
         }
         show(&mut about, "ready")?;
         if let Some(previous) = &old {
@@ -829,7 +923,7 @@ pub(super) fn generate(
     let cleanup = own::unmark(&marker, work.file_name().unwrap().as_encoded_bytes());
     result?;
     cleanup?;
-    Ok((format!("worlds/{}", asked.name), steps))
+    Ok((format!("worlds/{}", asked.name), steps, about))
 }
 
 #[cfg(test)]
@@ -976,7 +1070,7 @@ mod tests {
         let before = br#"{"schema":"command.world.v1","models":{}}"#;
         own::write(&manifest, before).unwrap();
         let mut revisions = vec![];
-        let cancelled = generate(&ask, &kits, 0, |p| {
+        let cancelled = generate(&ask, &kits, Options::default(), |p| {
             assert_eq!(own::read(&manifest).unwrap(), before);
             assert_eq!(game.path("worlds/.generating").join(own::read_text(&marker).unwrap()), p);
             assert_eq!(own::read(&p.join("heights.f32")).unwrap().len(), 257 * 257 * 4);
@@ -995,17 +1089,17 @@ mod tests {
         assert_eq!(own::read(&manifest).unwrap(), before);
         assert!(!marker.exists());
         assert!(own::list(&game.path("worlds/.generating")).unwrap().is_empty());
-        generate(&ask, &kits, 0, |_| Ok(())).unwrap();
+        generate(&ask, &kits, Options::default(), |_| Ok(())).unwrap();
         assert_eq!(own::read_text(&game.path("worlds/bay/world.rev")).unwrap(), revisions[1]);
         let ready: Value = serde_json::from_slice(&own::read(&manifest).unwrap()).unwrap();
         assert_eq!(ready["stage"], "ready");
         assert_eq!(ready["sky"], "arctic");
         let populated = br#"{"schema":"command.world.v1","models":{"palm":{}}}"#;
         own::write(&manifest, populated).unwrap();
-        assert!(generate(&ask, &kits, 0, |_| Ok(())).unwrap_err().contains("kept the previous world"));
+        assert!(generate(&ask, &kits, Options::default(), |_| Ok(())).unwrap_err().contains("kept the previous world"));
         assert_eq!(own::read(&manifest).unwrap(), populated);
         own::write(&marker.join("keep"), "user data").unwrap();
-        assert!(generate(&ask, &kits, 0, |_| Ok(())).is_err());
+        assert!(generate(&ask, &kits, Options::default(), |_| Ok(())).is_err());
         assert_eq!(own::read_text(&marker.join("keep")).unwrap(), "user data");
     }
 
@@ -1020,7 +1114,7 @@ mod tests {
         let (_, model) = super::super::landmark::regional("town/house", true, false, 8.).unwrap().unwrap();
         own::write(&shared, b"unchanged").unwrap();
         own::write(&path, &model).unwrap();
-        generate(&ask, &kits, 0, |_| Ok(())).unwrap();
+        generate(&ask, &kits, Options::default(), |_| Ok(())).unwrap();
         let manifest = game.path("worlds/bay/world.json");
         let before = own::read(&manifest).unwrap();
         let saved: Value = serde_json::from_slice(&before).unwrap();
@@ -1035,8 +1129,41 @@ mod tests {
         assert_eq!(own::read(&shared).unwrap(), b"unchanged");
         assert!(!super::super::game::all_files(&project).iter().any(|(f, _)| *f == path));
         own::write(&path, b"bad model").unwrap();
-        assert!(generate(&ask, &kits, 0, |_| Ok(())).is_err());
+        assert!(generate(&ask, &kits, Options::default(), |_| Ok(())).is_err());
         assert_eq!(own::read(&manifest).unwrap(), before);
+    }
+
+    #[test]
+    fn review_stages_share_land_and_keep_the_last_accepted_version() {
+        let game = own::Bench::new().unwrap();
+        let project = game.path("");
+        let ask = Asked { project: &project, name: "main", words: "Japanese seaside island town", seed: 7 };
+        let run = |args| generate(&ask, &game.path("empty"), Options::read(&args)?, |_| Ok(())).map(|r| r.2);
+        assert!(run(json!({"detail":"low"})).is_err());
+        assert!(run(json!({"triangle_limit":-1})).is_err());
+        let terrain = run(json!({"detail":"terrain","triangle_limit":0})).unwrap();
+        let heights = game.path("worlds/main/heights.f32");
+        let first = own::read(&heights).unwrap();
+        assert_eq!(terrain["geometry"]["placements"], 0);
+        let town = run(json!({"detail":"settlement"})).unwrap();
+        assert_eq!(town["focus"], terrain["focus"]);
+        assert_eq!(own::read(&heights).unwrap(), first);
+        let stat = &town["geometry"];
+        assert!(stat["placed_triangles"].as_u64().unwrap() > 0);
+        let path = game.path("worlds/main/world.json");
+        let saved = own::read(&path).unwrap();
+        assert!(run(json!({"triangle_limit":0})).unwrap_err().contains("exceed"));
+        assert_eq!(own::read(&path).unwrap(), saved);
+        assert!(!game.path("worlds/.main.live").exists());
+        let mut full = run(json!({})).unwrap();
+        assert_eq!(own::read(&heights).unwrap(), first);
+        assert_eq!(full, run(json!({})).unwrap());
+        full["edited"] = json!(true);
+        own::write(&path, full.to_string()).unwrap();
+        assert!(run(json!({})).unwrap_err().contains("saved edits"));
+        assert_eq!(own::read_text(&path).unwrap(), full.to_string());
+        assert_eq!(geometry(&json!({"models":{"a":{"triangles":12}},"places":vec![["a"];100]})),
+            json!({"models":1,"placements":100,"unique_triangles":12,"placed_triangles":1200}));
     }
 
     #[test]
@@ -1045,6 +1172,6 @@ mod tests {
         let lock = own::lock(&game.path("worlds/.bay.lock")).unwrap();
         lock.try_lock().unwrap();
         let ask = Asked { project: &game.path(""), name: "bay", words: "island", seed: 7 };
-        assert!(super::super::make::world(&ask, 0).unwrap_err().contains("already"));
+        assert!(super::super::make::world(&ask, Options::default()).unwrap_err().contains("already"));
     }
 }

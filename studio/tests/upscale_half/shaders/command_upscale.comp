@@ -1,0 +1,187 @@
+#version 450
+// Command's canvas upscalers (foundation/upscale_shaders_v1.gd in the Command game) as compute,
+// with one switch for the arithmetic precision of colours and weights:
+//   -DHALF       explicit float16_t (GL_EXT_shader_explicit_arithmetic_types_float16)
+//   -DRELAXED    float, declared mediump (SPIR-V RelaxedPrecision; a driver may use 16 bits)
+//   neither      float (32 bits)
+// Pixel positions stay 32-bit in every variant: at 1280 and 1920 pixels a half has no
+// fraction bits left. -DPASS_SGSR1, -DPASS_EASU or -DPASS_RCAS picks the pass.
+// SGSR1 is ported from Qualcomm's snapdragon-gsr (BSD-3-Clause); EASU and RCAS follow AMD's
+// FidelityFX FSR 1 (MIT). The licences are in upscale_shaders_v1.gd.
+#ifdef HALF
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define F float16_t
+#define F2 f16vec2
+#define F3 f16vec3
+#define F4 f16vec4
+#define P
+#else
+#define F float
+#define F2 vec2
+#define F3 vec3
+#define F4 vec4
+#ifdef RELAXED
+#define P mediump
+#else
+#define P
+#endif
+#endif
+#define K(x) F(x)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D picture;
+layout(rgba16f, set = 1, binding = 0) uniform restrict writeonly image2D result;
+layout(push_constant, std430) uniform Params {
+	float in_w, in_h, out_w, out_h, sharpness;
+	int pass, pad1, pad2;
+} params;
+
+vec2 pixel; // of the picture: 1 / its size
+P F3 at(vec2 uv) { return F3(textureLod(picture, uv, 0.0).rgb); }
+
+#ifdef PASS_SGSR1
+P F lanczos(P F x) {
+	P F a = x - K(4.0);
+	P F b = x * a - a;
+	return b * a * a;
+}
+P F2 weigh(P F2 to, P F c, P F spread) {
+	P F w = lanczos(dot(to, to) * K(0.55) + clamp(abs(c) * spread, K(0.0), K(1.0)));
+	return F2(w, w * c);
+}
+P F green(vec2 base, vec2 by) { return at((base + by) * pixel).g; }
+P F3 shade(vec2 uv) {
+	P F3 color = at(uv);
+	vec2 place = uv / pixel - 0.5;
+	vec2 whole = floor(place);
+	P F2 pl = F2(place - whole);
+	vec2 base = whole + 0.5;
+	P F f = green(base, vec2(0.0, 0.0));
+	P F j = green(base, vec2(0.0, 1.0));
+	if (abs(f - j) + abs(color.g - j) + abs(color.g - f) > K(8.0 / 255.0)) {
+		P F g = green(base, vec2(1.0, 0.0));
+		P F k = green(base, vec2(1.0, 1.0));
+		P F b = green(base, vec2(0.0, -1.0));
+		P F c = green(base, vec2(1.0, -1.0));
+		P F e = green(base, vec2(-1.0, 0.0));
+		P F h = green(base, vec2(2.0, 0.0));
+		P F i = green(base, vec2(-1.0, 1.0));
+		P F l = green(base, vec2(2.0, 1.0));
+		P F n = green(base, vec2(0.0, 2.0));
+		P F o = green(base, vec2(1.0, 2.0));
+		P F mean = (f + j + g + k) * K(0.25);
+		P F m = color.g - mean;
+		f -= mean; j -= mean; g -= mean; k -= mean; b -= mean; c -= mean; e -= mean; h -= mean; i -= mean; l -= mean; n -= mean; o -= mean;
+		P F sum = abs(f) + abs(j) + abs(g) + abs(k) + abs(b) + abs(c) + abs(e) + abs(h) + abs(i) + abs(l) + abs(n) + abs(o);
+		P F spread = K(2.181818) / max(sum, K(0.0001));
+		P F2 w = weigh(pl - F2(0.0, -1.0), b, spread) + weigh(pl - F2(1.0, -1.0), c, spread)
+				+ weigh(pl - F2(-1.0, 0.0), e, spread) + weigh(pl, f, spread) + weigh(pl - F2(1.0, 0.0), g, spread) + weigh(pl - F2(2.0, 0.0), h, spread)
+				+ weigh(pl - F2(-1.0, 1.0), i, spread) + weigh(pl - F2(0.0, 1.0), j, spread) + weigh(pl - F2(1.0, 1.0), k, spread) + weigh(pl - F2(2.0, 1.0), l, spread)
+				+ weigh(pl - F2(0.0, 2.0), n, spread) + weigh(pl - F2(1.0, 2.0), o, spread);
+		P F y = clamp((K(1.0) + K(2.0) * F(params.sharpness)) * w.y / w.x, min(min(f, j), min(g, k)), max(max(f, j), max(g, k)));
+		color = clamp(color + clamp(y - m, K(-23.0 / 255.0), K(23.0 / 255.0)), K(0.0), K(1.0));
+	}
+	return color;
+}
+#endif
+
+#ifdef PASS_EASU
+P F bright(P F3 c) { return c.r * K(0.5) + c.b * K(0.5) + c.g; }
+void slope(inout P F2 dir, inout P F len, P F w, P F a, P F b, P F c, P F d, P F e) {
+	P F dc = d - c;
+	P F cb = c - b;
+	P F x = d - b;
+	dir.x += x * w;
+	P F s = clamp(abs(x) / max(max(abs(dc), abs(cb)), K(0.0001)), K(0.0), K(1.0));
+	len += s * s * w;
+	P F ec = e - c;
+	P F ca = c - a;
+	P F y = e - a;
+	dir.y += y * w;
+	s = clamp(abs(y) / max(max(abs(ec), abs(ca)), K(0.0001)), K(0.0), K(1.0));
+	len += s * s * w;
+}
+void tap(inout P F3 sum, inout P F all, P F2 by, P F2 dir, P F2 stretch, P F lobe, P F most, P F3 c) {
+	P F2 v = F2(dot(by, dir), dot(by, F2(-dir.y, dir.x))) * stretch;
+	P F d2 = min(dot(v, v), most);
+	P F b = K(0.4) * d2 - K(1.0);
+	P F a = lobe * d2 - K(1.0);
+	b *= b;
+	a *= a;
+	P F w = (K(1.5625) * b - K(0.5625)) * a;
+	sum += c * w;
+	all += w;
+}
+P F3 shade(vec2 uv) {
+	vec2 place = uv / pixel - 0.5;
+	vec2 whole = floor(place);
+	P F2 p = F2(place - whole);
+	vec2 o = whole + 0.5;
+	P F3 cb = at((o + vec2(0.0, -1.0)) * pixel);
+	P F3 cc = at((o + vec2(1.0, -1.0)) * pixel);
+	P F3 ce = at((o + vec2(-1.0, 0.0)) * pixel);
+	P F3 cf = at(o * pixel);
+	P F3 cg = at((o + vec2(1.0, 0.0)) * pixel);
+	P F3 ch = at((o + vec2(2.0, 0.0)) * pixel);
+	P F3 ci = at((o + vec2(-1.0, 1.0)) * pixel);
+	P F3 cj = at((o + vec2(0.0, 1.0)) * pixel);
+	P F3 ck = at((o + vec2(1.0, 1.0)) * pixel);
+	P F3 cl = at((o + vec2(2.0, 1.0)) * pixel);
+	P F3 cn = at((o + vec2(0.0, 2.0)) * pixel);
+	P F3 co = at((o + vec2(1.0, 2.0)) * pixel);
+	P F b = bright(cb); P F c = bright(cc); P F e = bright(ce); P F f = bright(cf); P F g = bright(cg); P F h = bright(ch);
+	P F i = bright(ci); P F j = bright(cj); P F k = bright(ck); P F l = bright(cl); P F n = bright(cn); P F q = bright(co);
+	P F2 dir = F2(0.0);
+	P F len = K(0.0);
+	slope(dir, len, (K(1.0) - p.x) * (K(1.0) - p.y), b, e, f, g, j);
+	slope(dir, len, p.x * (K(1.0) - p.y), c, f, g, h, k);
+	slope(dir, len, (K(1.0) - p.x) * p.y, f, i, j, k, n);
+	slope(dir, len, p.x * p.y, g, j, k, l, q);
+	P F r = dot(dir, dir);
+	dir = r < K(0.00003) ? F2(1.0, 0.0) : dir / sqrt(r);
+	len = len * K(0.5);
+	len *= len;
+	P F longer = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+	P F2 stretch = F2(K(1.0) + (longer - K(1.0)) * len, K(1.0) - K(0.5) * len);
+	P F lobe = K(0.5) - K(0.29) * len;
+	P F most = K(1.0) / lobe;
+	P F3 sum = F3(0.0);
+	P F all = K(0.0);
+	tap(sum, all, F2(0.0, -1.0) - p, dir, stretch, lobe, most, cb);
+	tap(sum, all, F2(1.0, -1.0) - p, dir, stretch, lobe, most, cc);
+	tap(sum, all, F2(-1.0, 1.0) - p, dir, stretch, lobe, most, ci);
+	tap(sum, all, F2(0.0, 1.0) - p, dir, stretch, lobe, most, cj);
+	tap(sum, all, -p, dir, stretch, lobe, most, cf);
+	tap(sum, all, F2(-1.0, 0.0) - p, dir, stretch, lobe, most, ce);
+	tap(sum, all, F2(1.0, 1.0) - p, dir, stretch, lobe, most, ck);
+	tap(sum, all, F2(2.0, 1.0) - p, dir, stretch, lobe, most, cl);
+	tap(sum, all, F2(2.0, 0.0) - p, dir, stretch, lobe, most, ch);
+	tap(sum, all, F2(1.0, 0.0) - p, dir, stretch, lobe, most, cg);
+	tap(sum, all, F2(1.0, 2.0) - p, dir, stretch, lobe, most, co);
+	tap(sum, all, F2(0.0, 2.0) - p, dir, stretch, lobe, most, cn);
+	return clamp(sum / all, min(min(cf, cg), min(cj, ck)), max(max(cf, cg), max(cj, ck)));
+}
+#endif
+
+#ifdef PASS_RCAS
+P F3 shade(vec2 uv) {
+	P F3 b = at(uv - vec2(0.0, pixel.y));
+	P F3 d = at(uv - vec2(pixel.x, 0.0));
+	P F3 e = at(uv);
+	P F3 f = at(uv + vec2(pixel.x, 0.0));
+	P F3 h = at(uv + vec2(0.0, pixel.y));
+	P F3 low = min(min(b, d), min(f, h));
+	P F3 high = max(max(b, d), max(f, h));
+	P F3 lobe = max(-low / max(K(4.0) * high, F3(0.0001)), (K(1.0) - high) / min(K(4.0) * low - K(4.0), F3(-0.0001)));
+	P F w = max(K(-0.1875), min(max(lobe.r, max(lobe.g, lobe.b)), K(0.0))) * F(exp2(-2.0 * (1.0 - params.sharpness)));
+	return (w * (b + d + f + h) + e) / (K(4.0) * w + K(1.0));
+}
+#endif
+
+void main() {
+	uvec2 pos = gl_GlobalInvocationID.xy;
+	if (pos.x >= uint(params.out_w) || pos.y >= uint(params.out_h)) return;
+	pixel = 1.0 / vec2(params.in_w, params.in_h);
+	vec2 uv = (vec2(pos) + 0.5) / vec2(params.out_w, params.out_h);
+	imageStore(result, ivec2(pos), vec4(vec3(shade(uv)), 1.0));
+}

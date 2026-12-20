@@ -236,9 +236,11 @@ impl Crowd {
 
         let map = &paths.map;
         let near = Near::new(&self.agents);
-        let turned = pool::gather(every, threads, |part| part.map(|i| self.turn(&near, &want, i, dt)).collect::<Vec<_>>());
-        // apart
-        let mut at: Vec<V> = self.agents.iter().zip(&turned).map(|(agent, go)| agent.at + shorter(*go * dt, agent.radius)).collect();
+        let mut at = pool::gather(every, threads, |part| part.map(|i| {
+            let agent = &self.agents[i];
+            let go = self.turn(&near, &want, i, dt);
+            agent.at + shorter(go * dt, agent.radius)
+        }).collect());
         for _ in 0..4 {
             at = pool::gather(every, threads, |part| part.map(|i| self.apart(map, &near, &at, i)).collect::<Vec<_>>());
         }
@@ -572,12 +574,15 @@ impl Crowd {
             return at[i];
         }
         let (mut push, mut count) = (V::ZERO, 0.0);
+        let reach = agent.radius + near.widest;
         near.each(agent.at, agent.radius * 2.0 + near.widest * 2.0, |j| {
-            let other = &self.agents[j];
             let d = flat(at[i] - at[j]);
+            // Most candidates miss. Check the compact positions before loading an agent.
+            if j == i || d.len2() > reach * reach { return; }
+            let other = &self.agents[j];
             let both = agent.radius + other.radius;
             let far = d.len();
-            if j == i || !other.moves() || far >= both || (other.at.y - agent.at.y).abs() > 1.5 {
+            if !other.moves() || far >= both || (other.at.y - agent.at.y).abs() > 1.5 {
                 return;
             }
             let share = match agent.rank().cmp(&other.rank()) {
@@ -644,46 +649,134 @@ impl Agent {
     }
 }
 
-/// All, by the square they are in.
+/// Sorted by column, row, then agent. That order also fixes the order of floating point sums.
 struct Near {
-    squares: Vec<(u64, u32)>,
-    starts: Vec<(u64, u32)>,
+    squares: Vec<(i32, i32, u32)>,
     widest: f32,
+    grid: Option<Grid>,
 }
 
-fn square(x: f32, z: f32) -> u64 {
-    let bits = |x: f32| ((x / SEES).floor() as i64 + (1 << 30)) as u64;
-    bits(x) << 32 | bits(z)
+/// On compact maps, adjacent offsets delimit a cell's agents in the sorted array.
+struct Grid {
+    low: (i32, i32),
+    high: (i32, i32),
+    rows: usize,
+    starts: Vec<usize>,
+}
+
+impl Grid {
+    fn new(squares: &[(i32, i32, u32)]) -> Option<Grid> {
+        let x0 = squares.first()?.0;
+        let x1 = squares.last()?.0;
+        let z0 = squares.iter().map(|p| p.1).min()?;
+        let z1 = squares.iter().map(|p| p.1).max()?;
+        let columns = (x1.abs_diff(x0) as usize).checked_add(1)?;
+        let rows = (z1.abs_diff(z0) as usize).checked_add(1)?;
+        let count = columns.checked_mul(rows)?;
+        if count > squares.len() { return None; }
+        let mut starts = Vec::with_capacity(count + 1);
+        for (i, &(x, z, _)) in squares.iter().enumerate() {
+            let index = x.abs_diff(x0) as usize * rows + z.abs_diff(z0) as usize;
+            if starts.len() <= index { starts.resize(index + 1, i); }
+        }
+        // The last column can end before the highest occupied row.
+        starts.resize(count + 1, squares.len());
+        Some(Grid { low: (x0, z0), high: (x1, z1), rows, starts })
+    }
+}
+
+fn cell(x: f32) -> i32 {
+    (x / SEES).floor() as i32
 }
 
 impl Near {
     fn new(agents: &[Agent]) -> Near {
-        let mut squares: Vec<(u64, u32)> = agents.iter().enumerate().filter(|(_, agent)| agent.alive).map(|(i, agent)| (square(agent.at.x, agent.at.z), i as u32)).collect();
-        squares.sort_unstable();
-        let mut starts: Vec<(u64, u32)> = Vec::new();
-        for (i, (key, _)) in squares.iter().enumerate() {
-            if starts.last().is_none_or(|last| last.0 != *key) {
-                starts.push((*key, i as u32));
+        let mut squares = Vec::with_capacity(agents.len());
+        let mut widest = 0.0_f32;
+        for (i, agent) in agents.iter().enumerate() {
+            widest = widest.max(agent.radius);
+            if agent.alive {
+                squares.push((cell(agent.at.x), cell(agent.at.z), i as u32));
             }
         }
-        let widest = agents.iter().fold(0.0, |most: f32, agent| most.max(agent.radius));
-        Near { squares, starts, widest }
+        squares.sort_unstable();
+        Near { grid: Grid::new(&squares), squares, widest }
     }
 
-    /// Calls for all who may be that near, in order.
+    /// One lookup per column. All matching rows are contiguous, including ties.
     fn each(&self, at: V, far: f32, mut call: impl FnMut(usize)) {
-        let (mut x, x1, z0, z1) = ((at.x - far) / SEES, (at.x + far) / SEES, (at.z - far) / SEES, (at.z + far) / SEES);
-        x = x.floor();
-        while x <= x1.floor() {
-            let mut z = z0.floor();
-            while z <= z1.floor() {
-                let key = square((x + 0.5) * SEES, (z + 0.5) * SEES);
-                if let Ok(i) = self.starts.binary_search_by_key(&key, |start| start.0) {
-                    self.squares[self.starts[i].1 as usize..].iter().take_while(|near| near.0 == key).for_each(|near| call(near.1 as usize));
-                }
-                z += 1.0;
+        let (x0, x1) = (cell(at.x - far), cell(at.x + far));
+        let (z0, z1) = (cell(at.z - far), cell(at.z + far));
+        if let Some(grid) = &self.grid {
+            let (low, high) = (z0.max(grid.low.1), z1.min(grid.high.1));
+            if low > high { return; }
+            for x in x0.max(grid.low.0)..=x1.min(grid.high.0) {
+                let column = x.abs_diff(grid.low.0) as usize * grid.rows;
+                let start = grid.starts[column + low.abs_diff(grid.low.1) as usize];
+                let end = grid.starts[column + high.abs_diff(grid.low.1) as usize + 1];
+                for &(_, _, id) in &self.squares[start..end] { call(id as usize); }
             }
-            x += 1.0;
+            return;
+        }
+        if x1.abs_diff(x0) as usize > self.squares.len() {
+            for &(x, z, id) in &self.squares {
+                if (x0..=x1).contains(&x) && (z0..=z1).contains(&z) { call(id as usize); }
+            }
+            return;
+        }
+        let mut rest = self.squares.as_slice();
+        for x in x0..=x1 {
+            let start = rest.partition_point(|&(col, row, _)| (col, row) < (x, z0));
+            rest = &rest[start..];
+            if rest.is_empty() { break; }
+            for &(col, row, id) in rest {
+                if col != x || row > z1 { break; }
+                call(id as usize);
+            }
         }
     }
+}
+
+#[test]
+fn columns_keep_rows_and_ties_in_order() {
+    let near = Near { grid: None, squares: vec![(-2, 0, 7), (-1, -1, 4), (-1, -1, 8), (-1, 2, 1), (1, -1, 5), (1, 1, 2)], widest: 0.5 };
+    let ids = |x, z, far| {
+        let mut found = Vec::new();
+        near.each(v(x, 0.0, z), far, |id| found.push(id));
+        found
+    };
+    assert_eq!(ids(0.0, 0.0, 3.0), [4, 8, 5, 2]);
+    assert_eq!(ids(-3.0, -3.0, 0.0), [4, 8]);
+    assert!(ids(-3.01, -3.0, 0.0).is_empty());
+    assert_eq!(ids(0.0, 0.0, 1e20), [7, 4, 8, 1, 5, 2]);
+}
+
+#[test]
+fn dense_and_sparse_queries_visit_the_same_neighbors() {
+    // Repeated cells, an empty column, negative coordinates and empty rows after the last agent.
+    let mut squares = Vec::new();
+    for x in [-2, 0, 1] {
+        for z in -2..=if x == 1 { -1 } else { 2 } {
+            for _ in 0..3 {
+                squares.push((x, z, squares.len() as u32));
+            }
+        }
+    }
+    let dense = Near { grid: Grid::new(&squares), squares: squares.clone(), widest: 0.5 };
+    assert!(dense.grid.is_some());
+    let sparse = Near { grid: None, squares, widest: 0.5 };
+    for x in -12..=12 {
+        for z in -12..=12 {
+            for far in [0.0, 0.5, SEES, 5.5, 1e20] {
+                let ids = |near: &Near| {
+                    let mut found = Vec::new();
+                    near.each(v(x as f32, 0.0, z as f32), far, |id| found.push(id));
+                    found
+                };
+                assert_eq!(ids(&dense), ids(&sparse));
+            }
+        }
+    }
+    assert!(Grid::new(&[]).is_none());
+    assert!(Grid::new(&[(i32::MIN, i32::MIN, 0), (i32::MAX, i32::MAX, 1)]).is_none());
 }

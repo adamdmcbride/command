@@ -98,10 +98,15 @@ void command_frame() {
 			drawing->report() == "calibration skipped", "refused calibration");
 	root->remove_meta("_command_size_measurement");
 	size_set = 0.85f;
-	keeper.steps[1].down = true;
+	for (size_t i = 0; i < keeper.steps.size(); ++i) {
+		if (adaptive::Graph::ladder[i].kind == SHADOW_DETAIL) {
+			keeper.steps[i].down = true; // the step this check has always used (it was index 1)
+			break;
+		}
+	}
 	const auto output = root->get_size();
 	check(world_resolution::restore_steady(root, mode_set, size_set) && !root->has_meta(world_resolution::DRAWING_SCALE) &&
-			root->get_scaling_3d_scale() == world_resolution::bounded(output.x, output.y, 0.85f),
+			root->get_scaling_3d_scale() == world_resolution::bounded(output.x, output.y, 0.85f, keeper.world_floor),
 			"restore native scale without claiming it");
 	first->queue_free();
 	second->queue_free();

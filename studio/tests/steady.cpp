@@ -1,6 +1,7 @@
 // binding/steady.h on made-up machines. `clang++ -std=c++20 tests/steady.cpp -o /tmp/x && /tmp/x`: says what is wrong, or nothing.
 #include "../binding/adaptive_graph.h"
 #include "../binding/draw_pacing.h"
+#include "../binding/light_slice.h"
 
 #include <cmath>
 #include <string_view>
@@ -133,6 +134,19 @@ void resolution_steps() {
 	must(count() == 2, "only one request for the 0.8 clamp", g, 0);
 	g.sync({}, 1920, 1080, 2);
 	must(count() == 4, "1080p has four distinct reductions", g, 0);
+	Graph low;
+	low.world_floor = world_resolution::Floor::Low;
+	low.sync({}, 1920, 1080, 0);
+	auto low_count = [&]() {
+		return std::count_if(low.steps.begin(), low.steps.end(), [](const auto &s) { return s.kind == SIZE && s.available; });
+	};
+	must(low_count() == 5, "low tier includes 540p at 1080p output", low, 0);
+	low.sync({}, 1920, 720, 1);
+	must(low_count() == 0, "low tier stays native at 720 lines", low, 1);
+	low.sync({ false, false, true }, 1920, 1080, 2);
+	must(low_count() == 0, "client size claim wins on resize", low, 2);
+	low.sync({}, 1920, 1080, 3);
+	must(low_count() == 5, "release restores low tier steps", low, 3);
 	g.sync({}, 3840, 2160, 3);
 	must(count() == 5, "all five reductions fit at 4K", g, 0);
 	for (auto &step : g.steps) {
@@ -211,6 +225,28 @@ void rate_owner() {
 		must(manual ? g.rates.size() == 1 && g.rate == 0 : g.rates.size() == 2 && g.rate == 1,
 				"only native caps resume automatic pacing", g, 0);
 	}
+}
+
+// Path-traced lighting's budget steps exist only while it runs, survive a resize, and go back to full when it stops.
+void path_light_steps() {
+	using namespace adaptive;
+	Graph g;
+	auto offered = [&] {
+		int n = 0;
+		for (size_t i = 0; i < g.steps.size(); ++i) n += Graph::ladder[i].kind == PATH_LIGHT && g.steps[i].available;
+		return n;
+	};
+	must(offered() == 0 && g.lowest(PATH_LIGHT, 1) == 1, "no path-light steps before it runs", g, 0);
+	g.offer_path_light(true);
+	must(offered() == 2, "both path-light steps offered while it runs", g, 0);
+	g.sync({}, 1920, 1080, 1);
+	must(offered() == 2, "and still after a resize", g, 0);
+	for (size_t i = 0; i < g.steps.size(); ++i) {
+		if (Graph::ladder[i].kind == PATH_LIGHT) g.steps[i].down = true;
+	}
+	must(g.lowest(PATH_LIGHT, 1) == 0.25, "the lowest step taken is the budget share", g, 0);
+	g.offer_path_light(false);
+	must(offered() == 0 && g.lowest(PATH_LIGHT, 1) == 1, "stopping takes the steps back to full", g, 0);
 }
 } // namespace
 
@@ -359,6 +395,29 @@ void geometry_choices() {
 	};
 	for (int i = 0; i < 210 && !burst.geometry.measuring(); ++i) submit(16);
 	must(burst.geometry.measuring(), "eligible geometry trial started", burst, 0);
+	{
+		adaptive::FrameContinuity events;
+		must(events.ready() && !events.resume(), "normal frames stay continuous", burst, 0);
+		for (int event = 0; event < 2; ++event) {
+			auto trial = burst;
+			auto sample = live;
+			if (event == 0) {
+				events.focus(false);
+				must(!events.ready() && !events.resume(), "a covered interval cannot consume the restart", trial, 0);
+				events.focus(true);
+			} else {
+				events.controller_changed();
+				events.controller_changed();
+			}
+			must(!events.ready(), "no match samples or pacing across a platform event", trial, 0);
+			sample.interrupted = events.resume();
+			sample.timing.whole = 100;
+			sample.timing.at += .1;
+			must(trial.submit(sample, cap) == Graph::Decision::Reconcile && !trial.geometry.active() &&
+					!trial.geometry.budget_stops && cap == 60 && events.ready() && !events.resume(),
+					"one reset without penalizing the provider or changing the cap", trial, 0);
+		}
+	}
 	submit(46);
 	must(!burst.geometry.active() && burst.geometry.budget_stops == 1,
 			"one large pacing spike ends a trial immediately", burst, 0);
@@ -678,6 +737,54 @@ void task_windows() {
 	must(!graph.depth.active(), "renderer refusal clears a depth winner", graph, 0);
 }
 
+void light_slices() {
+	Steady state;
+	path_light::LampEdits edits;
+	must(edits.can_reuse(), "a new map has no stale direct samples", state, 0);
+	std::vector<float> data(8 * 256);
+	const float colour[] = { 1, 2, 3, 0 };
+	for (int i = 254; i >= 0; i -= 2) edits.set(data, i, colour);
+	must(!edits.flush([](size_t, size_t) { return false; }), "failed lamp upload stays dirty", state, 0);
+	must(!edits.can_reuse(), "an uncommitted lamp edit blocks reuse", state, 0);
+	must(edits.flush([](size_t start, size_t size) { return start == 4 && size == 254 * 8 + 4; }),
+			"128 lamps in one range", state, 0);
+	must(!edits.can_reuse(), "a probe-first upload cannot bless old wall lighting", state, 0);
+	edits.swept(5, 7);
+	must(!edits.can_reuse(), "near revisits do not complete a sweep", state, 0);
+	edits.set(data, 1, colour);
+	must(edits.flush([](size_t, size_t) { return true; }), "interleaved lamp update", state, 0);
+	edits.swept(2, 7);
+	must(!edits.can_reuse(), "another lamp edit restarts coverage", state, 0);
+	edits.swept(6, 7);
+	must(edits.can_reuse(), "one complete sweep restores reuse even across wrap", state, 0);
+	edits.set(data, 8, colour);
+	must(edits.flush([](size_t, size_t) { return false; }) && edits.uploads == 2 && edits.can_reuse() && data[28] == 0 && data[20] == 1,
+			"unchanged lights and a second reader need no upload", state, 0);
+	std::vector<uint32_t> near;
+	const std::vector<uint32_t> pool{ 0, 1, 16, 4 };
+	for (uint32_t count = 1; count <= 17; ++count) {
+		for (uint32_t wanted = 0; wanted <= count; ++wanted) {
+			uint32_t next = 0, first = 15;
+			bool covered[17] = {};
+			for (int frame = 0; frame < 17; ++frame) {
+				path_light::select_near(pool, next, first, 17, count, wanted, near);
+				must(near.size() <= wanted && near.size() < count, "near lighting leaves a sweep slot", state, 0);
+				bool used[17] = {};
+				for (uint32_t k = 0; k < count; ++k) {
+					const auto i = k < near.size() ? near[k] : (first + k - near.size()) % 17;
+					must(!used[i], "one writer per lightmap texel", state, 0);
+					used[i] = covered[i] = true;
+				}
+				first = (first + count - near.size()) % 17;
+			}
+			for (bool seen : covered) must(seen, "whole map advances with a small visibility pool", state, 0);
+		}
+	}
+	uint32_t next = 0;
+	path_light::select_near(pool, next, 15, 17, 3, 2, near);
+	must(near == std::vector<uint32_t>{ 1, 4 }, "prefer distinct visible texels outside a wrapped sweep", state, 0);
+}
+
 void throughput() {
 	using namespace adaptive;
 	Graph graph(Graph::Goal::Throughput);
@@ -722,6 +829,15 @@ void throughput() {
 	run(60, 305);
 	must(!graph.lighting.measuring() && graph.lighting.comparisons == 2,
 			"compilation is never a stable workload", graph, 0);
+	in.timing.game_cpu_during_compile = 0;
+	in.max_fps = 48;
+	run(2, 22);
+	must(observed == 48 && !graph.automatic_60 && graph.rates.size() == 1 && !graph.adjustments,
+			"throughput respects a game cap", graph, 0);
+	in.max_fps = 0;
+	run(2, 22);
+	must(!observed && !graph.automatic_60 && graph.rates.size() == 1 && !graph.adjustments,
+			"releasing a game cap keeps throughput uncapped", graph, 0);
 }
 
 void effect_choices() {
@@ -903,6 +1019,36 @@ void sky_confirmation() {
 	must(!compare(.14, .14, .02) && !compare(.14, .14, -.12), "both orders must clear the sky margin again", graph, 0);
 }
 
+void provider_confirmation() {
+	using namespace adaptive;
+	using Task = PassChoice::Task;
+	Graph graph;
+	for (auto task : { Task::MetalCopy, Task::ReflectionHistory, Task::FogMetal, Task::Trace, Task::Integrate, Task::NativeShadow }) {
+		for (int test = 0; test < 6; ++test) {
+			PassChoice p;
+			p.task = task;
+			p.observe({ 1, 10, 3, 9 }, 16.67, 0, true);
+			for (int window = 0; window < 8; ++window) {
+				if (window == 4 && test == 4) {
+					p.observe({ 1.45, 10, 3, 9 }, 16.67, -1, true);
+					break;
+				}
+				for (int i = 0; i < 11; ++i) {
+					const double gain = p.alternate() ? (test == 1 && window == 6 ? -.12 : .12) : 0;
+					const bool gpu_only = test == 5 && window >= 4;
+					const double gpu = 9 - (gpu_only ? 8 : 1) * gain;
+					const double frame = 10 - (test == 2 || gpu_only ? 0 : gain) + (test == 3 && window == 5 && i == 8 ? .2 : 0);
+					p.observe({ 1.01 + (window * 11 + i) * .01, frame, 3, gpu }, 16.67, gpu, true);
+				}
+				if (window == 3) must(!p.alternate() && p.measuring() == (test != 2),
+						"only a small two-clock win starts independent confirmation", graph, 0);
+			}
+			must(p.alternate() == (test == 0) && (test || p.comparisons == 2),
+					"require both orders, clocks and tails twice before a small native handoff", graph, 0);
+		}
+	}
+}
+
 void atlas_evidence() {
 	using namespace adaptive;
 	using Task = PassChoice::Task;
@@ -1052,6 +1198,7 @@ void pass_choices() {
 
 int main() {
 	effect_choices();
+	light_slices();
 	throughput();
 	screen_providers();
 	draw_pacing();
@@ -1063,6 +1210,7 @@ int main() {
 	confirm_layout();
 	sky_confirmation();
 	atlas_evidence();
+	provider_confirmation();
 	pass_choices();
 	geometry_choices();
 	task_routing();
@@ -1070,6 +1218,7 @@ int main() {
 	adaptive_owners();
 	resolution_steps();
 	rate_owner();
+	path_light_steps();
 	const auto of = [](double ms, double worth) { return [=](const Steady &s) { return ms - each(s, worth); }; };
 	{
 		Machine m(120);

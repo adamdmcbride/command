@@ -34,14 +34,12 @@ static Ref<ImageTexture> grain;
 static Ref<ArrayMesh> patch, coarse_water;
 static uint64_t detail_view = 0;
 static adaptive::GroundDetail requested_detail;
-static Ref<ArrayMesh> tiles[6];
+static Ref<ArrayMesh> tiles[grass_tiles::count];
 static Ref<Texture2D> made_maps[5], made_bumps[5]; // the textures of a land's kinds
 
 // Grass: a tile is TILE metres, with ALONG blades each way. The farther off, the fewer are left: these shares of them.
 static constexpr float TILE = 4.0f;
-static constexpr int ALONG = 46;
-static constexpr float SHARES[6] = { 1.0f, 0.6f, 0.35f, 0.18f, 0.08f, 0.04f };
-static constexpr int JOINTS[6] = { 3, 3, 2, 2, 1, 1 };
+static constexpr int ALONG = grass_tiles::along;
 static constexpr float FULL = 8.0f; // metres: as far as all are there
 
 // Waves are the physics' (src/physics/water.rs): the way each goes (degrees), its length and height in metres, and how sharp.
@@ -534,6 +532,7 @@ void CommandGround::refresh() {
 		const Dictionary stats = tiles->call("get_stats");
 		if (int(stats.get("shown", 0)) > 0) {
 			showing_tiles = true;
+			restore_mapped_materials();
 			look->set_shader_parameter("tiled", true);
 			dirty = true;
 		}
@@ -676,16 +675,30 @@ void CommandGround::send_layers() {
 	both("layer_feel", feel);
 }
 
+// A procedural showcase may be edited after setup. Restore map support
+// before assigning textures, leaving any user-supplied shader alone.
+void CommandGround::restore_mapped_materials() {
+	auto restore = [](const Ref<ShaderMaterial> &material, const Ref<Shader> &source) {
+		if (material.is_null()) return;
+		const Ref<Shader> shader = material->get_shader();
+		if (shader.is_valid() && shader != source && shader->has_meta("_flight_procedural"))
+			material->set_shader(source);
+	};
+	restore(look, ground_code);
+	restore(grass_look, grass_code);
+}
+
 // Puts the kinds' textures in two arrays. Those of different sizes or sorts are made alike. False if one is still being made.
 bool CommandGround::send_textures() {
+	restore_mapped_materials();
 	TypedArray<Image> sets[2];
 	PackedVector3Array page;
 	for (const Layer &l : layers) {
 		Vector3 at(-1, -1, l.turns);
 		for (int i = 0; i < 2; i++) {
 			const Ref<Texture2D> &t = i ? l.bumps : l.map;
-			if (t.is_valid() && l.feel.z > 0) {
-				Ref<Image> image = t->get_image();
+			if ((l.images[i].is_valid() || t.is_valid()) && l.feel.z > 0) {
+				Ref<Image> image = l.images[i].is_valid() ? l.images[i] : t->get_image();
 				if (image.is_null() || image->is_empty()) {
 					return false;
 				}
@@ -806,7 +819,8 @@ void CommandGround::set_grass(double height) {
 		if (grass_code.is_null()) {
 			grass_code = shader_of(with_land(grass_shader).c_str());
 			for (int i = 0; i < THINS; i++) {
-				tiles[i] = make_tile(SHARES[i], JOINTS[i]);
+				const auto &level = grass_tiles::levels[i];
+				tiles[i] = make_tile(level.share, level.joints);
 			}
 		}
 		grass_look.instantiate();
@@ -867,12 +881,30 @@ void CommandGround::grow(const Eye &e) {
 			if (away > far) {
 				continue;
 			}
-			const float keep = std::pow(full / std::max(away, full), 1.6f);
-			int thin = 0;
-			while (thin + 1 < THINS && keep <= SHARES[thin + 1]) {
-				thin++;
+			// A river can fill a grass tile while the 32-cell terrain patch
+			// straddles both banks. height() interpolates triangles, so no
+			// root can rise above the highest sample covering the tile.
+			// Leave grazing tiles and other grid spacings to the shader.
+			if (wet && cell == metre && s.low < floor) {
+				const int side = int(TILE);
+				const int end_x = std::min((x + 1) * side, wide - 1);
+				const int end_z = std::min((z + 1) * side, high - 1);
+				bool submerged = true;
+				for (int row = z * side; row <= end_z && submerged; ++row) {
+					const float *line = h.data() + size_t(row) * wide;
+					for (int col = x * side; col <= end_x; ++col) {
+						if (line[col] >= floor) {
+							submerged = false;
+							break;
+						}
+					}
+				}
+				if (submerged) {
+					continue;
+				}
 			}
-			Batch &b = blades[thin];
+			const float keep = std::pow(full / std::max(away, full), 1.6f);
+			Batch &b = blades[grass_tiles::select(keep)];
 			float *f = b.next();
 			Batch::place(f, Transform3D());
 			f[12] = f[13] = f[14] = f[15] = 1;
@@ -907,23 +939,35 @@ void CommandGround::set_layer_where(int l, const Vector2 &slope, const Vector2 &
 }
 void CommandGround::set_layer_textures(int l, const Ref<Texture2D> &colour, const Ref<Texture2D> &normal, double metres) {
 	ERR_FAIL_INDEX(l, KINDS);
+	layers[l].images[0].unref();
+	layers[l].images[1].unref();
 	layers[l].map = colour, layers[l].bumps = normal;
 	layers[l].feel.z = colour.is_valid() ? std::max(0.01, metres) : 0.0;
 	layers[l].feel.w = 0;
 	layers[l].turns = 1;
 	layers_new = textures_new = true;
 }
+void CommandGround::set_layer_images(int l, const Ref<Image> &colour, const Ref<Image> &normal, double metres) {
+	ERR_FAIL_INDEX(l, KINDS);
+	set_layer_textures(l, {}, {}, metres);
+	layers[l].images[0] = colour;
+	layers[l].images[1] = normal;
+	layers[l].feel.z = colour.is_valid() ? std::max(0.01, metres) : 0.0;
+}
 void CommandGround::set_mask(const Ref<Texture2D> &mask) {
+	restore_mapped_materials();
 	both("mask", mask);
 	both("masked", mask.is_valid());
 	both("from_land", false);
 }
 void CommandGround::set_flat(const Color &colour) { look->set_shader_parameter("flat_colour", colour); }
 void CommandGround::set_glow(const Ref<Texture2D> &where, double strength) {
+	restore_mapped_materials();
 	look->set_shader_parameter("glow", where);
 	look->set_shader_parameter("glow_strength", where.is_valid() ? strength : 0.0);
 }
 void CommandGround::set_normal_map(const Ref<Texture2D> &map, double depth) {
+	restore_mapped_materials();
 	look->set_shader_parameter("land_normal", map);
 	look->set_shader_parameter("land_normal_depth", map.is_valid() ? depth : 0.0);
 }
@@ -946,6 +990,7 @@ void CommandGround::bake_shadow(const Vector3 &sun, double soft) {
 	ERR_FAIL_COND(h.empty());
 	Vector3 to = -sun.normalized();
 	ERR_FAIL_COND_MSG(to.y <= 0.0, "the sun must shine downwards");
+	restore_mapped_materials();
 	float run = std::sqrt(to.x * to.x + to.z * to.z);
 	float rise = run > 1e-4f ? to.y / run : 1e6f; // metres up for each along
 	Vector2 way = run > 1e-4f ? Vector2(to.x, to.z) / run : Vector2(1, 0);
@@ -993,6 +1038,7 @@ void CommandGround::clear_shadow() {
 }
 
 void CommandGround::tell_picture() {
+	restore_mapped_materials();
 	painting->tell(look.ptr());
 	if (grass_look.is_valid()) {
 		painting->tell(grass_look.ptr());
@@ -1182,6 +1228,7 @@ void CommandGround::wet_ground(const Ref<Texture2D> &map, const Vector4 &fit, co
 	for (CommandGround *one : all) {
 		const Vector3 at = one->is_inside_tree() ? one->get_global_position() : Vector3(1e9, 0, 0);
 		if (Math::abs(at.x - fit.x) < 0.01 && Math::abs(at.z - fit.y) < 0.01 && one->get_size().is_equal_approx((size - Vector2(1, 1)) * fit.z)) {
+			one->restore_mapped_materials();
 			one->look->set_shader_parameter("flow_map", map);
 			one->look->set_shader_parameter("flow_fit", Vector4(size.x, size.y, fit.z, 1));
 		}
@@ -1265,6 +1312,7 @@ void CommandGround::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("height_at", "at"), &CommandGround::height_at);
 	ClassDB::bind_method(D_METHOD("normal_at", "at"), &CommandGround::normal_at);
 	ClassDB::bind_method(D_METHOD("get_size"), &CommandGround::get_size);
+	ClassDB::bind_method(D_METHOD("get_middle"), &CommandGround::get_middle);
 	ClassDB::bind_method(D_METHOD("set_layer", "layer", "colour", "second", "roughness"), &CommandGround::set_layer, DEFVAL(0.9));
 	ClassDB::bind_method(D_METHOD("set_layer_where", "layer", "slope", "height", "soft"), &CommandGround::set_layer_where, DEFVAL(5.0));
 	ClassDB::bind_method(D_METHOD("set_layer_textures", "layer", "colour", "normal", "metres"), &CommandGround::set_layer_textures, DEFVAL(Ref<Texture2D>()), DEFVAL(2.0));

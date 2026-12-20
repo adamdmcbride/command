@@ -11,6 +11,7 @@
 #include <godot_cpp/classes/display_server.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/environment.hpp>
+#include <godot_cpp/classes/input.hpp>
 #include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/performance.hpp>
@@ -34,6 +35,10 @@ using namespace godot;
 
 namespace fx {
 extern float share; // ../graphics/effects/native/stage.cpp: how many of an effect's particles there are
+}
+namespace path_light {
+extern float share; // command_bsp.cpp: the share of its per-frame budget path-traced lighting spends
+extern bool active; // command_bsp.cpp: whether it is running
 }
 
 namespace {
@@ -67,6 +72,10 @@ void on_draw() {
 
 using namespace adaptive;
 Graph keeper;
+FrameContinuity continuity;
+void on_focus_entered() { continuity.focus(true); }
+void on_focus_exited() { continuity.focus(false); }
+void on_controller_change(int32_t, bool) { continuity.controller_changed(); }
 Graph::Match pending_match;
 constexpr struct {
 	const char *name;
@@ -168,7 +177,7 @@ void apply_size(Window *root, bool restoring = false) {
 		return;
 	}
 	const Vector2i output = root->get_size();
-	const float size = world_resolution::bounded(output.x, output.y, keeper.lowest(SIZE, 1));
+	const float size = world_resolution::bounded(output.x, output.y, keeper.lowest(SIZE, 1), keeper.world_floor);
 	if (restoring || size != size_set || last_output != output) {
 		last_output = output;
 		native_declined = false;
@@ -220,6 +229,7 @@ void apply(SceneTree *of) {
 		shadows_set = part;
 	}
 	fx::share = keeper.lowest(EFFECTS, 1);
+	path_light::share = float(keeper.lowest(PATH_LIGHT, 1));
 	// Current Studio kits schedule screen effects per render target. Only
 	// the older kit needs the resource masks and global fog override below.
 	if (pass_device) return;
@@ -320,7 +330,7 @@ void pace_draw() {
 	if (!share_layouts) return;
 	auto *of = tree();
 	auto *root = of ? of->get_root() : nullptr;
-	const bool eligible = root && began && scripts_began && !idle && !compiled_while_drawing && !keeper.hot &&
+	const bool eligible = root && continuity.ready() && began && scripts_began && !idle && !compiled_while_drawing && !keeper.hot &&
 			pending_match.owner && keeper.match == pending_match && Engine::get_singleton()->get_max_fps() == 60 &&
 			root->get_scaling_3d_scale() == 1 && !world_resolution::measuring(root) &&
 			DisplayServer::get_singleton()->window_can_draw();
@@ -448,16 +458,23 @@ const char *disabled() {
 	if (os->has_feature("movie")) {
 		return "movie";
 	}
+	// Comparison runs: every setting stays as the game set it, so two runs differ only in what is being compared.
+	if (os->get_environment("COMMAND_GRAPH") == "off") {
+		return "measuring";
+	}
 	return os->has_environment("COMMAND_PORT") && os->get_environment("COMMAND_LIVE") != "1" ? "fixed_step" : nullptr;
 }
 
 void begin() {
 	const OS *os = OS::get_singleton();
+	// Benchmark the actual player without replacing the frame callback or resetting its cap every draw.
+	if (os->get_environment("COMMAND_GRAPH") == "throughput") keeper.goal = Graph::Goal::Throughput;
 	trace_graph = os->get_environment("GODOT_ONE_TRACE") == "1";
 	screen_hz = DisplayServer::get_singleton()->screen_get_refresh_rate();
 	if (screen_hz < 24) {
 		screen_hz = 60;
 	}
+	keeper.world_floor = world_resolution::active_floor();
 	fixed_run = world_resolution::fixed_root(tree()->get_root());
 	hold_rate = world_resolution::hold_rate(world_resolution::pi_vulkan(), fixed_run,
 			os->get_environment("COMMAND_PI_TARGET_FPS").utf8().get_data());
@@ -509,6 +526,10 @@ void keep() {
 		idle = "starting";
 		return;
 	}
+	if (!continuity.focused) {
+		idle = "unfocused";
+		return;
+	}
 	if (stopped || idle) {
 		command_measure(); // Honors gpu_time and connects signals only once.
 	}
@@ -516,6 +537,8 @@ void keep() {
 		felt = ended;
 		keeper.hot = strained();
 	}
+	keeper.offer_path_light(path_light::active);
+	path_light::share = float(keeper.lowest(PATH_LIGHT, 1));
 	Steady::Frame frame;
 	frame.at = ended / 1e6;
 	frame.whole = last.whole;
@@ -524,7 +547,8 @@ void keep() {
 	if (compiled_while_drawing) {
 		frame.game_cpu_during_compile = last.physics + last.scripts;
 	}
-	submit_frame(of, frame, stopped);
+	const bool interrupted = continuity.resume();
+	submit_frame(of, frame, stopped || interrupted);
 }
 } // namespace
 
@@ -549,7 +573,7 @@ Variant CommandDrawing::match_tasks(Node *owner, double target_ms, int64_t revis
 	}
 	if (pending_match.owner && pending_match.owner != request.owner) return result;
 	pending_match = request;
-	if (idle || keeper.match != request || delivered == keeper.calls || keeper.last == Graph::Decision::Reconcile) return result;
+	if (idle || !continuity.ready() || keeper.match != request || delivered == keeper.calls || keeper.last == Graph::Decision::Reconcile) return result;
 	delivered = keeper.calls;
 	++shared_frames;
 	result["frame"] = last.whole;
@@ -785,6 +809,7 @@ Dictionary CommandDrawing::graph() {
 			upscale["provider"] = native ? (taken ? "metalfx" : "pending") : "studio_vulkan";
 			upscale["fallback"] = native_declined;
 			upscale["technique"] = native ? "metalfx_temporal" : mode_set == Viewport::SCALING_3D_MODE_FSR2 ? "fsr2" :
+					mode_set == CommandDrawing::SGSR ? "sgsr1" :
 					mode_set == Viewport::SCALING_3D_MODE_FSR ? "fsr1" : "linear";
 			tasks["upscale"] = upscale;
 		}
@@ -793,10 +818,13 @@ Dictionary CommandDrawing::graph() {
 	out["requested_upscale"] = keeper.claimed.owns(SIZE) ? "external" :
 			mode_set == Viewport::SCALING_3D_MODE_METALFX_TEMPORAL ? "metalfx_temporal" :
 			mode_set == Viewport::SCALING_3D_MODE_FSR2 ? "fsr2" :
+			mode_set == CommandDrawing::SGSR ? "sgsr1" :
 			mode_set == Viewport::SCALING_3D_MODE_FSR ? "fsr1" : reported_scale < 1 ? "linear" : "off";
 	Dictionary cuts;
 	static constexpr const char *names[] = { "lod_pixels", "scale", "shadows", "reflections", "particles", "occlusion",
-		"shadow_lod_multiplier", "ssr_scale", "ssil_scale", "ssao_scale", "fog_grid_scale", "grass_lod", "wave_grid_scale" };
+		"shadow_lod_multiplier", "ssr_scale", "ssil_scale", "ssao_scale", "fog_grid_scale", "grass_lod", "wave_grid_scale",
+		"path_light_share" };
+	static_assert(std::size(names) == PATH_LIGHT + 1, "a name for every kind of step");
 	for (size_t i = 0; i < keeper.steps.size(); ++i) {
 		if (keeper.steps[i].down) {
 			const auto &step = keeper.ladder[i];
@@ -837,6 +865,15 @@ void command_measure() {
 	}
 	if (!measuring) {
 		measuring = true;
+		// Godot owns the SDL event queue. A reconnect can involve device
+		// setup even if there was no change to the active viewport.
+		Input::get_singleton()->connect("joy_connection_changed", callable_mp_static(&on_controller_change));
+		if (!Engine::get_singleton()->is_embedded_in_editor()) {
+			auto *root = of->get_root();
+			root->connect("focus_entered", callable_mp_static(&on_focus_entered));
+			root->connect("focus_exited", callable_mp_static(&on_focus_exited));
+			continuity.focus(root->has_focus());
+		}
 		draw_pipelines = command_draw_pipelines();
 		of->connect("physics_frame", callable_mp_static(&on_physics));
 		of->connect("process_frame", callable_mp_static(&on_process));

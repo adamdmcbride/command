@@ -431,6 +431,38 @@ pub fn surface_calls(code: &str) -> Vec<(String, [f64; 4])> {
     found
 }
 
+// Match CommandMap::land exactly. The colour's alpha selects the material's
+// original colour, but all four channels contribute to the runtime cache key.
+fn surface_jobs(project: &Path, folder: &Path, etc2: bool) -> Vec<Value> {
+    let mut jobs = Vec::new();
+    let mut add = |name: &str, color: [f64; 4], worn: f64| {
+        let job = json!({"name":name, "color":color, "worn":worn, "seed":1, "side":1024, "folder":folder, "etc2":etc2});
+        if !jobs.contains(&job) {
+            jobs.push(job);
+        }
+    };
+    for (path, _) in game::all_files(project) {
+        if path.starts_with(project.join("tests")) {
+            continue;
+        }
+        if path.file_name().is_some_and(|s| s == "world.json") {
+            let Ok(world) = serde_json::from_slice::<Value>(&own::read(&path).unwrap_or_default()) else { continue };
+            if world["schema"] == "command.world.v1" {
+                if let Some(names) = world["surfaces"].as_array().filter(|a| a.len() == 4) {
+                    for name in names.iter().filter_map(Value::as_str) {
+                        add(name, [1., 1., 1., 0.], 0.5);
+                    }
+                }
+            }
+        } else if etc2 && game::ends(&path, &["gd"]) {
+            for (name, color) in surface_calls(&own::read_text(&path).unwrap_or_default()) {
+                add(&name, color, 0.3);
+            }
+        }
+    }
+    jobs
+}
+
 /// The notes of `tile_notes` for a game's shaders, scenes and scripts.
 pub fn tile_pass(project: &Path, renderer: &str) -> Vec<String> {
     let mut all = Vec::new();
@@ -529,23 +561,24 @@ fn export(project: &Path, args: &Value, program: &Path) -> Result<PiExport, Stri
             }
         }
     }
-    // surfaces named in the scripts are baked here as ETC2 (the Pi's engine has no compressor to make them with when the game runs)
-    let mut calls: Vec<(String, [f64; 4])> = Vec::new();
-    for (path, _) in game::all_files(project).into_iter().filter(|(path, _)| game::ends(path, &["gd"]) && !path.starts_with(project.join("tests"))) {
-        for call in surface_calls(&own::read_text(&path).unwrap_or_default()) {
-            if !calls.contains(&call) {
-                calls.push(call);
-            }
-        }
-    }
-    let baked = folder.join("surfaces");
+    // A private folder prevents old ETC2 output leaking into a lossless build.
+    let scratch = own::Bench::in_folder(&folder)?;
+    let baked = scratch.path("surfaces");
+    let wanted = surface_jobs(project, &baked, format == "etc2");
     let mut baked_files: Vec<(String, PathBuf)> = Vec::new();
-    if format == "etc2" && !calls.is_empty() {
-        let wanted: Vec<Value> = calls.iter().map(|(name, color)| json!({"name": name, "color": color, "worn": 0.3, "seed": 1, "side": 1024, "folder": baked})).collect();
-        let (_, said) = game::job(project, &folder, &json!({"surfaces": wanted}))?;
+    if !wanted.is_empty() {
+        let (ok, said) = game::job(project, &folder, &json!({"surfaces": wanted}))?;
+        if !ok {
+            return Err(format!("Pi surface bake failed: {}", said.join("\n")));
+        }
         problems.extend(said.into_iter().filter(|line| line.starts_with("ERROR")));
-        for file in std::fs::read_dir(&baked).into_iter().flatten().flatten() {
-            baked_files.push((format!(".command_surfaces/{}", file.file_name().to_string_lossy()), file.path()));
+        // The engine checks every write. Two colour literals can have the
+        // same 8-bit HTML colour and therefore the same runtime file name.
+        for name in own::list(&baked).map_err(|e| e.to_string())? {
+            baked_files.push((format!(".command_surfaces/{}", name.to_string_lossy()), baked.join(name)));
+        }
+        if baked_files.is_empty() {
+            return Err("Pi surface bake produced no textures".into());
         }
     }
     let mut more: Vec<(&str, PathBuf)> = simpler.iter().map(|(place, file)| (place.as_str(), file.clone())).collect();
@@ -579,7 +612,7 @@ fn export(project: &Path, args: &Value, program: &Path) -> Result<PiExport, Stri
     profiles.check(&now.join(&name))?;
     handoff(&tar, json!({"folder": now, "tar": format!("{} ({})", end.join(format!("{name}.tar.gz")).display(), size(&tar)), "name": name,
         "pi profile": profile.as_ref().map_or(json!("Vulkan one, game quality settings kept"), |one| json!({"renderer": one.renderer, "scale": one.scale, "shadows": one.shadows, "effects": one.effects, "assets": one.assets.describe()})),
-        "prebaked": prebaked, "pictures reimported": remade.len(),
+        "prebaked": prebaked, "surfaces baked": baked_files.len(), "pictures reimported": remade.len(),
         "pictures made smaller": limited, "shaders made simpler": simpler.iter().map(|(place, _)| place.clone()).collect::<Vec<_>>(), "problems": problems}))
 }
 
@@ -914,6 +947,27 @@ mod tests {
         let env = tile_notes("main.gd", "env.glow_enabled = true\nenv.ssao_enabled = false\n", "one");
         assert_eq!(env.len(), 1);
         assert!(env[0].starts_with("NOTE") && tile_notes("main.gd", "env.glow_enabled = true\n", "mobile")[0].starts_with("WARNING"));
+    }
+
+    #[test]
+    fn world_surfaces_match_the_native_map_and_keep_the_original_texels() {
+        let root = own::Bench::new().unwrap();
+        let scene = r#"{"schema":"command.world.v1","surfaces":["stone","dirt","stone","snow"]}"#;
+        for path in ["worlds/one/world.json", "worlds/two/world.json"] {
+            own::write(&root.path(path), scene).unwrap();
+        }
+        own::write(&root.path("worlds/one/.gdignore"), "").unwrap();
+        own::write(&root.path("tests/world.json"), scene.replace("stone", "grass")).unwrap();
+        own::write(&root.path("foreign/world.json"), scene.replace("command.", "other.").replace("stone", "grass")).unwrap();
+        own::write(&root.path("sample.gd"), r#"CommandSurface.make("stone")"#).unwrap();
+        let jobs = |etc| surface_jobs(&root.path(""), Path::new("out"), etc);
+        let plain = jobs(false);
+        assert_eq!(plain.len(), 3);
+        assert_eq!(plain[0], json!({"name":"stone","color":[1.0,1.0,1.0,0.0],"worn":0.5,"seed":1,"side":1024,"folder":"out","etc2":false}));
+        let compressed = jobs(true);
+        assert_eq!(compressed.len(), 4);
+        assert!(compressed.iter().all(|j| j["etc2"] == true));
+        assert!(compressed.iter().any(|j| j["worn"] == 0.3));
     }
 
     #[test]

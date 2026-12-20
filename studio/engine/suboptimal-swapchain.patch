@@ -1,0 +1,39 @@
+--- a/drivers/vulkan/rendering_device_driver_vulkan.h
++++ b/drivers/vulkan/rendering_device_driver_vulkan.h
+@@ -453,6 +453,12 @@
+ 		RenderPassID render_pass;
+ 		int pre_transform_rotation_degrees = 0;
+ 		uint32_t image_index = 0;
++		// Command (R-0670): a VK_SUBOPTIMAL_KHR present, for example after a Wayland compositor offers a scanout
++		// tranche to a fullscreen window, rebuilds the swap chain so its buffers can go straight to a display plane.
++		// If the rebuilt chain is reported suboptimal again at once, a rebuild cannot fix it: stop asking until the
++		// surface really changes (VK_ERROR_OUT_OF_DATE_KHR), so a persistent report never causes periodic hitches.
++		uint32_t presents_since_suboptimal_rebuild = UINT32_MAX;
++		bool suboptimal_rebuild_useless = false;
+ #ifdef ANDROID_ENABLED
+ 		uint64_t refresh_duration = 0;
+ #endif
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -3544,7 +3544,21 @@
+ 			if (results[i] == VK_ERROR_OUT_OF_DATE_KHR) {
+ 				context_driver->surface_set_needs_resize(swap_chain->surface, true);
+ 				any_result_is_out_of_date = true;
++				swap_chain->suboptimal_rebuild_useless = false;
++			}
++#ifndef ANDROID_ENABLED
++			// See SwapChain::presents_since_suboptimal_rebuild. Android keeps its rotation handling below.
++			if (results[i] == VK_SUBOPTIMAL_KHR && !swap_chain->suboptimal_rebuild_useless) {
++				if (swap_chain->presents_since_suboptimal_rebuild < 3) {
++					swap_chain->suboptimal_rebuild_useless = true;
++				} else {
++					swap_chain->presents_since_suboptimal_rebuild = 0;
++					context_driver->surface_set_needs_resize(swap_chain->surface, true);
++				}
++			} else if (results[i] == VK_SUCCESS && swap_chain->presents_since_suboptimal_rebuild < UINT32_MAX) {
++				swap_chain->presents_since_suboptimal_rebuild++;
+ 			}
++#endif
+ 		}
+ 
+ 		if (any_result_is_out_of_date || err == VK_ERROR_OUT_OF_DATE_KHR) {

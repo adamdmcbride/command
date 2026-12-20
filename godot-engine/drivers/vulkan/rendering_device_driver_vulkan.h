@@ -868,6 +868,7 @@ public:
 	virtual uint64_t limit_get(Limit p_limit) override final;
 	virtual uint64_t api_trait_get(ApiTrait p_trait) override final;
 	virtual bool has_feature(Features p_feature) override final;
+	bool studio_kosmickrisp = false;
 	virtual bool has_native_handoff() const override final { return cmd_native_handoff != nullptr && get_native_texture != nullptr; }
 	virtual void *native_texture_get(uint64_t p_image) override final;
 	virtual void command_native_handoff(CommandBufferID p_cmd_buffer, NativeHandoffCallback p_callback, void *p_userdata) override final;

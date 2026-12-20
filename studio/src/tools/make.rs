@@ -232,12 +232,12 @@ pub fn sound(asked: &Asked, seconds: f64) -> Result<(String, f64), String> {
 }
 
 /// A world streams through the same builder with or without custom landmarks.
-pub fn world(asked: &Asked, models: u64) -> Result<(String, Vec<String>), String> {
+pub fn world(asked: &Asked, options: super::world::Options) -> Result<(String, Vec<String>, Value), String> {
     let folder = asked.project.join("worlds");
     let turn = own::lock(&folder.join(format!(".{}.lock", asked.name)))?;
     turn.try_lock().map_err(|_| format!("{} is being made already", asked.name))?;
     let home = place();
-    let _maker = if models > 0 {
+    let _maker = if options.models > 0 {
         let need = super::landmark::missing(&home);
         if !need.is_empty() {
             return Err(format!("Missing {}. Install llama.cpp and run ces local get world or use models=0", need.join(" and ")));
@@ -246,7 +246,7 @@ pub fn world(asked: &Asked, models: u64) -> Result<(String, Vec<String>), String
     } else {
         None
     };
-    super::world::generate(asked, &home, models.min(30) as usize, |_| Ok(()))
+    super::world::generate(asked, &home, options, |_| Ok(()))
 }
 
 fn word(data: &[u8], at: usize) -> Option<usize> {
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn native_world_needs_no_maker_process() {
         let game = Bench::new().unwrap();
-        let made = world(&Asked { project: &game.path(""), name: "bay", words: "jungle island", seed: 7 }, 0).unwrap();
+        let made = world(&Asked { project: &game.path(""), name: "bay", words: "jungle island", seed: 7 }, Default::default()).unwrap();
         assert_eq!(made.0, "worlds/bay");
         assert!(game.path("worlds/bay/world.json").is_file());
     }

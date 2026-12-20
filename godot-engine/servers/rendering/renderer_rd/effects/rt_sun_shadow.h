@@ -143,15 +143,20 @@ public:
 	// A material's colour for shading reflection hits: its first source_color colour parameter in
 	// rgb, and in a the slot of its first source_color texture's average (made on the GPU once;
 	// -1 without one). Kept per material and looked at again every few seconds.
-	Color material_albedo(RID p_material);
+	// p_coverage: the material cuts out (alpha scissor or discard): its texture is averaged by alpha (R-0434).
+	Color material_albedo(RID p_material, bool p_coverage = false);
 	// The index of that colour in the table reflection hits read (the TLAS instance's custom index, bits 12-23;
 	// GODOT-28). 0: no material, mid grey.
-	uint32_t material_albedo_index(RID p_material);
+	uint32_t material_albedo_index(RID p_material, bool p_coverage = false);
 	// The custom index's fields: an alpha-cut record plus one in bits 0-11, the albedo index in bits 12-23.
 	static constexpr uint32_t MAX_ALPHA_RECORD_ID = 4095;
 	static constexpr uint32_t MAX_ALBEDO_INDEX = 4096;
 	// Builds the TLAS. False when there is nothing to trace.
 	bool end_scene();
+	// RT-REVISIT-B: with stable slots, a storage buffer of 3 vec4 rows per TLAS instance (by slot): this frame's
+	// world to the last frame's, for the casters that moved; identity for the rest; zero where unknown (a slot
+	// new this frame or holding another caster). RID() without slots. Uploaded when called, once a frame.
+	RID get_instance_motion();
 
 	// Traces into p_traced (RG16F: visibility, hit distance), then filters into p_output (R8).
 	// p_sun_angle is the sun's angular diameter in radians (0: hard shadows, no filter).
@@ -168,16 +173,69 @@ public:
 	// Ambient occlusion traced against the same TLAS, in place of SSAO: into p_traced (RG16F, half
 	// resolution), then blurred into p_output (R8, full resolution; SSAO's texture).
 	// p_radius in world units; p_intensity and p_power as SSAO's.
-	void trace_ao(RID p_depth_texture, RID p_traced, RID p_output, const Projection &p_projection, const Transform3D &p_camera, float p_radius, float p_intensity, float p_power, uint32_t p_frame);
+	// R-0434: rays per half-size pixel; with history_out, they turn each frame and are accumulated
+	// (history_in: last frame's, valid when history_valid; reproject: this frame's view to last frame's clip).
+	struct AOInputs {
+		RID depth;
+		RID traced;
+		RID output;
+		Projection projection;
+		Transform3D camera;
+		float radius = 1.0;
+		float intensity = 2.0;
+		float power = 1.5;
+		uint32_t frame = 0;
+		uint32_t rays = 4;
+		uint32_t max_frames = 8;
+		RID history_in;
+		RID history_out;
+		bool history_valid = false;
+		Projection reproject;
+	};
+	void trace_ao(const AOInputs &p_inputs);
 	bool is_ao_ready() const { return ao_initialized; }
 
-	// Mirror reflections traced against the same TLAS, in place of SSR: colour from p_last_frame (SSR's
-	// last-frame buffer, mipmapped) where the reflected point was on screen. Writes p_output (RGBA16F,
-	// SSR's output at full resolution). p_world_to_last_clip: the last frame's corrected projection and view.
-	// p_shade_hits: where the reflected point was not on the last frame's screen (off screen or hidden),
+	// Reflections traced against the same TLAS, in place of SSR; writes SSR's output (RGBA16F, full size).
+	// Full size (trace_color invalid; rt-2, R-0408): one mirror ray a pixel, colour from last_frame (SSR's
+	// last-frame buffer, mipmapped) where the reflected point was on screen.
+	// Half size (R-0434): one ray per 2x2 pixels from the surface's GGX lobe into trace_color/trace_aux, then a
+	// temporal pass (history_*_in: last frame's, history_*_out: this frame's) and a depth- and normal-aware
+	// upsample into output. Only pixels rougher than roughness_cutoff are left out (the material mask).
+	// shade_hits: where the reflected point was not on the last frame's screen (off screen or hidden),
 	// shade the hit itself, as Apple's hybrid renderer does: the instance's albedo lit by the sun (a
-	// shadow ray from the hit) and the ambient light. p_to_light_world, p_sun_color, p_ambient: linear.
-	void trace_reflections(RID p_depth_texture, RID p_normal_roughness, RID p_last_frame, RID p_output, const Projection &p_projection, const Transform3D &p_camera, const Projection &p_world_to_last_clip, float p_max_distance, bool p_shade_hits = false, const Vector3 &p_to_light_world = Vector3(0, 1, 0), const Color &p_sun_color = Color(), const Color &p_ambient = Color(), float p_intensity = 1.0f);
+	// shadow ray from the hit) and the scene's ambient light (scene_data_ubo and radiance: the sky's light
+	// as the scene shader takes it; else ambient). to_light, sun_color, ambient: linear, world.
+	struct ReflectionInputs {
+		RID depth;
+		RID normal_roughness;
+		RID last_frame;
+		RID output;
+		Projection projection;
+		Transform3D camera;
+		Projection world_to_last_clip;
+		float max_distance = 1000.0;
+		uint32_t frame = 0;
+		bool shade_hits = false;
+		Vector3 to_light = Vector3(0, 1, 0);
+		Color sun_color;
+		Color ambient;
+		RID scene_data_ubo;
+		RID radiance;
+		float max_roughness_lod = 4.0;
+		float roughness_cutoff = 0.7;
+		float min_history_weight = 0.05;
+		RID trace_color; // Half size; invalid for the full-size path.
+		RID trace_aux;
+		RID dummy_aux;
+		RID history_color_in;
+		RID history_aux_in;
+		RID history_color_out;
+		RID history_aux_out;
+		bool history_valid = false;
+		bool camera_cut = false;
+		float intensity = 1.0f; // RENDER-PLAN-1: the drawing controller fades them in and out (0 to 1).
+	};
+	void trace_reflections(const ReflectionInputs &p_inputs);
 	bool is_reflections_ready() const { return reflections_pipeline.is_valid(); }
 
 	// Shadows of the local (omni and spot) lights, traced against the same TLAS: the share of their
@@ -320,6 +378,24 @@ private:
 		float depth_blend[4];
 	};
 
+	struct AOPushConstant {
+		float proj[4];
+		float depth_sun[4];
+		float cam_row0[4];
+		float cam_row1[4];
+		float cam_row2[4];
+		float light_dir_bias[4];
+		float rays[4];
+	};
+	static_assert(sizeof(AOPushConstant) == 112);
+	struct AOTemporalPushConstant {
+		float reproject[16];
+		float proj[4];
+		float depth_ab[4];
+		float shape[4];
+	};
+	static_assert(sizeof(AOTemporalPushConstant) == 112);
+
 	struct FilterPushConstant {
 		float projection_info[4];
 		float screen_size[2];
@@ -367,6 +443,7 @@ private:
 	RID ao_trace_pipeline;
 	RID ao_trace_query_pipeline;
 	RID ao_filter_pipeline;
+	RID ao_temporal_pipeline;
 	bool ao_initialized = false;
 	RtLocalShadowShaderRD local_shader;
 	RID local_version;
@@ -376,7 +453,10 @@ private:
 	RID reflections_version;
 	RID reflections_pipeline;
 	RID reflections_query_pipeline;
+	RID reflections_temporal_pipeline;
+	RID reflections_resolve_pipeline;
 	RID reflections_ubo;
+	static constexpr uint32_t REFLECTIONS_UBO_FLOATS = 16 * 3 + 4 * 8; // (the last vec4: the intensity)
 
 	// Reflection hit shading: an albedo per TLAS instance (its custom index), and texture averages.
 	struct MaterialEntry {
@@ -389,9 +469,17 @@ private:
 	};
 	static constexpr uint32_t MAX_MATERIAL_SLOTS = 4096;
 	HashMap<RID, MaterialEntry> materials;
-	HashMap<RID, int> texture_slots;
+	struct ProbeKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const Pair<RID, bool> &p_key) { return hash_murmur3_one_64(p_key.first.get_id() * 2 + (p_key.second ? 1 : 0)); }
+	};
+	HashMap<Pair<RID, bool>, int, ProbeKeyHasher> texture_slots;
+	struct Probe {
+		int slot = -1;
+		RID texture;
+		bool coverage = false;
+	};
 	uint32_t next_material_slot = 0;
-	LocalVector<Pair<int, RID>> pending_probes;
+	LocalVector<Probe> pending_probes;
 	LocalVector<float> albedo_table; // 4 floats per material index (GODOT-28; was one per instance).
 	RID instance_albedo_buffer;
 	uint32_t instance_albedo_capacity = 0;
@@ -508,6 +596,7 @@ private:
 	// RT-3 settings (rendering/raytracing/*), read once per frame. A change rebuilds the BLAS cache.
 	BitField<RD::AccelerationStructureFlagBits> blas_flags = RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT;
 	bool compaction = false;
+	uint32_t blas_lod = 0; // RT-REVISIT-B: rendering/raytracing/blas_lod.
 	bool tlas_refit = false;
 	int tlas_build_preference = 0;
 	uint32_t tlas_refits_in_row = 0;
@@ -572,6 +661,13 @@ private:
 	LocalVector<RD::AccelerationStructureInstance> slot_instances; // The TLAS's instances, by slot.
 	LocalVector<uint32_t> free_slots;
 	bool slots_enabled = false;
+	LocalVector<Transform3D> slot_motion; // RT-REVISIT-B: last frame's transform times this frame's inverse.
+	LocalVector<uint64_t> slot_motion_frame; // The frame slot_motion is for.
+	LocalVector<uint64_t> slot_unknown_frame; // The frame the slot started holding another caster.
+	LocalVector<float> motion_rows;
+	RID motion_buffer;
+	uint32_t motion_buffer_size = 0;
+	uint64_t motion_uploaded_frame = UINT64_MAX;
 	bool slots_dirty = false; // A slot changed since the last TLAS build or refit.
 	uint32_t slots_live = 0;
 	uint32_t slots_handed_out = 0; // Since the last full build.

@@ -3,6 +3,7 @@ mod cpu_import;
 mod input;
 #[cfg(all(test, unix))]
 mod matrix;
+mod pin;
 mod plan;
 mod windows;
 use serde_json::{json, Value};
@@ -169,6 +170,13 @@ fn main() -> io::Result<std::process::ExitCode> {
         .unwrap()
         .parent()
         .unwrap();
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("pin")) {
+        pin::dispatch(
+            &studio.join("engine"),
+            &env::args().skip(2).collect::<Vec<_>>(),
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut arguments = env::args_os().skip(1);
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("windows")) {
         windows::dispatch(env::args_os().skip(2))?;

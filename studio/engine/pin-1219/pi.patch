@@ -1,0 +1,358 @@
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.cpp b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+index 5534663698f05757c6bb4cf92848064f451467f7..116a9fd5943486f08db1b593dd5990b5eea1c620 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -67,6 +67,54 @@
+ 
+ #define PRINT_NATIVE_COMMANDS 0
+ 
++// Diagnostic only. Main-thread recording and submission are paired by command buffer.
++// A buffer recorded on another thread is reported as unknown.
++namespace {
++struct OnePassMarker {
++	String passes;
++	uint32_t calls = 0;
++	uint64_t elements = 0;
++	bool open = false;
++	void close() {
++		if (open) {
++			passes += vformat("/%d/%d", calls, elements);
++			calls = 0;
++			elements = 0;
++			open = false;
++		}
++	}
++};
++static int one_mark() {
++	static const String mode = OS::get_singleton()->get_environment("COMMAND_VK_MARK");
++	static const int level = mode == "1" ? 1 : mode == "full" ? 2 : 0;
++	return level;
++}
++struct OneHistory {
++	String lines[16];
++	uint32_t count = 0;
++	void add(const String &p_line, uint64_t p_frame) {
++		lines[count++ % 16] = p_line;
++		if (one_mark() == 2 || p_frame % 32 == 0) {
++			print_line(p_line);
++		}
++	}
++	void dump(const char *p_stage, uint32_t p_fence, int p_status) {
++		print_line(vformat("ONE_FAIL stage=%s us=%d fence=%d result=%d", p_stage, OS::get_singleton()->get_ticks_usec(), p_fence, p_status));
++		for (uint32_t i = count > 16 ? count - 16 : 0; i < count; ++i) {
++			print_line(lines[i % 16]);
++		}
++	}
++};
++static thread_local OneHistory one_history;
++static bool one_main(RenderingDeviceDriverVulkan *p_driver) {
++	return one_mark() && RD::get_singleton() && RD::get_singleton()->get_device_driver() == p_driver;
++}
++static thread_local HashMap<uint64_t, OnePassMarker> one_buffers;
++static uint32_t one_fence(VkFence p_fence) {
++	return p_fence ? hash_murmur3_one_64((uint64_t)p_fence) : 0;
++}
++} // namespace
++
+ // Enable the use of re-spirv for optimizing shaders after applying specialization constants.
+ #define RESPV_ENABLED 1
+ 
+@@ -3291,6 +3339,9 @@ Error RenderingDeviceDriverVulkan::fence_wait(FenceID p_fence) {
+ 	VkResult fence_status = vkGetFenceStatus(vk_device, fence->vk_fence);
+ 	if (fence_status == VK_NOT_READY) {
+ 		VkResult err = vkWaitForFences(vk_device, 1, &fence->vk_fence, VK_TRUE, UINT64_MAX);
++		if (err != VK_SUCCESS && one_main(this)) {
++			one_history.dump("wait", one_fence(fence->vk_fence), int(err));
++		}
+ 		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, FAILED, vformat("Couldn't wait for Vulkan fence (VkResult error %d).", err));
+ 	}
+ 
+@@ -3497,10 +3548,28 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
+ 		submit_info.signalSemaphoreCount = signal_semaphores.size();
+ 		submit_info.pSignalSemaphores = signal_semaphores.ptr();
+ 
++		if (one_main(this)) {
++			String passes;
++			for (uint32_t i = 0; i < p_cmd_buffers.size(); i++) {
++				OnePassMarker *mark = one_buffers.getptr(p_cmd_buffers[i].id);
++				if (mark) {
++					mark->close();
++					passes += mark->passes;
++				} else {
++					passes += " ?";
++				}
++			}
++			if (p_swap_chains.size() || !passes.is_empty()) {
++				one_history.add(vformat("ONE_SUBMIT frame=%d us=%d fence=%d chains=%d buffers=%d passes=%s", RD::get_singleton()->get_frames_drawn(), OS::get_singleton()->get_ticks_usec(), one_fence(vk_fence), p_swap_chains.size(), p_cmd_buffers.size(), passes), RD::get_singleton()->get_frames_drawn());
++			}
++		}
+ 		device_queue.submit_mutex.lock();
+ 		err = vkQueueSubmit(device_queue.queue, 1, &submit_info, vk_fence);
+ 		device_queue.submit_mutex.unlock();
+ 
++		if (err != VK_SUCCESS && one_main(this)) {
++			one_history.dump("submit", one_fence(vk_fence), int(err));
++		}
+ 		if (err == VK_ERROR_DEVICE_LOST) {
+ 			print_lost_device_info();
+ 			GraphicsRecovery::device_lost("lost");
+@@ -3717,6 +3786,9 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin(CommandBufferID p_cmd_buf
+ 	cmd_buf_begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+ 	cmd_buf_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+ 
++	if (one_mark()) {
++		one_buffers[(uint64_t)command_buffer] = OnePassMarker();
++	}
+ 	VkResult err = vkBeginCommandBuffer(command_buffer->vk_command_buffer, &cmd_buf_begin_info);
+ 	ERR_FAIL_COND_V_MSG(err, false, vformat("Couldn't begin Vulkan command buffer (VkResult error %d).", err));
+ 
+@@ -3739,6 +3811,9 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin_secondary(CommandBufferID
+ 	cmd_buf_begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+ 	cmd_buf_begin_info.pInheritanceInfo = &inheritance_info;
+ 
++	if (one_mark()) {
++		one_buffers[(uint64_t)command_buffer] = OnePassMarker();
++	}
+ 	VkResult err = vkBeginCommandBuffer(command_buffer->vk_command_buffer, &cmd_buf_begin_info);
+ 	ERR_FAIL_COND_V_MSG(err, false, vformat("Couldn't begin Vulkan command buffer (VkResult error %d).", err));
+ 
+@@ -5948,6 +6023,12 @@ void RenderingDeviceDriverVulkan::command_begin_render_pass(CommandBufferID p_cm
+ 	render_pass_begin.pClearValues = (const VkClearValue *)p_clear_values.ptr();
+ 
+ 	VkSubpassContents vk_subpass_contents = p_cmd_buffer_type == COMMAND_BUFFER_TYPE_PRIMARY ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
++	if (one_mark()) {
++		OnePassMarker &mark = one_buffers[(uint64_t)command_buffer];
++		mark.close();
++		mark.passes += vformat(" %dx%d", p_rect.size.x, p_rect.size.y);
++		mark.open = true;
++	}
+ 	vkCmdBeginRenderPass(command_buffer->vk_command_buffer, &render_pass_begin, vk_subpass_contents);
+ 
+ 	command_buffer->active_framebuffer = framebuffer;
+@@ -5997,6 +6078,12 @@ void RenderingDeviceDriverVulkan::command_end_render_pass(CommandBufferID p_cmd_
+ void RenderingDeviceDriverVulkan::command_next_render_subpass(CommandBufferID p_cmd_buffer, CommandBufferType p_cmd_buffer_type) {
+ 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+ 	VkSubpassContents vk_subpass_contents = p_cmd_buffer_type == COMMAND_BUFFER_TYPE_PRIMARY ? VK_SUBPASS_CONTENTS_INLINE : VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
++	if (one_mark()) {
++		OnePassMarker &mark = one_buffers[(uint64_t)command_buffer];
++		mark.close();
++		mark.passes += "+";
++		mark.open = true;
++	}
+ 	vkCmdNextSubpass(command_buffer->vk_command_buffer, vk_subpass_contents);
+ }
+ 
+@@ -6086,11 +6173,21 @@ void RenderingDeviceDriverVulkan::command_bind_render_uniform_sets(CommandBuffer
+ 
+ void RenderingDeviceDriverVulkan::command_render_draw(CommandBufferID p_cmd_buffer, uint32_t p_vertex_count, uint32_t p_instance_count, uint32_t p_base_vertex, uint32_t p_first_instance) {
+ 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
++	if (one_mark()) {
++		OnePassMarker &mark = one_buffers[(uint64_t)command_buffer];
++		mark.calls++;
++		mark.elements += uint64_t(p_vertex_count) * p_instance_count;
++	}
+ 	vkCmdDraw(command_buffer->vk_command_buffer, p_vertex_count, p_instance_count, p_base_vertex, p_first_instance);
+ }
+ 
+ void RenderingDeviceDriverVulkan::command_render_draw_indexed(CommandBufferID p_cmd_buffer, uint32_t p_index_count, uint32_t p_instance_count, uint32_t p_first_index, int32_t p_vertex_offset, uint32_t p_first_instance) {
+ 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
++	if (one_mark()) {
++		OnePassMarker &mark = one_buffers[(uint64_t)command_buffer];
++		mark.calls++;
++		mark.elements += uint64_t(p_index_count) * p_instance_count;
++	}
+ 	vkCmdDrawIndexed(command_buffer->vk_command_buffer, p_index_count, p_instance_count, p_first_index, p_vertex_offset, p_first_instance);
+ }
+ 
+diff --git a/servers/rendering/renderer_rd/effects/copy_effects.cpp b/servers/rendering/renderer_rd/effects/copy_effects.cpp
+index c889043d07e5f8176a97c6a4186d5ab8b13339ae..45e0fd854e3742b81b43e45432b83dd5787b594b 100644
+--- a/servers/rendering/renderer_rd/effects/copy_effects.cpp
++++ b/servers/rendering/renderer_rd/effects/copy_effects.cpp
+@@ -649,6 +649,10 @@ void CopyEffects::copy_to_atlas_fb(RID p_source_rd_texture, RID p_dest_framebuff
+ }
+ 
+ void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y, bool p_force_luminance, bool p_alpha_to_zero, bool p_srgb, RID p_secondary, bool p_multiview, bool p_alpha_to_one, bool p_linear, bool p_normal, const Rect2 &p_src_rect, float p_linear_luminance_multiplier, bool p_bilinear_filtering, CopyToFbFlagMode p_flag_mode) {
++	copy_to_fb_rect_load(false, p_source_rd_texture, p_dest_framebuffer, p_rect, p_flip_y, p_force_luminance, p_alpha_to_zero, p_srgb, p_secondary, p_multiview, p_alpha_to_one, p_linear, p_normal, p_src_rect, p_linear_luminance_multiplier, p_bilinear_filtering, p_flag_mode);
++}
++
++void CopyEffects::copy_to_fb_rect_load(bool p_overwrite, RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y, bool p_force_luminance, bool p_alpha_to_zero, bool p_srgb, RID p_secondary, bool p_multiview, bool p_alpha_to_one, bool p_linear, bool p_normal, const Rect2 &p_src_rect, float p_linear_luminance_multiplier, bool p_bilinear_filtering, CopyToFbFlagMode p_flag_mode) {
+ 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+ 	ERR_FAIL_NULL(uniform_set_cache);
+ 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+@@ -705,7 +709,16 @@ void CopyEffects::copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffe
+ 	RID shader = copy_to_fb.shader.version_get_shader(copy_to_fb.shader_version, mode);
+ 	ERR_FAIL_COND(shader.is_null());
+ 
+-	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_rect);
++	const bool discard_previous = p_overwrite && !p_multiview && p_secondary.is_null() && p_rect.position == Point2i() &&
++			Size2(p_rect.size) == RD::get_singleton()->framebuffer_get_size(p_dest_framebuffer);
++	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dest_framebuffer, discard_previous ? RD::DRAW_IGNORE_COLOR_0 : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_rect);
++	if (discard_previous) {
++		static bool reported = false;
++		if (!reported) {
++			print_line(vformat("ONE_OVERWRITE scaled_target=%s load=ignore", p_rect.size));
++			reported = true;
++		}
++	}
+ 	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, copy_to_fb.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dest_framebuffer)));
+ 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_rd_texture), 0);
+ 	if (p_secondary.is_valid()) {
+diff --git a/servers/rendering/renderer_rd/effects/copy_effects.h b/servers/rendering/renderer_rd/effects/copy_effects.h
+index ab4135af494c9faec5e9e58ed7866437501d07be..07e2d7b2e64adcba3208f0aec059afe9eb87d15c 100644
+--- a/servers/rendering/renderer_rd/effects/copy_effects.h
++++ b/servers/rendering/renderer_rd/effects/copy_effects.h
+@@ -381,6 +381,7 @@ public:
+ 	void copy_depth_to_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y = false);
+ 	void copy_depth_to_rect_and_linearize(RID p_source_rd_texture, RID p_dest_texture, const Rect2i &p_rect, bool p_flip_y, float p_z_near, float p_z_far);
+ 	void copy_r32f_to_depth_fb(RID p_source_r32f, RID p_dest_depth_framebuffer, const Rect2i &p_rect);
++	void copy_to_fb_rect_load(bool p_overwrite, RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y, bool p_force_luminance, bool p_alpha_to_zero, bool p_srgb, RID p_secondary, bool p_multiview, bool p_alpha_to_one, bool p_linear, bool p_normal, const Rect2 &p_src_rect, float p_linear_luminance_multiplier, bool p_bilinear_filtering, CopyToFbFlagMode p_flag_mode);
+ 	void copy_to_fb_rect(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2i &p_rect, bool p_flip_y = false, bool p_force_luminance = false, bool p_alpha_to_zero = false, bool p_srgb = false, RID p_secondary = RID(), bool p_multiview = false, bool alpha_to_one = false, bool p_linear = false, bool p_normal = false, const Rect2 &p_src_rect = Rect2(), float p_linear_luminance_multiplier = 1.0, bool p_bilinear_filtering = true, CopyToFbFlagMode p_flag_mode = COPY_TO_FB_FLAG_MODE_NONE);
+ 	void copy_timing_heatmap_to_fb(RID p_source_texture, RID p_dest_framebuffer, const Rect2i &p_rect, float p_max_ticks, float p_opacity, bool p_linear);
+ 	void copy_to_atlas_fb(RID p_source_rd_texture, RID p_dest_framebuffer, const Rect2 &p_uv_rect, RD::DrawListID p_draw_list, bool p_flip_y = false, bool p_panorama = false);
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 4d8595076aabce13b6863116a222ff0006f74c5e..19fd530e0d0c56d57295cc0c940bc1cd183d30c1 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -3403,7 +3403,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 					RD::FramebufferPass blit_pass;
+ 					blit_pass.color_attachments.push_back(0);
+ 					RID blit_fb = FramebufferCacheRD::get_singleton()->get_cache_multipass(Vector<RID>{ blit_storage->render_target_get_rd_texture(rb->get_render_target()) }, Vector<RD::FramebufferPass>{ blit_pass }, 1);
+-					copy_effects->copy_to_fb_rect(one_post_target, blit_fb, Rect2i(Point2i(), rb->get_target_size()), false, false, false, false, RID(), false, false, false, false, Rect2(), 1.0, rb->get_scaling_3d_mode() != RSE::VIEWPORT_SCALING_3D_MODE_NEAREST);
++					static const bool overwrite = OS::get_singleton()->get_environment("COMMAND_PI_OVERWRITE") == "1";
++					const bool full_scaled = overwrite && adaptive && rb->get_target_size() == Size2i(1920, 1080) && rb->get_internal_size() == Size2i(1280, 720);
++					copy_effects->copy_to_fb_rect_load(full_scaled, one_post_target, blit_fb, Rect2i(Point2i(), rb->get_target_size()), false, false, false, false, RID(), false, false, false, false, Rect2(), 1.0, rb->get_scaling_3d_mode() != RSE::VIEWPORT_SCALING_3D_MODE_NEAREST, RendererRD::CopyEffects::COPY_TO_FB_FLAG_MODE_NONE);
+ 					RD::get_singleton()->draw_command_end_label();
+ 				}
+ 			} else {
+diff --git a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+index 92392c285c04b37de735e228a3bd6382d63f3edf..b232578a412b4ea882d8e236d7424804dafd42b0 100644
+--- a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+@@ -2107,9 +2107,9 @@ int32_t MaterialStorage::global_shader_uniform_get_buffer_index(const StringName
+ int32_t MaterialStorage::global_shader_parameters_instance_allocate(RID p_instance) {
+ 	ERR_FAIL_COND_V(global_shader_uniforms.instance_buffer_pos.has(p_instance), -1);
+ 	int32_t pos = _global_shader_uniform_allocate(ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES);
+-	global_shader_uniforms.instance_buffer_pos[p_instance] = pos; //save anyway
+-	global_shader_uniforms.instance_version++;
+ 	ERR_FAIL_COND_V_MSG(pos < 0, -1, "Too many instances using shader instance variables. Increase buffer size in Project Settings.");
++	global_shader_uniforms.instance_buffer_pos[p_instance] = pos;
++	global_shader_uniforms.instance_version++;
+ 	global_shader_uniforms.buffer_usage[pos].elements = ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES;
+ 	return pos;
+ }
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index 2fb7d63f5f0f8001fc3a1faaca9bc39dcb0758c2..3d168caeec7e106b0c9e63da58a62bc066db7874 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -159,7 +159,10 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
+ 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
+ 
+ 	render_target = p_config->get_render_target();
+-	force_hdr = texture_storage->render_target_is_using_hdr(render_target);
++	// The packed One color buffer cannot carry clear alpha through tonemapping.
++	// Keep the target's output encoding, but give transparent views an RGBA intermediate.
++	force_hdr = texture_storage->render_target_is_using_hdr(render_target) ||
++			(preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
+ 
+ 	target_size = p_config->get_target_size();
+ 	internal_size = p_config->get_internal_size();
+diff --git a/servers/rendering/renderer_viewport.cpp b/servers/rendering/renderer_viewport.cpp
+index 812be846d10bf61f88419e61b5e8806e5faa1a3b..8df5c3943da53315f0db9f35b4e304acf5a49989 100644
+--- a/servers/rendering/renderer_viewport.cpp
++++ b/servers/rendering/renderer_viewport.cpp
+@@ -1491,6 +1491,7 @@ void RendererViewport::viewport_set_transparent_background(RID p_viewport, bool
+ 
+ 	RSG::texture_storage->render_target_set_transparent(viewport->render_target, p_enabled);
+ 	viewport->transparent_bg = p_enabled;
++	_configure_3d_render_buffers(viewport);
+ }
+ 
+ void RendererViewport::viewport_set_global_canvas_transform(RID p_viewport, const Transform2D &p_transform) {
+diff --git a/servers/rendering/rendering_device.cpp b/servers/rendering/rendering_device.cpp
+index 5c36e30d75f91cbcee86b638289439543ac66291..720777d9daaa9065aa37c70b78c054cd40969e29 100644
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -2097,6 +2097,13 @@ RID RenderingDevice::texture_buffer_create(uint32_t p_size_elements, DataFormat
+ RID RenderingDevice::texture_create(const TextureFormat &p_format, const TextureView &p_view, const Vector<Vector<uint8_t>> &p_data) {
+ 	// Some adjustments will happen.
+ 	TextureFormat format = p_format;
++	// Pi-only kit. V3DV partial uploads may use a render job up to the
++	// image endpoint even on a texture created without attachment usage.
++	const uint64_t max_w = MIN(uint64_t(7680), uint64_t(driver->limit_get(LIMIT_MAX_FRAMEBUFFER_WIDTH)));
++	const uint64_t max_h = MIN(uint64_t(7680), uint64_t(driver->limit_get(LIMIT_MAX_FRAMEBUFFER_HEIGHT)));
++	ERR_FAIL_COND_V_MSG(format.width > max_w || format.height > max_h, RID(),
++			vformat("PI_TEXTURE_REFUSED %dx%d limit=%dx%d", format.width, format.height, max_w, max_h));
++
+ 
+ 	if (format.shareable_formats.size()) {
+ 		ERR_FAIL_COND_V_MSG(!format.shareable_formats.has(format.format), RID(),
+@@ -2404,6 +2411,13 @@ RID RenderingDevice::texture_create_shared(const TextureView &p_view, RID p_with
+ }
+ 
+ RID RenderingDevice::texture_create_from_extension(TextureType p_type, DataFormat p_format, TextureSamples p_samples, BitField<RenderingDevice::TextureUsageBits> p_usage, uint64_t p_image, uint64_t p_width, uint64_t p_height, uint64_t p_depth, uint64_t p_layers, uint64_t p_mipmaps) {
++	// Pi-only kit. V3DV partial uploads may use a render job up to the
++	// image endpoint even on a texture created without attachment usage.
++	const uint64_t max_w = MIN(uint64_t(7680), uint64_t(driver->limit_get(LIMIT_MAX_FRAMEBUFFER_WIDTH)));
++	const uint64_t max_h = MIN(uint64_t(7680), uint64_t(driver->limit_get(LIMIT_MAX_FRAMEBUFFER_HEIGHT)));
++	ERR_FAIL_COND_V_MSG(p_width > max_w || p_height > max_h, RID(),
++			vformat("PI_TEXTURE_REFUSED %dx%d limit=%dx%d", p_width, p_height, max_w, max_h));
++
+ 	// This method creates a texture object using a VkImage created by an extension, module or other external source (OpenXR uses this).
+ 
+ 	Texture texture;
+@@ -2841,6 +2855,10 @@ Error RenderingDevice::texture_update(RID p_texture, uint32_t p_layer, const Vec
+ 	uint32_t block_size = get_compressed_image_format_block_byte_size(texture->format);
+ 
+ 	uint32_t region_size = texture_upload_region_size_px;
++	// Pi 5 experiment. V3DV may create one render job per update region.
++	// Keep compressed, pitched fallback, and multidimensional layouts unchanged.
++	static const bool whole_rows = OS::get_singleton()->get_environment("COMMAND_PI_WHOLE_ROWS") == "1";
++	const bool try_rows = whole_rows && block_w == 1 && block_h == 1 && pixel_size && texture->depth == 1 && texture->mipmaps == 1;
+ 
+ 	const uint8_t *read_ptr = p_data.ptr();
+ 
+@@ -2862,15 +2880,30 @@ Error RenderingDevice::texture_update(RID p_texture, uint32_t p_layer, const Vec
+ 		const uint8_t *read_ptr_mipmap = read_ptr + mipmap_offset;
+ 		tight_mip_size = image_total - mipmap_offset;
+ 
++		uint32_t tile_w = region_size;
++		uint32_t tile_h = region_size;
++		if (try_rows && region_size && width == logic_width && height == logic_height && (width > region_size || height > region_size)) {
++			const uint32_t row_step = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP);
++			const uint32_t row_pitch = STEPIFY(width * pixel_size, row_step);
++			// _staging_buffer_allocate requires a non-segmented request strictly smaller than a block.
++			if (row_pitch && row_pitch < upload_staging_buffers.block_size) {
++				const uint32_t rows = MIN(height, (upload_staging_buffers.block_size - 1) / row_pitch);
++				const uint32_t old_regions = ((width + region_size - 1) / region_size) * ((height + region_size - 1) / region_size);
++				if ((height + rows - 1) / rows < old_regions) {
++					tile_w = width;
++					tile_h = rows;
++				}
++			}
++		}
+ 		for (uint32_t z = 0; z < depth; z++) {
+ 			const uint8_t *read_ptr_mipmap_layer = read_ptr_mipmap + (tight_mip_size / depth) * z;
+-			for (uint32_t y = 0; y < height; y += region_size) {
+-				for (uint32_t x = 0; x < width; x += region_size) {
+-					uint32_t region_w = MIN(region_size, width - x);
+-					uint32_t region_h = MIN(region_size, height - y);
++			for (uint32_t y = 0; y < height; y += tile_h) {
++				for (uint32_t x = 0; x < width; x += tile_w) {
++					uint32_t region_w = MIN(tile_w, width - x);
++					uint32_t region_h = MIN(tile_h, height - y);
+ 
+-					uint32_t region_logic_w = MIN(region_size, logic_width - x);
+-					uint32_t region_logic_h = MIN(region_size, logic_height - y);
++					uint32_t region_logic_w = MIN(tile_w, logic_width - x);
++					uint32_t region_logic_h = MIN(tile_h, logic_height - y);
+ 
+ 					uint32_t region_pitch = get_compressed_image_format_pixels_shifted(texture->format, region_w * pixel_size * block_w);
+ 					uint32_t pitch_step = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_DATA_ROW_PITCH_STEP);
+@@ -9512,6 +9545,7 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
+ 
+ 	texture_upload_region_size_px = GLOBAL_GET("rendering/rendering_device/staging_buffer/texture_upload_region_size_px");
+ 	texture_upload_region_size_px = Math::nearest_power_of_2_templated(texture_upload_region_size_px);
++	print_line(vformat("PI_TEXTURE_BOUNDS max=7680 framebuffer=%dx%d block=%d whole_rows=%s", driver->limit_get(LIMIT_MAX_FRAMEBUFFER_WIDTH), driver->limit_get(LIMIT_MAX_FRAMEBUFFER_HEIGHT), upload_staging_buffers.block_size, OS::get_singleton()->get_environment("COMMAND_PI_WHOLE_ROWS")));
+ 
+ 	texture_download_region_size_px = GLOBAL_GET("rendering/rendering_device/staging_buffer/texture_download_region_size_px");
+ 	texture_download_region_size_px = Math::nearest_power_of_2_templated(texture_download_region_size_px);

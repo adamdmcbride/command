@@ -30,6 +30,8 @@
 
 #include "shader_rd.h"
 
+#include "core/os/low_priority.h"
+
 #include "core/config/engine.h"
 #include "core/io/compression.h"
 #include "core/io/dir_access.h"
@@ -436,6 +438,7 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 }
 
 void ShaderRD::_compile_variant_task(uint32_t p_variant, CompileData p_data) {
+	ScopedLowThreadPriority low;
 	_compile_variant(p_variant, p_data);
 	compilations_in_flight.decrement();
 }

@@ -419,6 +419,9 @@ if(PROJECT_IS_TOP_LEVEL)
 	add_executable(barsim_tests tests/test_core.cpp)
 	target_link_libraries(barsim_tests PRIVATE barsim_core barsim_game_ext)
 
+	add_executable(barsim_los_bench EXCLUDE_FROM_ALL tests/los_bench.cpp)
+	target_link_libraries(barsim_los_bench PRIVATE barsim_core)
+
 	# the frame's systems: order and declarations (tests/data/systems.txt)
 	add_executable(barsim_systems_tests tests/test_systems.cpp)
 	target_link_libraries(barsim_systems_tests PRIVATE barsim_core)
@@ -481,6 +484,9 @@ if(PROJECT_IS_TOP_LEVEL)
 	target_include_directories(barsim_published_tests PRIVATE godot)
 	target_link_libraries(barsim_published_tests PRIVATE barsim_core)
 
+	add_executable(barsim_fx_colormap_tests tests/test_fx_colormap.cpp)
+	add_executable(barsim_fx_expression_tests tests/test_fx_expression.cpp)
+
 	add_executable(barsim_cores tools/cores.cpp)
 	target_link_libraries(barsim_cores PRIVATE barsim_core)
 
@@ -507,6 +513,8 @@ if(PROJECT_IS_TOP_LEVEL)
 	enable_testing()
 	add_test(NAME machine_state_tests COMMAND machine_state_tests)
 	add_test(NAME barsim_published_tests COMMAND barsim_published_tests)
+	add_test(NAME barsim_fx_colormap_tests COMMAND barsim_fx_colormap_tests)
+	add_test(NAME barsim_fx_expression_tests COMMAND barsim_fx_expression_tests)
 	add_test(NAME barsim_group_path_tests COMMAND barsim_group_path_tests)
 	add_test(NAME barsim_lowend_tests COMMAND barsim_lowend_tests)
 	add_test(NAME barsim_tests COMMAND barsim_tests)

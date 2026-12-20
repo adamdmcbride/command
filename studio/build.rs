@@ -139,17 +139,17 @@ fn box3d(room: &Path) {
     going.into_iter().for_each(end);
     let library = room.join("libbox3d.a");
     let _ = std::fs::remove_file(&library);
-    // Index COFF with the same target archiver. Apple's ranlib can silently discard every member.
-    let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
-    let ar = if windows {
-        println!("cargo:rerun-if-env-changed=AR");
-        std::env::var_os("AR").expect("set AR to the Windows target archiver (see build.sh)")
-    } else {
-        std::env::var("AR").unwrap_or_else(|_| "ar".into()).into()
-    };
-    let made = Command::new(&ar).arg(if windows { "-qcs" } else { "-qcS" }).arg(&library).args(&objects).status();
+    // Linux and Windows must index with the target archiver. Apple's ranlib can discard foreign members.
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let index = matches!(os.as_str(), "linux" | "windows");
+    println!("cargo:rerun-if-env-changed=AR");
+    let ar = std::env::var_os("AR").unwrap_or_else(|| {
+        assert!(os != "windows", "set AR to the Windows target archiver (see build.sh)");
+        "ar".into()
+    });
+    let made = Command::new(&ar).arg(if index { "-qcs" } else { "-qcS" }).arg(&library).args(&objects).status();
     assert!(made.is_ok_and(|done| done.success()), "ar could not make {}", library.display());
-    if windows {
+    if index {
         let list = Command::new(&ar).arg("t").arg(&library).output().expect("list Box3D archive");
         let names = std::str::from_utf8(&list.stdout).expect("Box3D member names");
         assert!(list.status.success() && names.lines().eq(objects.iter().map(|p| p.file_name().unwrap().to_str().unwrap())),

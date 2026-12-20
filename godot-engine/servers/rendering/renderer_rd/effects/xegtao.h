@@ -52,6 +52,11 @@ public:
 		float fade_to = 2e30f;
 		int slices = 2; // Intel's presets (slices x steps): low 1x2, medium 2x2, high 3x3, ultra 9x3.
 		int steps = 2;
+		// R-0434: the visibility-bitmask variant (thin occluders of this thickness, in world units).
+		bool bitmask = false;
+		float thickness = 1.0;
+		// R-0412/R-0439 item 11: the depth-aware blur's half-width in pixels (0: none; O3DE Atom's SSAO blur).
+		int blur = 0;
 	};
 
 	XeGTAO();
@@ -61,7 +66,9 @@ public:
 
 	// p_depth_mips: R32F, full size, 5 mips. p_working_ao, p_working_edges: R8, full size.
 	// p_output: SSAO's R8 texture. p_noise_index: 0 without TAA (a still pattern).
-	void process(RID p_depth_texture, RID p_normal_roughness, const RID *p_depth_mip_slices, RID p_depth_mips, RID p_working_ao, RID p_working_edges, RID p_output, const Projection &p_projection, float p_z_far, const Settings &p_settings, uint32_t p_noise_index);
+	// p_output_specular (R-0434): an RG8 texture for AO and the bent normals' specular occlusion (p_working_ao
+	// then RG8 too); invalid: none.
+	void process(RID p_depth_texture, RID p_normal_roughness, const RID *p_depth_mip_slices, RID p_depth_mips, RID p_working_ao, RID p_working_edges, RID p_output, const Projection &p_projection, float p_z_far, const Settings &p_settings, uint32_t p_noise_index, RID p_output_specular = RID(), RID p_working_blur = RID());
 
 private:
 	struct PushConstant {
@@ -81,14 +88,19 @@ private:
 		float fade_from;
 		float fade_to;
 		float pad;
+		float extra[4]; // flags (1: bitmask), thickness, blur half-width, blur direction.
 	};
-	static_assert(sizeof(PushConstant) == 96);
+	static_assert(sizeof(PushConstant) == 112);
 
 	XegtaoShaderRD shader;
 	RID shader_version;
 	RID prefilter_pipeline;
 	RID main_pipeline;
 	RID denoise_pipeline;
+	RID main_so_pipeline;
+	RID denoise_so_pipeline;
+	RID blur_pipeline;
+	RID blur_so_pipeline;
 	RID point_sampler;
 	bool ready = false;
 };

@@ -117,8 +117,6 @@ public:
 
 private:
 	void LosAdd(SLosInstance& instance) const;
-	void UnsafeLosAdd(SLosInstance& instance) const;
-	void SafeLosAdd(SLosInstance& instance) const;
 	void AddSquaresToInstance(SLosInstance& li, const std::vector<char>& losRaySquares) const;
 
 	int mapx = 0, mapy = 0;

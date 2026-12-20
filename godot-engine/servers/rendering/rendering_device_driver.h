@@ -1015,6 +1015,11 @@ public:
 	virtual uint64_t api_trait_get(ApiTrait p_trait);
 	virtual bool has_feature(Features p_feature) = 0;
 
+	struct Tasks {
+		SafeNumeric<uint64_t> draw, compute, ray, transfer, callback, control;
+		SafeNumeric<uint64_t> tile, split, subpass, post, fsr2;
+	} tasks;
+
 	// Native hand-off: a job recorded by the system's own graphics API inside this
 	// driver's command buffer (Command's Mesa layer: a Metal job in a Vulkan one).
 	typedef void (*NativeHandoffCallback)(void *p_device, void *p_command_buffer, void *p_compiler, void *p_fence, void *p_userdata);

@@ -1,0 +1,67 @@
+# Studio fork bf7a302aab
+
+The source pin is `bf7a302aabfaa41db70fdedf4886caa06d63923c` from
+the private Godot mirror, branch `claude/pin-1219`. The integration
+branch is `codex/switch-bf7a-1219`. Building a kit, qualifying a
+signed Studio bundle, and selecting it on a machine are separate steps.
+
+## Build
+
+Use a dedicated clean Git checkout at the exact revision. Run
+`/path/to/Command-Engine/studio/engine/kit.sh mac` there, or select
+`linux`, `pi`, `windows`, `ios`, `ios-simulator`, `tvos` or
+`tvos-simulator`. Keep the voxel checkout next to Godot. Supply the
+platform prerequisites in the parent README and an offline Cargo cache
+for studio-host. The helper embeds the checkout path, so its Cargo target stays with Studio. Use fresh Windows objects. The script owns command_module
+and bin. Never point it at a development checkout.
+
+The host builds a private index from the pin, checks the patch digests
+and compares the complete result with the reviewed tree in [trees](trees).
+Only then does it apply the combined delta. The exit trap verifies the
+patched files and restores the originals. If interrupted, preserve any
+concurrent changes. In the same checkout use the built program
+`/path/to/Command-Engine/studio/target/kit-maker/debug/studio-host pin verify mac`, then `pin restore mac`
+with the same platform. On mismatch, save a diff and inspect it before
+starting a new checkout. The caller's staging area stays separate.
+
+A successful build writes engine.pin beside the engine archive or object.
+It records the fork and effective tree plus a SHA-256 digest of the build
+inputs and outputs. The Pi digest also covers the compiler target.
+Studio build.sh checks this record before linking. Do not transfer an
+older kit by renaming it. The ordinary standalone Godot link can report
+missing Studio symbols while extracting the kit. Require the final Studio
+link and tests.
+
+## Composition and rollback
+
+The port reconciles the integrated RT fork with the fully patched old
+source, using a0e11c098e as the shared state. It retains SGSR once,
+the combined light lists, the visible mip request and the MetalFX params
+fix. The screen copy preserves the layout pointer and treats texelFetch
+as a possible mip reader. The Mac delta retains the conservative handoff.
+Windows retains the Intel ray tracing guard. The Pi delta includes the
+allocator, marker, transparency and overwrite changes. The common patch
+releases active streams after mixer shutdown on all platforms.
+The lean TAA patch follows SGSR. Mac and Windows launch hooks are
+included in the tree identities.
+
+R-0453 keeps full-size traced reflections and four AO rays per frame.
+Half-size reflections and temporal AO remain available with explicit
+project settings. The lighting fixture requests traced shadows, AO,
+reflections and DDGI. Use a private copy with an empty global script
+class cache, a fixed 960 × 540 view, 60 simulation steps per second,
+36 frames, and GODOT_RT_SUN_STATS=1 with GODOT_RT_SUN_STATS_EVERY=4.
+Verify the selected driver, casters, BLAS count and images. Compare
+with an identical run on 13c17c4d7 and with a repeat on the same GPU.
+A raster fallback does not establish hardware RT.
+
+Run the local source cycle from the Command Engine checkout.
+
+```sh
+COMMAND_FORK_SOURCE=/path/to/git-checkout cargo test --locked --offline \
+  --manifest-path studio/engine/host/Cargo.toml --test pin -- --ignored
+```
+
+The 13c17c4d7 overlay tools and test fixture remain available for old
+builds. For rollback, use the entire older Engine revision, matching
+Godot checkout, kit, signed bundle and receipt together.

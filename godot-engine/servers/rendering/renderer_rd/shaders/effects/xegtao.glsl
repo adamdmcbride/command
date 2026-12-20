@@ -33,6 +33,20 @@
 // +z-forward space); normals from Godot's normal-roughness buffer; the denoiser reads its 3x3
 // neighbourhood with texel fetches instead of gathers (the same weights); one denoise pass, which
 // writes Godot's SSAO texture. Off-centre projections are honoured.
+//
+// Additions (Command, R-0434):
+// - Flag 1: the visibility-bitmask variant ("Screen Space Indirect Lighting with Visibility Bitmask",
+//   Therrien, Levesque, Gilet 2023): each sample is an occluder of a set thickness, marking the 32 sectors of
+//   the slice's half-disc it covers, instead of raising a horizon behind which all is dark. Thin things (masts,
+//   legs, trunks) shade only what they hide. The visibility sums the free sectors by the same cosine weight as
+//   GTAO's integral, so an open surface comes out as with GTAO.
+// - SPECULAR_OCCLUSION: XeGTAO's bent normals (Intel's per-slice formula; with the bitmask, the free
+//   sectors' mean direction), and from them the specular occlusion of the cone-cone intersection Godot's
+//   scene shader uses for bent normal maps (Activision, "Practical Real-Time Strategies...", 2016), in a
+//   second channel the scene shader multiplies its reflected light by.
+// - MODE_BLUR (R-0412/R-0439 item 11, after O3DE Atom's SSAO blur): a separable depth-aware Gaussian before
+//   Intel's denoise, horizontal then vertical, of half-width extra.z pixels; a neighbour counts less the
+//   further its view depth is from the centre's, so the shade does not bleed over edges.
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 #define XE_GTAO_PI 3.1415926535897932384626433832795
@@ -63,6 +77,8 @@ layout(push_constant, std430) uniform Params {
 	float fade_from; // View depth where it starts fading out, as SSAO's fadeout (Godot).
 	float fade_to; // View depth where it is gone.
 	float pad0;
+	vec4 extra; // x = flags (1: visibility bitmask); y = the bitmask's occluder thickness (world units);
+	// z = the blur's half-width (pixels); w = the blur's direction (0 across, 1 down).
 }
 params;
 
@@ -162,7 +178,11 @@ void main() {
 
 layout(set = 0, binding = 0) uniform sampler2D viewspace_depths; // Mips 0 to 4, point sampled.
 layout(set = 0, binding = 1) uniform sampler2D normal_roughness_buffer;
+#ifdef SPECULAR_OCCLUSION
+layout(rg8, set = 0, binding = 2) uniform restrict writeonly image2D out_working_ao; // AO, specular occlusion.
+#else
 layout(r8, set = 0, binding = 2) uniform restrict writeonly image2D out_working_ao;
+#endif
 layout(r8, set = 0, binding = 3) uniform restrict writeonly image2D out_working_edges;
 
 // XeGTAO's view space: x right, y up, z forward (positive). Godot's corrected projection maps pixel
@@ -243,6 +263,9 @@ void main() {
 		imageStore(out_working_ao, pix_coord, vec4(1.0 / XE_GTAO_OCCLUSION_TERM_SCALE));
 		return;
 	}
+	const bool bitmask = (uint(params.extra.x) & 1u) != 0u;
+	const float thickness = params.extra.y;
+	vec3 bent_normal = vec3(0.0);
 
 	// Godot's view-space normal (y up, -z forward) into XeGTAO's space (z forward).
 	vec3 n_godot = normalize(texelFetch(normal_roughness_buffer, pix_coord, 0).xyz * 2.0 - 1.0);
@@ -302,6 +325,7 @@ void main() {
 		const float low_horizon_cos1 = cos(n - XE_GTAO_PI_HALF);
 		float horizon_cos0 = low_horizon_cos0;
 		float horizon_cos1 = low_horizon_cos1;
+		uint occluded = 0u; // Bitmask: the sectors of the half-disc around the normal, from n - pi/2 up.
 
 		for (float s_step = 0.0; s_step < steps_per_slice; s_step++) {
 			// R1 sequence.
@@ -340,32 +364,142 @@ void main() {
 			float weight0 = clamp(falloff_base0 * falloff_mul + falloff_add, 0.0, 1.0);
 			float weight1 = clamp(falloff_base1 * falloff_mul + falloff_add, 0.0, 1.0);
 
-			float shc0 = dot(sample_horizon_vec0, view_vec);
-			float shc1 = dot(sample_horizon_vec1, view_vec);
-			shc0 = mix(low_horizon_cos0, shc0, weight0);
-			shc1 = mix(low_horizon_cos1, shc1, weight1);
+			if (bitmask) {
+				// Front and back of each sample (the back a thickness behind it, away from the camera), as signed
+				// angles from the view vector (side 0 positive), then as parts of the half-disc around n.
+				vec3 back0 = sample_delta0 - view_vec * thickness;
+				vec3 back1 = sample_delta1 - view_vec * thickness;
+				vec2 a0 = vec2(fast_acos(clamp(dot(sample_horizon_vec0, view_vec), -1.0, 1.0)), fast_acos(clamp(dot(normalize(back0), view_vec), -1.0, 1.0)));
+				vec2 a1 = -vec2(fast_acos(clamp(dot(sample_horizon_vec1, view_vec), -1.0, 1.0)), fast_acos(clamp(dot(normalize(back1), view_vec), -1.0, 1.0)));
+				vec2 u0 = clamp((a0 - n + XE_GTAO_PI_HALF) / XE_GTAO_PI, 0.0, 1.0);
+				vec2 u1 = clamp((a1 - n + XE_GTAO_PI_HALF) / XE_GTAO_PI, 0.0, 1.0);
+				if (weight0 > 0.0) {
+					uint first = uint(min(u0.x, u0.y) * 32.0);
+					uint count = uint(ceil(abs(u0.y - u0.x) * 32.0));
+					occluded |= (count >= 32u ? 0xFFFFFFFFu : ((1u << count) - 1u)) << min(first, 31u);
+				}
+				if (weight1 > 0.0) {
+					uint first = uint(min(u1.x, u1.y) * 32.0);
+					uint count = uint(ceil(abs(u1.y - u1.x) * 32.0));
+					occluded |= (count >= 32u ? 0xFFFFFFFFu : ((1u << count) - 1u)) << min(first, 31u);
+				}
+			} else {
+				float shc0 = dot(sample_horizon_vec0, view_vec);
+				float shc1 = dot(sample_horizon_vec1, view_vec);
+				shc0 = mix(low_horizon_cos0, shc0, weight0);
+				shc1 = mix(low_horizon_cos1, shc1, weight1);
 
-			horizon_cos0 = max(horizon_cos0, shc0);
-			horizon_cos1 = max(horizon_cos1, shc1);
+				horizon_cos0 = max(horizon_cos0, shc0);
+				horizon_cos1 = max(horizon_cos1, shc1);
+			}
 		}
 
 		// Intel's fudge for slight over-darkening on high slopes.
 		projected_normal_vec_length = mix(projected_normal_vec_length, 1.0, 0.05);
 
-		float h0 = -fast_acos(horizon_cos1);
-		float h1 = fast_acos(horizon_cos0);
-		float iarc0 = (cos_norm + 2.0 * h0 * sin(n) - cos(2.0 * h0 - n)) / 4.0;
-		float iarc1 = (cos_norm + 2.0 * h1 * sin(n) - cos(2.0 * h1 - n)) / 4.0;
-		float local_visibility = projected_normal_vec_length * (iarc0 + iarc1);
-		visibility += local_visibility;
+		if (bitmask) {
+			// The free sectors by GTAO's weight, cos(theta - n) |sin(theta)| (theta from the view vector), so
+			// a free half-disc gives what GTAO gives with its horizons at the half-disc's ends.
+			const float sin_n = sin(n);
+			const float cos_n = cos(n);
+			const vec3 ortho = normalize(ortho_direction_vec);
+			float free_w = 0.0;
+			vec3 free_dir = vec3(0.0);
+			// theta - n of sector i is (i + 0.5) pi/32 - pi/2: its cosine and sine by turning one step at a time
+			// (no sine or cosine in the loop).
+			const float step_c = 0.99518472667; // cos(pi/32)
+			const float step_s = 0.09801714033; // sin(pi/32)
+			float c = 0.04906767433; // cos(pi/64 - pi/2)
+			float sn = -0.99879545621; // sin(pi/64 - pi/2)
+			for (uint i = 0u; i < 32u; i++) {
+				if (i > 0u) {
+					float c_next = c * step_c - sn * step_s;
+					sn = sn * step_c + c * step_s;
+					c = c_next;
+				}
+				if ((occluded & (1u << i)) != 0u) {
+					continue;
+				}
+				float sin_t = sin_n * c + cos_n * sn;
+				float w = c * abs(sin_t);
+				free_w += w;
+#ifdef SPECULAR_OCCLUSION
+				float cos_t = cos_n * c - sin_n * sn;
+				free_dir += w * (cos_t * view_vec + sin_t * ortho);
+#endif
+			}
+			visibility += projected_normal_vec_length * free_w * (XE_GTAO_PI / 32.0);
+#ifdef SPECULAR_OCCLUSION
+			bent_normal += free_dir * projected_normal_vec_length;
+#endif
+		} else {
+			float h0 = -fast_acos(horizon_cos1);
+			float h1 = fast_acos(horizon_cos0);
+			float iarc0 = (cos_norm + 2.0 * h0 * sin(n) - cos(2.0 * h0 - n)) / 4.0;
+			float iarc1 = (cos_norm + 2.0 * h1 * sin(n) - cos(2.0 * h1 - n)) / 4.0;
+			float local_visibility = projected_normal_vec_length * (iarc0 + iarc1);
+			visibility += local_visibility;
+#ifdef SPECULAR_OCCLUSION
+			// Intel's bent normal of the slice (XeGTAO.hlsli, XE_GTAO_COMPUTE_BENT_NORMALS).
+			float t0 = (6.0 * sin(h0 - n) - sin(3.0 * h0 - n) + 6.0 * sin(h1 - n) - sin(3.0 * h1 - n) + 16.0 * sin(n) - 3.0 * sin(n + h0) - 3.0 * sin(n + h1)) / 12.0;
+			float t1 = (-cos(3.0 * h0 - n) - cos(3.0 * h1 - n) + 8.0 * cos(n) - 3.0 * cos(n + h0) - 3.0 * cos(n + h1)) / 12.0;
+			vec3 local_bent = vec3(direction_vec.x * t0, direction_vec.y * t0, -t1);
+			// Rotated from (0, 0, -1) to the view vector (XeGTAO_RotFromToMatrix).
+			vec3 from = vec3(0.0, 0.0, -1.0);
+			vec3 v = cross(from, view_vec);
+			float e = dot(from, view_vec);
+			float h = 1.0 / (1.0 + e);
+			mat3 rot = mat3(
+					vec3(e + h * v.x * v.x, h * v.x * v.y + v.z, h * v.x * v.z - v.y),
+					vec3(h * v.x * v.y - v.z, e + h * v.y * v.y, h * v.y * v.z + v.x),
+					vec3(h * v.x * v.z + v.y, h * v.y * v.z - v.x, e + h * v.z * v.z));
+			bent_normal += rot * local_bent * projected_normal_vec_length;
+#endif
+		}
 	}
 	visibility /= slice_count;
 	visibility = pow(visibility, params.final_value_power);
 	visibility = max(0.03, visibility);
 	// Godot: SSAO's fadeout by view depth.
-	visibility = mix(visibility, 1.0, clamp((viewspace_z - params.fade_from) / max(params.fade_to - params.fade_from, 1e-4), 0.0, 1.0));
+	const float fade = clamp((viewspace_z - params.fade_from) / max(params.fade_to - params.fade_from, 1e-4), 0.0, 1.0);
+	visibility = mix(visibility, 1.0, fade);
 
+#ifdef SPECULAR_OCCLUSION
+	// The specular cone (by roughness, around the reflection) against the visibility cone (around the bent
+	// normal, its opening from the visibility), as Godot's scene shader does for bent normal maps.
+	float specular = 1.0;
+	if (dot(bent_normal, bent_normal) > 1e-8) {
+		vec3 bent = normalize(bent_normal);
+		float roughness = texelFetch(normal_roughness_buffer, pix_coord, 0).w;
+		if (roughness > 0.5) {
+			roughness = 1.0 - roughness;
+		}
+		roughness /= (127.0 / 255.0);
+		vec3 refl = reflect(-view_vec, viewspace_normal);
+		float cos_a_v = sqrt(clamp(1.0 - visibility, 0.0, 1.0));
+		float limited_roughness = max(roughness, 0.01);
+		float cos_a_s = exp2((-log(10.0) / log(2.0)) * limited_roughness * limited_roughness);
+		float cos_b = dot(bent, refl);
+		float r1 = fast_acos(cos_a_v);
+		float r2 = fast_acos(cos_a_s);
+		float d = fast_acos(clamp(cos_b, -1.0, 1.0));
+		float area;
+		if (d <= max(r1, r2) - min(r1, r2)) {
+			area = 2.0 * XE_GTAO_PI - 2.0 * XE_GTAO_PI * max(cos_a_v, cos_a_s);
+		} else if (d >= r1 + r2) {
+			area = 0.0;
+		} else {
+			float delta = abs(r1 - r2);
+			float x = 1.0 - clamp((d - delta) / (r1 + r2 - delta), 0.0, 1.0);
+			area = smoothstep(0.0, 1.0, x) * (2.0 * XE_GTAO_PI - 2.0 * XE_GTAO_PI * max(cos_a_v, cos_a_s));
+		}
+		specular = clamp(area / (2.0 * XE_GTAO_PI * max(1.0 - cos_a_s, 1e-4)), 0.0, 1.0);
+		specular = mix(specular, 1.0, fade);
+	}
+	imageStore(out_working_ao, pix_coord, vec4(clamp(visibility / XE_GTAO_OCCLUSION_TERM_SCALE, 0.0, 1.0), specular, 0.0, 0.0));
+#else
 	imageStore(out_working_ao, pix_coord, vec4(clamp(visibility / XE_GTAO_OCCLUSION_TERM_SCALE, 0.0, 1.0)));
+#endif
 }
 
 #endif // MODE_MAIN
@@ -375,6 +509,14 @@ void main() {
 layout(set = 0, binding = 0) uniform sampler2D source_ao;
 layout(set = 0, binding = 1) uniform sampler2D source_edges;
 layout(r8, set = 0, binding = 2) uniform restrict writeonly image2D out_final_ao;
+#ifdef SPECULAR_OCCLUSION
+layout(rg8, set = 0, binding = 3) uniform restrict writeonly image2D out_final_ao_specular; // AO, specular occlusion.
+#define AO_T vec2
+#define AO_SWIZZLE rg
+#else
+#define AO_T float
+#define AO_SWIZZLE r
+#endif
 
 vec4 unpack_edges(float p_packed) {
 	uint packed_val = uint(p_packed * 255.5);
@@ -386,15 +528,15 @@ vec4 unpack_edges(float p_packed) {
 	return clamp(edges_lrtb, 0.0, 1.0);
 }
 
-float ao_at(ivec2 p_pixel) {
-	return texelFetch(source_ao, clamp(p_pixel, ivec2(0), ivec2(params.size) - 1), 0).r;
+AO_T ao_at(ivec2 p_pixel) {
+	return texelFetch(source_ao, clamp(p_pixel, ivec2(0), ivec2(params.size) - 1), 0).AO_SWIZZLE;
 }
 
 vec4 edges_at(ivec2 p_pixel) {
 	return unpack_edges(texelFetch(source_edges, clamp(p_pixel, ivec2(0), ivec2(params.size) - 1), 0).r);
 }
 
-void add_sample(float p_ao, float p_edge, inout float r_sum, inout float r_sum_weight) {
+void add_sample(AO_T p_ao, float p_edge, inout AO_T r_sum, inout float r_sum_weight) {
 	r_sum += p_edge * p_ao;
 	r_sum_weight += p_edge;
 }
@@ -429,7 +571,7 @@ void main() {
 	float weight_br = diag_weight * (edges_c.y * edges_r.w + edges_c.w * edges_b.y);
 
 	float sum_weight = blur_amount;
-	float sum = ao_at(pix) * sum_weight;
+	AO_T sum = ao_at(pix) * sum_weight;
 	add_sample(ao_at(pix + ivec2(-1, 0)), edges_c.x, sum, sum_weight);
 	add_sample(ao_at(pix + ivec2(1, 0)), edges_c.y, sum, sum_weight);
 	add_sample(ao_at(pix + ivec2(0, -1)), edges_c.z, sum, sum_weight);
@@ -439,8 +581,60 @@ void main() {
 	add_sample(ao_at(pix + ivec2(-1, 1)), weight_bl, sum, sum_weight);
 	add_sample(ao_at(pix + ivec2(1, 1)), weight_br, sum, sum_weight);
 
+#ifdef SPECULAR_OCCLUSION
+	float visibility = sum.x / sum_weight * XE_GTAO_OCCLUSION_TERM_SCALE;
+	imageStore(out_final_ao, pix, vec4(clamp(visibility, 0.0, 1.0)));
+	imageStore(out_final_ao_specular, pix, vec4(clamp(visibility, 0.0, 1.0), clamp(sum.y / sum_weight, 0.0, 1.0), 0.0, 0.0));
+#else
 	float visibility = sum / sum_weight * XE_GTAO_OCCLUSION_TERM_SCALE;
 	imageStore(out_final_ao, pix, vec4(clamp(visibility, 0.0, 1.0)));
+#endif
 }
 
 #endif // MODE_DENOISE
+
+#ifdef MODE_BLUR
+
+layout(set = 0, binding = 0) uniform sampler2D source_ao;
+layout(set = 0, binding = 1) uniform sampler2D viewspace_depth; // The pyramid's first level.
+#ifdef SPECULAR_OCCLUSION
+layout(rg8, set = 0, binding = 2) uniform restrict writeonly image2D out_ao;
+#define BLUR_T vec2
+#define BLUR_SWIZZLE rg
+#else
+layout(r8, set = 0, binding = 2) uniform restrict writeonly image2D out_ao;
+#define BLUR_T float
+#define BLUR_SWIZZLE r
+#endif
+
+void main() {
+	ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = ivec2(params.size);
+	if (any(greaterThanEqual(pix, size))) {
+		return;
+	}
+	const int radius = int(params.extra.z);
+	const ivec2 step_dir = params.extra.w > 0.5 ? ivec2(0, 1) : ivec2(1, 0);
+	const float z = texelFetch(viewspace_depth, pix, 0).r;
+	// sigma = half the half-width (Atom's kernel); a depth 2% apart weighs e^-1 as much.
+	const float inv_two_sigma2 = 1.0 / (2.0 * max(float(radius) * 0.5, 0.5) * max(float(radius) * 0.5, 0.5));
+	const float inv_depth_scale = 1.0 / max(z * 0.02, 1e-4);
+	BLUR_T sum = texelFetch(source_ao, pix, 0).BLUR_SWIZZLE;
+	float sum_w = 1.0;
+	for (int i = 1; i <= radius; i++) {
+		float g = exp(-float(i * i) * inv_two_sigma2);
+		for (int side = -1; side <= 1; side += 2) {
+			ivec2 q = clamp(pix + step_dir * (i * side), ivec2(0), size - 1);
+			float w = g * exp(-abs(texelFetch(viewspace_depth, q, 0).r - z) * inv_depth_scale);
+			sum += texelFetch(source_ao, q, 0).BLUR_SWIZZLE * w;
+			sum_w += w;
+		}
+	}
+#ifdef SPECULAR_OCCLUSION
+	imageStore(out_ao, pix, vec4(sum / sum_w, 0.0, 0.0));
+#else
+	imageStore(out_ao, pix, vec4(sum / sum_w));
+#endif
+}
+
+#endif // MODE_BLUR

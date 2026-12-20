@@ -47,6 +47,7 @@
 #include "core/os/main_loop.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
+#include "core/templates/safe_refcount.h"
 #include "core/version_generated.gen.h"
 #include "drivers/apple/os_log_logger.h"
 #include "main/main.h"
@@ -64,16 +65,22 @@
 void OS_MacOS::add_frame_delay(bool p_can_draw, bool p_wake_for_events) {
 	bool wake_for_events = p_wake_for_events;
 	if (!wake_for_events) {
-		// (Asking takes 0.14 ms: once a second, not once a frame.)
-		static uint64_t asked_usec = 0;
-		static bool magnet_runs = false;
-		const uint64_t now_usec = get_ticks_usec();
-		if (asked_usec == 0 || now_usec - asked_usec >= 1000000) {
-			asked_usec = now_usec;
-			NSArray<NSRunningApplication *> *proc_array = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.crowdcafe.windowmagnet"];
-			magnet_runs = proc_array && proc_array.count > 0;
+		// Asking LaunchServices is a synchronous call to another process, slow while the system is busy
+		// (seconds a frame while Metal compiles pipelines on a cold cache): ask on a background queue at
+		// most once a second and use the last answer.
+		static SafeFlag window_magnet_running;
+		static SafeFlag window_magnet_asking;
+		static uint64_t window_magnet_asked_usec = 0;
+		const uint64_t now = get_ticks_usec();
+		if ((window_magnet_asked_usec == 0 || now - window_magnet_asked_usec > 1000000) && window_magnet_asking.set_if_clear()) {
+			window_magnet_asked_usec = now;
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+				NSArray<NSRunningApplication *> *proc_array = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.crowdcafe.windowmagnet"];
+				window_magnet_running.set_to(proc_array && proc_array.count > 0);
+				window_magnet_asking.clear();
+			});
 		}
-		wake_for_events = magnet_runs;
+		wake_for_events = window_magnet_running.is_set();
 	}
 	if (wake_for_events) {
 		uint64_t delay = get_frame_delay(p_can_draw);

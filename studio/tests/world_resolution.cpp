@@ -37,6 +37,13 @@ int main() {
 		for (int height : { 0, 719, 720, 721, 800, 900, 1001, 1080, 1200, 1440, 1600, 2160, 4320 }) {
 			for (float requested : { 0.2f, 0.5f, 0.59f, 0.67f, 0.77f, 0.85f, 1.0f }) {
 				const float scale = bounded(width, height, requested);
+				const float low = bounded(width, height, requested, Floor::Low);
+				assert(low >= requested && low <= scale);
+				if (width <= 960 || height <= 720) {
+					assert(low == 1);
+				} else {
+					assert(int(width * low) >= 960 && int(height * low) >= 540);
+				}
 				assert(scale >= requested && scale <= 1);
 				if (width < 1280 || height < 720) {
 					assert(scale == 1);
@@ -47,11 +54,16 @@ int main() {
 		}
 	}
 	assert(bounded(1920, 1080, 0.5f) == 2.0f / 3.0f);
+	assert(bounded(1920, 1080, 0.5f, Floor::Low) == 0.5f);
+	assert(bounded(1280, 1080, 0.5f, Floor::Low) == 0.75f);
+	assert(floor_for(true, "low") == Floor::Low && floor_for(false, "low") == Floor::Low);
+	assert(floor_for(true, "medium") == Floor::Standard && floor_for(true, "") == Floor::Standard);
 	assert(bounded(1920, 1080, 0.85f) == 0.85f);
 	assert(bounded(3840, 2160, 0.5f) == 0.5f);
 	assert(bounded(2560, 720, 0.5f) == 1.0f);
 	for (const char *level : { "pi", "pi4", "pi5" }) {
 		assert(pi_route(true, level) && !pi_route(false, level));
+		assert(floor_for(true, level) == Floor::Low && floor_for(false, level) == Floor::Standard);
 	}
 	assert(!pi_route(true, "") && !pi_route(true, "high"));
 	for (double scale : { -1., 0., 1.1, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN() }) {

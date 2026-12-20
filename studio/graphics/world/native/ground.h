@@ -2,6 +2,7 @@
 // ground on it, grass, and water with waves.
 #pragma once
 #include "common.h"
+#include "grass_tiles.h"
 #include "picture.h"
 #include "../../../binding/ground_work.h"
 
@@ -31,6 +32,7 @@ public:
 	void set_layer(int layer, const Color &colour, const Color &second, double roughness);
 	void set_layer_where(int layer, const Vector2 &slope, const Vector2 &height, double soft);
 	void set_layer_textures(int layer, const Ref<Texture2D> &colour, const Ref<Texture2D> &normal, double metres);
+	void set_layer_images(int layer, const Ref<Image> &colour, const Ref<Image> &normal, double metres);
 	void set_mask(const Ref<Texture2D> &mask); // red, green, blue, alpha: how much of kinds 0 to 3 over the whole land
 	void set_flat(const Color &colour); // the land in one flat colour, unlit; alpha 0: as it is
 	void set_glow(const Ref<Texture2D> &where, double strength); // its red: how much the land shines there (lava)
@@ -124,16 +126,18 @@ private:
 		Vector4 where = Vector4(0, 90, -1e6, 1e6);
 		Vector4 feel = Vector4(0.9, 5, 0, 0);
 		Ref<Texture2D> map, bumps;
+		Ref<Image> images[2];
 		float turns = 1; // how far patches of its texture turn, so that it does not repeat
 	} layers[KINDS];
 	bool layers_new = true, textures_new = false;
 	Vector2 middle; // of a CommandLand's land: what it calls (0, 0)
 	void tell_picture();
 	void both(const StringName &name, const Variant &value);
+	void restore_mapped_materials();
 	void send_layers();
 	bool send_textures();
 
-	static constexpr int THINS = 6;
+	static constexpr int THINS = grass_tiles::count;
 	Batch blades[THINS]; // all of them, some, few
 	Ref<ShaderMaterial> grass_look;
 	uint32_t fog_gen = 0; // the fog's number when it was last told to the materials, and which there were

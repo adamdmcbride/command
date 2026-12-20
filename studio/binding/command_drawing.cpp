@@ -1,10 +1,12 @@
 #include "command_drawing.h"
 #include "command_resolution.h"
 #include "upscale_jobs.h"
+#include "driver_caps.h"
 #include <godot_cpp/variant/callable_method_pointer.hpp>
 
 #include "../../dispatcher/include/dispatcher.h"
 
+#include <godot_cpp/classes/class_db_singleton.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/os.hpp>
@@ -14,6 +16,7 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
+#include <iterator>
 
 using namespace godot;
 
@@ -22,10 +25,11 @@ namespace {
 const struct { const char *name; Viewport::Scaling3DMode mode; float scale; } WAYS[] = {
 	{ "off", Viewport::SCALING_3D_MODE_BILINEAR, 1.0f },
 	{ "fsr1", Viewport::SCALING_3D_MODE_FSR, 0.67f },
+	{ "sgsr1", CommandDrawing::SGSR, 0.67f },
 	{ "fsr2", Viewport::SCALING_3D_MODE_FSR2, 0.67f },
 	{ "metalfx_temporal", Viewport::SCALING_3D_MODE_METALFX_TEMPORAL, 0.67f },
 };
-constexpr int MANY = 4, SETTLED = 20;
+constexpr int MANY = std::size(WAYS), SETTLED = 20;
 const char *KEPT = "user://drawing.txt";
 
 RenderingDevice *device() {
@@ -37,6 +41,43 @@ RenderingDevice *device() {
 
 bool offered(const Dictionary &jobs) {
 	return bool(jobs.get("mesa_vulkan", false)) && bool(jobs.get("metalfx_available", false));
+}
+
+std::string kit_line() {
+	const String path = OS::get_singleton()->get_environment("COMMAND_MESA_GRAPH_CAPS");
+	if (!path.is_absolute_path() || !path.begins_with("/")) return {};
+	auto input = FileAccess::open(path, FileAccess::READ);
+	if (input.is_null() || input->get_length() > 4096) return {};
+	const auto bytes = input->get_buffer(4097);
+	if (bytes.is_empty()) return {};
+	return std::string(reinterpret_cast<const char *>(bytes.ptr()), bytes.size());
+}
+
+adaptive::DriverCaps driver_caps(Vector2i size, const Dictionary &jobs) {
+	using RD = RenderingDevice;
+	auto *server = RenderingServer::get_singleton();
+	auto *rd = server->get_rendering_device();
+	if (!rd) return {};
+	const bool one = jobs.get("mesa_vulkan", false);
+	const uint64_t slots = rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE);
+	String core = OS::get_singleton()->get_environment("GODOT_ONE_MODE");
+	if (one && core.is_empty()) core = ProjectSettings::get_singleton()->get_setting("rendering/one_mode/core", "auto");
+	const bool lean = core == "lean" || (core == "auto" && slots < 48);
+	// Only standalone, pre-One players need a method check. The signed One
+	// player requires the clustered path, whose lean targets lack storage.
+	const bool writable = !lean && (one || server->get_current_rendering_method() == "forward_plus");
+	adaptive::DriverCaps caps{slots, rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_INVOCATIONS) >= 64,
+			writable && rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT),
+			!lean && CommandDrawing::has_sgsr(), offered(jobs)};
+	caps.raster_sgsr = !one && !writable && !lean;
+	if (one && size.x > 0 && size.y > 0) {
+		static const std::string line = kit_line();
+		if (!line.empty()) {
+			const String key = vformat("%s | %s | %dx%d", server->get_video_adapter_name(), jobs.get("driver", ""), size.x, size.y);
+			caps.restrict_to(line, key.utf8().get_data());
+		}
+	}
+	return caps;
 }
 
 RID target_of(Viewport *view) {
@@ -67,7 +108,7 @@ void resized(int64_t id) {
 	}
 	Vector3 state = view->get_meta(DRAWING_SCALE);
 	const Vector2i output = world_resolution::output(view);
-	state.y = world_resolution::bounded(output.x, output.y, state.x);
+	state.y = world_resolution::bounded(output.x, output.y, state.x, world_resolution::active_floor());
 	view->set_meta(DRAWING_SCALE, state);
 	if (view->get_scaling_3d_scale() != state.y) {
 		view->set_scaling_3d_scale(state.y);
@@ -76,7 +117,7 @@ void resized(int64_t id) {
 
 void configure(Viewport *view, Viewport::Scaling3DMode mode, float requested) {
 	const Vector2i output = world_resolution::output(view);
-	const float applied = world_resolution::bounded(output.x, output.y, requested);
+	const float applied = world_resolution::bounded(output.x, output.y, requested, world_resolution::active_floor());
 	if (view->has_meta(DRAWING_SCALE)) {
 		view->remove_meta(DRAWING_SCALE);
 	}
@@ -93,9 +134,30 @@ void configure(Viewport *view, Viewport::Scaling3DMode mode, float requested) {
 
 } // namespace
 
+bool CommandDrawing::has_sgsr() {
+	static const bool has = [] {
+		ClassDBSingleton *classes = ClassDBSingleton::get_singleton();
+		return classes->class_has_integer_constant("Viewport", "SCALING_3D_MODE_SGSR") &&
+				classes->class_get_integer_constant("Viewport", "SCALING_3D_MODE_SGSR") == int64_t(SGSR);
+	}();
+	return has;
+}
+
 Dictionary CommandDrawing::device_graph() {
 	auto *rd = device();
 	return rd ? Dictionary(rd->call("native_jobs_get")) : Dictionary();
+}
+
+Dictionary CommandDrawing::capabilities(Vector2i size) {
+	Dictionary result;
+	const auto jobs = device_graph();
+	if (!bool(jobs.get("mesa_vulkan", false))) return result;
+	const auto caps = driver_caps(size, jobs);
+	result["has"] = String::utf8(caps.tokens().c_str());
+	result["storage_passes"] = caps.full();
+	result["kit_filtered"] = caps.filtered;
+	result["driver"] = jobs.get("driver", "");
+	return result;
 }
 
 void CommandDrawing::identify(Vector2i size) {
@@ -108,8 +170,9 @@ void CommandDrawing::identify(Vector2i size) {
 	const String machine = vformat("studio-graph-v3-p95 | %s | %s | %s | %s | %s | %s | %s", String(drawing->get_video_adapter_name()).replace("\"", "'"),
 			driver, method, core_name, OS::get_singleton()->get_version(), engine.get("hash", ""), identity);
 	const String version = ProjectSettings::get_singleton()->get_setting("application/config/version", "");
-	say(vformat("machine key=\"%s | %s | %dx%d\" api=%s has=%s%s", machine, version.replace("\"", "'").replace("\n", " "),
-			size.x, size.y, driver, core_name == "lean" ? String("lean") : method, offered(jobs) ? ",mesa_handoff" : ""));
+	const String tokens = String::utf8(driver_caps(size, jobs).tokens().c_str());
+	say(vformat("machine key=\"%s | %s | %s | %dx%d\" api=%s has=%s", machine, version.replace("\"", "'").replace("\n", " "),
+			tokens, size.x, size.y, driver, tokens));
 }
 
 CommandDrawing::CommandDrawing() {
@@ -154,6 +217,7 @@ String CommandDrawing::decided() {
 }
 
 bool CommandDrawing::put(Viewport *to, int which) {
+	if (WAYS[which].mode == SGSR && !has_sgsr()) return false;
 	if (!native_trial && WAYS[which].mode == Viewport::SCALING_3D_MODE_METALFX_TEMPORAL) {
 		if (!offered(device_graph()) || !temporal(target_of(to), world_resolution::output(to))) return false;
 	}
@@ -168,9 +232,12 @@ void CommandDrawing::release_route(Viewport *view) {
 
 Viewport::Scaling3DMode CommandDrawing::route(Viewport *view, float scale) {
 	using Graph = adaptive::Graph;
-	const bool full = RenderingServer::get_singleton()->get_current_rendering_method() == "forward_plus" &&
-			OS::get_singleton()->get_environment("GODOT_ONE_MODE") != "lean";
 	const Vector2i output = world_resolution::output(view);
+	if (scale >= 1) {
+		release_route(view);
+		return Viewport::SCALING_3D_MODE_BILINEAR;
+	}
+	const bool full = driver_caps(output, device_graph()).full();
 	String winner;
 	bool eligible = false;
 	if (full && scale == 0.67f && FileAccess::file_exists(KEPT)) {
@@ -179,11 +246,12 @@ Viewport::Scaling3DMode CommandDrawing::route(Viewport *view, float scale) {
 		if (policy->calibrated == output) {
 			// Full size is outside the current budget. Compare the scaled paths.
 			policy->say(adaptive::scaled_jobs);
+			if (has_sgsr()) policy->say(adaptive::native_sgsr_today);
 			winner = policy->decided();
 			eligible = winner == "metalfx_temporal" && offered(device_graph());
 		}
 	}
-	const auto choice = Graph::upscale(scale, full, !winner.is_empty(), eligible, winner.utf8().get_data());
+	const auto choice = Graph::upscale(scale, full, !winner.is_empty(), eligible, winner.utf8().get_data(), has_sgsr());
 	if (device()) {
 		const bool grant = choice == Graph::Upscale::MetalFX;
 		if (!temporal(target_of(view), grant ? output : Vector2i()) && grant) return Viewport::SCALING_3D_MODE_FSR;
@@ -191,6 +259,7 @@ Viewport::Scaling3DMode CommandDrawing::route(Viewport *view, float scale) {
 	switch (choice) {
 		case Graph::Upscale::MetalFX: return Viewport::SCALING_3D_MODE_METALFX_TEMPORAL;
 		case Graph::Upscale::Fsr2: return Viewport::SCALING_3D_MODE_FSR2;
+		case Graph::Upscale::Sgsr1: return SGSR;
 		case Graph::Upscale::Fsr1: return Viewport::SCALING_3D_MODE_FSR;
 		default: return Viewport::SCALING_3D_MODE_BILINEAR;
 	}
@@ -260,7 +329,7 @@ void CommandDrawing::finish(bool completed) {
 	}
 	const Vector2i output = world_resolution::output(view);
 	if (completed || (view->get_scaling_3d_mode() == last.mode &&
-			view->get_scaling_3d_scale() == world_resolution::bounded(output.x, output.y, last.scale))) {
+			view->get_scaling_3d_scale() == world_resolution::bounded(output.x, output.y, last.scale, world_resolution::active_floor()))) {
 		if (was_settled || !world_resolution::restore_steady(view, mode, scale)) {
 			configure(view, mode, scale);
 		}
@@ -361,7 +430,7 @@ bool CommandDrawing::measure(Viewport *to) {
 	// (one that does not work here is not timed)
 	do {
 		way++;
-	} while (way < MANY && (WAYS[way].scale < world_resolution::floor_scale(output.x, output.y) ||
+	} while (way < MANY && (WAYS[way].scale < world_resolution::floor_scale(output.x, output.y, world_resolution::active_floor()) ||
 			say(String("works upscale ") + WAYS[way].name).begins_with("no")) && (costs.push_back(-1), true));
 	if (way < MANY) {
 		if (WAYS[way].mode == Viewport::SCALING_3D_MODE_METALFX_TEMPORAL) {
@@ -426,6 +495,7 @@ String CommandDrawing::report() {
 
 void CommandDrawing::_bind_methods() {
 	ClassDB::bind_static_method("CommandDrawing", D_METHOD("graph"), &CommandDrawing::graph);
+	ClassDB::bind_static_method("CommandDrawing", D_METHOD("capabilities", "size"), &CommandDrawing::capabilities);
 	ClassDB::bind_static_method("CommandDrawing", D_METHOD("match_frame", "owner", "target_ms", "revision"), &CommandDrawing::match_frame);
 	ClassDB::bind_static_method("CommandDrawing", D_METHOD("match_tasks", "owner", "target_ms", "revision", "allowed"), &CommandDrawing::match_tasks);
 	ClassDB::bind_method(D_METHOD("say", "lines"), &CommandDrawing::say);

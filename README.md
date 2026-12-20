@@ -54,7 +54,7 @@ build still uses the graphics card's own Vulkan driver. On top of that, our Mesa
 
 - So far the native jobs win only a few: in most timed runs Mesa's own path was as fast, and the graph kept it. Whole frames are
   not yet reliably faster than native Metal (one battle scene is 3% behind).
-- On Windows, Dozen draws identical images on NVIDIA, Intel and AMD cards, but its speed on real PCs is not measured yet, so the
+- On Windows, Dozen draws identical images on NVIDIA, Intel and AMD cards, but the direct Vulkan path was faster on all three in the 4K lighting test, so the
   release does not use it.
 - More choices are coming:
   - path tracing, ReSTIR lighting and the SGSR upscaler as live graph choices (today the traced sun is chosen at load time)
@@ -62,7 +62,7 @@ build still uses the graphics card's own Vulkan driver. On top of that, our Mesa
   - batching Vulkan submissions into single Metal commits
   - a GPU-picking service
 
-**Windows**: download the Setup file from [Releases](https://github.com/adamdmcbride/command/releases). It updates itself. It asks before sending anonymous
+**Windows**: download the Setup file from [Releases](https://github.com/adamdmcbride/command/releases). It updates itself. It asks before sharing
 performance and crash logs, and never sends your prompts, games or files.
 
 **Full feature list:** [`docs/STUDIO_FEATURES.md`](docs/STUDIO_FEATURES.md).
@@ -74,7 +74,7 @@ Everything needed to build the studio, with no private inputs:
 | Folder | What it is | Licence |
 |---|---|---|
 | `studio/` | Command Engine Studio: `ces` (AI tools and MCP server, physics, models, animation, land, paths, game AI, scripting), the C++ binding and graphics, the studio window, the engine kit scripts, the Windows release tools. Details: [`studio/README.md`](studio/README.md). | GPL-3.0-or-later |
-| `godot-engine/` | Our Godot engine source at commit `13c17c4d7` (upstream Godot 4.8-stable with our ray tracing, path tracing, ReSTIR, Metal 4, MetalFX, Mesa-layer hand-off and other changes; the history of changes is in `tools/command-godot/GodotSource`). The studio builds it without the editor. | MIT (Godot's own) |
+| `godot-engine/` | Our Godot engine source at commit `bf7a302aab` (upstream Godot 4.8-stable with our ray tracing, path tracing, ReSTIR, Metal 4, MetalFX, Mesa-layer hand-off and other changes; the history of changes is in `tools/command-godot/GodotSource`). The studio builds it without the editor. | MIT (Godot's own) |
 | `sim/` | Command's native battle simulation, built into `ces` as `CommandBattle`. Its movement rules are ported from Recoil's GPL source. | GPL-2.0-or-later |
 | `dispatcher/` | The native work dispatcher the graphics use. | GPL-3.0-or-later, as the studio |
 | `drivers/` | The graphics drivers and libraries we built (Mesa for the Pi 5 and Intel Haswell, ray queries, OpenGL 4.6 and Vulkan 1.4 on V3D, OpenCL, kernel V3D memory, Gamescope, haswell-graphics), shared with Command OS. Details: [`drivers/README.md`](drivers/README.md). | MIT / GPL-2.0 / BSD-2 per upstream |
@@ -85,8 +85,33 @@ Game art and game data are not included. Scenarios in `sim/scenarios` name data 
 
 ## Building from source
 
-- **macOS (Apple Silicon)**: in `godot-engine/`, run `../studio/engine/kit.sh mac`, then `studio/build.sh`. See `studio/engine/README.md`.
-- **Windows edition**: built today by cross-compiling on a Mac with llvm-mingw. In `godot-engine/`, run `../studio/engine/kit.sh windows`, then build `ces` for `x86_64-pc-windows-gnu` and package it with `studio/release/launcher` (`studio-package`). The steps and exact toolchain versions are in [`docs/STUDIO_WINDOWS_RELEASE.md`](docs/STUDIO_WINDOWS_RELEASE.md). A native build on Windows is not set up yet.
-- `godot_voxel` and `godot-cpp` are fetched by the kit scripts at pinned commits.
+Start with a Git clone of this repository and a Rust toolchain. The kit
+builder needs an independent Git checkout at the exact fork commit.
+The source directory inside the Studio repository is the input. The
+following commands create a separate checkout from the local Git objects.
+The destination must be new.
 
-If you only want to use the studio on Windows, install it from [Releases](https://github.com/adamdmcbride/command/releases). No build is needed.
+```sh
+rustc --edition 2021 tools/command-godot/checkout.rs -o ../checkout-godot
+../checkout-godot ../studio-godot
+root="$PWD"
+(cd ../studio-godot && "$root/studio/engine/kit.sh" mac)
+KIT="$root/../studio-godot/bin/kit" studio/build.sh mac
+```
+
+Set up the compiler, godot-cpp, API file, Cargo dependencies and voxel
+checkout as described in [the engine guide](studio/engine/README.md)
+before running the build. Use the same kit prefix for other targets.
+Replace `mac` with `windows`, `linux` or `pi` in both build commands
+and supply the platform toolchain. See [the pin guide](studio/engine/pin-1219/README.md)
+for recovery and checks. Windows is cross-built on a Mac with llvm-mingw.
+See [Windows packaging](docs/STUDIO_WINDOWS_RELEASE.md).
+
+## Changes since the 0.3.1 Windows installer
+
+The source includes World Builder, Flight, adaptive rendering, BSP lighting,
+SGSR, a visible screen-mipmap check, Vulkan pipeline recovery and the
+updated traced-lighting fork. Full-resolution reflections remain the default.
+See [the Studio guide](studio/README.md) for examples and platform requirements.
+The game export targets and the platforms that can run Studio differ.
+Check [Releases](https://github.com/adamdmcbride/command/releases) for installers.

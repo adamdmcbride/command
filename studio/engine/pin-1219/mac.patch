@@ -1,0 +1,494 @@
+diff --git a/core/os/os.cpp b/core/os/os.cpp
+index fabf9345bd9beb6cb5da8e417cdaa37d17fc5688..ca5bd755bb52e68e89c24ce05856cd9498ff42db 100644
+--- a/core/os/os.cpp
++++ b/core/os/os.cpp
+@@ -39,6 +39,7 @@
+ 
+ #include <cstdarg>
+ #include <cstdio>
++#include <dispatch/dispatch.h>
+ 
+ #ifdef MINGW_ENABLED
+ #define MINGW_STDTHREAD_REDUNDANCY_WARNING
+@@ -703,6 +704,56 @@ uint64_t OS::get_frame_delay(bool p_can_draw) const {
+ 	return frame_delay + dynamic_delay;
+ }
+ 
++namespace {
++// The Mac may coalesce nanosleep wakeups by several milliseconds. Use
++// one strict timer only for the active player's existing frame deadline.
++class CommandFrameTimer {
++	dispatch_semaphore_t signal = dispatch_semaphore_create(0);
++	dispatch_source_t timer = nullptr;
++
++public:
++	CommandFrameTimer() {
++		if (!signal) {
++			return;
++		}
++		timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT,
++				dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
++		if (!timer) {
++			dispatch_release(signal);
++			return;
++		}
++		dispatch_set_context(timer, signal);
++		dispatch_source_set_event_handler_f(timer, [](void *p_signal) {
++			dispatch_semaphore_signal(static_cast<dispatch_semaphore_t>(p_signal));
++		});
++		dispatch_source_set_cancel_handler_f(timer, [](void *p_signal) {
++			dispatch_release(static_cast<dispatch_semaphore_t>(p_signal));
++		});
++		dispatch_resume(timer);
++	}
++
++	~CommandFrameTimer() {
++		if (timer) {
++			dispatch_source_cancel(timer);
++			dispatch_release(timer);
++		}
++	}
++
++	void wait(uint64_t p_usec) {
++		if (!timer) {
++			return;
++		}
++		// A callback delivered after the previous timeout must not
++		// turn the next wait into an immediate success.
++		while (dispatch_semaphore_wait(signal, DISPATCH_TIME_NOW) == 0) {
++		}
++		const dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, p_usec * NSEC_PER_USEC);
++		dispatch_source_set_timer(timer, deadline, DISPATCH_TIME_FOREVER, 0);
++		dispatch_semaphore_wait(signal, dispatch_time(deadline, NSEC_PER_MSEC));
++	}
++};
++} // namespace
++
+ void OS::add_frame_delay(bool p_can_draw, bool p_wake_for_events) {
+ 	const uint32_t frame_delay = Engine::get_singleton()->get_frame_delay();
+ 	if (frame_delay) {
+@@ -729,6 +780,14 @@ void OS::add_frame_delay(bool p_can_draw, bool p_wake_for_events) {
+ 		target_ticks += dynamic_delay;
+ 		uint64_t current_ticks = get_ticks_usec();
+ 
++		if (current_ticks < target_ticks && p_can_draw && !p_wake_for_events && max_fps >= 30 &&
++				!is_in_low_processor_usage_mode() && !Engine::get_singleton()->is_editor_hint()) {
++			static CommandFrameTimer timer;
++			timer.wait(target_ticks - current_ticks);
++			// Timer delivery can be early. Keep the original deadline and
++			// remaining sleep, including after a delayed prior signal.
++			current_ticks = get_ticks_usec();
++		}
+ 		if (current_ticks < target_ticks) {
+ 			delay_usec(target_ticks - current_ticks);
+ 		}
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.cpp b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+index 5534663698f05757c6bb4cf92848064f451467f7..64f46b219afce051df0b83ece0971b2d9099c135 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.cpp
++++ b/drivers/vulkan/rendering_device_driver_vulkan.cpp
+@@ -1101,6 +1101,7 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
+ 		device_features_2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+ 		device_features_2.pNext = next_features;
+ 		functions.GetPhysicalDeviceFeatures2(physical_device, &device_features_2);
++		studio_host_query_reset = studio_kosmickrisp && use_1_2_features && device_features_vk_1_2.hostQueryReset;
+ 
+ 		if (use_1_2_features) {
+ #ifdef MACOS_ENABLED
+@@ -1595,6 +1596,7 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
+ 		vulkan_1_2_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+ 		vulkan_1_2_features.pNext = create_info_next;
+ 		vulkan_1_2_features.bufferDeviceAddress = buffer_device_address_support;
++		vulkan_1_2_features.hostQueryReset = studio_host_query_reset;
+ 		vulkan_1_2_features.vulkanMemoryModel = vulkan_memory_model_support;
+ 		vulkan_1_2_features.vulkanMemoryModelDeviceScope = vulkan_memory_model_device_scope_support;
+ 		vulkan_1_2_features.shaderFloat16 = shader_capabilities.shader_float16_is_supported;
+@@ -1679,6 +1681,12 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
+ #if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
+ 		if (studio_kosmickrisp) {
+ 			OneFrame::shadow_hook(this, RenderingDeviceGraph::PrepareShadow(functions.GetDeviceProcAddr(vk_device, "vkCmdPrepareMetalShadowV1CMD")));
++			if (studio_host_query_reset && !OS::get_singleton()->has_environment("COMMAND_TEST_GPU_RESET")) {
++				studio_reset_queries = PFN_vkResetQueryPool(functions.GetDeviceProcAddr(vk_device, "vkResetQueryPool"));
++			}
++			if (OS::get_singleton()->has_environment("COMMAND_PRESENT_TRACE")) {
++				print_line(studio_reset_queries ? "STUDIO_QUERY_RESET host" : "STUDIO_QUERY_RESET gpu");
++			}
+ 		}
+ #elif defined(WINDOWS_ENABLED)
+ 		if (OneFrame::dozen(this)) {
+@@ -4105,6 +4113,19 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
+ 	}
+ 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't create Vulkan swapchain (VkResult error %d).", err));
+ 
++#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
++	// The RD compositor clears the screen once and preserves opaque alpha.
++	// Old ICDs, layered windows and other formats keep ordinary WSI presentation.
++	if (studio_kosmickrisp && has_native_handoff() && !OS::get_singleton()->is_layered_allowed() &&
++			composite_alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
++		using EnableDrawable = VkBool32(VKAPI_PTR *)(VkDevice, VkSwapchainKHR);
++		auto enable = EnableDrawable(functions.GetDeviceProcAddr(vk_device, "vkStudioDrawableV1CMD"));
++		if (enable) {
++			enable(vk_device, swap_chain->vk_swapchain);
++		}
++	}
++#endif
++
+ #if defined(SWAPPY_FRAME_PACING_ENABLED)
+ 	if (swappy_frame_pacer_enable) {
+ 		SwappyVk_initAndGetRefreshCycleDuration(get_jni_env(), static_cast<OS_Android *>(OS::get_singleton())->get_godot_java()->get_activity(), physical_device,
+@@ -7468,6 +7489,12 @@ uint64_t RenderingDeviceDriverVulkan::timestamp_query_result_to_time(uint64_t p_
+ }
+ 
+ void RenderingDeviceDriverVulkan::command_timestamp_query_pool_reset(CommandBufferID p_cmd_buffer, QueryPoolID p_pool_id, uint32_t p_query_count) {
++	// Only used for new timestamp pools and frame slots retired by
++	// _stall_for_frame(), after copying the completed results to the CPU.
++	if (studio_reset_queries) {
++		studio_reset_queries(vk_device, (VkQueryPool)p_pool_id.id, 0, p_query_count);
++		return;
++	}
+ 	const CommandBufferInfo *command_buffer = (const CommandBufferInfo *)p_cmd_buffer.id;
+ 	vkCmdResetQueryPool(command_buffer->vk_command_buffer, (VkQueryPool)p_pool_id.id, 0, p_query_count);
+ }
+diff --git a/drivers/vulkan/rendering_device_driver_vulkan.h b/drivers/vulkan/rendering_device_driver_vulkan.h
+index 16086d564673f37bb61cf7c4519aca5d1d46fd30..126807c4148ee338e39707d2ebe0816ea7e7f846 100644
+--- a/drivers/vulkan/rendering_device_driver_vulkan.h
++++ b/drivers/vulkan/rendering_device_driver_vulkan.h
+@@ -869,6 +869,8 @@ public:
+ 	virtual uint64_t api_trait_get(ApiTrait p_trait) override final;
+ 	virtual bool has_feature(Features p_feature) override final;
+ 	bool studio_kosmickrisp = false;
++	bool studio_host_query_reset = false;
++	PFN_vkResetQueryPool studio_reset_queries = nullptr;
+ 	virtual bool has_native_handoff() const override final { return cmd_native_handoff != nullptr && get_native_texture != nullptr; }
+ 	virtual void *native_texture_get(uint64_t p_image) override final;
+ 	virtual void command_native_handoff(CommandBufferID p_cmd_buffer, NativeHandoffCallback p_callback, void *p_userdata) override final;
+diff --git a/servers/rendering/renderer_rd/cluster_builder_rd.cpp b/servers/rendering/renderer_rd/cluster_builder_rd.cpp
+index 09d1f01b14b56d53370a3002986119c8ed62e0f8..2302188e951e44edc92465caf2d4aa303cb5bc0c 100644
+--- a/servers/rendering/renderer_rd/cluster_builder_rd.cpp
++++ b/servers/rendering/renderer_rd/cluster_builder_rd.cpp
+@@ -30,6 +30,7 @@
+ 
+ #include "cluster_builder_rd.h"
+ 
++#include "servers/rendering/renderer_rd/one_frame.h"
+ #include "servers/rendering/renderer_rd/one_mode.h"
+ 
+ #include "servers/rendering/rendering_device.h"
+@@ -447,8 +448,22 @@ void ClusterBuilderRD::bake_cluster() {
+ 	RD::get_singleton()->buffer_clear(cluster_buffer, 0, cluster_buffer_size);
+ 
+ 	if (render_element_count > 0) {
+-		// Clear render buffer.
+-		RD::get_singleton()->buffer_clear(cluster_render_buffer, 0, cluster_render_buffer_size);
++		// Only the raster and pack shaders use this scratch buffer. Each tile
++		// needs one bit and one depth mask per live element. Keep the final
++		// per-type light lists, original indices and allocation unchanged.
++		const bool compact = render_element_count < render_element_max && OneFrame::requested() &&
++				OneMode::enabled() && !OneFrame::restricted && RD::get_singleton()->get_device_driver()->has_native_handoff();
++		const uint32_t elements = compact ? render_element_count : render_element_max;
++		const uint32_t tag_words = Math::division_round_up(elements, 32U);
++		const uint32_t stride = tag_words + elements;
++		const uint64_t bytes = uint64_t(cluster_screen_size.x) * cluster_screen_size.y * stride * sizeof(uint32_t);
++		DEV_ASSERT(bytes <= cluster_render_buffer_size);
++		RD::get_singleton()->buffer_clear(cluster_render_buffer, 0, uint32_t(bytes));
++		static thread_local bool reported = false;
++		if (!reported && OS::get_singleton()->has_environment("COMMAND_PRESENT_TRACE")) {
++			reported = true;
++			print_line(vformat("STUDIO_CLUSTER active=%d capacity=%d clear=%d allocated=%d", render_element_count, render_element_max, bytes, cluster_render_buffer_size));
++		}
+ 
+ 		{ // Fill state uniform.
+ 
+@@ -460,8 +475,8 @@ void ClusterBuilderRD::bake_cluster() {
+ 			state.screen_to_clusters_shift -= divisor; //screen is smaller, shift one less
+ 
+ 			state.cluster_screen_width = cluster_screen_size.x;
+-			state.cluster_depth_offset = (render_element_max / 32);
+-			state.cluster_data_size = state.cluster_depth_offset + render_element_max;
++			state.cluster_depth_offset = tag_words;
++			state.cluster_data_size = stride;
+ 
+ 			RD::get_singleton()->buffer_update(state_uniform, 0, sizeof(StateUniform), &state);
+ 		}
+@@ -527,8 +542,8 @@ void ClusterBuilderRD::bake_cluster() {
+ 			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, cluster_store_uniform_set, 0);
+ 
+ 			ClusterBuilderSharedDataRD::ClusterStore::PushConstant push_constant;
+-			push_constant.cluster_render_data_size = render_element_max / 32 + render_element_max;
+-			push_constant.max_render_element_count_div_32 = render_element_max / 32;
++			push_constant.cluster_render_data_size = stride;
++			push_constant.max_render_element_count_div_32 = tag_words;
+ 			push_constant.cluster_screen_size[0] = cluster_screen_size.x;
+ 			push_constant.cluster_screen_size[1] = cluster_screen_size.y;
+ 
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+index 4d8595076aabce13b6863116a222ff0006f74c5e..4d7565cd899375f0cd7d541bb6e551032b857902 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp
+@@ -1150,7 +1150,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 	if (p_render_list == RENDER_LIST_OPAQUE) {
+ 		scene_state.used_sss = false;
+ 		scene_state.used_screen_texture = false;
+-		scene_state.used_screen_texture_mipmaps = false;
++		scene_state.used_screen_mipmaps = false;
+ 		scene_state.used_normal_texture = false;
+ 		scene_state.used_depth_texture = false;
+ 		scene_state.used_lightmap = false;
+@@ -1436,7 +1436,8 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
+ 				}
+ 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE) {
+ 					scene_state.used_screen_texture = true;
+-					scene_state.used_screen_texture_mipmaps |= bool(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE_MIPMAPS);
++					const auto *shader = surf->material ? surf->material->shader_data : nullptr;
++					scene_state.used_screen_mipmaps |= !shader || !shader->uses_screen_texture || shader->uses_screen_texture_mipmaps;
+ 				}
+ 				if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_NORMAL_TEXTURE) {
+ 					scene_state.used_normal_texture = true;
+@@ -3572,7 +3573,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
+ 
+ 		if (scene_state.used_screen_texture) {
+ 			// Copy screen texture to backbuffer so we can read from it
+-			_render_buffers_copy_screen_texture(p_render_data, work.target.is_valid() ? &work.layout : nullptr, !scene_state.used_screen_texture_mipmaps);
++			const bool base_only = adaptive && geometry_ok && work.target.is_valid() && !OneFrame::restricted &&
++					!scene_state.used_screen_mipmaps && !is_reflection_probe && !p_render_data->render_region.has_area() &&
++					!using_upscaling && !using_taa && !using_rc && !using_wc && !using_restir_gi && !using_rt_sun_shadow &&
++					render_list[RENDER_LIST_OIT].elements.is_empty() && rb->get_internal_size() == rb->get_target_size() &&
++					RD::get_singleton()->get_device_driver()->has_native_handoff();
++			_render_buffers_copy_screen_texture(p_render_data, work.target.is_valid() ? &work.layout : nullptr, base_only);
+ 			screen_copy = true;
+ 		}
+ 	}
+@@ -5534,9 +5540,6 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
+ 	if (p_material->shader_data->uses_screen_texture) {
+ 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE;
+ 		global_surface_data.screen_texture_used = true;
+-		if (p_material->shader_data->uses_screen_texture_mipmaps) {
+-			flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_SCREEN_TEXTURE_MIPMAPS;
+-		}
+ 	}
+ 
+ 	if (p_material->shader_data->uses_depth_texture) {
+diff --git a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+index 07356283ca527d5923b83602cbc9ba21880644fd..e1f8d49e5def503fe1af23a417fdc60713f36eac 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
++++ b/servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h
+@@ -555,7 +555,7 @@ protected:
+ 		uint32_t voxelgis_used = 0;
+ 
+ 		bool used_screen_texture = false;
+-		bool used_screen_texture_mipmaps = false;
++		bool used_screen_mipmaps = false;
+ 		bool used_normal_texture = false;
+ 		bool used_depth_texture = false;
+ 		bool used_sss = false;
+@@ -642,7 +642,6 @@ protected:
+ 			FLAG_USES_SHARED_SHADOW_MATERIAL = 128,
+ 			FLAG_USES_SUBSURFACE_SCATTERING = 2048,
+ 			FLAG_USES_SCREEN_TEXTURE = 4096,
+-			FLAG_USES_SCREEN_TEXTURE_MIPMAPS = 1 << 20,
+ 			FLAG_USES_DEPTH_TEXTURE = 8192,
+ 			FLAG_USES_NORMAL_TEXTURE = 16384,
+ 			FLAG_USES_DOUBLE_SIDED_SHADOWS = 32768,
+diff --git a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+index 175e02ac8944f6e235e7325f9192c2888b8cf223..501969e2e6023a0e2c76362ddd9a50513a8a9cc6 100644
+--- a/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
++++ b/servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.cpp
+@@ -258,7 +258,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
+ 		depth_test = DEPTH_TEST_ENABLED;
+ 	}
+ 	cull_mode = RSE::CullMode(cull_modei);
+-	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps;
++	uses_screen_texture_mipmaps = gen_code.uses_screen_texture_mipmaps || !gen_code.screen_base_only;
+ 	uses_screen_texture = gen_code.uses_screen_texture;
+ 	uses_depth_texture = gen_code.uses_depth_texture || uses_scene_depth;
+ 	uses_normal_texture = gen_code.uses_normal_roughness_texture;
+diff --git a/servers/rendering/renderer_rd/renderer_compositor_rd.cpp b/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
+index 6afc3b73cfc1e6b2570be4ee91eac6ae534115bd..a6023631d04d540517dfd7d4da2bd56d25026fbf 100644
+--- a/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_compositor_rd.cpp
+@@ -29,6 +29,7 @@
+ /**************************************************************************/
+ 
+ #include "renderer_compositor_rd.h"
++#include "one_frame.h"
+ 
+ #include "servers/rendering/renderer_rd/effects/frame_between.h"
+ #include "servers/rendering/present_layers.h"
+@@ -229,6 +230,10 @@ void RendererCompositorRD::finalize() {
+ 	RD::get_singleton()->free_rid(blit.sampler);
+ }
+ 
++static bool studio_opaque_screen() {
++	return OneFrame::metal_path() && !OS::get_singleton()->is_layered_allowed();
++}
++
+ RendererCompositorRD::BlitPipelines RendererCompositorRD::_get_blit_pipelines_for_format(RenderingDevice::FramebufferFormatID format) {
+ 	HashMap<RenderingDevice::FramebufferFormatID, BlitPipelines>::Iterator it = blit.pipelines_by_format.find(format);
+ 	if (it != blit.pipelines_by_format.end()) {
+@@ -237,7 +242,12 @@ RendererCompositorRD::BlitPipelines RendererCompositorRD::_get_blit_pipelines_fo
+ 
+ 	BlitPipelines pipelines;
+ 	for (int i = 0; i < BLIT_MODE_MAX; i++) {
+-		pipelines.pipelines[i] = RD::get_singleton()->render_pipeline_create(blit.shader.version_get_shader(blit.shader_version, i), format, RD::INVALID_ID, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), i == BLIT_MODE_NORMAL_ALPHA ? RenderingDevice::PipelineColorBlendState::create_blend() : RenderingDevice::PipelineColorBlendState::create_disabled(), 0);
++		RD::PipelineColorBlendState blend = i == BLIT_MODE_NORMAL_ALPHA ? RenderingDevice::PipelineColorBlendState::create_blend() : RenderingDevice::PipelineColorBlendState::create_disabled();
++		if (studio_opaque_screen()) {
++			// Preserve the opaque clear even for transparent viewport layers.
++			blend.attachments.write[0].write_a = false;
++		}
++		pipelines.pipelines[i] = RD::get_singleton()->render_pipeline_create(blit.shader.version_get_shader(blit.shader_version, i), format, RD::INVALID_ID, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), blend, 0);
+ 	}
+ 	blit.pipelines_by_format.insert(format, pipelines);
+ 	return pipelines;
+@@ -300,6 +310,9 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
+ 	const float reference_multiplier = _compute_reference_multiplier(color_space, reference_luminance, linear_luminance_scale);
+ 
+ 	Color clear_color = p_color;
++	if (studio_opaque_screen()) {
++		clear_color.a = 1.0f;
++	}
+ 	if (color_space != RD::COLOR_SPACE_REC709_NONLINEAR_SRGB) {
+ 		// draw_list_begin_for_screen requires linear-encoded Color when using an HDR buffer.
+ 		clear_color = p_color.srgb_to_linear();
+diff --git a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+index 10a15859f74dcc799c3d8c0805c16926a8675c45..5e6af16017cd220d30670a110290c648f7f0b3ae 100644
+--- a/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
++++ b/servers/rendering/renderer_rd/renderer_scene_render_rd.cpp
+@@ -396,6 +396,11 @@ void RendererSceneRenderRD::_render_buffers_copy_screen_texture(const RenderData
+ 	for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+ 		RID texture = rb->get_internal_texture(v);
+ 		const int mipmaps = p_base_only ? 1 : int(rb->get_texture_format(RB_SCOPE_BUFFERS, texture_name).mipmaps);
++		static thread_local bool reported = false;
++		if (!reported && OS::get_singleton()->has_environment("COMMAND_PRESENT_TRACE")) {
++			reported = true;
++			print_line(vformat("STUDIO_SCREEN levels=%d", mipmaps));
++		}
+ 		RID dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, texture_name, v, 0);
+ 
+ 		bool copied = false;
+@@ -424,8 +429,8 @@ void RendererSceneRenderRD::_render_buffers_copy_screen_texture(const RenderData
+ 				else if (!metal) *r_layout |= OneFrame::TRANSFER;
+ 			}
+ 		}
+-		// The shader remains the same-frame fallback. Preserve the mip chain
+-		// below, including for shaders that explicitly fetch nonzero levels.
++		// The shader remains the same-frame fallback. Only omit mip generation
++		// if every active screen reader has a proven level-zero sample.
+ 		if (can_use_storage) {
+ 			if (!copied) copy_effects->copy_to_rect(texture, dest, Rect2i(0, 0, size.x, size.y));
+ 		} else {
+diff --git a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+index 2fb7d63f5f0f8001fc3a1faaca9bc39dcb0758c2..3d168caeec7e106b0c9e63da58a62bc066db7874 100644
+--- a/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.cpp
+@@ -159,7 +159,10 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
+ 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
+ 
+ 	render_target = p_config->get_render_target();
+-	force_hdr = texture_storage->render_target_is_using_hdr(render_target);
++	// The packed One color buffer cannot carry clear alpha through tonemapping.
++	// Keep the target's output encoding, but give transparent views an RGBA intermediate.
++	force_hdr = texture_storage->render_target_is_using_hdr(render_target) ||
++			(preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
+ 
+ 	target_size = p_config->get_target_size();
+ 	internal_size = p_config->get_internal_size();
+diff --git a/servers/rendering/renderer_viewport.cpp b/servers/rendering/renderer_viewport.cpp
+index 812be846d10bf61f88419e61b5e8806e5faa1a3b..8df5c3943da53315f0db9f35b4e304acf5a49989 100644
+--- a/servers/rendering/renderer_viewport.cpp
++++ b/servers/rendering/renderer_viewport.cpp
+@@ -1491,6 +1491,7 @@ void RendererViewport::viewport_set_transparent_background(RID p_viewport, bool
+ 
+ 	RSG::texture_storage->render_target_set_transparent(viewport->render_target, p_enabled);
+ 	viewport->transparent_bg = p_enabled;
++	_configure_3d_render_buffers(viewport);
+ }
+ 
+ void RendererViewport::viewport_set_global_canvas_transform(RID p_viewport, const Transform2D &p_transform) {
+diff --git a/servers/rendering/rendering_device.cpp b/servers/rendering/rendering_device.cpp
+index 5c36e30d75f91cbcee86b638289439543ac66291..63c959853578a5edc874377cc15ebd3b7ae0bee3 100644
+--- a/servers/rendering/rendering_device.cpp
++++ b/servers/rendering/rendering_device.cpp
+@@ -6282,8 +6282,15 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_begin_for_screen(DisplayS
+ 	RDD::RenderPassClearValue clear_value;
+ 	clear_value.color = p_clear_color;
+ 
++	// A single opaque Studio window can finish in the main command buffer.
++	// The render graph still emits the normal image and access barriers.
++	bool split_screen = split_swapchain_into_its_own_cmd_buffer;
++	if (screen_swap_chains.size() == 1 && OneFrame::metal_path() &&
++			this == get_singleton() && !OS::get_singleton()->is_layered_allowed()) {
++		split_screen = false;
++	}
+ 	RDD::RenderPassID render_pass = driver->swap_chain_get_render_pass(sc_it->value);
+-	draw_graph.add_draw_list_begin(render_pass, fb_it->value, viewport, RDG::ATTACHMENT_OPERATION_CLEAR, clear_value, RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, RDD::BreadcrumbMarker::BLIT_PASS, split_swapchain_into_its_own_cmd_buffer);
++	draw_graph.add_draw_list_begin(render_pass, fb_it->value, viewport, RDG::ATTACHMENT_OPERATION_CLEAR, clear_value, RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, RDD::BreadcrumbMarker::BLIT_PASS, split_screen);
+ 
+ 	draw_graph.add_draw_list_set_viewport(viewport);
+ 	draw_graph.add_draw_list_set_scissor(viewport);
+diff --git a/servers/rendering/shader_compiler.cpp b/servers/rendering/shader_compiler.cpp
+index c507e3ec04b08cbb1b3710ac301adbe75d8e71c1..1b778321e1b5474b5c0333b07142b838608f8b1c 100644
+--- a/servers/rendering/shader_compiler.cpp
++++ b/servers/rendering/shader_compiler.cpp
+@@ -459,7 +459,7 @@ static String _get_global_shader_uniform_from_type_and_index(const String &p_buf
+ 	}
+ }
+ 
+-String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, GeneratedCode &r_gen_code, IdentifierActions &p_actions, const DefaultIdentifierActions &p_default_actions, bool p_assigning, bool p_use_scope) {
++String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, GeneratedCode &r_gen_code, IdentifierActions &p_actions, const DefaultIdentifierActions &p_default_actions, bool p_assigning, bool p_use_scope, bool p_zero_lod) {
+ 	String code;
+ 
+ 	switch (p_node->type) {
+@@ -981,6 +981,7 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
+ 								r_gen_code.uses_screen_texture_mipmaps = true;
+ 							}
+ 							r_gen_code.uses_screen_texture = true;
++							r_gen_code.screen_base_only &= p_zero_lod && (u.filter == SL::FILTER_NEAREST || u.filter == SL::FILTER_LINEAR);
+ 						} else if (u.hint == ShaderLanguage::ShaderNode::Uniform::HINT_NORMAL_ROUGHNESS_TEXTURE) {
+ 							name = "normal_roughness_buffer";
+ 							r_gen_code.uses_normal_roughness_texture = true;
+@@ -1317,7 +1318,16 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
+ 							}
+ 						}
+ 
+-						String node_code = _dump_node_code(onode->arguments[i], p_level, r_gen_code, p_actions, p_default_actions, p_assigning);
++						// Only a direct sampler argument of textureLod(..., 0.0)
++						// proves that this read cannot reach a lower level. Never
++						// propagate that proof through a helper or a nested expression.
++						bool zero_lod = false;
++						if (i == 1 && is_texture_func && vnode->name == "textureLod" && onode->arguments.size() == 4 &&
++								onode->arguments[i]->type == SL::Node::NODE_TYPE_VARIABLE && onode->arguments[3]->type == SL::Node::NODE_TYPE_CONSTANT) {
++							const auto *lod = static_cast<const SL::ConstantNode *>(onode->arguments[3]);
++							zero_lod = lod->datatype == SL::TYPE_FLOAT && lod->values.size() == 1 && lod->values[0].real == 0.0f;
++						}
++						String node_code = _dump_node_code(onode->arguments[i], p_level, r_gen_code, p_actions, p_default_actions, p_assigning, true, zero_lod);
+ 						if (is_texture_func && i == 1) {
+ 							// If we're doing a texture lookup we need to check our texture argument
+ 							StringName texture_uniform;
+@@ -1690,6 +1700,7 @@ Error ShaderCompiler::compile(RSE::ShaderMode p_mode, const String &p_code, Iden
+ 	r_gen_code.uses_vertex_time = false;
+ 	r_gen_code.uses_global_textures = false;
+ 	r_gen_code.uses_screen_texture_mipmaps = false;
++	r_gen_code.screen_base_only = true;
+ 	r_gen_code.uses_screen_texture = false;
+ 	r_gen_code.uses_depth_texture = false;
+ 	r_gen_code.uses_normal_roughness_texture = false;
+diff --git a/servers/rendering/shader_compiler.h b/servers/rendering/shader_compiler.h
+index d79912b6566aaee6c295763fc5be2d2c6fa190c8..0921b6013a82df45383d92488f44562da0b8cd72 100644
+--- a/servers/rendering/shader_compiler.h
++++ b/servers/rendering/shader_compiler.h
+@@ -90,6 +90,7 @@ public:
+ 		bool uses_fragment_time = false;
+ 		bool uses_vertex_time = false;
+ 		bool uses_screen_texture_mipmaps = false;
++		bool screen_base_only = false;
+ 		bool uses_screen_texture = false;
+ 		bool uses_depth_texture = false;
+ 		bool uses_normal_roughness_texture = false;
+@@ -122,7 +123,7 @@ private:
+ 	String _get_sampler_name(ShaderLanguage::TextureFilter p_filter, ShaderLanguage::TextureRepeat p_repeat);
+ 
+ 	void _dump_function_deps(const ShaderLanguage::ShaderNode *p_node, const StringName &p_for_func, const HashMap<StringName, String> &p_func_code, String &r_to_add, HashSet<StringName> &added);
+-	String _dump_node_code(const ShaderLanguage::Node *p_node, int p_level, GeneratedCode &r_gen_code, IdentifierActions &p_actions, const DefaultIdentifierActions &p_default_actions, bool p_assigning, bool p_scope = true);
++	String _dump_node_code(const ShaderLanguage::Node *p_node, int p_level, GeneratedCode &r_gen_code, IdentifierActions &p_actions, const DefaultIdentifierActions &p_default_actions, bool p_assigning, bool p_scope = true, bool p_zero_lod = false);
+ 
+ 	const ShaderLanguage::ShaderNode *shader = nullptr;
+ 	const ShaderLanguage::FunctionNode *function = nullptr;

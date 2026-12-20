@@ -74,7 +74,7 @@ pub fn list() -> Vec<Value> {
                 "addon":{"type":"string","description":"Installed add-on id"},
                 "options":{"type":"object","description":"Action-specific arguments reported by the add-on"}}}}),
         tool("new_game", "Make a new game, a small one that already runs, in the folder `project`", json!({"name": {"type": "string"},
-            "kind": {"type": "string", "enum": ["2d", "3d", "js"], "description": "3d: an island to walk about; js: 3D that also plays in a browser, rules in JavaScript; 2d: a thing to move (if left out)"}})),
+            "kind": {"type": "string", "enum": ["2d", "3d", "js", "world"], "description": "world: native World Builder for worlds/main. 3d: an island to walk about; js: 3D for browsers; 2d: a thing to move (default)"}})),
         tool("check", "Is the game sound? Finds mistakes in every script, scene and shader, then runs its tests (tests/*.play.json)",
             json!({"only": {"type": "string", "description": "Part of a test's name: run just those"},
                 "require_tests": {"type": "boolean", "description": "Fail if no saved play tests run. By default an empty suite checks startup."}})),
@@ -111,6 +111,9 @@ pub fn list() -> Vec<Value> {
                 "clear": {"type": "boolean", "description": "A picture of one thing, with nothing behind it"},
                 "seconds": {"type": "number", "description": "How long a sound is (3; over 10 it may come out shorter: music is better made 8 long and repeated)"},
                 "models": {"type": "integer", "description": "0 streams a native world (default). Request up to 30 new architectural landmarks with local llama.cpp and Qwen3. Explicit building names and story counts guide the first landmark"},
+                "detail": {"type":"string","enum":["terrain","settlement","full"],"description":"World Builder stages. Same seed and words preserve the terrain. Full adds vegetation and rocks."},
+                "triangle_limit": {"type":"integer","minimum":0,"description":"Reject a world over this many placed model triangles before replacing the previous one."},
+                "skirmish": {"type":"boolean","description":"Validate two connected land bases and open the generated world in a native RTS match."},
                 "seed": {"type": "integer", "description": "Another number, another one"}})),
         tool("build", "Make the game a Mac app that runs on its own, and a zip of it, in the game's build folder; or a game for another machine",
             json!({"scale": {"type": "number", "description": "pi: the 3D picture's size against the screen's, 2/3 to 1 at 1080p (default 1, native)"},
@@ -467,7 +470,7 @@ fn failures(value: &Value) -> Vec<String> {
 
 fn new_game(args: &Value) -> Reply {
     if args["project"].as_str().is_none() {
-        return Err("say where (`project`, the new game's folder) and what `kind`: 2d, 3d or js".into());
+        return Err("say where (`project`, the new game's folder) and what `kind`: 2d, 3d, world or js".into());
     }
     let folder = project(args)?;
     if folder.join("project.godot").exists() {
@@ -484,8 +487,9 @@ fn new_game(args: &Value) -> Reply {
     let own: &[(&str, &str)] = match args["kind"].as_str().unwrap_or("2d") {
         "2d" => &TEMPLATE_2D,
         "3d" => &TEMPLATE_3D,
+        "world" => &[("main.tscn", "[gd_scene format=3]\n\n[node name=\"WorldBuilder\" type=\"CommandWorldBuilder\"]\n")],
         "js" => &TEMPLATE_JS,
-        other => return Err(format!("a game is 2d, 3d or js, not {other}")),
+        other => return Err(format!("choose 2d, 3d, world or js instead of {other}")),
     };
     let files = TEMPLATE.iter().chain(own).map(|(path, text)| ((*path).to_string(), text.replace("{NAME}", &name))).chain(connect);
     let mut made = Vec::new();
@@ -497,7 +501,12 @@ fn new_game(args: &Value) -> Reply {
         own::write(&place, text)?;
         made.push(path);
     }
-    Ok((json!({"made": folder, "files": made, "kind": args["kind"].as_str().unwrap_or("2d (it can also be 3d or js)"), "next": if args["kind"] == "js" { "read AGENTS.md and JAVASCRIPT.md, edit scene.json and game.js, then play" } else { "read AGENTS.md, edit main.gd and main.tscn, then play" }}), None, false))
+    let next = match args["kind"].as_str() {
+        Some("world") => "make with what=world, name=main, words and seed, then play. Look up CommandWorldBuilder for controls.",
+        Some("js") => "read AGENTS.md and JAVASCRIPT.md, edit scene.json and game.js, then play",
+        _ => "read AGENTS.md, edit main.gd and main.tscn, then play",
+    };
+    Ok((json!({"made": folder, "files": made, "kind": args["kind"].as_str().unwrap_or("2d"), "next":next}), None, false))
 }
 
 fn picture(project: &Path, name: &str) -> Result<PathBuf, String> {
@@ -542,6 +551,9 @@ fn make_one(args: &Value) -> Reply {
         return Err("say in `words` what it is".into());
     }
     let asked = make::Asked { project: &project, words, name, seed: args["seed"].as_u64().unwrap_or(1) };
+    if args["what"] != "world" && (args.get("detail").is_some() || args.get("triangle_limit").is_some() || args.get("skirmish").is_some()) {
+        return Err("detail, triangle_limit and skirmish require a world".into());
+    }
     if args.get("generator").is_some() && (args["what"] != "model" || !args["generator"].is_string()) {
         return Err("generator needs a model and a generator name".into());
     }
@@ -572,11 +584,12 @@ fn make_one(args: &Value) -> Reply {
             (file, (json!({"lasts": format!("{lasts:.1} s")}), None, false))
         }
         "world" => {
-            let (file, told) = make::world(&asked, args["models"].as_u64().unwrap_or(0).min(30))?;
-            let about: Value = own::read(&project.join(&file).join("world.json")).ok().and_then(|text| serde_json::from_slice(&text).ok()).unwrap_or_default();
+            let options = super::world::Options::read(args)?;
+            let (file, told, about) = make::world(&asked, options)?;
             let things: Vec<&String> = about["models"].as_object().into_iter().flatten().map(|(name, _)| name).collect();
             let next = format!("in a 3D scene: var map := CommandMap.new(); add_child(map); map.watch(\"res://{file}\"). Its middle is (0, 0); its light and sky are its own");
-            (file, (json!({"metres": about["metres"], "things": things, "steps": told, "next": next}), None, false))
+            (file, (json!({"metres": about["metres"], "things": things, "steps": told, "detail":about["detail"],
+                "geometry":about["geometry"], "next": next}), None, false))
         }
         other => return Err(format!("what: a model, picture, sound or world, not {other:?}")),
     };

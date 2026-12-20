@@ -70,6 +70,7 @@ desktop_code() {
 }
 
 mac() {
+  check_kit mac "$KIT"
   local MAC_ARCH=${STUDIO_MAC_ARCH:-arm64}
   OUT=${STUDIO_OUT:-target} CXX="clang++ -arch $MAC_ARCH -mmacosx-version-min=13.0" DEFINES="-DMACOS_ENABLED -DUNIX_ENABLED"
   CMAKE=(-DCMAKE_OSX_ARCHITECTURES=$MAC_ARCH -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0)
@@ -122,6 +123,7 @@ put() {
 FRAMEWORKS="UIKit Foundation CoreGraphics QuartzCore Metal MetalFX GameController CoreHaptics AVFoundation AVFAudio AudioToolbox CoreAudio CoreMedia CoreVideo
   Security SystemConfiguration SwiftUI UniformTypeIdentifiers IOSurface"
 apple() {
+  check_kit "$1" "$KIT-$1"
   local SDK VERSION TRIPLE ROOT SYSTEM=iOS LINK=() F
   case $1 in
     ios) SDK=iphoneos VERSION=15.0 TRIPLE=arm64-apple-ios15.0 RUST=aarch64-apple-ios;;
@@ -144,6 +146,7 @@ apple() {
 }
 
 windows() {
+  check_kit windows "$KIT-windows"
   OUT=${STUDIO_OUT:-target/windows} CXX="x86_64-w64-mingw32-clang++" AR=x86_64-w64-mingw32-ar RUST=x86_64-pc-windows-gnu DEFINES="-DWINDOWS_ENABLED -DMINGW_ENABLED"
   CMAKE=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_C_COMPILER=x86_64-w64-mingw32-clang -DCMAKE_CXX_COMPILER=$CXX -DCMAKE_AR=$(command -v $AR) -DCMAKE_RANLIB=$(command -v x86_64-w64-mingw32-ranlib)
     -DZLIB_INCLUDE_DIR="$KIT-windows" -DZLIB_LIBRARY="$KIT-windows/engine.a")
@@ -157,8 +160,11 @@ windows() {
 
 # a Raspberry Pi 5 (Linux arm64), by Zig's clang as engine/pi-wrappers.sh makes it: PI_CLANG is its folder (made here if it is not set, from
 # PI_PYTHON, a Python with ziglang). Rust needs its standard library for the target (rustup target add aarch64-unknown-linux-gnu).
+check_kit() {
+  env -u CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS -u CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS cargo run -q --locked --offline --manifest-path engine/host/Cargo.toml --target-dir "$PWD/target/kit-host" -- pin check "$@"
+}
 check_pi_kit() {
-  python3 -IB engine/pi_overlay.py check-kit "$1" "$2"
+  check_kit pi "$1" "$2"
 }
 pi() {
   local W=${PI_CLANG:-$PWD/target/pi-clang}
@@ -181,12 +187,31 @@ pi() {
   [[ -n ${STUDIO_OUT:-} ]] || put pi game
 }
 
+# a Linux x86-64 PC (Haswell and later), by Zig's clang: LINUX_CLANG is the folder of its wrappers, as for the kit.
+# Rust needs its standard library for the target (rustup target add x86_64-unknown-linux-gnu).
+linux() {
+  check_kit linux "$KIT-linux"
+  local W=${LINUX_CLANG:?the folder of clang wrappers for Linux x86-64}
+  export PATH=$W:$PATH
+  OUT=${STUDIO_OUT:-target/linux} CXX="$W/clang++" AR="$W/ar" RUST=x86_64-unknown-linux-gnu DEFINES="-DLINUXBSD_ENABLED -DUNIX_ENABLED"
+  CMAKE=(-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_C_COMPILER=$W/clang -DCMAKE_CXX_COMPILER=$W/clang++ -DCMAKE_AR=$W/ar -DCMAKE_RANLIB=$W/ranlib
+    -DZLIB_INCLUDE_DIR="$KIT-linux" -DZLIB_LIBRARY="$KIT-linux/engine.a")
+  export BOX3D_FLAGS="" CLANG=$W/clang AR CC_x86_64_unknown_linux_gnu=$W/clang AR_x86_64_unknown_linux_gnu=$W/ar
+  export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:--C target-cpu=haswell}
+  desktop_code "$KIT-linux"
+  rust
+  $CXX -O3 -Wl,--whole-archive "$KIT-linux/engine.a" -Wl,--no-whole-archive $OUT/engine/*.a $(find $OUT/battle -name '*.a') $(cat "$KIT-linux/flags") -lm -ldl -lpthread \
+    -Wl,--gc-sections ${UNSTRIPPED:--s} -o $OUT/game
+  [[ -n ${STUDIO_OUT:-} ]] || put linux game
+}
+
 for P in "${@:-mac}"; do
   case $P in
     mac) (mac);;
     ios*|tvos*) (apple $P);;
     windows) (windows);;
     pi) (pi);;
+    linux) (linux);;
     *) echo "build.sh: no platform $P" >&2; exit 1;;
   esac
 done

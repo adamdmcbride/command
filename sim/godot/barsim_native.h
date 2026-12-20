@@ -650,6 +650,7 @@ public:
 	PackedInt32Array unit_nodes_by_ray(const Vector3& from, const Vector3& way, double spread, double margin) const;
 	// The number of units with nodes, then those whose nodes are nearer than `reach` to (x, z).
 	PackedInt32Array unit_nodes_near(double x, double z, double reach) const;
+	PackedVector3Array grass_feet(const Array& ids, const Dictionary& units, const Vector3& camera, int64_t limit) const;
 	PackedFloat32Array unit_movers(int64_t frame, int64_t every, double slow, double fast, double near, const Vector3& camera);
 	// Writes the pieces of a batched unit onto its (hidden) nodes, for a reader
 	// of those nodes (debris, nano spray).

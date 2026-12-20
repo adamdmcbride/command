@@ -1,0 +1,65 @@
+diff -ru a/servers/rendering/renderer_rd/effects/fsr.cpp b/servers/rendering/renderer_rd/effects/fsr.cpp
+--- a/servers/rendering/renderer_rd/effects/fsr.cpp
++++ b/servers/rendering/renderer_rd/effects/fsr.cpp
+@@ -30,6 +30,8 @@
+ 
+ #include "fsr.h"
+ 
++#include "core/config/project_settings.h"
++
+ #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+ #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+ 
+@@ -41,19 +43,20 @@
+ 	fsr_upscale_modes.push_back("\n#define MODE_FSR_UPSCALE_FALLBACK\n");
+ 	fsr_shader.initialize(fsr_upscale_modes);
+ 
+-	FSRShaderVariant variant;
+-	if (RD::get_singleton()->has_feature(RD::SUPPORTS_HALF_FLOAT)) {
+-		variant = FSR_SHADER_VARIANT_NORMAL;
+-	} else {
+-		variant = FSR_SHADER_VARIANT_FALLBACK;
+-	}
++	half_supported = RD::get_singleton()->has_feature(RD::SUPPORTS_HALF_FLOAT);
++	// Without the setting nothing changes: 16-bit wherever the device has it.
++	GLOBAL_DEF("rendering/scaling_3d/fsr_half_precision", true);
+ 
+ 	shader_version = fsr_shader.version_create();
+-	pipeline.create_compute_pipeline(fsr_shader.version_get_shader(shader_version, variant));
++	pipeline.create_compute_pipeline(fsr_shader.version_get_shader(shader_version, FSR_SHADER_VARIANT_FALLBACK));
++	if (half_supported) {
++		pipeline_half.create_compute_pipeline(fsr_shader.version_get_shader(shader_version, FSR_SHADER_VARIANT_NORMAL));
++	}
+ }
+ 
+ FSR::~FSR() {
+ 	pipeline.free();
++	pipeline_half.free();
+ 	fsr_shader.version_free(shader_version);
+ }
+ 
+@@ -84,7 +87,8 @@
+ 	int dispatch_y = (target_size.y + 15) / 16;
+ 
+ 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipeline.get_rid());
++	const bool half = half_supported && GLOBAL_GET_CACHED(bool, "rendering/scaling_3d/fsr_half_precision");
++	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, half ? pipeline_half.get_rid() : pipeline.get_rid());
+ 
+ 	push_constant.resolution_width = internal_size.width;
+ 	push_constant.resolution_height = internal_size.height;
+diff -ru a/servers/rendering/renderer_rd/effects/fsr.h b/servers/rendering/renderer_rd/effects/fsr.h
+--- a/servers/rendering/renderer_rd/effects/fsr.h
++++ b/servers/rendering/renderer_rd/effects/fsr.h
+@@ -69,7 +69,11 @@
+ 
+ 	FsrUpscaleShaderRD fsr_shader;
+ 	RID shader_version;
++	// Both precisions: a device can report 16-bit floats without being faster with
++	// them (Pi 5 V3DV: the FP16 variant is 38% slower), so the caller measures and picks.
+ 	PipelineDeferredRD pipeline;
++	PipelineDeferredRD pipeline_half;
++	bool half_supported = false;
+ };
+ 
+ } // namespace RendererRD

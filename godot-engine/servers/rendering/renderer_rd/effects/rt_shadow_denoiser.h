@@ -52,7 +52,12 @@ public:
 
 	// p_traced: the trace pass's RG16F (visibility, hit distance). Writes p_output (R8, the visibility the
 	// scene shader reads). Keeps its history in p_render_buffers. p_sun_angle: the sun's angular diameter, radians.
-	void denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_depth_texture, RID p_traced, RID p_output, const Projection &p_projection, const Transform3D &p_camera, float p_sun_angle, uint64_t p_frame, float p_trust_penumbra_px = -1.0f);
+	// RT-REVISIT-B: p_rays_per_pixel_divisor as RTSunShadow::trace()'s (pixels not traced this frame are filled
+	// from this frame's rays, never their old ones); p_tlas and p_instance_motion (RTSunShadow::get_instance_motion(),
+	// may be null) let moving casters keep their history.
+	// p_trust_penumbra_px >= 0: a caller's own trust (ReSTIR's local lights), which also keeps the sun's
+	// RT-REVISIT-B tuning (penumbra-limited filter, clamp_own_ray, trust_both) off and the variance remap on.
+	void denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_depth_texture, RID p_traced, RID p_output, const Projection &p_projection, const Transform3D &p_camera, float p_sun_angle, uint64_t p_frame, int p_rays_per_pixel_divisor = 1, RID p_tlas = RID(), RID p_instance_motion = RID(), float p_trust_penumbra_px = -1.0f);
 
 private:
 	enum Mode {
@@ -60,6 +65,7 @@ private:
 		MODE_CLASSIFY,
 		MODE_FILTER,
 		MODE_FILTER_FINAL,
+		MODE_CLASSIFY_MOTION,
 		MODE_MAX
 	};
 
@@ -78,8 +84,16 @@ private:
 		float depth[4];
 		float size[4];
 		float sun[4];
+		float sparse[4]; // Divisor, turn, object motion, penumbra-limited filter.
+		float cam_row0[4];
+		float cam_row1[4];
+		float cam_row2[4];
+		float prev_view_row0[4];
+		float prev_view_row1[4];
+		float prev_view_row2[4];
+		float pad[4];
 	};
-	static_assert(sizeof(Data) == 128);
+	static_assert(sizeof(Data) == 256);
 
 	struct History {
 		Transform3D camera;

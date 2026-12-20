@@ -49,6 +49,7 @@ RTShadowDenoiser::RTShadowDenoiser(const StringName &p_scope) {
 	modes.push_back("\n#define MODE_CLASSIFY\n");
 	modes.push_back("\n#define MODE_FILTER\n");
 	modes.push_back("\n#define MODE_FILTER_FINAL\n");
+	modes.push_back("\n#define MODE_CLASSIFY_MOTION\n");
 	shader.initialize(modes);
 	shader_version = shader.version_create();
 	initialized = true;
@@ -56,7 +57,9 @@ RTShadowDenoiser::RTShadowDenoiser(const StringName &p_scope) {
 		RID s = shader.version_get_shader(shader_version, i);
 		ERR_CONTINUE_MSG(s.is_null(), vformat("Ray-traced shadow denoiser: mode %d did not compile.", i));
 		pipelines[i] = RD::get_singleton()->compute_pipeline_create(s);
-		initialized = initialized && pipelines[i].is_valid();
+		if (i != MODE_CLASSIFY_MOTION) { // (Optional: without it, moving casters restart their history.)
+			initialized = initialized && pipelines[i].is_valid();
+		}
 	}
 }
 
@@ -94,7 +97,7 @@ static void _row(float *r_row, const Transform3D &p_xform, int p_r) {
 	r_row[3] = p_xform.origin[p_r];
 }
 
-void RTShadowDenoiser::denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_depth_texture, RID p_traced, RID p_output, const Projection &p_projection, const Transform3D &p_camera, float p_sun_angle, uint64_t p_frame, float p_trust_penumbra_px) {
+void RTShadowDenoiser::denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_depth_texture, RID p_traced, RID p_output, const Projection &p_projection, const Transform3D &p_camera, float p_sun_angle, uint64_t p_frame, int p_rays_per_pixel_divisor, RID p_tlas, RID p_instance_motion, float p_trust_penumbra_px) {
 	ERR_FAIL_COND(!initialized);
 	ERR_FAIL_COND(p_render_buffers.is_null());
 	RenderingDevice *rd = RD::get_singleton();
@@ -134,6 +137,8 @@ void RTShadowDenoiser::denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RID p
 		rb->create_texture(scope, SNAME("reprojection"), RD::DATA_FORMAT_R16G16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size);
 		rb->create_texture(scope, SNAME("mask"), RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, mask_size);
 		rb->create_texture(scope, SNAME("tile_meta"), RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, group_size);
+		rb->create_texture(scope, SNAME("filled"), RD::DATA_FORMAT_R16G16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size);
+		rb->create_texture(scope, SNAME("penumbra"), RD::DATA_FORMAT_R16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, size);
 		h.valid = false;
 	}
 	const uint32_t cur = h.parity;
@@ -148,6 +153,8 @@ void RTShadowDenoiser::denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RID p
 	RID reprojection = rb->get_texture(scope, SNAME("reprojection"));
 	RID mask = rb->get_texture(scope, SNAME("mask"));
 	RID tile_meta = rb->get_texture(scope, SNAME("tile_meta"));
+	RID filled = rb->get_texture(scope, SNAME("filled"));
+	RID penumbra = rb->get_texture(scope, SNAME("penumbra"));
 
 	// Cameras: this frame's and the last frame's, as the trace pass reads them.
 	Projection correction;
@@ -179,6 +186,23 @@ void RTShadowDenoiser::denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RID p
 	data.size[3] = 1.0f / size.y;
 	data.sun[0] = Math::tan(p_sun_angle * 0.5f);
 	data.sun[1] = p_trust_penumbra_px >= 0.0f ? p_trust_penumbra_px : GLOBAL_GET_CACHED(float, "rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_trust_penumbra_px");
+	// RT-REVISIT-B's sun tuning; a caller's own trust (ReSTIR) keeps the denoiser as it was before it.
+	const bool sun_tuning = p_trust_penumbra_px < 0.0f;
+	data.sun[2] = (!sun_tuning || GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_variance_remap")) ? 1.0f : 0.0f;
+	data.sun[3] = (sun_tuning && GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_clamp_own_ray")) ? 1.0f : 0.0f;
+	data.pad[0] = (sun_tuning && GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_trust_both")) ? 1.0f : 0.0f;
+	data.sparse[0] = (p_rays_per_pixel_divisor == 2 || p_rays_per_pixel_divisor == 4) ? float(p_rays_per_pixel_divisor) : 1.0f;
+	data.sparse[1] = float(p_frame % 64); // As RTSunShadow::trace()'s turn.
+	const bool motion = p_tlas.is_valid() && p_instance_motion.is_valid() && pipelines[MODE_CLASSIFY_MOTION].is_valid() && GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_object_motion");
+	data.sparse[2] = motion ? 1.0f : 0.0f;
+	data.sparse[3] = (sun_tuning && GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_penumbra_filter")) ? 1.0f : 0.0f;
+	_row(data.cam_row0, p_camera, 0);
+	_row(data.cam_row1, p_camera, 1);
+	_row(data.cam_row2, p_camera, 2);
+	const Transform3D prev_view = prev_camera.affine_inverse();
+	_row(data.prev_view_row0, prev_view, 0);
+	_row(data.prev_view_row1, prev_view, 1);
+	_row(data.prev_view_row2, prev_view, 2);
 	rd->buffer_update(h.ubo, 0, sizeof(Data), &data);
 
 	h.camera = p_camera;
@@ -205,9 +229,10 @@ void RTShadowDenoiser::denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RID p
 		RD::Uniform u4(RD::UNIFORM_TYPE_IMAGE, 4, mask);
 		RD::Uniform u5 = u_data;
 		u5.binding = 5;
+		RD::Uniform u6(RD::UNIFORM_TYPE_IMAGE, 6, filled);
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_PREPARE]);
-		rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(s, 0, u0, u1, u2, u3, u4, u5), 0);
+		rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(s, 0, u0, u1, u2, u3, u4, u5, u6), 0);
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 		rd->compute_list_dispatch(cl, group_size.x, group_size.y, 1);
 		rd->compute_list_end();
@@ -215,7 +240,8 @@ void RTShadowDenoiser::denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RID p
 
 	// Tile classification and temporal reprojection.
 	{
-		RID s = shader.version_get_shader(shader_version, MODE_CLASSIFY);
+		const Mode mode = motion ? MODE_CLASSIFY_MOTION : MODE_CLASSIFY;
+		RID s = shader.version_get_shader(shader_version, mode);
 		RD::Uniform u0(RD::UNIFORM_TYPE_IMAGE, 0, mask);
 		RD::Uniform u1(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest, depth_cur }));
 		RD::Uniform u2(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest, normal }));
@@ -227,10 +253,17 @@ void RTShadowDenoiser::denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RID p
 		RD::Uniform u8(RD::UNIFORM_TYPE_IMAGE, 8, tile_meta);
 		RD::Uniform u9 = u_data;
 		u9.binding = 9;
-		RD::Uniform u10(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ nearest, p_traced }));
+		RD::Uniform u10(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ nearest, filled }));
+		RD::Uniform u11(RD::UNIFORM_TYPE_IMAGE, 11, penumbra);
 		RD::ComputeListID cl = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_CLASSIFY]);
-		rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(s, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10), 0);
+		rd->compute_list_bind_compute_pipeline(cl, pipelines[mode]);
+		if (motion) {
+			RD::Uniform u12(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 12, p_tlas);
+			RD::Uniform u13(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, p_instance_motion);
+			rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(s, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13), 0);
+		} else {
+			rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(s, 0, u0, u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11), 0);
+		}
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 		rd->compute_list_dispatch(cl, group_size.x, group_size.y, 1);
 		rd->compute_list_end();
@@ -249,16 +282,18 @@ void RTShadowDenoiser::denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RID p
 		RD::Uniform u4(RD::UNIFORM_TYPE_IMAGE, 4, outputs[pass]);
 		RD::Uniform u5 = u_data;
 		u5.binding = 5;
+		RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ nearest, penumbra }));
 		pc.pass_index = pass;
 		pc.step_size = 1 << pass;
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[mode]);
 		if (mode == MODE_FILTER_FINAL) {
-			// The trace's output: the clouds' light (R-0434).
-			RD::Uniform u6(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ nearest, p_traced }));
-			rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(s, 0, u0, u1, u2, u3, u4, u5, u6), 0);
+			// The trace's own output at binding 7: a lit ray's second channel is the clouds' light (R-0434), a
+			// shadowing ray's the hit distance. Binding 6 is CLASSIFY's penumbra (RT-REVISIT-B).
+			RD::Uniform u7(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ nearest, p_traced }));
+			rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(s, 0, u0, u1, u2, u3, u4, u5, u6, u7), 0);
 		} else {
-			rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(s, 0, u0, u1, u2, u3, u4, u5), 0);
+			rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(s, 0, u0, u1, u2, u3, u4, u5, u6), 0);
 		}
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 		rd->compute_list_dispatch(cl, group_size.x, group_size.y, 1);

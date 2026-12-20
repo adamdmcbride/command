@@ -420,7 +420,9 @@ void RenderForwardClustered::_rt_sun_shadow_process(RenderDataRD *p_render_data,
 				}
 				// What a traced reflection that hits it shows (R-0427): its material's albedo index (GODOT-28: in the
 				// custom index beside the alpha-cut record).
-				const uint32_t albedo_index = shade_hits ? rt_sun_shadow->material_albedo_index(sc->material ? sc->material->get_self() : RID()) : 0;
+				// (R-0434: a cut-out material's texture is averaged by coverage)
+				const bool coverage = sc->shader && (sc->shader->uses_alpha_clip || sc->shader->uses_discard);
+				const uint32_t albedo_index = shade_hits ? rt_sun_shadow->material_albedo_index(sc->material ? sc->material->get_self() : RID(), coverage) : 0;
 				// RT-FAST alpha cut: a material that cuts out (alpha scissor or discard) and names its cut-out texture
 				// (rt_alpha_cut_texture, or BaseMaterial3D's albedo texture) is traced with its holes.
 				int alpha_record = -1;
@@ -693,7 +695,7 @@ void RenderForwardClustered::_rt_sun_shadow_process(RenderDataRD *p_render_data,
 	}
 	if (output.is_null()) {
 		output = rb->create_texture(RB_SCOPE_RT_SUN_SHADOW, RB_RT_SUN_SHADOW, RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT, RD::TEXTURE_SAMPLES_1, size);
-		traced_tex = rb->create_texture(RB_SCOPE_RT_SUN_SHADOW, RB_RT_SUN_TRACED, RD::DATA_FORMAT_R16G16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size);
+		traced_tex = rb->create_texture(RB_SCOPE_RT_SUN_SHADOW, RB_RT_SUN_TRACED, RD::DATA_FORMAT_R16G16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT, RD::TEXTURE_SAMPLES_1, size); // (copy from: ray_traced_debug_dump_source 1)
 	}
 
 	RENDER_TIMESTAMP("RT Sun Shadow: Trace");
@@ -756,7 +758,13 @@ void RenderForwardClustered::_rt_sun_shadow_process(RenderDataRD *p_render_data,
 		}
 		if (denoise) {
 			RENDER_TIMESTAMP("RT Sun Shadow: Denoise");
-			rt_shadow_denoiser->denoise(rb, rb->get_depth_texture(), traced_tex, output, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, angle, RSG::rasterizer->get_frame_number());
+			// RT-REVISIT-B: moving casters' last transforms (stable slots) keep their history; the divisor tells
+			// the denoiser which pixels have this frame's rays.
+			// With a ray for every pixel every frame the history is renewed fast enough without it (no trails measured
+			// at divisor 1), and it cost about 1.3 ms on the M5 Max: object motion only with fewer rays.
+			const bool object_motion = divisor > 1 && GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_object_motion");
+			RID instance_motion = object_motion ? rt_sun_shadow->get_instance_motion() : RID();
+			rt_shadow_denoiser->denoise(rb, rb->get_depth_texture(), traced_tex, output, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, angle, RSG::rasterizer->get_frame_number(), divisor, rt_sun_shadow->get_tlas(), instance_motion);
 		}
 		RENDER_TIMESTAMP("RT Sun Shadow: Trace end"); // (RT-FAST: the frame profile's areas then hold the trace and filter, and the denoiser, alone)
 		// Debug (measuring the shadow alone, RT-DENOISE): ray_traced_debug_dump_frames > 0 saves that many frames
@@ -765,8 +773,20 @@ void RenderForwardClustered::_rt_sun_shadow_process(RenderDataRD *p_render_data,
 		if (dump > 0) {
 			const String path = GLOBAL_GET(SNAME("rendering/lights_and_shadows/directional_shadow/ray_traced_debug_dump_path"));
 			const int total = GLOBAL_GET(SNAME("rendering/lights_and_shadows/directional_shadow/ray_traced_debug_dump_total"));
-			Vector<uint8_t> data = RD::get_singleton()->texture_get_data(output, 0);
-			Ref<Image> image = Image::create_from_data(size.x, size.y, false, Image::FORMAT_L8, data);
+			// ray_traced_debug_dump_source 1: the rays themselves (visibility of this frame's trace, RT-REVISIT-B:
+			// averaged over many still frames it is the reference penumbra).
+			const bool rays = int(GLOBAL_GET(SNAME("rendering/lights_and_shadows/directional_shadow/ray_traced_debug_dump_source"))) == 1;
+			Vector<uint8_t> data = RD::get_singleton()->texture_get_data(rays ? traced_tex : output, 0);
+			if (rays && data.size() >= size.x * size.y * 4) {
+				Vector<uint8_t> grey;
+				grey.resize(size.x * size.y);
+				const uint16_t *half = reinterpret_cast<const uint16_t *>(data.ptr());
+				for (int i = 0; i < size.x * size.y; i++) {
+					grey.write[i] = uint8_t(CLAMP(Math::half_to_float(half[i * 2]), 0.0f, 1.0f) * 255.0f + 0.5f);
+				}
+				data = grey;
+			}
+			Ref<Image> image = data.size() == size.x * size.y ? Image::create_from_data(size.x, size.y, false, Image::FORMAT_L8, data) : Ref<Image>();
 			if (image.is_valid()) {
 				image->save_png(path + vformat("%02d.png", MAX(total - dump, 0)));
 			}
@@ -819,8 +839,41 @@ void RenderForwardClustered::_rt_ao_process(RenderDataRD *p_render_data) {
 		}
 	}
 	RID traced = rb->create_texture(SNAME("rt_ao"), SNAME("ao_traced"), RD::DATA_FORMAT_R16G16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, half);
-	rt_sun_shadow->trace_ao(rb->get_depth_texture(), traced, output, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
-			environment_get_ssao_radius(p_render_data->environment), environment_get_ssao_intensity(p_render_data->environment), environment_get_ssao_power(p_render_data->environment), RSG::rasterizer->get_frame_number());
+	RendererRD::RTSunShadow::AOInputs in;
+	in.depth = rb->get_depth_texture();
+	in.traced = traced;
+	in.output = output;
+	in.projection = p_render_data->scene_data->cam_projection;
+	in.camera = p_render_data->scene_data->cam_transform;
+	in.radius = environment_get_ssao_radius(p_render_data->environment);
+	in.intensity = environment_get_ssao_intensity(p_render_data->environment);
+	in.power = environment_get_ssao_power(p_render_data->environment);
+	in.frame = RSG::rasterizer->get_frame_number();
+	// R-0434: fewer rays a frame, turned each frame and accumulated (rendering/environment/ssao/ray_traced_rays,
+	// ray_traced_temporal); without the accumulation, four still rays as RT-2.
+	const bool temporal = GLOBAL_GET_CACHED(bool, "rendering/environment/ssao/ray_traced_temporal");
+	in.rays = temporal ? uint32_t(CLAMP(int(GLOBAL_GET_CACHED(int, "rendering/environment/ssao/ray_traced_rays")), 1, 8)) : 4u;
+	Ref<RenderBufferDataForwardClustered> rb_data = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+	Projection correction;
+	correction.set_depth_correction(true);
+	const Projection world_to_clip = correction * p_render_data->scene_data->cam_projection * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
+	if (temporal && rb_data.is_valid()) {
+		const uint64_t frame = RSG::rasterizer->get_frame_number();
+		const bool fresh = !rb->has_texture(SNAME("rt_ao"), SNAME("history0"));
+		RID h[2] = { rb->create_texture(SNAME("rt_ao"), SNAME("history0"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, half), rb->create_texture(SNAME("rt_ao"), SNAME("history1"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, half) };
+		const uint32_t out_index = uint32_t(frame & 1);
+		in.history_out = h[out_index];
+		in.history_in = h[out_index ^ 1];
+		in.history_valid = !fresh && rb_data->rt_ao_last_frame + 1 == frame;
+		in.reproject = rb_data->rt_ao_last_world_to_clip * Projection(p_render_data->scene_data->cam_transform);
+		// Enough frames that N rays add up to about 32, at most 12 (ghosting).
+		in.max_frames = CLAMP(32u / MAX(in.rays, 1u), 4u, 12u);
+		rb_data->rt_ao_last_frame = frame;
+	}
+	if (rb_data.is_valid()) {
+		rb_data->rt_ao_last_world_to_clip = world_to_clip;
+	}
+	rt_sun_shadow->trace_ao(in);
 	RENDER_TIMESTAMP("RT AO end");
 	RD::get_singleton()->draw_command_end_label();
 }
@@ -937,17 +990,72 @@ bool RenderForwardClustered::_rt_reflections_process(RenderDataRD *p_render_data
 	Projection world_to_last_clip = rb_data->ss_effects_data.ssr_last_frame_projections[0] * Projection(rb_data->ss_effects_data.ssr_last_frame_transform.affine_inverse());
 	rb_data->ss_effects_data.ssr_last_frame_projections[0] = correction * p_render_data->scene_data->view_projection[0];
 	rb_data->ss_effects_data.ssr_last_frame_transform = p_render_data->scene_data->cam_transform;
-	// Hits off the last frame's screen shaded where they are (R-0427): the sun and the ambient light.
-	const bool shade_hits = GLOBAL_GET_CACHED(bool, "rendering/environment/screen_space_reflection/ray_traced_hit_shading");
-	Vector3 to_light(0, 1, 0);
-	Color sun_color;
-	Color ambient;
-	if (shade_hits) {
-		_rt_hit_light(p_render_data, to_light, sun_color, ambient);
+	RendererRD::RTSunShadow::ReflectionInputs in;
+	in.depth = rb->get_depth_texture();
+	in.normal_roughness = p_normal_roughness;
+	in.last_frame = rb->get_texture(RB_SCOPE_SSLF, RB_LAST_FRAME);
+	in.output = rb->get_texture_slice(RB_SCOPE_SSR, RB_FINAL, 0, 0);
+	in.projection = p_render_data->scene_data->cam_projection;
+	in.camera = p_render_data->scene_data->cam_transform;
+	in.world_to_last_clip = world_to_last_clip;
+	in.max_distance = p_render_data->scene_data->z_far;
+	in.frame = RSG::rasterizer->get_frame_number();
+	in.roughness_cutoff = CLAMP(float(GLOBAL_GET_CACHED(float, "rendering/environment/screen_space_reflection/ray_traced_roughness_cutoff")), 0.05f, 0.7f);
+	// Hits off the last frame's screen shaded where they are (R-0427): the sun and the scene's ambient light.
+	in.shade_hits = GLOBAL_GET_CACHED(bool, "rendering/environment/screen_space_reflection/ray_traced_hit_shading");
+	in.intensity = GLOBAL_GET_CACHED(float, "rendering/environment/screen_space_reflection/ray_traced_intensity");
+	if (in.shade_hits) {
+		_rt_hit_light(p_render_data, in.to_light, in.sun_color, in.ambient);
+		RID env = p_render_data->environment;
+		// R-0434: the scene's ambient light as the scene shader takes it (its scene data and the sky's radiance).
+		RID sky_rid = environment_get_sky(env);
+		RID radiance = sky_rid.is_valid() ? sky.sky_get_radiance_texture_rd(sky_rid) : RID();
+		if (radiance.is_valid() && RD::get_singleton()->texture_is_valid(radiance)) {
+			in.radiance = radiance;
+			in.max_roughness_lod = float(MAX(get_roughness_layers() - 1, 0));
+		}
 	}
-	rt_sun_shadow->trace_reflections(rb->get_depth_texture(), p_normal_roughness, rb->get_texture(RB_SCOPE_SSLF, RB_LAST_FRAME), rb->get_texture_slice(RB_SCOPE_SSR, RB_FINAL, 0, 0),
-			p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, world_to_last_clip, p_render_data->scene_data->z_far, shade_hits, to_light, sun_color, ambient,
-			GLOBAL_GET_CACHED(float, "rendering/environment/screen_space_reflection/ray_traced_intensity"));
+	// (bound whether or not hits are shaded: the shader's scene-data block must always be backed by a buffer its size)
+	in.scene_data_ubo = p_render_data->scene_data->get_uniform_buffer();
+	// R-0434: half size, roughness-aware, accumulated over frames (rendering/environment/screen_space_reflection/
+	// ray_traced_half_size, default on); off: the full-size mirror rays of R-0408.
+	const StringName scope = SNAME("rt_refl");
+	if (GLOBAL_GET_CACHED(bool, "rendering/environment/screen_space_reflection/ray_traced_half_size")) {
+		Size2i size = rb->get_internal_size();
+		Size2i half = Size2i((size.x + 1) / 2, (size.y + 1) / 2);
+		bool fresh = false;
+		if (rb->has_texture(scope, SNAME("trace"))) {
+			RD::TextureFormat tf = RD::get_singleton()->texture_get_format(rb->get_texture(scope, SNAME("trace")));
+			if (int(tf.width) != half.x || int(tf.height) != half.y) {
+				rb->clear_context(scope);
+			}
+		}
+		if (!rb->has_texture(scope, SNAME("trace"))) {
+			fresh = true;
+		}
+		const BitField<RD::TextureUsageBits> usage = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		in.trace_color = rb->create_texture(scope, SNAME("trace"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half);
+		in.trace_aux = rb->create_texture(scope, SNAME("trace_aux"), RD::DATA_FORMAT_R32G32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half);
+		RID hc[2] = { rb->create_texture(scope, SNAME("history0"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half), rb->create_texture(scope, SNAME("history1"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half) };
+		RID ha[2] = { rb->create_texture(scope, SNAME("history_aux0"), RD::DATA_FORMAT_R32G32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half), rb->create_texture(scope, SNAME("history_aux1"), RD::DATA_FORMAT_R32G32_SFLOAT, usage, RD::TEXTURE_SAMPLES_1, half) };
+		const uint64_t frame = RSG::rasterizer->get_frame_number();
+		// Last frame's accumulation is valid when it was made the frame before (not after a pause in tracing).
+		in.history_valid = !fresh && rb_data->rt_refl_last_frame + 1 == frame;
+		const uint32_t out_index = uint32_t(frame & 1);
+		in.history_color_in = hc[out_index ^ 1];
+		in.history_aux_in = ha[out_index ^ 1];
+		in.history_color_out = hc[out_index];
+		in.history_aux_out = ha[out_index];
+		rb_data->rt_refl_last_frame = frame;
+		// (a cut, first person or a jump on the minimap, fails the temporal pass's depth test and starts anew)
+		in.min_history_weight = 0.04f;
+	} else {
+		if (rb->has_texture(scope, SNAME("trace"))) {
+			rb->clear_context(scope);
+		}
+		in.dummy_aux = rb->create_texture(scope, SNAME("dummy_aux"), RD::DATA_FORMAT_R32G32_SFLOAT, RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, Size2i(1, 1));
+	}
+	rt_sun_shadow->trace_reflections(in);
 	RENDER_TIMESTAMP("RT Reflections end");
 	RD::get_singleton()->draw_command_end_label();
 	return true;
@@ -974,7 +1082,21 @@ void RenderForwardClustered::_xegtao_process(RenderDataRD *p_render_data, RID p_
 	for (uint32_t m = 0; m < 5; m++) {
 		mip_slices[m] = rb->get_texture_slice(scope, SNAME("depth_mips"), 0, m);
 	}
-	RID working_ao = rb->create_texture(scope, SNAME("working_ao"), RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size);
+	// R-0434: with the specular occlusion, AO and it in two channels (the scene shader reads both from final_so).
+	const bool so = GLOBAL_GET_CACHED(bool, "rendering/environment/ssao/xegtao_specular_occlusion");
+	if (rb->has_texture(scope, SNAME("working_ao")) && (RD::get_singleton()->texture_get_format(rb->get_texture(scope, SNAME("working_ao"))).format == RD::DATA_FORMAT_R8G8_UNORM) != so) {
+		rb->clear_context(scope);
+		mips = rb->create_texture(scope, SNAME("depth_mips"), RD::DATA_FORMAT_R32_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size, 0, 5);
+		for (uint32_t m = 0; m < 5; m++) {
+			mip_slices[m] = rb->get_texture_slice(scope, SNAME("depth_mips"), 0, m);
+		}
+	}
+	RID working_ao = rb->create_texture(scope, SNAME("working_ao"), so ? RD::DATA_FORMAT_R8G8_UNORM : RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size);
+	RID final_so = so ? rb->create_texture(scope, SNAME("final_so"), RD::DATA_FORMAT_R8G8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size) : RID();
+	xegtao_so_texture = final_so;
+	// R-0412/R-0439 item 11: the blur's in-between (rendering/environment/ssao/xegtao_blur, half-width in pixels).
+	const int blur = CLAMP(int(GLOBAL_GET_CACHED(int, "rendering/environment/ssao/xegtao_blur")), 0, 8);
+	RID working_blur = blur > 0 ? rb->create_texture(scope, SNAME("working_blur"), so ? RD::DATA_FORMAT_R8G8_UNORM : RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size) : RID();
 	RID working_edges = rb->create_texture(scope, SNAME("working_edges"), RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, size);
 
 	RendererRD::XeGTAO::Settings settings;
@@ -983,6 +1105,9 @@ void RenderForwardClustered::_xegtao_process(RenderDataRD *p_render_data, RID p_
 	settings.final_value_power = 2.2f * environment_get_ssao_intensity(p_render_data->environment) / 2.0f;
 	settings.fade_from = ss_effects->ssao_get_fadeout_from();
 	settings.fade_to = ss_effects->ssao_get_fadeout_to();
+	settings.bitmask = GLOBAL_GET_CACHED(bool, "rendering/environment/ssao/xegtao_bitmask");
+	settings.thickness = settings.radius * float(GLOBAL_GET_CACHED(float, "rendering/environment/ssao/xegtao_bitmask_thickness"));
+	settings.blur = blur;
 	switch (ss_effects->ssao_get_quality()) {
 		case RSE::ENV_SSAO_QUALITY_VERY_LOW:
 		case RSE::ENV_SSAO_QUALITY_LOW:
@@ -1004,7 +1129,8 @@ void RenderForwardClustered::_xegtao_process(RenderDataRD *p_render_data, RID p_
 	}
 	// A still pattern without TAA (a moving one would shimmer); turning with TAA's jitter otherwise.
 	const uint32_t noise = rb->get_use_taa() ? uint32_t(p_render_data->scene_data->taa_frame_count) : 0u;
-	xegtao->process(rb->get_depth_texture(), p_normal_roughness, mip_slices, mips, working_ao, working_edges, output, p_render_data->scene_data->cam_projection, p_render_data->scene_data->z_far, settings, noise);
+	xegtao->process(rb->get_depth_texture(), p_normal_roughness, mip_slices, mips, working_ao, working_edges, output, p_render_data->scene_data->cam_projection, p_render_data->scene_data->z_far, settings, noise, final_so, working_blur);
+	RENDER_TIMESTAMP("XeGTAO end");
 	RD::get_singleton()->draw_command_end_label();
 }
 

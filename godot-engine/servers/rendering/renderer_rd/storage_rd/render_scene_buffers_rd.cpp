@@ -158,7 +158,10 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	render_target = p_config->get_render_target();
-	force_hdr = texture_storage->render_target_is_using_hdr(render_target);
+	// The packed One color buffer cannot carry clear alpha through tonemapping.
+	// Keep the target's output encoding, but give transparent views an RGBA intermediate.
+	force_hdr = texture_storage->render_target_is_using_hdr(render_target) ||
+			(preferred_data_format == RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32 && texture_storage->render_target_get_transparent(render_target));
 
 	target_size = p_config->get_target_size();
 	internal_size = p_config->get_internal_size();

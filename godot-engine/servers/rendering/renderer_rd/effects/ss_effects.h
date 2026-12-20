@@ -84,6 +84,25 @@ private:
 public:
 	static SSEffects *get_singleton() { return singleton; }
 
+	// Render thread only. Keep allocation, depth downsampling and dispatch
+	// in agreement, then restore the project's settings for the next view.
+	struct ViewSampling {
+		SSEffects &effects;
+		const bool ssr, ssil, ssao;
+		explicit ViewSampling(SSEffects &p_effects) :
+				effects(p_effects), ssr(effects.ssr_half_size), ssil(effects.ssil_half_size), ssao(effects.ssao_half_size) {}
+		void apply(bool p_ssr, bool p_ssil, bool p_ssao) {
+			effects.ssr_half_size = p_ssr;
+			effects.ssil_half_size = p_ssil;
+			effects.ssao_half_size = p_ssao;
+		}
+		~ViewSampling() {
+			effects.ssr_half_size = ssr;
+			effects.ssil_half_size = ssil;
+			effects.ssao_half_size = ssao;
+		}
+	};
+
 	SSEffects();
 	~SSEffects();
 

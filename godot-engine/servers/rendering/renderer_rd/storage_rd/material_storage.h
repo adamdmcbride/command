@@ -257,6 +257,7 @@ private:
 		uint32_t buffer_dirty_region_count = 0;
 
 		uint32_t buffer_size;
+		uint32_t occupied_prefix = 0; // All slots before this one belong to live allocations.
 
 		bool must_update_texture_materials = false;
 		bool must_update_buffer_materials = false;

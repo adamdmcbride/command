@@ -1,10 +1,10 @@
 # Forward+ depth readers
 
-Studio uses the existing kit overlay on **13c17c4d7f4fdf66e2e5888fff2754c79e7f0b2e**.
-`streaming-prepass.patch` owns both depth decisions in the same clustered renderer
-file. `pipeline_overlay.py` verifies that file before and after the inner overlay.
-Pi first applies its scaled-blit override. Both recipe files are already part
-of the Pi kit digest. Rebuild affected kits and players from fresh objects.
+Studio builds the depth and screen-copy changes with the
+[bf7a302aab recipe](pin-1219/README.md). The common patch covers the
+clustered renderer. Platform deltas include the Pi scaled blit and
+Mac eligibility checks. The Rust helper verifies the full platform tree
+before the build and restores the original files afterwards.
 
 Lean creates a raster resolver. With MSAA and an ordinary material depth reader,
 resolve directly from multisampled depth into the sampled R32F back buffer in
@@ -14,9 +14,9 @@ resolved-depth compositors, TAA, temporal upscaling and DOF. This does not
 repair unsupported mixed Lean paths. The ordinary Full and non-MSAA routes,
 the AA setting and the tile graph decision stay intact.
 
-## CPU regression
+## Archived CPU regression for 13c17c4d7
 
-Run from `studio/engine` with `FORK` pointing at the clean pinned source,
+Run from `studio/engine` with `FORK` pointing at the clean 13c17c4d7 source,
 `GAME` at Command-Game and `T` a fresh empty scratch directory outside Git.
 The existing overlay test stubs SCons on seven targets, including both exit
 paths and refusal on source drift. The native fixture compiles the actual

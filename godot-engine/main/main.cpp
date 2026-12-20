@@ -287,6 +287,7 @@ static int fixed_fps = -1;
 static MovieWriter *movie_writer = nullptr;
 static bool disable_vsync = false;
 static bool print_fps = false;
+static double report_slow_frames_ms = 0; // --report-slow-frames <ms>
 #ifdef TOOLS_ENABLED
 static bool editor_pseudolocalization = false;
 static bool dump_gdextension_interface = false;
@@ -637,6 +638,7 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--max-fps <fps>", "Set a maximum number of frames per second rendered (can be used to limit power usage). A value of 0 results in unlimited framerate.\n");
 	print_help_option("--frame-delay <ms>", "Simulate high CPU load (delay each frame by <ms> milliseconds). Do not use as a FPS limiter; use --max-fps instead.\n");
 	print_help_option("--time-scale <scale>", "Force time scale (higher values are faster, 1.0 is normal speed).\n");
+	print_help_option("--report-slow-frames <ms>", "Print each frame that took longer than <ms>, with how many pipelines were compiled so far.\n");
 	print_help_option("--disable-vsync", "Forces disabling of vertical synchronization, even if enabled in the project settings. Does not override driver-level V-Sync enforcement.\n");
 	print_help_option("--disable-render-loop", "Disable render loop so rendering only occurs when called explicitly from script.\n");
 	print_help_option("--disable-crash-handler", "Disable crash handler when supported by the platform code.\n");
@@ -709,7 +711,6 @@ Error Main::test_setup() {
 	set_current_thread_safe_for_nodes(true);
 
 	OS::get_singleton()->initialize();
-	GraphicsRecovery::remember_command_line(argc, argv);
 
 	CoreGlobals::print_ready = true;
 
@@ -1001,6 +1002,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	set_current_thread_safe_for_nodes(true);
 
 	OS::get_singleton()->initialize();
+	GraphicsRecovery::remember_command_line(argc, argv);
 
 	CoreGlobals::print_ready = true;
 
@@ -1981,6 +1983,9 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			disable_vsync = true;
 		} else if (arg == "--print-fps") {
 			print_fps = true;
+		} else if (arg == "--report-slow-frames" && N) { // Print each frame that took longer than this many milliseconds, with the pipeline counts.
+			report_slow_frames_ms = N->get().to_float();
+			N = N->next();
 #ifdef TOOLS_ENABLED
 		} else if (arg == "--editor-pseudolocalization") {
 			editor_pseudolocalization = true;
@@ -2292,6 +2297,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		OS::get_singleton()->set_delta_smoothing(GLOBAL_GET("application/run/delta_smoothing"));
 	}
 
+	// Before the first frame is shown, and until nothing is compiling any more, the game waits (its time stands still), so that no shader or
+	// pipeline is made while it is played. Nothing to wait for on a GPU that compiles in a moment.
+	GLOBAL_DEF("rendering/shader_compiler/warmup/enabled", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/shader_compiler/warmup/max_seconds", PROPERTY_HINT_RANGE, "1,600,1,suffix:s"), 120);
 	GLOBAL_DEF("debug/settings/stdout/print_fps", false);
 	GLOBAL_DEF("debug/settings/stdout/print_gpu_profile", false);
 	GLOBAL_DEF("debug/settings/stdout/verbose_stdout", false);
@@ -2551,6 +2560,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	}
 #endif
 
+	if (OneFrame::required && display_driver != NULL_DISPLAY_DRIVER) {
+		rendering_method = "one";
+		rendering_driver = "vulkan";
+	}
 	if (rendering_method == "one") {
 		OneMode::ask();
 		rendering_method = "forward_plus";
@@ -2706,6 +2719,11 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			recovery = recovery && arg != "--script" && arg != "-s" && arg != "--headless";
 		}
 		GraphicsRecovery::begin(rendering_method, rendering_driver, recovery);
+		if (OneFrame::required && display_driver != NULL_DISPLAY_DRIVER &&
+				(rendering_method != "forward_plus" || rendering_driver != "vulkan")) {
+			ERR_PRINT("Studio graphics recovery requires the Mesa Vulkan device");
+			goto error;
+		}
 	}
 
 	// Default to ProjectSettings default if nothing set on the command line.
@@ -2735,6 +2753,44 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	if (OneFrame::requested() && display_driver != NULL_DISPLAY_DRIVER && rendering_driver != "vulkan") {
 		ERR_PRINT("ONE_FRAME_REFUSED expected Vulkan before display initialization");
 		goto error;
+	}
+
+	// One in the settings (saved by an older engine, or written by hand) that this engine does not have would end the
+	// start without a window: the usual one instead.
+	{
+		const bool dropped = GraphicsRecovery::is_saved_choice_dropped();
+		const bool method_set = rendering_method_source == OS::RenderingSource::RENDERING_SOURCE_PROJECT_SETTING;
+		const bool driver_set = rendering_driver_source == OS::RenderingSource::RENDERING_SOURCE_PROJECT_SETTING;
+		bool changed = false;
+		if (method_set && (dropped || (rendering_method != "forward_plus" && rendering_method != "mobile" && rendering_method != "gl_compatibility" && rendering_method != "dummy"))) {
+			const String usual = OS::get_singleton()->has_feature("mobile") ? default_renderer_mobile : default_renderer;
+			changed = rendering_method != usual;
+			rendering_method = usual;
+		}
+		if ((driver_set || changed) && rendering_method != "dummy" && display_driver != NULL_DISPLAY_DRIVER) {
+			Vector<String> usable;
+			const Vector<String> of_method = rendering_method == "gl_compatibility" ? Vector<String>({ "opengl3", "opengl3_es", "opengl3_angle" }) : Vector<String>({ GraphicsRecovery::get_usual_driver(), "vulkan", "metal", "d3d12" });
+			for (const String &name : of_method) {
+				for (int i = 0; i < DisplayServer::get_create_function_count(); i++) {
+					if (DisplayServer::get_create_function_rendering_drivers(i).has(name) && !usable.has(name)) {
+						usable.push_back(name);
+					}
+				}
+			}
+			if (!usable.is_empty() && (dropped || !usable.has(rendering_driver))) {
+				changed = changed || rendering_driver != usable[0];
+				if (rendering_driver != usable[0]) {
+					WARN_PRINT(vformat("The rendering driver \"%s\" in the settings cannot be used here; \"%s\" is.", rendering_driver, usable[0]));
+				}
+				rendering_driver = usable[0];
+			}
+		}
+		if (changed) {
+			rendering_driver_source = OS::RenderingSource::RENDERING_SOURCE_FALLBACK;
+			if (!dropped && !editor && !project_manager) {
+				GraphicsRecovery::forget_saved_choice();
+			}
+		}
 	}
 
 	OS::get_singleton()->set_current_rendering_driver_name(rendering_driver, rendering_driver_source);
@@ -3512,7 +3568,7 @@ Error Main::setup2(bool p_show_boot_logo) {
 			}
 		}
 
-		if (err == OK && display_server && OneFrame::requested() && (display_server->get_name() != NULL_DISPLAY_DRIVER || RD::get_singleton() != nullptr) && !OneFrame::identity(RD::get_singleton()).contains("Mesa")) {
+		if (err == OK && display_server && OneFrame::requested() && (display_server->get_name() != NULL_DISPLAY_DRIVER || RD::get_singleton() != nullptr) && !OneFrame::verified(RD::get_singleton())) {
 			ERR_PRINT("ONE_FRAME_REFUSED active Vulkan driver did not identify Mesa");
 			err = ERR_UNAVAILABLE;
 		}
@@ -5082,6 +5138,36 @@ bool Main::iteration() {
 #endif // !defined(NAVIGATION_2D_DISABLED) || !defined(NAVIGATION_3D_DISABLED)
 
 	frame += ticks_elapsed;
+
+	// The warm-up: frames are drawn, with the game's time stopped, until every pipeline that was asked for is made (three frames in a row).
+	static int warm_state = 0; // 0: not started, 1: waiting, 2: over
+	static uint64_t warm_start = 0;
+	static uint32_t warm_frames = 0, warm_quiet = 0;
+	static double warm_scale = 1.0;
+	if (warm_state == 0) {
+		warm_state = 2;
+		if (!editor && !project_manager && RS::get_singleton() && DisplayServer::get_singleton()->get_name() != "headless" && GLOBAL_GET("rendering/shader_compiler/warmup/enabled")) {
+			warm_state = 1;
+			warm_start = ticks;
+			warm_scale = Engine::get_singleton()->get_time_scale();
+			Engine::get_singleton()->set_time_scale(0);
+		}
+	} else if (warm_state == 1) {
+		warm_frames++;
+		warm_quiet = RS::get_singleton()->get_rendering_not_ready_reasons() == 0 ? warm_quiet + 1 : 0;
+		const double waited = (ticks - warm_start) / 1000000.0;
+		if (warm_quiet >= 3 || waited > double(GLOBAL_GET("rendering/shader_compiler/warmup/max_seconds"))) {
+			warm_state = 2;
+			Engine::get_singleton()->set_time_scale(warm_scale);
+			print_line(vformat("Warm-up done at %.2f s (%d frames, %.2f s waiting for compilations)", ticks / 1000000.0, warm_frames, waited));
+		}
+	}
+
+	if (report_slow_frames_ms > 0 && Engine::get_singleton()->get_process_frames() > 0 && ticks_elapsed > report_slow_frames_ms * 1000.0) {
+		RS *rs = RS::get_singleton();
+		print_line(vformat("Slow frame %d at %.2f s: %.1f ms (pipelines: surface %d, draw %d, specialization %d)", Engine::get_singleton()->get_process_frames(), ticks / 1000000.0, ticks_elapsed / 1000.0,
+				rs->get_rendering_info(RSE::RENDERING_INFO_PIPELINE_COMPILATIONS_SURFACE), rs->get_rendering_info(RSE::RENDERING_INFO_PIPELINE_COMPILATIONS_DRAW), rs->get_rendering_info(RSE::RENDERING_INFO_PIPELINE_COMPILATIONS_SPECIALIZATION)));
+	}
 
 	last_ticks = ticks;
 

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Adam McBride. MIT: the terms are in LICENSE-MIT.txt beside this file.
 
 #include "motion_batch.h"
+#include "frame_shift.h"
 
 #include <algorithm>
 #include <cmath>
@@ -55,10 +56,15 @@ void MotionBatch::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("add_curve", "times", "values"), &MotionBatch::add_curve);
 	ClassDB::bind_method(D_METHOD("sample", "curve", "time"), &MotionBatch::sample);
 	ClassDB::bind_method(D_METHOD("sample_all", "curves", "times"), &MotionBatch::sample_all);
+	ClassDB::bind_static_method("MotionBatch", D_METHOD("shifted_instances", "base", "stride", "velocities", "back"), &MotionBatch::shifted_instances);
 	ClassDB::bind_static_method("MotionBatch", D_METHOD("ease", "kind", "t"), &MotionBatch::ease);
 	ClassDB::bind_static_method("MotionBatch", D_METHOD("bezier", "x1", "y1", "x2", "y2", "t"), &MotionBatch::bezier);
 	ClassDB::bind_static_method("MotionBatch", D_METHOD("hermite", "p0", "v0", "p1", "v1", "seconds", "at"), &MotionBatch::hermite);
 	ClassDB::bind_static_method("MotionBatch", D_METHOD("blend", "a", "b", "at"), &MotionBatch::blend);
+}
+
+PackedFloat32Array MotionBatch::shifted_instances(const PackedFloat32Array& base, int64_t stride, const PackedVector3Array& velocities, double back) {
+	return command::shifted_instances(base, stride, velocities, back);
 }
 
 void MotionBatch::configure(int64_t count, double omega, double damping) {

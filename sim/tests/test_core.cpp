@@ -9060,7 +9060,7 @@ void TestLineOfSight() {
 #include "test_upstream_sync.inc"
 
 int main() {
-	std::setvbuf(stdout, nullptr, _IOLBF, 0);       // a crash keeps what was printed
+	std::setvbuf(stdout, nullptr, _IONBF, 0);       // zero size is valid for unbuffered output on MSVC too
 	TestMath();
 	TestJson();
 	TestMap();

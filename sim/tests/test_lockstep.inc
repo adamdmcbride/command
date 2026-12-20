@@ -401,8 +401,14 @@ struct LsMatch : ls::Simulation, PlayerActionHost {
 	}
 	void Step() override {
 		if (steps == tamperAt) {
-			// (the first that is still there)
-			for (const int id : units) if (sim.GetUnit(id) != nullptr && !sim.GetUnit(id)->isDead) { sim.AddUnitDamage(id, 1.0f); break; }
+			// A long match can end with no survivors. Still change real simulation
+			// state on the requested step so the hash comparison has work to do.
+			const auto alive = std::find_if(units.begin(), units.end(), [&](int id) {
+				const auto* unit = sim.GetUnit(id);
+				return unit != nullptr && !unit->isDead;
+			});
+			if (alive != units.end()) sim.AddUnitDamage(*alive, 1.0f);
+			else sim.CreateUnit(2, 0, 200.0f, 200.0f, 0);
 		}
 		sim.Step();
 		++steps;
@@ -540,7 +546,10 @@ void TestLockstepChanges(const ls::Sequencer::Config& config) {
 		net.seq.SetHashEvery(every);
 		if (round % 5 == 4) { net.seq.SetInputDelay(delay + 1); net.seq.SetInputDelay(delay); }      // (the last one counts)
 		for (int i = 0; i < 2; ++i) {
-			CHECK(net.ends[size_t(i)].peer->Submit(net.Order(*net.ends[size_t(i)].match, i * 2, 200.0f + float(rnd.Below(600)), 200.0f + float(rnd.Below(600)))));
+			// Sequence the draws explicitly. Function argument order differs across compilers.
+			const float x = 200.0f + float(rnd.Below(600));
+			const float z = 200.0f + float(rnd.Below(600));
+			CHECK(net.ends[size_t(i)].peer->Submit(net.Order(*net.ends[size_t(i)].match, i * 2, x, z)));
 			++given;
 		}
 		net.RunTo(60 + 30 * round);
@@ -571,6 +580,17 @@ void TestLockstepChanges(const ls::Sequencer::Config& config) {
 	net.ends[1].match->tamperAt = tamper;
 	LsSettle(net);
 	CHECK(net.seq.HasDesync() && net.seq.FirstDesync().frame == (tamper + 5) / 6 * 6);
+	// Exercise the same check explicitly after both armies are gone.
+	LsNet empty(config);
+	empty.Add(0);
+	empty.Add(1);
+	for (auto& end : empty.ends) {
+		for (int id : end.match->units) CHECK(end.match->sim.DestroyUnit(id));
+	}
+	empty.seq.SetHashEvery(6);
+	empty.ends[1].match->tamperAt = 8;
+	LsSettle(empty);
+	CHECK(empty.seq.HasDesync() && empty.seq.FirstDesync().frame == 12);
 	// one who never says what state he has is not waited for for ever
 	LsNet quiet(config);
 	quiet.Add(0);

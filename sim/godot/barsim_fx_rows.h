@@ -9,6 +9,8 @@
 #include <deque>
 #include <vector>
 
+#include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/random_number_generator.hpp>
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/callable.hpp>
@@ -31,6 +33,12 @@ protected:
 	static void _bind_methods();
 
 public:
+	static PackedFloat32Array compile_scalar(const String& source, Array warnings);
+	static Dictionary compile_vector(const String& source, int64_t length, Array warnings);
+	static PackedFloat32Array parse_colormap(const String& source);
+	static PackedFloat32Array spawn_values(PackedFloat32Array values, const Array& steps, const Vector3& direction,
+			double damage, int64_t index, const Ref<RandomNumberGenerator>& rng);
+	bool write_colormap(const Ref<Image>& image, int64_t row, const PackedFloat32Array& values) const;
 	// `slots` rows of `row_floats`, the first `tracked` of which are the
 	// caller's own (never handed out by allocate).
 	void configure(int64_t slots, int64_t row_floats, int64_t tracked, int64_t particles_per_slot, double atlas_size, int64_t seed);

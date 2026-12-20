@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "rendering_device.h"
+#include "renderer_rd/one_frame.h"
 #include "rendering_device.compat.inc"
 
 #include "core/config/engine.h"
@@ -8708,6 +8709,10 @@ RenderingDevice::DriverWorkarounds RenderingDevice::get_driver_workarounds() con
 void RenderingDevice::swap_buffers(bool p_present) {
 	ERR_RENDER_THREAD_GUARD();
 
+	if (pipeline_cache_trial_frames > 0 && --pipeline_cache_trial_frames == 0) {
+		DirAccess::remove_absolute(pipeline_cache_file_path + ".trial"); // it was read and drawn with: trusted
+	}
+
 	GodotProfileZoneGroupedFirst(_profile_zone, "_end_frame");
 	_end_frame();
 
@@ -8740,7 +8745,16 @@ void RenderingDevice::sync() {
 	local_device_processing = false;
 }
 
+void RenderingDevice::retire_native(void *p_object, void (*p_release)(void *)) {
+	frames[frame].native_resources.push_back({ p_object, p_release });
+	frames_pending_resources_for_processing = uint32_t(frames.size());
+}
+
 void RenderingDevice::_free_pending_resources(int p_frame) {
+	for (auto &res : frames[p_frame].native_resources) {
+		res.release(res.object);
+	}
+	frames[p_frame].native_resources.clear();
 	// Free in dependency usage order, so nothing weird happens.
 	// Pipelines.
 	while (frames[p_frame].render_pipelines_to_dispose_of.front()) {
@@ -8929,6 +8943,10 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	}
 
 	frames[frame].timestamp_result_count = frames[frame].timestamp_count;
+	if (frames[frame].geometry_epoch) {
+		_read_geometry_time();
+		frames[frame].geometry_epoch = 0;
+	}
 	if (native_jobs_measure.is_set()) {
 		_native_jobs_read_marks();
 	}
@@ -9466,7 +9484,18 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 	DirAccess::make_dir_recursive_absolute(pipeline_cache_file_path.get_base_dir());
 
+	const String trial_note = pipeline_cache_file_path + ".trial";
+	if (FileAccess::exists(pipeline_cache_file_path) && FileAccess::exists(trial_note)) {
+		WARN_PRINT("The last start with the Vulkan pipeline cache did not get to draw: the cache is thrown away.");
+		DirAccess::remove_absolute(pipeline_cache_file_path);
+		DirAccess::remove_absolute(trial_note);
+		return Vector<uint8_t>();
+	}
 	if (FileAccess::exists(pipeline_cache_file_path)) {
+		{
+			Ref<FileAccess> note = FileAccess::open(trial_note, FileAccess::WRITE);
+			pipeline_cache_trial_frames = note.is_valid() ? 600 : 0;
+		}
 		Ref<FileAccess> f = FileAccess::open(pipeline_cache_file_path, FileAccess::READ);
 		const uint64_t file_size = f.is_valid() ? f->get_length() : 0;
 		f.unref();
@@ -9486,26 +9515,41 @@ Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 
 void RenderingDevice::update_pipeline_cache(bool p_closing) {
 	ERR_FAIL_COND(!pipeline_cache_enabled);
+	if (p_closing && pipeline_cache_trial_frames > 0) {
+		pipeline_cache_trial_frames = 0;
+		DirAccess::remove_absolute(pipeline_cache_file_path + ".trial");
+	}
 
 	_THREAD_SAFE_METHOD_
 
-	{
-		bool still_saving = pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID && !WorkerThreadPool::get_singleton()->is_task_completed(pipeline_cache_save_task);
-		if (still_saving) {
-			if (p_closing) {
-				WorkerThreadPool::get_singleton()->wait_for_task_completion(pipeline_cache_save_task);
-				pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
-			} else {
-				// We can't save until the currently running save is done. We'll retry next time; worst case, we'll save when exiting.
-				return;
-			}
-		}
-	}
-
+	// Only one owner may reap a save. The pool forgets a completed task at wait.
+	// A full cache has already stopped scheduling. Close that same gate before
+	// releasing the lock for shutdown, so concurrent creators cannot reap or enqueue.
 	if (pipeline_cache_full) {
 		return;
 	}
-
+	if (p_closing) {
+		pipeline_cache_full = true;
+	}
+	const WorkerThreadPool::TaskID task = pipeline_cache_save_task;
+	if (task != WorkerThreadPool::INVALID_TASK_ID) {
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		const bool complete = pool->is_task_completed(task);
+		if (!complete && !p_closing) {
+			return;
+		}
+		if (!complete) {
+			// Finalize calls us outside the RD mutex. The worker needs it to finish.
+			_thread_safe_method_.temp_unlock();
+		}
+		const Error result = pool->wait_for_task_completion(task);
+		if (!complete) {
+			_thread_safe_method_.temp_relock();
+		}
+		// Continuing with an unjoined worker could destroy a live Vulkan cache.
+		CRASH_COND_MSG(result != OK || pipeline_cache_save_task != task, "Lost pipeline cache save task ownership.");
+		pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
+	}
 	{
 		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
 		ERR_FAIL_COND(!new_pipelines_cache_size);
@@ -9515,20 +9559,21 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 			WARN_PRINT(vformat("Pipeline cache (%.1f MiB) exceeds rendering/rendering_device/pipeline_cache/max_size_mb; no longer saving it.", new_pipelines_cache_size / (1024.0f * 1024.0f)));
 			return;
 		}
-		size_t difference = new_pipelines_cache_size - pipeline_cache_size;
+		if (!p_closing && pipeline_cache_size == SIZE_MAX) {
+			return;
+		}
+		size_t difference = new_pipelines_cache_size > pipeline_cache_size ? new_pipelines_cache_size - pipeline_cache_size : 0;
 
 		bool must_save = false;
 
 		if (p_closing) {
-			must_save = difference > 0;
+			must_save = difference > 0 || pipeline_cache_size == SIZE_MAX;
 		} else {
 			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
 			must_save = difference > 0 && difference / (1024.0f * 1024.0f) >= save_interval;
 		}
 
-		if (must_save) {
-			pipeline_cache_size = new_pipelines_cache_size;
-		} else {
+		if (!must_save) {
 			return;
 		}
 	}
@@ -9542,19 +9587,51 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
-
 	self->_thread_safe_.lock();
-	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
+	const size_t queried = self->driver->pipeline_cache_query_size();
+	Vector<uint8_t> cache_blob;
+	if (queried && queried <= self->pipeline_cache_max_size) {
+		cache_blob = self->driver->pipeline_cache_serialize();
+	}
 	self->_thread_safe_.unlock();
 
-	if (cache_blob.is_empty()) {
-		return;
+	// Publish only a complete, closed file in the same directory as its destination.
+	bool saved = false;
+	if (!cache_blob.is_empty() && size_t(cache_blob.size()) <= self->pipeline_cache_max_size) {
+		const String path = self->pipeline_cache_file_path;
+		const String tmp = path + "." + itos(OS::get_singleton()->get_process_id()) + "." + itos(OS::get_singleton()->get_ticks_usec()) + ".tmp";
+		Ref<FileAccess> file = FileAccess::open(tmp, FileAccess::WRITE);
+		bool valid = file.is_valid() && file->store_buffer(cache_blob);
+		if (valid) {
+			file->flush();
+			valid = file->get_error() == OK;
+		}
+		file.unref();
+		if (valid) {
+			file = FileAccess::open(tmp, FileAccess::READ);
+			valid = file.is_valid() && file->get_length() == uint64_t(cache_blob.size());
+			uint8_t block[16384];
+			for (size_t offset = 0; valid && offset < size_t(cache_blob.size());) {
+				const size_t count = MIN(sizeof(block), size_t(cache_blob.size()) - offset);
+				valid = file->get_buffer(block, count) == count && memcmp(block, cache_blob.ptr() + offset, count) == 0;
+				offset += count;
+			}
+			file.unref();
+		}
+		saved = valid && DirAccess::rename_absolute(tmp, path) == OK;
+		if (!saved) {
+			DirAccess::remove_absolute(tmp);
+		}
 	}
-	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
-
-	Ref<FileAccess> f = FileAccess::open(self->pipeline_cache_file_path, FileAccess::WRITE, nullptr);
-	if (f.is_valid()) {
-		f->store_buffer(cache_blob);
+	// On failure retry at shutdown only, avoiding a write storm on a full disk.
+	{
+		MutexLock lock(self->_thread_safe_);
+		self->pipeline_cache_size = saved ? queried : SIZE_MAX;
+	}
+	if (saved) {
+		print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
+	} else {
+		WARN_PRINT("Pipeline cache save failed, retaining the previous file.");
 	}
 }
 
@@ -9593,6 +9670,76 @@ void RenderingDevice::capture_timestamp(const String &p_name) {
 	frames[frame].timestamp_count++;
 }
 
+void RenderingDevice::studio_geometry(RID p_viewport, RID p_target, uint64_t p_epoch, bool p_split, bool p_measure, bool p_lighting) {
+	GeometryTrial &geometry = pass_trials[p_lighting];
+	MutexLock lock(geometry.mutex);
+	geometry.layout = UINT32_MAX;
+	geometry.target = p_target;
+	geometry.epoch = p_epoch;
+	geometry.split = p_split;
+	geometry.measure = p_measure;
+	geometry.size = Vector2i();
+	geometry.result = 0;
+	if (p_measure) {
+		const String id = itos(p_viewport.get_id());
+		geometry.begin = "vp_begin_" + id;
+		geometry.end = "vp_end_" + id;
+	}
+}
+
+bool RenderingDevice::prefer_alternate(RID p_target, bool p_eligible, Vector2i p_size, bool p_lighting, uint32_t p_layout) {
+	GeometryTrial &geometry = pass_trials[p_lighting];
+	MutexLock lock(geometry.mutex);
+	if (!geometry.epoch || geometry.target != p_target) {
+		return false;
+	}
+	if (!p_eligible || (geometry.size != Vector2i() && geometry.size != p_size) ||
+			(geometry.layout != UINT32_MAX && geometry.layout != p_layout)) {
+		geometry.result = -1;
+		geometry.epoch = 0;
+		return false;
+	}
+	geometry.size = p_size;
+	geometry.layout = p_layout;
+	if (geometry.measure) {
+		frames[frame].geometry_epoch = geometry.epoch;
+		frames[frame].lighting_sample = p_lighting;
+	}
+	return geometry.split;
+}
+
+void RenderingDevice::_read_geometry_time() {
+	GeometryTrial &geometry = pass_trials[frames[frame].lighting_sample];
+	MutexLock lock(geometry.mutex);
+	const auto &record = frames[frame];
+	if (!geometry.measure || geometry.epoch != record.geometry_epoch) {
+		return;
+	}
+	// Reuse the root viewport's two GPU queries. Never time a subview, or
+	// combine samples from before and after a layout or scene transition.
+	uint64_t start = 0;
+	for (uint32_t i = 0; i < record.timestamp_result_count; ++i) {
+		const String &name = record.timestamp_result_names[i];
+		if (name == geometry.begin) {
+			start = driver->timestamp_query_result_to_time(record.timestamp_result_values[i]);
+		} else if (name == geometry.end && start) {
+			const uint64_t end = driver->timestamp_query_result_to_time(record.timestamp_result_values[i]);
+			if (end > start) {
+				geometry.result = (end - start) / 1000000.0;
+			}
+			return;
+		}
+	}
+}
+
+double RenderingDevice::studio_geometry_time(bool p_lighting) {
+	GeometryTrial &geometry = pass_trials[p_lighting];
+	MutexLock lock(geometry.mutex);
+	const double result = geometry.result;
+	geometry.result = 0;
+	return result;
+}
+
 void RenderingDevice::native_job_note(const String &p_job, bool p_handoff, bool p_taken, const String &p_why) {
 	MutexLock lock(native_jobs_mutex);
 	NativeJob &job = native_jobs[p_job];
@@ -9614,6 +9761,9 @@ void RenderingDevice::native_job_mark(const String &p_job, int p_part) {
 
 void RenderingDevice::_native_jobs_read_marks() {
 	MutexLock lock(native_jobs_mutex);
+	for (KeyValue<String, NativeJob> &kv : native_jobs) {
+		kv.value.marks[0] = kv.value.marks[1] = 0;
+	}
 	for (uint32_t i = 0; i < frames[frame].timestamp_result_count; i++) {
 		const String &name = frames[frame].timestamp_result_names[i];
 		if (!name.begins_with("native_job|")) {
@@ -9625,7 +9775,7 @@ void RenderingDevice::_native_jobs_read_marks() {
 		}
 		const int part = name.get_slicec('|', 2).to_int();
 		const uint64_t t = driver->timestamp_query_result_to_time(frames[frame].timestamp_result_values[i]); // Nanoseconds.
-		if (part < 2) {
+		if (part == 0 || part == 1) {
 			job->marks[part] = t;
 		} else if (job->marks[0] != 0 && job->marks[1] >= job->marks[0] && t >= job->marks[1]) {
 			job->handoff_ms = job->handoff ? (job->marks[1] - job->marks[0]) / 1000000.0 : 0.0;
@@ -9639,6 +9789,26 @@ void RenderingDevice::_native_jobs_read_marks() {
 Dictionary RenderingDevice::native_jobs_get() const {
 	MutexLock lock(native_jobs_mutex);
 	Dictionary jobs;
+	jobs["driver"] = OneFrame::identity(this);
+	jobs["mesa_vulkan"] = OneFrame::required && OneFrame::verified(this);
+	jobs["metalfx_available"] = driver->has_native_handoff();
+	if (OneFrame::restricted) {
+		jobs["metalfx_blocked"] = "Play sandbox cannot prewarm MetalFX";
+	}
+	const auto &tasks = driver->tasks;
+	Dictionary commands;
+	commands["draw"] = tasks.draw.get();
+	commands["compute"] = tasks.compute.get();
+	commands["rays"] = tasks.ray.get();
+	commands["copies_and_clears"] = tasks.transfer.get();
+	commands["callbacks"] = tasks.callback.get();
+	commands["barriers_and_timestamps"] = tasks.control.get();
+	jobs["commands"] = commands;
+	jobs["clustered_tile"] = tasks.tile.get();
+	jobs["clustered_split"] = tasks.split.get();
+	jobs["subpass"] = tasks.subpass.get();
+	jobs["full_post"] = tasks.post.get();
+	jobs["fsr2"] = tasks.fsr2.get();
 	for (const KeyValue<String, NativeJob> &kv : native_jobs) {
 		Dictionary job;
 		job["handoff"] = kv.value.handoff;
@@ -10183,6 +10353,11 @@ void RenderingDevice::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("get_memory_usage", "type"), &RenderingDevice::get_memory_usage);
 
+	ClassDB::bind_method(D_METHOD("studio_geometry", "viewport", "target", "epoch", "split", "measure", "lighting"), &RenderingDevice::studio_geometry, DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("studio_geometry_time", "lighting"), &RenderingDevice::studio_geometry_time, DEFVAL(false));
+	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_passes", "target", "request"), &OneFrame::studio_passes);
+	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_passes_state"), &OneFrame::studio_passes_state);
+	ClassDB::bind_static_method("RenderingDevice", D_METHOD("studio_route_temporal", "target", "size", "trial"), &OneFrame::route_temporal);
 	ClassDB::bind_method(D_METHOD("native_jobs_get"), &RenderingDevice::native_jobs_get);
 	ClassDB::bind_method(D_METHOD("native_jobs_set_measured", "enabled"), &RenderingDevice::native_jobs_set_measured);
 	ClassDB::bind_method(D_METHOD("native_jobs_measured"), &RenderingDevice::native_jobs_measured);

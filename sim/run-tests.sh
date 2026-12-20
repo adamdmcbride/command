@@ -296,6 +296,8 @@ for spec in "sim_native/native_sim_adapter_v1_test.gd NATIVE_SIM_ADAPTER_V1_TEST
             "foundation/tests/screen_detail_v1_test.gd SCREEN_DETAIL_PASS" \
             "foundation/tests/interface_updates_v1_test.gd INTERFACE_UPDATES_PASS" \
             "sim_native/native_screen_detail_real_test.gd NATIVE_SCREEN_DETAIL_REAL_(PASS|SKIPPED)" \
+            "bridge/tests/zoomed_out_v1_test.gd ZOOMED_OUT_PASS" \
+            "bridge/tests/planet_far_savings_v1_test.gd PLANET_FAR_SAVINGS_(PASS|SKIPPED)" \
             "sim_native/native_animation_real_test.gd NATIVE_ANIMATION_REAL_(PASS|SKIPPED)" \
             "foundation/tests/device_limits_v1_test.gd DEVICE_LIMITS_PASS" \
             "foundation/tests/content_packs_v1_test.gd CONTENT_PACKS_PASS" \

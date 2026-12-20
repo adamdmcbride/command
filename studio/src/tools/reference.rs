@@ -23,6 +23,7 @@ struct Class<'a> {
 static CLASSES: std::sync::LazyLock<Vec<Class<'static>>> = std::sync::LazyLock::new(|| {
     let mut found: Vec<Class> = Vec::new();
     for line in TEXT.lines().chain(OWN_CLASSES.lines()) {
+        if line.trim().is_empty() { continue; } // Empty names could otherwise become their own parent.
         if let Some(row) = line.strip_prefix('\t') {
             if let Some(class) = found.last_mut() {
                 class.rows.push(row);
@@ -217,7 +218,9 @@ mod tests {
             ("CommandFog", include_str!("../../graphics/world/native/fog.cpp")), ("CommandGround", include_str!("../../graphics/world/native/ground.cpp")),
             ("CommandIcons", include_str!("../../graphics/world/native/icons.cpp")), ("CommandPlantMaterial", include_str!("../../graphics/world/native/plants.cpp")),
             ("CommandSound", include_str!("../../binding/command_sound.cpp")), ("CommandSurface", include_str!("../../binding/command_surface.cpp")),
+            ("CommandFlight", include_str!("../../binding/command_flight.cpp")),
             ("CommandCamera", include_str!("../../binding/command_camera.cpp")), ("CommandRubble", include_str!("../../binding/command_rubble.cpp")), ("CommandCar", include_str!("../../binding/command_car.cpp")),
+            ("CommandWorldBuilder", include_str!("../../binding/command_world_builder.cpp")),
             ("CommandSoft", include_str!("../../binding/command_soft.cpp")), ("CommandMap", include_str!("../../binding/command_map.cpp")), ("CommandDetail", include_str!("../../binding/command_detail.cpp")), ("CommandEarth", include_str!("../../binding/command_earth.cpp")), ("CommandPlaces", include_str!("../../binding/command_places.cpp")), ("CommandPowers", include_str!("../../binding/command_powers.cpp")), ("CommandVoices", include_str!("../../binding/command_voices.cpp")), ("CommandTalk", include_str!("../../binding/command_talk.cpp")), ("CommandBattle", include_str!("../../binding/command_battle.cpp"))] {
             for rest in code.split("D_METHOD(\"").skip(1) {
                 let call = rest.split('"').next().unwrap();

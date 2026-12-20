@@ -265,13 +265,13 @@ bool command_files(const String &path) {
 			good = false;
 		}
 	}
-	// surfaces for a Raspberry Pi: {"surfaces": [{"name", "color": [r,g,b,a], "worn", "seed", "side", "folder"}]}, made as ETC2 files in the folder
+	// surfaces for a Raspberry Pi: {"surfaces": [{"name", "color": [r,g,b,a], "worn", "seed", "side", "folder", "etc2"}]}
 	const Array surfaces = job.get("surfaces", Array());
 	for (int i = 0; i < surfaces.size(); i++) {
 		const Dictionary one = surfaces[i];
 		const Array c = one["color"];
 		DirAccess::make_dir_recursive_absolute(one["folder"]);
-		if (CommandSurface::bake(one["name"], Color(double(c[0]), double(c[1]), double(c[2]), double(c[3])), one["worn"], int(one["seed"]), int(one["side"]), one["folder"]).is_empty()) {
+		if (CommandSurface::bake(one["name"], Color(double(c[0]), double(c[1]), double(c[2]), double(c[3])), one["worn"], int(one["seed"]), int(one["side"]), one["folder"], one.get("etc2", true)).is_empty()) {
 			UtilityFunctions::printerr("ERROR: could not bake the surface \"" + String(one["name"]) + "\"");
 			good = false;
 		}

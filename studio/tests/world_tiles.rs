@@ -71,7 +71,7 @@ fn live_map_uses_one_surface() {
 }
 
 #[test]
-#[ignore = "needs signed Cesium Studio, llama.cpp, ces local get world and a GPU turn"]
+#[ignore = "needs signed Cesium Studio, llama.cpp, weights-only COMMAND_MAKERS and a GPU turn"]
 fn native_landmarks_survive_regeneration_without_kits() {
     let studio = PathBuf::from(env::var_os("COMMAND_TEST_STUDIO").expect("set COMMAND_TEST_STUDIO"));
     let project = env::temp_dir().canonicalize().unwrap().join(format!("world-landmarks-{}", std::process::id()));

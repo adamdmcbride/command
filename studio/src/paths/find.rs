@@ -547,27 +547,33 @@ impl Paths {
             self.seen = self.map.version;
             (0..self.fields.len() as u32).for_each(|id| self.make_field(id));
         }
+        let threads = if self.jobs.len() > 1 && most > 0 { self.threads() } else { 1 };
+        let mut jobs = Vec::new();
         while most > 0 && !self.jobs.is_empty() {
             let at_work = self.jobs.len().min(SLOTS);
-            let mut jobs: Vec<Job> = self.jobs.drain(..at_work).collect();
+            jobs.extend(self.jobs.drain(..at_work));
             for job in jobs.iter_mut().filter(|job| job.search.is_none()) {
                 job.search = Some(self.spare.pop().unwrap_or_else(Search::new));
             }
             let share = (most / at_work).max(SHARE);
-            let cells: Vec<std::sync::Mutex<(&mut Job, usize)>> = jobs.iter_mut().map(|job| std::sync::Mutex::new((job, 0))).collect();
             let map = &self.map;
-            pool::run(self.threads(), std::iter::once(at_work), &|_, i| {
-                let mut cell = cells[i].lock().unwrap();
-                cell.1 = cell.0.run(map, share);
-            });
             // a search costs something even if it looks at nothing
-            let looked: usize = cells.into_iter().map(|cell| cell.into_inner().unwrap().1.max(16)).sum();
+            let looked: usize = if threads == 1 || at_work == 1 {
+                jobs.iter_mut().map(|job| job.run(map, share).max(16)).sum()
+            } else {
+                let cells: Vec<_> = jobs.iter_mut().map(|job| std::sync::Mutex::new((job, 0))).collect();
+                pool::run(threads, std::iter::once(at_work), &|_, i| {
+                    let mut cell = cells[i].lock().unwrap();
+                    cell.1 = cell.0.run(map, share);
+                });
+                cells.into_iter().map(|cell| cell.into_inner().unwrap().1.max(16)).sum()
+            };
             self.looked += looked;
             most = most.saturating_sub(looked);
             for job in &mut jobs {
                 job.search.iter_mut().for_each(|search| search.made.drain(..).for_each(|b| self.map.know(job.size, b)));
             }
-            for mut job in jobs.into_iter().rev() {
+            for mut job in jobs.drain(..).rev() {
                 match job.search.take() {
                     Some(search) if search.done => self.finish(job, search),
                     search => self.jobs.push_front(Job { search, ..job }),

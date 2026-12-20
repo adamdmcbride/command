@@ -1258,6 +1258,9 @@ private:
 	bool _draw_list_bind_sets_for_draw();
 
 	bool pipeline_cache_enabled = false;
+	// A cache file that is being trusted for the first time leaves a note beside it until the game has drawn a while; a note found at the
+	// start means the last start died on that cache (a driver that fails to read its own blob), and the cache is thrown away.
+	uint32_t pipeline_cache_trial_frames = 0;
 	size_t pipeline_cache_size = 0;
 	size_t pipeline_cache_max_size = 0; // Bytes; from rendering/rendering_device/pipeline_cache/max_size_mb.
 	bool pipeline_cache_full = false; // Set once the cache outgrows pipeline_cache_max_size; saving stops.
@@ -1927,6 +1930,11 @@ private:
 
 	struct Frame {
 		// List in usage order, from last to free to first to free.
+		struct NativeResource {
+			void *object;
+			void (*release)(void *);
+		};
+		LocalVector<NativeResource> native_resources;
 		List<Buffer> buffers_to_dispose_of;
 		List<Texture> textures_to_dispose_of;
 		List<Framebuffer> framebuffers_to_dispose_of;
@@ -1985,6 +1993,8 @@ private:
 
 		TightLocalVector<String> timestamp_names;
 		TightLocalVector<uint64_t> timestamp_cpu_values;
+		uint64_t geometry_epoch = 0;
+		bool lighting_sample = false;
 		uint32_t timestamp_count = 0;
 		TightLocalVector<String> timestamp_result_names;
 		TightLocalVector<uint64_t> timestamp_cpu_result_values;
@@ -2063,6 +2073,10 @@ public:
 
 	// Jobs handed to something native (MetalFX): whether each was taken, why not, and what it cost. Read from any
 	// thread. Costs are measured only while asked for, as it takes three timestamps and an empty hand-off a frame.
+	void studio_geometry(RID p_viewport, RID p_target, uint64_t p_epoch, bool p_split, bool p_measure, bool p_lighting = false);
+	double studio_geometry_time(bool p_lighting = false);
+	bool prefer_alternate(RID p_target, bool p_eligible, Vector2i p_size, bool p_lighting = false, uint32_t p_layout = 0);
+	void retire_native(void *p_object, void (*p_release)(void *));
 	void native_job_note(const String &p_job, bool p_handoff, bool p_taken, const String &p_why = String());
 	void native_job_mark(const String &p_job, int p_part); // 0: before an empty hand-off, 1: before the job, 2: after it.
 	bool native_jobs_measured() const { return native_jobs_measure.is_set(); }
@@ -2070,6 +2084,20 @@ public:
 	Dictionary native_jobs_get() const;
 
 private:
+	// Match asynchronous viewport timestamps to the pass layout that produced them.
+	struct GeometryTrial {
+		Mutex mutex;
+		RID target;
+		String begin, end;
+		uint64_t epoch = 0;
+		Vector2i size;
+		bool split = false;
+		bool measure = false;
+		double result = 0;
+		uint32_t layout = UINT32_MAX;
+	} pass_trials[2];
+	void _read_geometry_time();
+
 	struct NativeJob {
 		bool handoff = false;
 		bool taken = false;

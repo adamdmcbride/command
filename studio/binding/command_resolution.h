@@ -70,14 +70,25 @@ inline godot::Vector2i output(godot::Viewport *view) {
 	return {};
 }
 
-inline bool pi_vulkan() {
+inline godot::String shader_tier() {
 	auto *os = godot::OS::get_singleton();
 	godot::String tier = os->get_environment("COMMAND_SHADER_TIER");
 	if (tier.is_empty()) {
 		tier = os->get_environment("GODOT_COMMAND_QUALITY");
 	}
-	return pi_route(godot::RenderingServer::get_singleton()->get_current_rendering_driver_name() == "vulkan",
-			tier.utf8().get_data());
+	return tier;
+}
+
+inline bool vulkan() {
+	return godot::RenderingServer::get_singleton()->get_current_rendering_driver_name() == "vulkan";
+}
+
+inline bool pi_vulkan() {
+	return pi_route(vulkan(), shader_tier().utf8().get_data());
+}
+
+inline Floor active_floor() {
+	return floor_for(vulkan(), shader_tier().utf8().get_data());
 }
 
 inline bool fixed_root(godot::Viewport *view) {

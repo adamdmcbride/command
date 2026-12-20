@@ -36,6 +36,9 @@ public:
 	static bool enabled() {
 		if (state < 0) {
 			state = _find();
+			if (OS::get_singleton()->get_environment("GODOT_ONE_MODE") == "auto") {
+				OS::get_singleton()->set_environment("GODOT_ONE_MODE", state == 2 ? "lean" : "full");
+			}
 		}
 		return state > 0;
 	}

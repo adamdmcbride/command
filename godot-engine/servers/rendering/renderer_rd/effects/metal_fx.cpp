@@ -155,9 +155,8 @@ MFXTemporalContext::~MFXTemporalContext() {
 	if (scaler && !handoff) {
 		scaler->release();
 	} else if (scaler) {
-		// The GPU may still be using it and Metal 4 command buffers retain
-		// nothing: let it go half a second from now.
-		id_release_later(scaler);
+		// Metal 4 command buffers do not retain the scaler. Wait for the RD fence.
+		RD::get_singleton()->retire_native(scaler, [](void *p_object) { static_cast<MTLFX::TemporalScalerBase *>(p_object)->release(); });
 	}
 }
 
@@ -234,16 +233,15 @@ void MFXTemporalEffect::_check_handoff(MFXTemporalContext *p_ctx, const Params &
 		return;
 	}
 	MTL::Device *dev = dst->device();
-	// One for the program: making it costs, and it keeps nothing of a context.
-	static MTL4::Compiler *compiler = nullptr;
-	if (compiler == nullptr) {
-		NS::SharedPtr<MTL4::CompilerDescriptor> compiler_desc = NS::TransferPtr(MTL4::CompilerDescriptor::alloc()->init());
-		NS::Error *error = nullptr;
-		compiler = dev->newCompiler(compiler_desc.get(), &error);
-		if (compiler == nullptr) {
-			p_ctx->why = "no Metal 4 compiler";
-			return;
-		}
+	if (p_ctx->scaler) {
+		return; // Size and format are fixed for the lifetime of this render buffer.
+	}
+	NS::SharedPtr<MTL4::CompilerDescriptor> compiler_desc = NS::TransferPtr(MTL4::CompilerDescriptor::alloc()->init());
+	NS::Error *error = nullptr;
+	auto compiler = NS::TransferPtr(dev->newCompiler(compiler_desc.get(), &error));
+	if (!compiler.get()) {
+		p_ctx->why = "no Metal 4 compiler";
+		return;
 	}
 
 	// What was rendered is what MetalFX gets: formats and sizes of the textures themselves.
@@ -257,7 +255,7 @@ void MFXTemporalEffect::_check_handoff(MFXTemporalContext *p_ctx, const Params &
 	desc->setMotionTextureFormat(motion->pixelFormat());
 	desc->setOutputTextureFormat(dst->pixelFormat());
 	desc->setAutoExposureEnabled(false);
-	MTL4FX::TemporalScaler *scaler = desc->newTemporalScaler(dev, compiler);
+	MTL4FX::TemporalScaler *scaler = desc->newTemporalScaler(dev, compiler.get());
 	if (scaler == nullptr) {
 		p_ctx->why = vformat("MetalFX made no scaler for %dx%d to %dx%d", (int)src->width(), (int)src->height(), (int)dst->width(), (int)dst->height());
 		return;
@@ -297,8 +295,13 @@ bool MFXTemporalEffect::prepare(MFXTemporalContext *p_ctx, const Params &p_param
 		if (p_ctx->failed) {
 			print_verbose("MetalFX refused; FSR 2 draws instead: " + p_ctx->why + ".");
 		}
+	} else if (handoff && !p_ctx->failed) {
+		_check_handoff(p_ctx, p_params);
+		p_ctx->failed = !p_ctx->why.is_empty();
 	}
-	RD::get_singleton()->native_job_note("metalfx_temporal", handoff, !p_ctx->failed, p_ctx->why);
+	if (p_ctx->failed) {
+		RD::get_singleton()->native_job_note("metalfx_temporal", handoff, false, p_ctx->why);
+	}
 	return !p_ctx->failed;
 }
 
@@ -343,14 +346,8 @@ void MFXTemporalEffect::handoff_callback(void *p_device, void *p_command_buffer,
 	MTL::Texture *motion = (MTL::Texture *)driver->native_texture_get(args->motion.id);
 	MTL::Texture *dst = (MTL::Texture *)driver->native_texture_get(args->dst.id);
 	MTL::Texture *exposure = args->exposure.id ? (MTL::Texture *)driver->native_texture_get(args->exposure.id) : nullptr;
-	MFXTemporalContext *ctx = args->ctx;
-	ERR_FAIL_COND(!src || !depth || !motion || !dst);
-
-	if (ctx->failed || !ctx->scaler) {
-		return; // Not reached: prepare() comes first.
-	}
-
-	MTL4FX::TemporalScaler *scaler = static_cast<MTL4FX::TemporalScaler *>(ctx->scaler);
+	ERR_FAIL_COND(!src || !depth || !motion || !dst || !args->scaler);
+	MTL4FX::TemporalScaler *scaler = static_cast<MTL4FX::TemporalScaler *>(args->scaler);
 	scaler->setFence((MTL::Fence *)p_fence);
 	scaler->setReset(args->reset);
 	scaler->setColorTexture(src);
@@ -361,6 +358,7 @@ void MFXTemporalEffect::handoff_callback(void *p_device, void *p_command_buffer,
 	scaler->setJitterOffsetY(args->jitter_offset.y);
 	scaler->setOutputTexture(dst);
 	scaler->encodeToCommandBuffer((MTL4::CommandBuffer *)p_command_buffer);
+	RD::get_singleton()->native_job_note("metalfx_temporal", true, true);
 }
 
 void MFXTemporalEffect::callback(RDD *p_driver, RDD::CommandBufferID p_command_buffer, CallbackArgs *p_userdata) {

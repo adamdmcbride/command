@@ -39,12 +39,13 @@
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
 
-#ifndef XR_DISABLED
-#include "servers/xr/xr_server.h"
-
 #ifdef RD_ENABLED
 #include "servers/rendering/renderer_rd/effects/frame_between.h"
 #endif
+
+#ifndef XR_DISABLED
+#include "servers/xr/xr_server.h"
+
 #endif
 
 #ifdef STREAMLINE_ENABLED

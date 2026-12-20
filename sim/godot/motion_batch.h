@@ -15,6 +15,7 @@
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/packed_vector3_array.hpp>
 
 namespace godot {
 
@@ -54,6 +55,7 @@ public:
 	PackedFloat32Array velocities() const { return v_; }
 	int64_t awake() const { return int64_t(awake_.size()); }
 
+	static PackedFloat32Array shifted_instances(const PackedFloat32Array& base, int64_t stride, const PackedVector3Array& velocities, double back);
 	static double ease(int64_t kind, double t);
 	// The CSS cubic-bezier through (0, 0), (x1, y1), (x2, y2), (1, 1).
 	static double bezier(double x1, double y1, double x2, double y2, double t);

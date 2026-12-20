@@ -8,8 +8,9 @@
 #include <unordered_set>
 #ifdef _WIN32
 #include <io.h>
-#endif
+#else
 #include <unistd.h>
+#endif
 
 namespace aih {
 
@@ -17,7 +18,11 @@ namespace {
 
 bool WriteAll(int fd, const uint8_t* p, size_t n) {
 	while (n > 0) {
+#ifdef _WIN32
+		const int k = ::_write(fd, p, static_cast<unsigned>(n));  // bounded by kMaxFrame
+#else
 		const ssize_t k = ::write(fd, p, n);
+#endif
 		if (k < 0 && errno == EINTR) continue;
 		if (k <= 0) return false;
 		p += k;
@@ -28,7 +33,11 @@ bool WriteAll(int fd, const uint8_t* p, size_t n) {
 
 bool ReadAll(int fd, uint8_t* p, size_t n) {
 	while (n > 0) {
+#ifdef _WIN32
+		const int k = ::_read(fd, p, static_cast<unsigned>(n));
+#else
 		const ssize_t k = ::read(fd, p, n);
+#endif
 		if (k < 0 && errno == EINTR) continue;
 		if (k <= 0) return false;
 		p += k;

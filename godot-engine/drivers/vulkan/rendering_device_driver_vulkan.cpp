@@ -818,7 +818,11 @@ void RenderingDeviceDriverVulkan::_get_device_properties() {
 		physical_device_properties = device_props.properties;
 
 		_check_driver_workarounds(physical_device_properties, &driver_props);
-		OneFrame::identify(this, String::utf8(driver_props.driverName) + " " + String::utf8(driver_props.driverInfo));
+		const String identity = String::utf8(driver_props.driverName) + " " + String::utf8(driver_props.driverInfo);
+		OneFrame::identify(this, identity);
+#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
+		studio_kosmickrisp = OneFrame::required && !OneFrame::restricted && identity.begins_with("KosmicKrisp Mesa ");
+#endif
 
 	} else {
 		vkGetPhysicalDeviceProperties(physical_device, &physical_device_properties);
@@ -1672,8 +1676,10 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 
 	const RenderingContextDriverVulkan::Functions &functions = context_driver->functions_get();
 	if (functions.GetDeviceProcAddr != nullptr) {
-		cmd_native_handoff = PFN_vkCmdNativeHandoffCMD(functions.GetDeviceProcAddr(vk_device, "vkCmdNativeHandoffCMD"));
-		get_native_texture = PFN_vkGetNativeTextureCMD(functions.GetDeviceProcAddr(vk_device, "vkGetNativeTextureCMD"));
+		if (studio_kosmickrisp) {
+			cmd_native_handoff = PFN_vkCmdNativeHandoffCMD(functions.GetDeviceProcAddr(vk_device, "vkCmdNativeHandoffCMD"));
+			get_native_texture = PFN_vkGetNativeTextureCMD(functions.GetDeviceProcAddr(vk_device, "vkGetNativeTextureCMD"));
+		}
 		device_functions.CreateSwapchainKHR = PFN_vkCreateSwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkCreateSwapchainKHR"));
 		device_functions.DestroySwapchainKHR = PFN_vkDestroySwapchainKHR(functions.GetDeviceProcAddr(vk_device, "vkDestroySwapchainKHR"));
 		device_functions.GetSwapchainImagesKHR = PFN_vkGetSwapchainImagesKHR(functions.GetDeviceProcAddr(vk_device, "vkGetSwapchainImagesKHR"));
@@ -5659,22 +5665,37 @@ size_t RenderingDeviceDriverVulkan::pipeline_cache_query_size() {
 }
 
 Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
-	DEV_ASSERT(pipelines_cache.vk_cache);
+	// Query on the save worker. Pipelines can be added between either Vulkan call.
+	const size_t limit = size_t(CLAMP(int(GLOBAL_GET("rendering/rendering_device/pipeline_cache/max_size_mb")), 1, 2047)) * 1024 * 1024 - sizeof(PipelineCacheHeader);
+	size_t capacity = 0;
+	for (int attempt = 0; attempt < 3; ++attempt) {
+		const size_t required = pipeline_cache_query_size();
+		ERR_FAIL_COND_V(!required || required > limit, Vector<uint8_t>());
+		capacity = MAX(capacity, required);
+		// Bounded slack for concurrent compiles. Never exceed the configured file limit.
+		capacity += MIN(limit - capacity, MAX(size_t(4096), capacity / 8));
+		ERR_FAIL_COND_V(pipelines_cache.buffer.resize(sizeof(PipelineCacheHeader) + capacity) != OK, Vector<uint8_t>());
 
-	pipelines_cache.buffer.resize(pipelines_cache.current_size + sizeof(PipelineCacheHeader));
-
-	VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &pipelines_cache.current_size, pipelines_cache.buffer.ptrw() + sizeof(PipelineCacheHeader));
-	// Incomplete is OK because the cache may have grown since the size was queried (unless when exiting).
-	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS && err != VK_INCOMPLETE, Vector<uint8_t>(), vformat("Couldn't get Vulkan pipeline cache data (VkResult error %d).", err));
-
-	// The real buffer size may now be bigger than the updated current_size.
-	// We take into account the new size but keep the buffer resized in a worst-case fashion.
-
-	PipelineCacheHeader *header = (PipelineCacheHeader *)pipelines_cache.buffer.ptrw();
-	header->data_size = pipelines_cache.current_size;
-	header->data_hash = hash_murmur3_buffer(pipelines_cache.buffer.ptr() + sizeof(PipelineCacheHeader), pipelines_cache.current_size);
-
-	return pipelines_cache.buffer;
+		size_t written = capacity;
+		uint8_t *data = pipelines_cache.buffer.ptrw() + sizeof(PipelineCacheHeader);
+		VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &written, data);
+		if (err == VK_INCOMPLETE) {
+			if (capacity == limit) {
+				break;
+			}
+			capacity += MIN(limit - capacity, capacity / 2);
+			continue;
+		}
+		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS || !written || written > capacity, Vector<uint8_t>(), vformat("Invalid Vulkan pipeline cache result %d.", err));
+		ERR_FAIL_COND_V(pipelines_cache.buffer.resize(sizeof(PipelineCacheHeader) + written) != OK, Vector<uint8_t>());
+		pipelines_cache.current_size = written;
+		PipelineCacheHeader *header = (PipelineCacheHeader *)pipelines_cache.buffer.ptrw();
+		header->data_size = written;
+		header->data_hash = hash_murmur3_buffer(pipelines_cache.buffer.ptr() + sizeof(PipelineCacheHeader), written);
+		return pipelines_cache.buffer;
+	}
+	WARN_PRINT("Pipeline cache kept growing, retaining the previous file.");
+	return Vector<uint8_t>();
 }
 
 /*******************/

@@ -268,6 +268,9 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_RESTIR_GI (1 << 11)
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_SKY (1 << 12)
 #define SCREEN_SPACE_EFFECTS_FLAGS_RT_SUN_WITH_MAPS (1 << 13)
+#define SCREEN_SPACE_EFFECTS_FLAGS_USE_DDGI (1 << 14)
+#define SCREEN_SPACE_EFFECTS_FLAGS_GI_DEBUG (1 << 15)
+#define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO_SPECULAR (1 << 16)
 
 layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {
 	LightData data[];
@@ -597,6 +600,8 @@ layout(set = 1, binding = 40) uniform texture2D rt_local_shadow_buffer;
 layout(set = 1, binding = 44) uniform texture2D restir_gi_buffer;
 // Traced sky occlusion: the share of the sky's light that reaches the pixel.
 layout(set = 1, binding = 45) uniform texture2D rt_sky_buffer;
+// DDGI probes: traced diffuse light (half size).
+layout(set = 1, binding = 46) uniform texture2D ddgi_irradiance_buffer;
 
 #ifdef TEXTURE_STREAMING
 // Texture streaming material feedback buffer access

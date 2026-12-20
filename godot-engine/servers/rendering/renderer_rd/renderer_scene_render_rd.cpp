@@ -1293,9 +1293,9 @@ void RendererSceneRenderRD::positional_soft_shadow_filter_set_quality(RSE::Shado
 		}
 		get_vogel_disk(penumbra_shadow_kernel, penumbra_shadow_samples);
 		get_vogel_disk(soft_shadow_kernel, soft_shadow_samples);
+		// (only on a change: it clears every scene pipeline, waiting for those still compiling)
+		_update_shader_quality_settings();
 	}
-
-	_update_shader_quality_settings();
 }
 
 void RendererSceneRenderRD::directional_soft_shadow_filter_set_quality(RSE::ShadowQuality p_quality) {
@@ -1340,9 +1340,9 @@ void RendererSceneRenderRD::directional_soft_shadow_filter_set_quality(RSE::Shad
 		}
 		get_vogel_disk(directional_penumbra_shadow_kernel, directional_penumbra_shadow_samples);
 		get_vogel_disk(directional_soft_shadow_kernel, directional_soft_shadow_samples);
+		// (only on a change: it clears every scene pipeline, waiting for those still compiling)
+		_update_shader_quality_settings();
 	}
-
-	_update_shader_quality_settings();
 }
 
 void RendererSceneRenderRD::decals_set_filter(RSE::DecalFilter p_filter) {
@@ -1420,6 +1420,9 @@ void RendererSceneRenderRD::lightmaps_set_bicubic_filter(bool p_enable) {
 }
 
 void RendererSceneRenderRD::material_set_use_debanding(bool p_enable) {
+	if (material_use_debanding == p_enable) {
+		return;
+	}
 	material_use_debanding = p_enable;
 	_update_shader_quality_settings();
 }

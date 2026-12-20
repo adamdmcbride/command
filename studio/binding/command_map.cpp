@@ -1,7 +1,6 @@
 #include "command_map.h"
 
 #include "../graphics/world/native/plants.h"
-#include "command_surface.h"
 
 #include <godot_cpp/classes/plane_mesh.hpp>
 #include <godot_cpp/classes/array_mesh.hpp>
@@ -159,6 +158,8 @@ static int64_t written(const String &file) {
 // The generator publishes whole manifests and a short revision after each batch.
 // A completed folder replaces the preview in one rename, even within a clock tick.
 void CommandMap::watch(const String &folder) {
+	// The playtest owns nodes under this map until leave_match releases them.
+	if (!corridor.empty() || touring) return;
 	watched = folder.trim_suffix("/");
 	if (!is_in_group("_command_world_watchers")) {
 		add_to_group("_command_world_watchers");
@@ -170,10 +171,15 @@ void CommandMap::watch(const String &folder) {
 }
 
 void CommandMap::_process(double delta) {
+	if (!corridor.empty() || touring) return;
 	looked += delta;
 	if (watched.is_empty() || (!pending && looked < 0.05)) {
 		return;
 	}
+	update_watch(false);
+}
+
+void CommandMap::update_watch(bool initial) {
 	looked = 0;
 	String folder = watched;
 	const String marker = watched.get_base_dir().path_join(String(".") + watched.get_file() + ".live");
@@ -203,14 +209,16 @@ void CommandMap::_process(double delta) {
 	const bool finishing = preview && folder == watched && !next.is_empty() && next.get_slice("-", 0) == revision.get_slice("-", 0);
 	const bool new_land = !finishing && (opened != folder || land_now != land_made || next.get_slice("-", 0) != revision.get_slice("-", 0));
 	if (new_land) {
-		if (!load_world(folder, true)) {
+		if (!load_world(folder, !initial || folder != watched)) {
 			return;
 		}
 	} else {
-		const Dictionary now = told(JSON::parse_string(FileAccess::get_file_as_string(manifest)));
+		const String text = FileAccess::get_file_as_string(manifest);
+		const Dictionary now = told(JSON::parse_string(text));
 		if (now.get("schema", "") != Variant("command.world.v1")) {
 			return;
 		}
+		manifest_text = text;
 		about = now;
 		opened = folder;
 		stand(folder, true);
@@ -244,10 +252,17 @@ void CommandMap::clear_world() {
 	over = nullptr;
 	shown = "";
 	opened = "";
+	manifest_text = "";
 	about = Dictionary();
 	preview = pending = incomplete = false;
 	models.clear();
+	grains.clear();
 	heights.clear();
+	metres.clear();
+	original_heights.clear();
+	original_ground.unref();
+	original_mask.unref();
+	corridor.clear();
 	wide = 0;
 	side = 0;
 }
@@ -260,11 +275,12 @@ static Ref<Image> picture_of(const String &file) {
 }
 
 bool CommandMap::open(const String &folder) {
-	return load_world(folder, false);
+	return !touring && corridor.empty() && load_world(folder, false);
 }
 
 bool CommandMap::load_world(const String &folder, bool streaming) {
-	const Dictionary now = told(JSON::parse_string(FileAccess::get_file_as_string(folder.path_join("world.json"))));
+	const String text = FileAccess::get_file_as_string(folder.path_join("world.json"));
+	const Dictionary now = told(JSON::parse_string(text));
 	ERR_FAIL_COND_V_MSG(now.get("schema", "") != Variant("command.world.v1"), false, String("no world in ") + folder + String(": a folder with a world.json, as the Asset Studio makes"));
 	const double across = number(now.get("metres", 0)), points = number(now.get("points", 0));
 	PackedFloat32Array read = FileAccess::get_file_as_bytes(folder.path_join("heights.f32")).to_float32_array();
@@ -273,11 +289,102 @@ bool CommandMap::load_world(const String &folder, bool streaming) {
 		ERR_FAIL_COND_V_MSG(!std::isfinite(read[i]) || std::abs(read[i]) > 1e5f, false, folder + String(": heights.f32 has a height that is none"));
 	}
 	clear_world();
+	manifest_text = text;
 	about = now;
 	opened = folder;
 	side = across;
-	wide = int(points);
-	heights = read;
+	original_heights = read;
+	original_ground = picture_of(opened.path_join("ground.png"));
+	original_mask = picture_of(opened.path_join("kinds.png"));
+	if (!landscape(read, listed(about.get("strokes", Array())))) {
+		clear_world();
+		return false;
+	}
+	// Include the completed scene's materials in renderer warm-up. Preserve
+	// incremental imports during generation and on subsequent publications.
+	stand(folder, streaming);
+	sky();
+	return true;
+}
+
+extern "C" bool command_world_land(const char *, float *, uint8_t *, uint8_t *);
+
+bool CommandMap::redraw(const Array &strokes) {
+	if (side != 256 || wide != 513 || !ground) {
+		return false;
+	}
+	const auto &read = original_heights;
+	if (read.size() != 257 * 257) {
+		return false;
+	}
+	// Work in ground-relative offsets across a rebuild. Boats stay at sea level.
+	std::vector<double> offsets;
+	for (auto &[_, model] : models) {
+		for (const auto &p : model.places) {
+			offsets.push_back(p.origin.y - height(Vector2(p.origin.x, p.origin.z)));
+		}
+	}
+	if (!landscape(read, strokes)) {
+		return false;
+	}
+	size_t index = 0;
+	for (auto &[_, model] : models) {
+		bool moved = false;
+		for (size_t i = 0; i < model.places.size(); ++i, ++index) {
+			if (!model.floats[i]) {
+				auto &p = model.places[i].origin;
+				const float y = height(Vector2(p.x, p.z)) + offsets[index];
+				moved |= p.y != y;
+				p.y = y;
+			}
+		}
+		if (moved)
+			dress(model);
+	}
+	ground->refresh();
+	return true;
+}
+
+bool CommandMap::landscape(const PackedFloat32Array &read, const Array &strokes) {
+	const int points = int(number(about.get("points", 0)));
+	if (points < 2 || points > 8193 || int64_t(points) * points != read.size())
+		return false;
+	Ref<Image> picture = original_ground;
+	Ref<Image> kinds = original_mask;
+	PackedFloat32Array edited = read;
+	if (!strokes.is_empty()) {
+		if (side != 256 || read.size() != 257 * 257 || picture.is_null() || kinds.is_null() || picture->get_size() != Vector2i(1025, 1025) ||
+			kinds->get_size() != Vector2i(1025, 1025))
+			return false;
+		picture = Image::create_from_data(1025, 1025, false, original_ground->get_format(), original_ground->get_data());
+		kinds = Image::create_from_data(1025, 1025, false, original_mask->get_format(), original_mask->get_data());
+		picture->convert(Image::FORMAT_RGB8);
+		kinds->convert(Image::FORMAT_RGBA8);
+		auto rgb = picture->get_data(), mask = kinds->get_data();
+		if (rgb.size() != 1025 * 1025 * 3 || mask.size() != 1025 * 1025 * 4 ||
+			!command_world_land(JSON::stringify(strokes, "", true, true).utf8().get_data(), edited.ptrw(), rgb.ptrw(), mask.ptrw()))
+			return false;
+		picture->set_data(1025, 1025, false, Image::FORMAT_RGB8, rgb);
+		kinds->set_data(1025, 1025, false, Image::FORMAT_RGBA8, mask);
+	}
+	if (ground) {
+		if (auto *wall = get_node_or_null(NodePath("Edge"))) {
+			remove_child(wall);
+			wall->queue_free();
+		}
+		remove_child(ground);
+		ground->queue_free();
+	}
+	if (!strokes.is_empty() || about.has("strokes")) {
+		const auto limits = std::minmax_element(edited.ptr(), edited.ptr() + edited.size());
+		about["low"] = *limits.first;
+		about["high"] = *limits.second;
+		about["water"] = *limits.first < 0;
+		about["strokes"] = strokes;
+	}
+	wide = points;
+	heights = edited;
+	metres = edited;
 	cell = side / (wide - 1);
 	const String lies = about.get("sky", "");
 	heights = craggy(heights, wide, cell, lies == "desert" ? 0.95f : lies == "volcanic" ? 0.8f : lies == "arctic" ? 0.45f : 0.55f);
@@ -295,13 +402,11 @@ bool CommandMap::load_world(const String &folder, bool streaming) {
 			}
 		}
 	}
-	land(folder);
-	stand(folder, streaming);
-	sky();
+	land(opened, picture, kinds);
 	return true;
 }
 
-void CommandMap::land(const String &folder) {
+void CommandMap::land(const String &folder, const Ref<Image> &picture, const Ref<Image> &kinds) {
 	const Air &air = air_of(about.get("sky", ""));
 	ground = memnew(command::CommandGround);
 	ground->set_name("Ground");
@@ -310,21 +415,18 @@ void CommandMap::land(const String &folder) {
 	ground->use_map_tiles();
 	ground->set_heights(heights, wide, wide, cell);
 	ground->set_detail(std::min(4.0, 1200.0 / side)); // a small world is seen whole, ledges and all
-	const Ref<Image> picture = picture_of(folder.path_join("ground.png"));
 	if (picture.is_valid()) {
 		// what it is made of, seen from near: each kind's own grain over the painting
-		const Ref<Image> kinds = picture_of(folder.path_join("kinds.png"));
 		const Array surfaces = listed(about.get("surfaces", Array()));
 		const bool grained = kinds.is_valid() && surfaces.size() == 4;
 		if (grained) {
 			ground->set_mask(ImageTexture::create_from_image(kinds));
-			std::map<String, Ref<ORMMaterial3D>> made;
+			// Strokes replace the mask and heights, never the surface grains.
 			for (int i = 0; i < 4; i++) {
-				Ref<ORMMaterial3D> &one = made[surfaces[i]];
-				if (one.is_null()) {
-					one = CommandSurface::make(surfaces[i], Color(1, 1, 1, 0), 0.5, 1);
-				}
-				ground->set_layer_textures(i, one->get_texture(BaseMaterial3D::TEXTURE_ALBEDO), one->get_texture(BaseMaterial3D::TEXTURE_NORMAL), 3.0);
+				auto &one = grains[surfaces[i]];
+				if (one.colour.is_null())
+					one = CommandSurface::grain(surfaces[i]);
+				ground->set_layer_images(i, one.colour, one.normal, 3.0);
 			}
 		}
 		ground->set_picture(picture, grained ? 0.7 : 0.08);
@@ -527,6 +629,12 @@ void CommandMap::dress(Model &model) {
 	model.nodes.clear();
 	std::map<std::pair<int, int>, std::vector<Transform3D>> parts;
 	for (const Transform3D &at : model.places) {
+		if (!corridor.empty()) {
+			const Vector2 p(at.origin.x, at.origin.z);
+			const auto size = model.mesh->get_aabb().size;
+			const double margin = 11 + 0.5 * std::max(size.x,size.z) * at.basis.get_scale().x;
+			if (std::any_of(corridor.begin(), corridor.end(), [&](Vector2 goal) {return p.distance_squared_to(goal) < margin*margin;})) continue;
+		}
 		parts[{ int(Math::floor(at.origin.x / PART)), int(Math::floor(at.origin.z / PART)) }].push_back(at);
 	}
 	for (const auto &[_, part] : parts) {
@@ -590,9 +698,7 @@ void CommandMap::remove(const String &thing, int which) {
 }
 
 // Keeps what was moved, added and taken away, in the world's own folder.
-bool CommandMap::save() {
-	ERR_FAIL_COND_V_MSG(opened.is_empty() || preview || pending, false, "wait for the world to finish before saving");
-	ERR_FAIL_COND_V_MSG(incomplete, false, "a model or placement could not be loaded, keeping the saved world");
+Array CommandMap::placements() const {
 	Array places;
 	for (const auto &[name, model] : models) {
 		for (size_t i = 0; i < model.places.size(); i++) {
@@ -609,7 +715,15 @@ bool CommandMap::save() {
 			places.append(row);
 		}
 	}
-	about["places"] = places;
+	return places;
+}
+
+bool CommandMap::save() {
+	ERR_FAIL_COND_V_MSG(opened.is_empty() || preview || pending, false, "wait for the world to finish before saving");
+	ERR_FAIL_COND_V_MSG(incomplete, false, "a model or placement could not be loaded, keeping the saved world");
+	about["places"] = placements();
+	about.erase("geometry");
+	about["edited"] = true;
 	const Ref<FileAccess> file = FileAccess::open(opened.path_join("world.json"), FileAccess::WRITE);
 	ERR_FAIL_COND_V_MSG(file.is_null(), false, String("cannot write in ") + opened);
 	return file->store_string(JSON::stringify(about));

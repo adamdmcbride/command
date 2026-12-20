@@ -11,6 +11,7 @@
 #include "detail_hide.h"
 #include "command_earth.h"
 #include "command_map.h"
+#include "command_world_builder.h"
 #include "command_places.h"
 #include "command_drawing.h"
 #include "command_rubble.h"
@@ -524,6 +525,8 @@ void register_command_world();
 void unregister_command_world();
 void register_command_effects();
 void register_command_land();
+void register_command_flight();
+void command_register_bsp();
 void register_command_game();
 #ifdef COMMAND_STUDIO_CESIUM
 void initialize_tiles(ModuleInitializationLevel);
@@ -542,6 +545,7 @@ static void start(ModuleInitializationLevel level) {
 		GDREGISTER_CLASS(CommandEarth);
 		GDREGISTER_CLASS(CommandPlaces);
 		GDREGISTER_CLASS(CommandMap);
+		GDREGISTER_CLASS(CommandWorldBuilder);
 		GDREGISTER_CLASS(CommandRubble);
 		GDREGISTER_CLASS(CommandTalk);
 		GDREGISTER_CLASS(CommandBattle);
@@ -558,6 +562,8 @@ static void start(ModuleInitializationLevel level) {
 		GDREGISTER_CLASS(CommandFinish);
 		GDREGISTER_CLASS(CommandDrawing);
 		register_command_land();
+		register_command_flight();
+		command_register_bsp();
 		register_command_game();
 		register_command_again();
 		register_command_driver();

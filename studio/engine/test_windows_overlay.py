@@ -16,7 +16,7 @@ SOURCE = os.environ.get("COMMAND_VULKAN_SOURCE")
 @unittest.skipUnless(SOURCE, "supply the stable Vulkan source file")
 class WindowsOverlay(unittest.TestCase):
     def test_scoped_to_windows(self):
-        kit = (HERE / "kit.sh").read_text()
+        kit = (HERE / "tests/kit-13c17.txt").read_text()
         self.assertIn("windows) windows_kit;;", kit)
         snippet = kit[kit.index("windows_kit() ("):kit.index("for P in $WANTED; do")]
         with tempfile.TemporaryDirectory() as tmp:

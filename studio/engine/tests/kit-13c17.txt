@@ -1,0 +1,54 @@
+# Excerpts of kit.sh at 98d454a24 for tests of the previous fork only.
+ALL="mac ios ios-simulator tvos tvos-simulator windows pi linux" WANTED="" TELL=()
+engine() (
+  # Nested inside the Windows / Pi platform overlay. Restore that exact input on exit.
+  cache_state=$(python3 -I -B "$HERE/pipeline_overlay.py" apply "$1") || exit 1
+  trap 'python3 -I -B "$HERE/pipeline_overlay.py" restore "$cache_state" || exit 1' EXIT
+  local LOG=bin/kit-$1.log LTO=none OFF="$OFF"
+  if [[ $1 == pi ]]; then
+    LTO=full
+    OFF=${OFF#astcenc }
+  fi
+  shift
+  set -- "$@" arch=${ARCH:-arm64} optimize=speed lto=$LTO debug_symbols=no verbose=yes custom_modules=command_module \
+    opengl3=${GLES:-no} angle=no accesskit=no disable_xr=${DISABLE_XR:-yes} disable_path_overrides=no module_text_server_fb_enabled=no \
+    voxel_sqlite=no voxel_fast_noise_2=no $(for m in $OFF; do echo module_${m}_enabled=no; done) ${TELL[@]+"${TELL[@]}"}
+  if [[ $1 == --windows-inputs ]]; then
+    shift
+    nice "$@" || exit "$?"
+    exit 0
+  fi
+  nice scons "$@" |
+    tee $LOG | grep -E 'error|rror:|undefined|ld: ' -A4 | cut -c1-300 || true
+)
+mac() {
+pi_kit() (
+  prior=$(python3 -B "$HERE/pi_overlay.py" apply) || exit 1
+  trap 'python3 -B "$HERE/pi_overlay.py" "$prior" >/dev/null || exit 1' EXIT
+  pi
+)
+# Stable 4.8 includes the TLAS and tracker fixes. Scope the Intel guard to the Windows build.
+windows_kit() (
+  driver=drivers/vulkan/rendering_device_driver_vulkan.cpp
+  base=a9feeeec25cf2318295ee3ff982d0f30fffa1cc4
+  guarded=1c0b31c748adaaeb28000304ae200136f26ab64f
+  hash_driver() { git hash-object --no-filters "$driver"; }
+  restore_driver() {
+    [[ $(hash_driver) == "$guarded" ]] || { echo "Windows driver changed during build, keeping edits" >&2; exit 1; }
+    patch -s -R -p1 < "$HERE/windows.patch" || exit 1
+    [[ $(hash_driver) == "$base" ]] || exit 1
+  }
+  prior_driver=$(hash_driver) || exit 1
+  case "$prior_driver" in
+    "$base")
+      patch -s -f -p1 < "$HERE/windows.patch" || exit 1
+      [[ $(hash_driver) == "$guarded" ]] || { echo "Windows Intel guard hash mismatch" >&2; exit 1; }
+      trap restore_driver EXIT ;;
+    "$guarded") ;; # The caller owns the existing guard.
+    *) echo "Unexpected Windows Vulkan source. Review the Intel guard." >&2; exit 1 ;;
+  esac
+  windows
+)
+for P in $WANTED; do
+  case $P in mac) mac;; windows) windows_kit;; pi) pi_kit;; linux) linux;; *) apple $P;; esac
+done

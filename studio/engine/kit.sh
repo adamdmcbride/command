@@ -9,7 +9,7 @@
 VOXEL=44ef4bf1e9914fed7c02b5577c494ff11342d2d2
 set -euo pipefail
 [[ -f SConstruct && -d modules/gdscript ]] || { echo "run this in a Godot checkout" >&2; exit 1; }
-ALL="mac ios ios-simulator tvos tvos-simulator windows pi" WANTED="" TELL=()
+ALL="mac ios ios-simulator tvos tvos-simulator windows pi linux" WANTED="" TELL=()
 for A in "$@"; do
   case " $ALL all " in *" $A "*) WANTED+=" $A";; *) TELL+=("$A");; esac
 done
@@ -35,9 +35,6 @@ OFF="astcenc betsy bmp camera csg cvtt gridmap jsonrpc lightmapper_rd mobile_vr 
   webxr xatlas_unwrap godot_physics_3d"
 # PLATFORM's log is bin/kit-PLATFORM.log; arguments go to scons
 engine() (
-  # Nested inside the Windows / Pi platform overlay. Restore that exact input on exit.
-  cache_state=$(python3 -I -B "$HERE/pipeline_overlay.py" apply "$1") || exit 1
-  trap 'python3 -I -B "$HERE/pipeline_overlay.py" restore "$cache_state" || exit 1' EXIT
   local LOG=bin/kit-$1.log LTO=none OFF="$OFF"
   if [[ $1 == pi ]]; then
     LTO=full
@@ -45,7 +42,7 @@ engine() (
   fi
   shift
   set -- "$@" arch=${ARCH:-arm64} optimize=speed lto=$LTO debug_symbols=no verbose=yes custom_modules=command_module \
-    opengl3=${GLES:-no} angle=no accesskit=no disable_xr=yes disable_path_overrides=no module_text_server_fb_enabled=no \
+    opengl3=${GLES:-no} angle=no accesskit=no disable_xr=${DISABLE_XR:-yes} disable_path_overrides=no module_text_server_fb_enabled=no \
     voxel_sqlite=no voxel_fast_noise_2=no $(for m in $OFF; do echo module_${m}_enabled=no; done) ${TELL[@]+"${TELL[@]}"}
   if [[ $1 == --windows-inputs ]]; then
     shift
@@ -58,10 +55,6 @@ engine() (
 mac() {
   cp "${COMMAND_LIBS:-$HERE/../target/engine}"/*.a command_module/command/
   rm -f bin/godot.macos.template_debug.${ARCH:-arm64}
-  # a tool asked for by name (command play ...) runs in place of the engine
-  MAIN=platform/macos/godot_main_macos.mm
-  grep -q command_tools $MAIN || perl -0pi -e 's/^(.*int main\(int argc, char \*\*argv\) \{\n)/extern "C" int command_tools();\n$1\tif (const int code = command_tools(); code >= 0) {\n\t\treturn code;\n\t}\n/m' $MAIN
-  grep -q 'code = command_tools' $MAIN || { echo "$MAIN is not as expected" >&2; exit 1; }
   # The Mac player must be able to use the private Mesa ICD. Keep Metal for
   # native implementations and standalone developer controls. Do not link MoltenVK.
   engine mac platform=macos target=template_debug vulkan=yes use_volk=yes etcpak_export_templates=yes
@@ -89,7 +82,7 @@ mac() {
 }
 # iPhone, iPad and Apple TV, all from Godot's iOS. apple.patch lets it draw in Apple's Simulator and be built for a TV
 apple() {
-  grep -q TVOS_ENABLED platform/ios/detect.py || patch -p1 -s < "$HERE/apple.patch"
+
   local SIMULATOR=no TV=no NAME=.ios.template_release.arm64
   [[ $1 == tvos* ]] && TV=yes NAME+=.tvos
   [[ $1 == *-simulator ]] && SIMULATOR=yes NAME+=.simulator
@@ -102,18 +95,9 @@ apple() {
 windows() {
   local work
   command -v x86_64-w64-mingw32-clang++ >/dev/null || { echo "no x86_64-w64-mingw32-clang++ on the PATH: get llvm-mingw, or make one with engine/mingw.sh" >&2; exit 1; }
-  # a tool asked for by name (ces play ...) runs in place of the engine, as on the Mac: the studio's window calls its own program
-  MAIN=platform/windows/godot_windows.cpp
-  grep -q command_tools $MAIN || perl -0pi -e 's/^(int widechar_main\(int argc, wchar_t \*\*argv\) \{\n)/extern "C" int command_tools();\n$1\tif (const int code = command_tools(); code >= 0) {\n\t\treturn code;\n\t}\n/m' $MAIN
-  grep -q 'code = command_tools' $MAIN || { echo "$MAIN is not as expected" >&2; exit 1; }
   work=$(mktemp -d bin/.windows-XXXXXXXX) || exit 1
   echo "Windows build logs in $work" >&2
   ARCH=x86_64 engine windows --windows-inputs cargo run -q --locked --offline --manifest-path "$HERE/host/Cargo.toml" --target-dir "$work/host" -- windows objects "$work" platform=windows target=template_release use_mingw=yes use_llvm=yes d3d12=no vulkan=yes use_streamline=no || exit 1
-  if [[ "$prior_driver" == "$base" ]]; then
-    trap - EXIT
-    restore_driver
-  fi
-  [[ $(hash_driver) == "$prior_driver" ]] || { echo "Windows driver changed, keeping edits" >&2; exit 1; }
   [[ ! -e bin/kit-windows && ! -L bin/kit-windows ]] || { echo "Windows kit already exists" >&2; exit 1; }
   mv "$work/kit" bin/kit-windows || exit 1
 }
@@ -143,37 +127,50 @@ pi() {
   { echo "create bin/kit-pi/engine.a"; for W in "${OBJECTS[@]}"; do echo "$([[ $W == *.a ]] && echo addlib || echo addmod) $W"; done; echo save; echo end; } | "$AR" -M
   cp thirdparty/zlib/{zlib,zconf}.h bin/kit-pi/ # the battle simulation uses Godot's zlib
   echo "${FLAGS[@]}" > bin/kit-pi/flags
-  python3 -IB "$HERE/pi_overlay.py" record-kit bin/kit-pi "$PI_CLANG"
   ls -l bin/kit-pi; cat bin/kit-pi/flags
 }
-# Restore the exact incoming source set before another platform sees it.
-pi_kit() (
-  prior=$(python3 -B "$HERE/pi_overlay.py" apply) || exit 1
-  trap 'python3 -B "$HERE/pi_overlay.py" "$prior" >/dev/null || exit 1' EXIT
-  pi
-)
-# Stable 4.8 includes the TLAS and tracker fixes. Scope the Intel guard to the Windows build.
-windows_kit() (
-  driver=drivers/vulkan/rendering_device_driver_vulkan.cpp
-  base=a9feeeec25cf2318295ee3ff982d0f30fffa1cc4
-  guarded=1c0b31c748adaaeb28000304ae200136f26ab64f
-  hash_driver() { git hash-object --no-filters "$driver"; }
-  restore_driver() {
-    [[ $(hash_driver) == "$guarded" ]] || { echo "Windows driver changed during build, keeping edits" >&2; exit 1; }
-    patch -s -R -p1 < "$HERE/windows.patch" || exit 1
-    [[ $(hash_driver) == "$base" ]] || exit 1
-  }
-  prior_driver=$(hash_driver) || exit 1
-  case "$prior_driver" in
-    "$base")
-      patch -s -f -p1 < "$HERE/windows.patch" || exit 1
-      [[ $(hash_driver) == "$guarded" ]] || { echo "Windows Intel guard hash mismatch" >&2; exit 1; }
-      trap restore_driver EXIT ;;
-    "$guarded") ;; # The caller owns the existing guard.
-    *) echo "Unexpected Windows Vulkan source. Review the Intel guard." >&2; exit 1 ;;
+# A Linux x86-64 PC (built for Haswell and later: the Intel MacBook on Command OS is the lowest), drawn with Vulkan, cross-built
+# by clang with a Linux x86-64 target: LINUX_CLANG is the folder of wrappers (clang, clang++, ar, ranlib, pkg-config) that make it
+# so, as pi-wrappers.sh makes them for the Pi but with zig cc -target x86_64-linux-gnu.2.36 -march=haswell, and wayland-scanner.
+# The raycast module is left out: its Embree does not link built this way (it only culls on the CPU). XR stays in: the
+# fork includes frame_between.h inside its XR guard, so with XR off the renderer does not compile for Linux.
+linux() {
+  local LINK W OBJECTS=() FLAGS=() AR
+  [[ -n ${LINUX_CLANG:-} && -x $LINUX_CLANG/clang++ ]] || { echo "LINUX_CLANG: the folder of clang and clang++ wrappers that build for Linux x86-64" >&2; exit 1; }
+  AR=$LINUX_CLANG/ar
+  rm -f bin/godot.linuxbsd.template_release.x86_64*
+  ARCH=x86_64 GLES=no DISABLE_XR=no PATH=$LINUX_CLANG:$PATH engine linux platform=linuxbsd target=template_release production=yes vulkan=yes use_llvm=yes use_static_cpp=no \
+    wayland=yes module_raycast_enabled=no CC=clang CXX=clang++ AR=ar RANLIB=ranlib import_env_vars=PATH,HOME
+  LINK=$(grep -E '^[^ ]*clang\+\+ .*-o bin/godot\.linuxbsd\.template_release\.x86_64' bin/kit-linux.log | tail -1)
+  [[ -n "$LINK" ]] || { echo "no link in bin/kit-linux.log" >&2; exit 1; }
+  rm -rf bin/kit-linux && mkdir bin/kit-linux
+  for W in ${LINK#* }; do
+    case $W in
+      bin/godot.*) ;;
+      *.o|*.a) OBJECTS+=("$W");;
+      -l*|-Wl,*|-pthread|-rdynamic|-pie) FLAGS+=("$W");;
+      -o|-s|-L*|-O*|-f*|-m*|-target|-stdlib*|-g*|--target*) ;;
+      *) echo "link: left out $W" >&2;;
+    esac
+  done
+  { echo "create bin/kit-linux/engine.a"; for W in "${OBJECTS[@]}"; do echo "$([[ $W == *.a ]] && echo addlib || echo addmod) $W"; done; echo save; echo end; } | "$AR" -M
+  cp thirdparty/zlib/{zlib,zconf}.h bin/kit-linux/
+  echo "${FLAGS[@]}" > bin/kit-linux/flags
+  ls -l bin/kit-linux; cat bin/kit-linux/flags
+}
+# Use a private index to verify the complete platform source before SCons.
+cargo build -q --locked --offline --manifest-path "$HERE/host/Cargo.toml" --target-dir "$HERE/../target/kit-maker"
+pin() { "$HERE/../target/kit-maker/debug/studio-host" pin "$@"; }
+platform_kit() (
+  local P=$1
+  pin apply "$P"
+  trap 'pin restore "$P" || exit 1' EXIT
+  case $P in
+    mac) mac; pin record mac bin/kit;;
+    pi) pi; pin record pi bin/kit-pi "$PI_CLANG";;
+    windows) windows; pin record windows bin/kit-windows;;
+    linux) linux; pin record linux bin/kit-linux;;
+    *) apple "$P"; pin record "$P" "bin/kit-$P";;
   esac
-  windows
 )
-for P in $WANTED; do
-  case $P in mac) mac;; windows) windows_kit;; pi) pi_kit;; *) apple $P;; esac
-done
+for P in $WANTED; do platform_kit "$P"; done

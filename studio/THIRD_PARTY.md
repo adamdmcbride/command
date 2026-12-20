@@ -19,6 +19,8 @@
 | [Recoil](https://github.com/beyond-all-reason/RecoilEngine), by the Spring and Recoil authors | Command's battle simulation (`../sim/core`) is ported from it; built in by `battle/` | `../sim/README.md` says what | GPL v2 or later |
 | [Angelo](https://github.com/call-me-sensei-app/angelo)'s retopology, by Hyperbond Studio | `retopology/` | 2.3.0, commit 5df0ba6 | GPL v2 or later |
 | [xatlas](https://github.com/jpcy/xatlas), by Jonathan Young | `xatlas/`, as it is | commit f700c77 | MIT: `xatlas/LICENSE` |
+| [Snapdragon Game Super Resolution](https://github.com/SnapdragonStudios/snapdragon-gsr) 2 (and SGSR 1, through the game's `spatial_upscaler_v1.gd`), by Qualcomm Innovation Center | `upscale/sgsr2/`, ported by `upscale/port_sgsr2.py` (Command's inputs, push constants, fused post output) | commit d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e | BSD-3-Clause: `upscale/sgsr2/LICENSE` |
+| Minimal AgX tone curve fit, by Benjamin Wrensch | `upscale/post.glsl` | 2023 | MIT |
 | num-traits, rustc-hash, serde_json and what they need | crates.io (`Cargo.lock`) | | MIT or Apache-2.0 |
 
 What was changed in `manifold/`: only the files a boolean needs are here, without their tests' files. `manifold.rs` is cut down to that, with

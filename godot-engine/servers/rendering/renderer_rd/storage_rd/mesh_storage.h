@@ -833,7 +833,8 @@ public:
 		Transform3D decompress; // Maps stored positions to mesh space (compressed meshes).
 	};
 
-	_FORCE_INLINE_ bool mesh_surface_get_rt_geometry(void *p_surface, RTSurfaceGeometry &r_geometry) const {
+	// p_lod > 0 (RT-REVISIT-B, rendering/raytracing/blas_lod): the indices of that LOD, or of the coarsest the surface has.
+	_FORCE_INLINE_ bool mesh_surface_get_rt_geometry(void *p_surface, RTSurfaceGeometry &r_geometry, uint32_t p_lod = 0) const {
 		const Mesh::Surface *s = reinterpret_cast<const Mesh::Surface *>(p_surface);
 		if (s->primitive != RSE::PRIMITIVE_TRIANGLES || s->vertex_buffer.is_null() || s->vertex_count == 0 || (s->format & RSE::ARRAY_FLAG_USE_2D_VERTICES)) {
 			return false;
@@ -852,6 +853,13 @@ public:
 		}
 		r_geometry.index_buffer = s->index_buffer;
 		r_geometry.index_count = s->index_count;
+		if (p_lod > 0 && s->lod_count > 0 && s->index_buffer.is_valid()) {
+			const auto &lod = s->lods[MIN(p_lod, s->lod_count) - 1];
+			if (lod.index_buffer.is_valid() && lod.index_count >= 3) {
+				r_geometry.index_buffer = lod.index_buffer;
+				r_geometry.index_count = lod.index_count;
+			}
+		}
 		return true;
 	}
 

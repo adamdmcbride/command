@@ -14,6 +14,13 @@ const NO: u16 = u16::MAX;
 /// Right, down, left, up, and between each and the next.
 const WAYS: [(i32, i32); 8] = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1)];
 
+/// Both the steps and the terrain cost stay valid until the block is discarded.
+#[derive(Clone)]
+struct Steps {
+    to: [u16; 8],
+    cost: u8,
+}
+
 #[derive(Clone)]
 pub struct Block {
     /// In order.
@@ -23,7 +30,7 @@ pub struct Block {
     /// Out of the block by a gate or a link: which gate, to where, the cost. In order.
     pub across: Vec<(u32, Node, u32)>,
     /// Where one steps from each floor of the block, the eight ways; none if all of it is one open floor.
-    sides: Vec<[u16; 8]>,
+    sides: Vec<Steps>,
     cost: u32,
     pub known: bool,
 }
@@ -142,7 +149,10 @@ impl Map {
         let across = across.into_iter().map(|(from, to, cost)| (gates.binary_search(&from).unwrap_or(0) as u32, to, cost)).collect();
         let mut block = Block { gates, far: Vec::new(), across, sides: Vec::new(), cost, known: false };
         if !plain {
-            block.sides = floors().map(|n| if sized.open[n as usize] > 0 { self.sides(s, b, n) } else { [NO; 8] }).collect();
+            block.sides = floors().map(|n| Steps {
+                to: if sized.open[n as usize] > 0 { self.sides(s, b, n) } else { [NO; 8] },
+                cost: self.cost[n as usize / self.layers],
+            }).collect();
         }
         let count = block.gates.len();
         block.far = vec![FAR; count * count];
@@ -236,7 +246,8 @@ impl Map {
 
     /// Dijkstra's inside a block: the cost from some floors to each, or until it is at `to`, and where each is come to from.
     fn inside(&self, b: usize, block: &Block, from: impl Iterator<Item = Node>, to: Option<Node>) -> (Vec<u32>, Vec<u16>) {
-        let (mut far, mut back) = (vec![FAR; block.sides.len()], vec![NO; block.sides.len()]);
+        let mut far = vec![FAR; block.sides.len()];
+        let mut back = if to.is_some() { vec![NO; block.sides.len()] } else { Vec::new() };
         let mut heap = BinaryHeap::new();
         let to = to.map(|n| self.local(b, n) as u16);
         for n in from {
@@ -244,7 +255,6 @@ impl Map {
             far[start] = 0;
             heap.push(Reverse((0, start as u16)));
         }
-        let cost = |i: usize| self.cost_at(self.global(b, i));
         while let Some(Reverse((sum, i))) = heap.pop() {
             if to == Some(i) {
                 break;
@@ -253,10 +263,15 @@ impl Map {
             if sum > far[i] {
                 continue;
             }
-            for (k, &m) in block.sides[i].iter().enumerate().filter(|(_, m)| **m != NO) {
-                let price = if k < 4 { CELL / 2 } else { CELL * 7 / 10 } * (cost(i) + cost(m as usize));
+            let steps = &block.sides[i];
+            for (k, &m) in steps.to.iter().enumerate().filter(|(_, m)| **m != NO) {
+                let cost = u32::from(steps.cost) + u32::from(block.sides[m as usize].cost);
+                let price = if k < 4 { CELL / 2 } else { CELL * 7 / 10 } * cost;
                 if sum + price < far[m as usize] {
-                    (far[m as usize], back[m as usize]) = (sum + price, i as u16);
+                    far[m as usize] = sum + price;
+                    if to.is_some() {
+                        back[m as usize] = i as u16;
+                    }
                     heap.push(Reverse((sum + price, m)));
                 }
             }

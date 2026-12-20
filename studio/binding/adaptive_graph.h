@@ -6,7 +6,24 @@
 #include <cstdint>
 
 namespace adaptive {
-enum Kind { FAR, SIZE, SHADOWS, MIRRORS, EFFECTS, CORNERS, SHADOW_DETAIL, REFLECTIONS, INDIRECT, OCCLUSION, VOLUME, GRASS, WAVES };
+// Latch brief interruptions even when focus returns between two draws.
+// Only the next drawable, focused frame can consume a pending restart.
+struct FrameContinuity {
+	bool focused = true, interrupted = false;
+	void focus(bool value) {
+		if (value != focused) interrupted = true;
+		focused = value;
+	}
+	void controller_changed() { interrupted = true; }
+	bool ready() const { return focused && !interrupted; }
+	bool resume() {
+		if (!focused || !interrupted) return false;
+		interrupted = false;
+		return true;
+	}
+};
+
+enum Kind { FAR, SIZE, SHADOWS, MIRRORS, EFFECTS, CORNERS, SHADOW_DETAIL, REFLECTIONS, INDIRECT, OCCLUSION, VOLUME, GRASS, WAVES, PATH_LIGHT };
 
 // OneFrame::Task in the Studio kit. Separate what was available from
 // what the renderer actually encoded, including authored half-size passes.
@@ -62,6 +79,7 @@ struct Claims {
 			case WAVES:
 			case CORNERS: return view;
 			case EFFECTS: return false; // Studio's own particle pools
+			case PATH_LIGHT: return false; // Studio's own path-traced lighting (CommandBsp)
 		}
 		return false;
 	}
@@ -72,19 +90,23 @@ struct Graph : Steady {
 	// renderer, capability checks and provider measurements as a live game.
 	enum class Goal { Steady, Throughput };
 	Goal goal;
-	enum class Upscale { NativeSize, Linear, Fsr1, Fsr2, MetalFX };
+	world_resolution::Floor world_floor = world_resolution::Floor::Standard;
+	enum class Upscale { NativeSize, Linear, Fsr1, Fsr2, MetalFX, Sgsr1 };
 
 	// The ladder owns resolution. A timed provider may replace the standard
 	// filter only at the scale and output where the dispatcher compared it.
+	// The standard filter is SGSR 1 where the engine has it (one pass, 1.65 ms
+	// against FSR 1's 3.20 ms EASU pass at 1080p on the Iris), else FSR 1.
 	static Upscale upscale(float scale, bool full_core, bool same_output,
-			bool metalfx, std::string_view winner) {
+			bool metalfx, std::string_view winner, bool sgsr = false) {
 		if (scale >= 1) return Upscale::NativeSize;
 		if (!full_core) return Upscale::Linear;
 		if (same_output && scale == 0.67f) {
 			if (winner == "metalfx_temporal" && metalfx) return Upscale::MetalFX;
 			if (winner == "fsr2") return Upscale::Fsr2;
+			if (winner == "fsr1") return Upscale::Fsr1; // SGSR 1 failed here, or the owner approved FSR 1 over it
 		}
-		return Upscale::Fsr1;
+		return sgsr ? Upscale::Sgsr1 : Upscale::Fsr1;
 	}
 
 	struct Trial {
@@ -476,6 +498,8 @@ struct Graph : Steady {
 		double to;
 	} ladder[] = {
 		{ GRASS, false, 1 },
+		// Path-traced lighting: the share of its per-frame budget. Less only makes changes in light settle slower.
+		{ PATH_LIGHT, false, 0.5 },
 		{ SHADOW_DETAIL, false, 2 },
 		{ REFLECTIONS, false, 0.5 },
 		{ INDIRECT, false, 0.5 },
@@ -483,6 +507,7 @@ struct Graph : Steady {
 		{ VOLUME, false, 0.75 },
 		{ WAVES, false, 0.5 },
 		{ FAR, false, 3 },
+		{ PATH_LIGHT, false, 0.25 },
 		{ GRASS, false, 2 },
 		{ SIZE, false, 0.85 },
 		{ SHADOWS, true, 0.7 },
@@ -515,7 +540,19 @@ struct Graph : Steady {
 		sky.task = PassChoice::Task::Sky;
 		for (const auto &one : ladder) {
 			steps.push_back({ one.kind, one.cpu });
-			if (Passes::flag(one.kind) || one.kind == GRASS || one.kind == WAVES) steps.back().available = false;
+			if (Passes::flag(one.kind) || one.kind == GRASS || one.kind == WAVES || one.kind == PATH_LIGHT) steps.back().available = false;
+		}
+	}
+
+	// Whether path-traced lighting is running: its steps are offered only then, and lose what they proved when it stops.
+	bool path_light = false;
+	void offer_path_light(bool on) {
+		if (on == path_light) return;
+		path_light = on;
+		for (size_t i = 0; i < steps.size(); ++i) {
+			if (ladder[i].kind != PATH_LIGHT) continue;
+			steps[i] = Step{ PATH_LIGHT, false };
+			steps[i].available = on;
 		}
 	}
 
@@ -568,13 +605,15 @@ struct Graph : Steady {
 		output_height = height;
 		cancel_trial(at);
 		float previous = 1;
-		const float floor = world_resolution::floor_scale(width, height);
+		const float floor = world_resolution::floor_scale(width, height, world_floor);
 		for (size_t i = 0; i < steps.size(); ++i) {
 			const auto &one = ladder[i];
 			if (reserved(one.kind) || (!isolate_steps && (Passes::flag(one.kind) || one.kind == GRASS || one.kind == WAVES)) ||
 					(isolate_steps && (one.kind == MIRRORS || one.kind == CORNERS))) {
 				steps[i] = Step{ one.kind, one.cpu };
 				steps[i].available = false;
+			} else if (one.kind == PATH_LIGHT) {
+				steps[i].available = path_light;
 			} else if (one.kind == SIZE) {
 				// Keep a proven request across a temporary clamp, but never
 				// try two reductions that produce the same output.

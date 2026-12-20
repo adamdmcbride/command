@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/object/worker_thread_pool.h"
+#include "core/os/low_priority.h"
 #include "core/os/mutex.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
@@ -50,6 +51,7 @@ template <typename Key, typename CreationClass, typename CreationFunction>
 class PipelineHashMapRD {
 private:
 	void _compile_task(Key p_key) {
+		ScopedLowThreadPriority low;
 		(creation_object->*creation_function)(p_key);
 		pipeline_hash_map_rd_compilations_in_flight.decrement();
 	}

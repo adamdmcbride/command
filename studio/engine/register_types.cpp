@@ -18,6 +18,19 @@
 #include "servers/rendering/rendering_context_driver.h"
 #include "servers/rendering/rendering_device.h"
 
+#include <stdlib.h>
+
+static bool command_os_mesa() {
+	OS *os = OS::get_singleton();
+	const CharString selection = os->get_environment("COMMAND_OS_GRAPHICS_DRIVER").utf8();
+	String icd = os->get_environment("VK_DRIVER_FILES");
+	if (icd.is_empty()) icd = os->get_environment("VK_ICD_FILENAMES");
+	char *path = icd.begins_with("/opt/command-os/") ? realpath(icd.utf8().get_data(), nullptr) : nullptr;
+	const bool selected = CommandAdapter::command_mesa(selection.get_data(), path ? path : "");
+	free(path);
+	return selected;
+}
+
 static void report_single_adapter() {
 	OS *os = OS::get_singleton();
 	RenderingDevice *rd = RenderingDevice::get_singleton();
@@ -36,7 +49,7 @@ static void report_single_adapter() {
 		}
 	}
 	const bool automatic = os->get_current_rendering_driver_name() == "vulkan" &&
-			os->get_environment("COMMAND_OS_GRAPHICS_DRIVER") == "command" &&
+			command_os_mesa() &&
 			os->get_environment("GODOT_ONE_MODE") == "lean" &&
 			os->get_environment("GODOT_ONE_FRAME") == "auto" && rd->get_device_name() == gpu.name;
 	if (CommandAdapter::single_v3d(context->device_get_count(), gpu.vendor, gpu.name.utf8().get_data(),
@@ -92,7 +105,7 @@ void initialize_command_module(ModuleInitializationLevel p_level) {
 #endif
 	if (p_level == MODULE_INITIALIZATION_LEVEL_CORE) {
 #if defined(__linux__) && defined(__aarch64__) && defined(VULKAN_ENABLED) && defined(RD_ENABLED)
-		if (OS::get_singleton()->get_environment("COMMAND_OS_GRAPHICS_DRIVER") == "command") {
+		if (command_os_mesa()) {
 			OneFrame::require_mesa();
 		}
 #endif

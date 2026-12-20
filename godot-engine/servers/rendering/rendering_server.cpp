@@ -3793,6 +3793,12 @@ void RenderingServer::init() {
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/ray_traced_debug_dump_total", 0);
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/ray_traced_debug_dump_path", "");
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/directional_shadow/ray_traced_filter_trust_penumbra_px", PROPERTY_HINT_RANGE, "0,4,0.05"), 1.0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/ray_traced_debug_dump_source", PROPERTY_HINT_ENUM, "Shadow:0,Rays:1"), 0);
+	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_object_motion", false);
+	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_penumbra_filter", true);
+	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_variance_remap", true);
+	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_clamp_own_ray", true);
+	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_trust_both", true);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_trust_penumbra_px", PROPERTY_HINT_RANGE, "0,4,0.05"), 1.0);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_ray_divisor", PROPERTY_HINT_ENUM, "Every Pixel:1,Half:2,Quarter:4"), 1);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/directional_shadow/ray_traced_denoiser_depth_sigma", PROPERTY_HINT_RANGE, "0.0001,0.1,0.0001"), 0.005);
@@ -3807,6 +3813,20 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/environment/sky_occlusion/ray_traced_distance", PROPERTY_HINT_RANGE, "0.1,100000,0.1"), 4000.0);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/environment/sky_occlusion/ground_light", PROPERTY_HINT_RANGE, "0,1,0.01"), 0.5);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/environment/sky_occlusion/floor_light", PROPERTY_HINT_RANGE, "0,1,0.01"), 0.0);
+	// R-0434: traced AO's rays per half-size pixel, turned each frame and accumulated (off: four still rays, RT-2).
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/ssao/ray_traced_rays", PROPERTY_HINT_RANGE, "1,8,1"), 2);
+	GLOBAL_DEF("rendering/environment/ssao/ray_traced_temporal", true);
+	// R-0434: XeGTAO's visibility-bitmask variant (Therrien et al. 2023: occluders of a set thickness, so thin
+	// ones do not shade all behind them), and the specular occlusion from its bent normals.
+	GLOBAL_DEF("rendering/environment/ssao/xegtao_bitmask", false);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/environment/ssao/xegtao_bitmask_thickness", PROPERTY_HINT_RANGE, "0.01,2,0.01"), 0.25);
+	GLOBAL_DEF("rendering/environment/ssao/xegtao_specular_occlusion", false);
+	// R-0412/R-0439 item 11: a depth-aware separable blur of XeGTAO's AO before its denoise (after O3DE Atom's
+	// SSAO blur), this many pixels each side (0: none).
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/environment/ssao/xegtao_blur", PROPERTY_HINT_RANGE, "0,8,1"), 0);
+	// R-0412/R-0439 item 11: screen-space AO (SSAO, XeGTAO, traced AO) darkens only the indirect light; the
+	// environment's direct-light affect is then ignored (emission is never darkened).
+	GLOBAL_DEF("rendering/environment/ssao/indirect_only", false);
 	// XeGTAO (Intel, MIT) in place of SSAO (ASSAO) where AO is not traced (Forward+).
 	GLOBAL_DEF("rendering/environment/ssao/xegtao", false);
 	// Likewise reflections, in place of half-size SSR.
@@ -3821,6 +3841,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF("rendering/raytracing/tlas_keep_unchanged", true);
 	GLOBAL_DEF("rendering/raytracing/tlas_stable_slots", true);
 	GLOBAL_DEF("rendering/raytracing/alpha_cut_shadows", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/blas_lod", PROPERTY_HINT_RANGE, "0,8,1"), 0);
 	GLOBAL_DEF("rendering/raytracing/sun_ray_start_legacy", false);
 	// RT-FAST: opaque shadow, AO and reflection rays through Metal's intersector (off: intersection_query).
 	GLOBAL_DEF("rendering/raytracing/opaque_intersector", true);
@@ -3876,6 +3897,10 @@ void RenderingServer::init() {
 	// What they hit in its texture's average colour too, not its material's colour alone (changes the look: off until
 	// it is chosen).
 	GLOBAL_DEF("rendering/environment/screen_space_reflection/ray_traced_hit_textures", false);
+	// R-0434: traced at half size from the surface's GGX lobe, accumulated over frames and upsampled (off: one
+	// mirror ray a full-size pixel, as R-0408). Pixels at least this rough are not traced (the material mask).
+	GLOBAL_DEF("rendering/environment/screen_space_reflection/ray_traced_half_size", true);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/environment/screen_space_reflection/ray_traced_roughness_cutoff", PROPERTY_HINT_RANGE, "0.05,0.7,0.01"), 0.7);
 	// Likewise the local (omni and spot) lights' shadows: a stochastic ray-traced visibility ratio over their
 	// unshadowed Forward+ light (RT survey prototype; off until measured in Command).
 	GLOBAL_DEF("rendering/lights_and_shadows/positional_shadow/ray_traced_local", false);
@@ -3908,6 +3933,22 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/raytracing/volume_proxy_layer", PROPERTY_HINT_RANGE, "1,20,1"), 20);
 	// and light through thin surfaces lit from behind (a ray from their far side).
 	GLOBAL_DEF("rendering/raytracing/translucency", false);
+	// DDGI probes (Forward+ with ray queries; RT-GI2 prototype, off until measured): irradiance and distance probes
+	// on a grid over the view, traced against the sun shadow's TLAS.
+	// RT-GI2 debug: draw only the light radiance cascades, the world cache and DDGI add (for judging them).
+	GLOBAL_DEF("rendering/global_illumination/debug_added_light", false);
+	GLOBAL_DEF("rendering/global_illumination/ddgi/enabled", false);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/ddgi/intensity", PROPERTY_HINT_RANGE, "0,16,0.01"), 1.0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/ddgi/columns", PROPERTY_HINT_RANGE, "4,128,1"), 32);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/ddgi/layers", PROPERTY_HINT_RANGE, "1,16,1"), 4);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/ddgi/rays_per_probe", PROPERTY_HINT_RANGE, "8,256,1"), 64);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/ddgi/probe_spacing", PROPERTY_HINT_RANGE, "0,1024,1"), 0.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/ddgi/hysteresis", PROPERTY_HINT_RANGE, "0,0.999,0.001"), 0.97);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/ddgi/hit_albedo", PROPERTY_HINT_RANGE, "0,1,0.01"), 0.25);
+	GLOBAL_DEF("rendering/global_illumination/ddgi/visibility_test", true);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/ddgi/sky_occlusion", PROPERTY_HINT_RANGE, "0,1,0.01"), 0.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/ddgi/effects_gain", PROPERTY_HINT_RANGE, "1,64,0.01"), 1.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/ddgi/effects_threshold", PROPERTY_HINT_RANGE, "0,4,0.001"), 0.05);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/directional_shadow/ray_traced_normal_offset", PROPERTY_HINT_RANGE, "0,1,0.001,or_greater"), 0.02);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality", PROPERTY_HINT_ENUM, "Hard (Fastest),Soft Very Low (Faster),Soft Low (Fast),Soft Medium (Average),Soft High (Slow),Soft Ultra (Slowest)"), 2);
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile", 0);

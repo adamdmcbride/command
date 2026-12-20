@@ -4,27 +4,35 @@
 #include <string_view>
 
 namespace world_resolution {
+enum class Floor { Standard, Low };
+
 // World only. Keep the aspect ratio and never enlarge an undersized output.
-inline float floor_scale(int width, int height) {
-	if (width <= 1280 || height <= 720) {
+inline float floor_scale(int width, int height, Floor floor = Floor::Standard) {
+	const int min_width = floor == Floor::Low ? 960 : 1280;
+	const int min_height = floor == Floor::Low ? 540 : 720;
+	if (width <= min_width || height <= 720) {
 		return 1.0f;
 	}
-	float factor = std::max(1280.0f / width, 720.0f / height);
+	float factor = std::max(float(min_width) / width, float(min_height) / height);
 	// The viewport stores a float and truncates the product to integer pixels.
-	if (int(width * factor) < 1280 || int(height * factor) < 720) {
+	if (int(width * factor) < min_width || int(height * factor) < min_height) {
 		factor = std::nextafter(factor, 1.0f);
 	}
 	return factor;
 }
 
-inline float bounded(int width, int height, float requested) {
-	return std::max(floor_scale(width, height), requested);
+inline float bounded(int width, int height, float requested, Floor floor = Floor::Standard) {
+	return std::max(floor_scale(width, height, floor), requested);
 }
 
 // A fixed Pi run delegates the actual scale to the game's main viewport slot.
 // Do not infer ownership from the renderer alone or treat a missing pin as 1.
 inline bool pi_route(bool vulkan, std::string_view level) {
 	return vulkan && (level == "pi" || level == "pi4" || level == "pi5");
+}
+
+inline Floor floor_for(bool vulkan, std::string_view tier) {
+	return tier == "low" || pi_route(vulkan, tier) ? Floor::Low : Floor::Standard;
 }
 
 inline bool fixed_run(bool pi, double pin, bool hdr) {

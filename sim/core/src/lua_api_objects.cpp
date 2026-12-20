@@ -7,6 +7,7 @@
 #include "barsim/sim.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 #include "barsim/unit_script.h"
@@ -409,7 +410,7 @@ float Sim::UnitCurrentBuildPower(int unitId) const {
 	if (u == nullptr || u->buildPowerMask == 0) return 0.0f;
 	const int shifts = std::max(0, frame_ - 1 - u->buildPowerFrame);
 	const uint32_t mask = (shifts >= 32) ? 0u : (u->buildPowerMask >> shifts);
-	return float(__builtin_popcount(mask)) / float(BUILD_POWER_MASK_BITS);
+	return float(std::popcount(mask)) / float(BUILD_POWER_MASK_BITS);
 }
 
 // CGameHelper::GetClosestFriendlyUnit(excludeUnit, pos, radius, allyTeam):

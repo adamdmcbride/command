@@ -9,6 +9,7 @@
 #include "motion_batch.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cctype>
@@ -335,6 +336,38 @@ PackedInt32Array BarSimNative::unit_nodes_near(double x, double z, double reach)
 	}
 	found.set(0, nodes);
 	return found;
+}
+
+// Preserve the script's lexicographic [distance, x, z, radius] tie breaks.
+// Only the nearest entries fit in the grass shader's uniform array.
+PackedVector3Array BarSimNative::grass_feet(const Array& ids, const Dictionary& units, const Vector3& camera, int64_t limit) const {
+	if (limit <= 0 || ids.is_empty()) return {};
+	const String air("is_air"), node("node"), radius("radius");
+	std::vector<std::array<double, 4>> feet;
+	feet.reserve(size_t(ids.size()));
+	for (int64_t i = 0; i < ids.size(); ++i) {
+		const Variant value = units.get(ids[i], Variant());
+		if (value.get_type() != Variant::DICTIONARY) continue;
+		const Dictionary entry = value;
+		if (bool(entry.get(air, false))) continue;
+		const Node3D* body = Object::cast_to<Node3D>(entry.get(node, Variant()).get_validated_object());
+		if (body == nullptr) continue;
+		const Vector3 at = body->get_position();
+		const double away = Vector2(at.x - camera.x, at.z - camera.z).length();
+		if (away < 1100.0) {
+			const double reach = std::clamp(double(entry.get(radius, 22.0)) * 1.1, 12.0, 90.0);
+			feet.push_back({away, at.x, at.z, reach});
+		}
+	}
+	const int64_t count = std::min(limit, int64_t(feet.size()));
+	std::partial_sort(feet.begin(), feet.begin() + count, feet.end());
+	PackedVector3Array out;
+	out.resize(count);
+	for (int64_t i = 0; i < count; ++i) {
+		const auto& foot = feet[size_t(i)];
+		out.set(i, Vector3(foot[1], foot[2], foot[3]));
+	}
+	return out;
 }
 
 // Who raises dust (command_motion_dust_v1.gd): every unit is looked at once in `every`
@@ -1607,7 +1640,7 @@ void BarSimNative::sample_rig(int id, UnitRig& rig, int frame, int passed, const
 	rig.sampled = true;
 	rig.calm = r.moved.empty() && r.shows.empty();
 	for (RigPiece& piece : rig.pieces) {
-		piece.from = piece.to;
+		if (piece.due) piece.from = piece.to;
 		// still to be brought to its place where it stopped short of where the last
 		// blend was going
 		piece.due = piece.applied != 1.0f;
@@ -2051,10 +2084,10 @@ int64_t BarSimNative::apply_rig(UnitRig& rig, float a, bool own_nodes) {
 		if (at != rig.body_applied) {
 			const float yaw = at >= 1.0f ? rig.yaw_to : (at <= 0.0f ? rig.yaw_from : float(Math::lerp_angle(rig.yaw_from, rig.yaw_to, at)));
 			const Vector3 here = rig.pos_from.lerp(rig.pos_to, at);
-			const Quaternion turn = rig.turn_from.slerp(rig.turn_to, at);
 			rig.node_to = Transform3D(Basis(Vector3(0, 1, 0), yaw), here);
 			rig.node_due = true;
 			if (own_nodes && rig.root != 0 && (rig.tilted || rig.tilt_written)) {
+				const Quaternion turn = rig.turn_from.slerp(rig.turn_to, at);
 				Node3D* root = Object::cast_to<Node3D>(ObjectDB::get_instance(rig.root));
 				if (root != nullptr) root->set_transform(Transform3D(rig.tilted ? Basis(Quaternion(Vector3(0, 1, 0), yaw).inverse() * turn) : Basis(), root->get_position()));
 				rig.tilt_written = rig.tilted;

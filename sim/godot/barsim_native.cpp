@@ -246,6 +246,7 @@ void BarSimNative::_bind_methods() {
 	ClassDB::bind_static_method("BarSimNative", D_METHOD("ray_ground", "heights", "width", "depth", "bounds", "origin", "ray", "near_t", "far_t", "step"), &BarSimNative::ray_ground);
 	ClassDB::bind_method(D_METHOD("unit_nodes_by_ray", "from", "way", "spread", "margin"), &BarSimNative::unit_nodes_by_ray);
 	ClassDB::bind_method(D_METHOD("unit_nodes_near", "x", "z", "reach"), &BarSimNative::unit_nodes_near);
+	ClassDB::bind_method(D_METHOD("grass_feet", "ids", "units", "camera", "limit"), &BarSimNative::grass_feet);
 	ClassDB::bind_method(D_METHOD("unit_movers", "frame", "every", "slow", "fast", "near", "camera"), &BarSimNative::unit_movers);
 	ClassDB::bind_static_method("BarSimNative", D_METHOD("draw_quads", "canvas_item", "atlas", "rects", "colors"), &BarSimNative::draw_quads);
 	ClassDB::bind_method(D_METHOD("unit_map_quads", "options"), &BarSimNative::unit_map_quads);
@@ -2489,10 +2490,13 @@ Array BarSimNative::known_units(int64_t ally_team) {
 	const barsim_godot::UnitsView &view = units_.told, &before = units_.next;
 	const bool los = view.los;
 	if (!view.same_members) {
-		std::vector<UnitRow> rows(view.units.size());
-		for (size_t i = 0; i < view.units.size(); ++i) {
-			const int id = view.units[i].id;
-			if (view.units[i].row_kept) rows[i] = unit_rows_[size_t(before.place[size_t(id)])];
+		// A casualty reorders survivors. Copy their existing dictionary handles
+		// directly instead of allocating and discarding three per survivor.
+		std::vector<UnitRow> rows;
+		rows.reserve(view.units.size());
+		for (const V& unit : view.units) {
+			if (unit.row_kept) rows.push_back(unit_rows_[size_t(before.place[size_t(unit.id)])]);
+			else rows.emplace_back();
 		}
 		unit_rows_ = std::move(rows);
 		rows_ = Array();
@@ -2509,7 +2513,7 @@ Array BarSimNative::known_units(int64_t ally_team) {
 			kept.velocity = v.sight == 1 ? Dictionary(kept.row[k.velocity]) : Dictionary();
 			find_slots(kept);
 			rows_index_[v.id] = kept.row;
-			rows_[int64_t(at)] = kept.row;
+			if (view.same_members) rows_[int64_t(at)] = kept.row;
 		} else {
 			update_unit_row(kept, v, v.sight == 1 && (!los || v.allied));
 			if ((v.fields & V::CLOAKED) && los && v.allied) kept.row[k.cloaked] = (v.bits & V::HIDDEN) != 0;

@@ -1,7 +1,10 @@
 pub mod anim;
+pub mod bsp;
 #[cfg(not(target_family = "wasm"))]
 mod arena;
 pub mod land;
+#[cfg(not(target_family = "wasm"))]
+mod flight;
 pub mod minds;
 pub mod models;
 pub mod noise;
@@ -18,6 +21,10 @@ pub mod talk;
 #[cfg(any(target_os = "macos", windows))] // ces itself: macOS, and Windows; elsewhere there are only games
 pub mod tools;
 pub mod vector;
+#[cfg(not(target_family = "wasm"))]
+mod world_editor;
+#[cfg(not(target_family = "wasm"))]
+mod world_land;
 #[cfg(all(windows, feature = "own-zlib"))]
 extern crate libz_sys;
 #[cfg(target_family = "wasm")]

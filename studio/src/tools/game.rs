@@ -51,6 +51,11 @@ pub struct Game {
     others: Vec<Game>,
 }
 
+fn drawing_limit(windowed_mac: bool, heard: usize, limit: Duration) -> Duration {
+    // The handshake precedes compilation of scene-specific pipelines on the first draw.
+    if windowed_mac && heard == 1 { limit.max(Duration::from_secs(60)) } else { limit }
+}
+
 impl Drop for Game {
     fn drop(&mut self) {
         self.end();
@@ -371,6 +376,17 @@ fn sandboxed(program: &Path, kit: &Path, project: &Path, folder: &Path, home: &s
     Ok(command)
 }
 
+// Metal namespaces all three of its caches by bundle ID. Pass the correct
+// parent to the existing policy, keeping the same three leaf permissions.
+// Never let a game's bundle metadata select an arbitrary cache directory.
+#[cfg(target_os = "macos")]
+fn metal_cache(cache: &Path, id: &str) -> PathBuf {
+    match id {
+        "studio.command-engine" | "local.command.studio" | "local.command.studio.worldbuilder" | "game.highwater" | "game.world-builder" => cache.join(id),
+        _ => cache.to_owned(),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn shut_in(program: &Path, project: &Path, mesa: bool) -> Command {
     extern "C" {
@@ -383,6 +399,16 @@ fn shut_in(program: &Path, project: &Path, mesa: bool) -> Command {
     let mut command = Command::new("/usr/bin/sandbox-exec");
     let cache = Command::new("/usr/bin/getconf").arg("DARWIN_USER_CACHE_DIR").output().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_default();
     let cache = Path::new(&cache).real().unwrap_or_else(|_| "/nowhere".into());
+    let cache = if mesa {
+        let info = program.parent().and_then(Path::parent).map(|p| p.join("Info.plist"));
+        let bundle = info.and_then(|file| Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleIdentifier", "raw"]).arg(file).output().ok())
+            .filter(|out| out.status.success());
+        let id = bundle.as_ref().and_then(|out| std::str::from_utf8(&out.stdout).ok()).unwrap_or("").trim();
+        metal_cache(&cache, id)
+    } else {
+        cache
+    };
     for (name, path) in [("PROGRAM", program), ("FOLDER", program.parent().unwrap_or(program)), ("PROJECT", project), ("CACHE", &cache)] {
         command.arg("-D").arg(format!("{name}={}", path.display()));
     }
@@ -762,7 +788,10 @@ impl Game {
         let log = Log(Arc::default(), Arc::default(), options.live.then(|| project.into()));
         log.lock().lines = wrong;
         let mut child = spawn(&mut start, &log)?;
-        let end = Instant::now() + Duration::from_secs(60);
+        // A cold KosmicKrisp pipeline cache can take over a minute before the
+        // first scene connects. Keep the shorter limit for headless checks.
+        let startup = if cfg!(target_os = "macos") && !options.headless { 180 } else { 60 };
+        let end = Instant::now() + Duration::from_secs(startup);
         let stream = loop {
             if let Ok((stream, _)) = door.accept() {
                 break stream;
@@ -870,6 +899,7 @@ impl Game {
     }
 
     fn ask_one(&mut self, request: &Value, limit: Duration) -> Result<Value, String> {
+        let limit = drawing_limit(cfg!(target_os = "macos") && !self.options.headless, self.heard, limit);
         let _ = writeln!(self.link.get_mut(), "{request}"); // (if it cannot be, it has ended, as `hear` tells)
         self.hear(limit)
     }
@@ -891,6 +921,13 @@ impl Game {
 
     /// Ends it. What it printed last can still be read.
     pub fn end(&mut self) {
+        // CommandDriver quits on EOF. Give the renderer a bounded chance to
+        // persist new pipelines, even when the preview lasted only a few frames.
+        if !self.options.headless && !self.options.test && matches!(self.child.try_wait(), Ok(None))
+            && self.link.get_ref().shutdown(std::net::Shutdown::Write).is_ok()
+        {
+            let _ = wait_up_to(&mut self.child, "The preview", 2);
+        }
         kill(&mut self.child);
         self.others.iter_mut().for_each(Game::end);
     }
@@ -1095,6 +1132,29 @@ fn mistyped(problem: &str, project: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn studio_uses_its_own_metal_cache() {
+        let root = std::path::Path::new("/cache");
+        for id in ["studio.command-engine", "local.command.studio", "local.command.studio.worldbuilder", "game.highwater", "game.world-builder"] {
+            assert_eq!(super::metal_cache(root, id), root.join(id));
+        }
+        for id in ["", "game.other", "studio.command-engine/..", "/another"] {
+            assert_eq!(super::metal_cache(root, id), root);
+        }
+    }
+
+    #[test]
+    fn first_draw_has_time_for_pipelines() {
+        use std::time::Duration;
+        let short = Duration::from_secs(17);
+        let long = Duration::from_secs(120);
+        assert_eq!(super::drawing_limit(true, 1, short), Duration::from_secs(60));
+        assert_eq!(super::drawing_limit(true, 1, long), long);
+        assert_eq!(super::drawing_limit(true, 2, short), short);
+        assert_eq!(super::drawing_limit(false, 1, short), short);
+    }
+
     #[test]
     fn portable_edges_follow_import_settings() {
         let enabled = "[params]\nprocess/fix_alpha_border=true\n";

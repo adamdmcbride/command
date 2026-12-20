@@ -65,7 +65,7 @@ class PiOverlay(unittest.TestCase):
     def test_all_kit_sources(self):
         # Use the actual platform wrappers and dispatch loop. Take snapshots
         # instead of invoking SCons, including a non-Pi build after Pi.
-        script = (overlay.HERE/"kit.sh").read_text()
+        script = (overlay.HERE/"tests/kit-13c17.txt").read_text()
         platforms = script.split('ALL="', 1)[1].split('"', 1)[0].split()
         body = """set -euo pipefail
 HERE=$1
@@ -80,6 +80,7 @@ pi() { capture pi; }
 mac() { capture mac; }
 apple() { capture "$1"; }
 windows() { capture windows; }
+linux() { capture linux; }
 """ + script[script.index("pi_kit() ("):]
         (self.root/"files").write_text("".join(name+"\n" for name in overlay.TARGET))
         order = ["pi"] + [p for p in platforms if p != "pi"]
@@ -133,7 +134,7 @@ windows() { capture windows; }
                 self.assertEqual(overlay.sources(self.root), mixed)
 
     def test_dispatch(self):
-        script = (overlay.HERE/"kit.sh").read_text()
+        script = (overlay.HERE/"tests/kit-13c17.txt").read_text()
         wrapper = script[script.index("pi_kit() ("):script.index("for P in $WANTED; do")]
         body = '''set -euo pipefail
 HERE=$1

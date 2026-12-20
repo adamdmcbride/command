@@ -658,6 +658,44 @@ fn where_one_cannot_go_one_gets_as_near_as_can_be() {
 }
 
 #[test]
+fn changing_costs_across_blocks_preserves_routes_and_work_across_workers() {
+    let run = |threads| {
+        // The goal is in a partial block. The strip crosses several block boundaries.
+        let mut paths = flat(26.5, 19.5);
+        // Force the two low-cost searches through the blocks too.
+        wall(&mut paths.map, 5.0, 5.5, 5.5, 10.5);
+        paths.most_threads = threads;
+        let mut progress = Vec::new();
+        let mut routes = Vec::new();
+        for cost in [1, 255, 1] {
+            paths.map.set_cost(v(7.75, 0.0, 2.0), v(16.25, 0.0, 16.0), cost);
+            let tickets: Vec<_> = (0..9).map(|i| {
+                let z = 6.0 + i as f32 * 0.5;
+                paths.ask(0, v(1.0, 0.0, z), v(25.0, 0.0, z))
+            }).collect();
+            for _ in 0..500 {
+                paths.work(512);
+                progress.push((paths.looked, paths.waiting()));
+                if paths.waiting() == 0 {
+                    break;
+                }
+            }
+            assert_eq!(paths.waiting(), 0);
+            for ticket in tickets {
+                let route = paths.take(ticket).unwrap();
+                assert!(route.whole);
+                check(&mut paths, 0, &route.points);
+                routes.push(route);
+            }
+        }
+        assert_eq!(routes[..9], routes[18..]);
+        assert!(routes[13].len() > routes[4].len());
+        (progress, routes)
+    };
+    assert_eq!(run(1), run(8));
+}
+
+#[test]
 fn the_same_bits_with_one_thread_and_eight() {
     let run = |threads: usize| {
         let mut paths = rooms();

@@ -80,6 +80,11 @@ endif()
 
 # the fake AI and the tests (off where another project, the Godot binding, takes the link)
 option(AIH_TESTS "Build the Skirmish AI host's tests" ON)
+if(AIH_TESTS)
+	add_executable(barsim_ai_wire_tests tests/test_ai_wire.cpp)
+	target_link_libraries(barsim_ai_wire_tests PRIVATE barsim_ai_wire)
+	add_test(NAME barsim_ai_wire_tests COMMAND barsim_ai_wire_tests)
+endif()
 if(TARGET barsim_core AND AIH_TESTS)
 
 	add_library(barsim_fake_ai MODULE ${AIH_DIR}/tests/fake_ai.cpp)

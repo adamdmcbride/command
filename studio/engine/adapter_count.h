@@ -3,6 +3,13 @@
 #include <string_view>
 
 namespace CommandAdapter {
+// Command OS publishes the default via a symlink. A rollback driver must
+// remain a rollback even if the previous login used the Command prefix.
+constexpr bool command_mesa(std::string_view selection, std::string_view resolved_icd) {
+	return selection == "command" || ((selection.empty() || selection == "default") &&
+			resolved_icd == "/opt/command-os/mesa-command/share/vulkan/icd.d/broadcom_icd.aarch64.json");
+}
+
 // Only consider a fresh automatic start. Never choose an index, alter the
 // discovery cache, or persist this observation for a different player.
 constexpr bool single_v3d(uint32_t count, uint32_t vendor, std::string_view name,

@@ -9,6 +9,8 @@
 #include <godot_cpp/core/object.hpp>
 
 #include "barsim_native.h"
+#include "fx_colormap.h"
+#include "fx_expression.h"
 
 namespace godot {
 
@@ -20,7 +22,28 @@ constexpr float DEG = 3.14159265358979323846f / 180.0f;
 constexpr int VALUES = 56;
 constexpr double FADE_FRAMES = 10.0;         // (the renderer's shader has the same number)
 
-enum Op { ADD = 1, RAND, DAMAGE, INDEX, SAWTOOTH, DISCRETE, SINE, YANK, MULTIPLY, ADDBUFF, POW, POWBUFF };
+using namespace command::ceg;
+
+Text text_view(const String& source) {
+	return source.is_empty() ? Text{} : Text(source.ptr(), size_t(source.length()));
+}
+
+// Keep Godot conversion for identical rounding, overflow handling and register
+// clamping. All token offsets are Unicode code points, including warnings.
+PackedFloat32Array scalar_code(const String& source, Text text, Array& warnings) {
+	PackedFloat32Array code;
+	const char32_t* base = source.ptr();
+	compile_scalar(text, [&](Op op, Text token) {
+		double value = 0;
+		if (!token.empty()) {
+			const String literal = source.substr(token.data() - base, token.size());
+			value = uses_register(op) ? double(std::clamp<int64_t>(literal.to_int(), 0, 16)) : literal.to_float();
+		}
+		code.push_back(float(op));
+		code.push_back(float(value));
+	}, [&](size_t offset) { warnings.push_back(source.substr(text.data() - base + offset, 1)); });
+	return code;
+}
 
 void read_texture(const Dictionary& entry, float* out, float atlas) {
 	if (entry.is_empty()) { out[4] = -1.0f; return; }
@@ -33,7 +56,70 @@ void read_texture(const Dictionary& entry, float* out, float atlas) {
 
 }  // namespace
 
+PackedFloat32Array BarFxRows::compile_scalar(const String& source, Array warnings) {
+	return scalar_code(source, text_view(source), warnings);
+}
+
+Dictionary BarFxRows::compile_vector(const String& source, int64_t length, Array warnings) {
+	Dictionary result;
+	Array codes;
+	// Only float3 and float4 reach the native vector compiler.
+	if (length < 1 || length > 4) return result;
+	codes.resize(length);
+	const bool direction = command::ceg::compile_vector(text_view(source), int(length), [&](int i, command::ceg::Text part) {
+		codes[i] = scalar_code(source, part, warnings);
+	});
+	result["dir"] = direction;
+	if (!direction) result["code"] = codes;
+	return result;
+}
+
+PackedFloat32Array BarFxRows::parse_colormap(const String& source) {
+	const auto text = text_view(source);
+	PackedFloat32Array values;
+	size_t p = 0;
+	while (p < text.size() && values.size() < 4096) {
+		const auto token = command::ceg::number(text, p, false);
+		if (token.empty()) break;
+		values.push_back(float(source.substr(token.data() - text.data(), token.size()).to_float()));
+	}
+	return values;
+}
+
+bool BarFxRows::write_colormap(const Ref<Image>& image, int64_t row, const PackedFloat32Array& values) const {
+	if (image.is_null() || row < 0 || row >= image->get_height() || image->get_format() != Image::FORMAT_RGBA8) return false;
+	return barsim_godot::WriteColormap(values.ptr(), values.size(), image->get_width(), [&](int x, const uint8_t* rgba) {
+		image->set_pixel(x, int(row), Color(rgba[0] / 255.0f, rgba[1] / 255.0f, rgba[2] / 255.0f, rgba[3] / 255.0f));
+	});
+}
+
+PackedFloat32Array BarFxRows::spawn_values(PackedFloat32Array values, const Array& steps, const Vector3& direction,
+		double damage, int64_t index, const Ref<RandomNumberGenerator>& rng) {
+	if (rng.is_null() || values.size() != VALUES) return {};
+	float registers[17] = {};
+	for (int64_t i = 0; i < steps.size(); ++i) {
+		const Array step = steps[i];
+		if (step.size() != 3) return {};
+		const int64_t offset = step[0];
+		if (offset < 0) {
+			if (offset < -(VALUES - 2)) return {};
+			for (int axis = 0; axis < 3; ++axis) values[-offset - 1 + axis] = direction[axis];
+		} else {
+			if (offset >= VALUES) return {};
+			const PackedFloat32Array code = step[1];
+			values[offset] = evaluate(code.ptr(), size_t(code.size()), damage, index, registers,
+					bool(step[2]), [&rng] { return rng->randf(); });
+		}
+	}
+	return values;
+}
+
 void BarFxRows::_bind_methods() {
+	ClassDB::bind_static_method("BarFxRows", D_METHOD("spawn_values", "values", "steps", "direction", "damage", "index", "rng"), &BarFxRows::spawn_values);
+	ClassDB::bind_static_method("BarFxRows", D_METHOD("compile_scalar", "source", "warnings"), &BarFxRows::compile_scalar);
+	ClassDB::bind_static_method("BarFxRows", D_METHOD("compile_vector", "source", "length", "warnings"), &BarFxRows::compile_vector);
+	ClassDB::bind_static_method("BarFxRows", D_METHOD("parse_colormap", "source"), &BarFxRows::parse_colormap);
+	ClassDB::bind_method(D_METHOD("write_colormap", "image", "row", "values"), &BarFxRows::write_colormap);
 	ClassDB::bind_method(D_METHOD("configure", "slots", "row_floats", "tracked", "particles_per_slot", "atlas_size", "seed"), &BarFxRows::configure);
 	ClassDB::bind_method(D_METHOD("reset"), &BarFxRows::reset);
 	ClassDB::bind_method(D_METHOD("set_detail", "one", "camera", "pixels"), &BarFxRows::set_detail);
@@ -489,28 +575,8 @@ void BarFxRows::run(int effect, const Effect& e, int flags, const Vector3& at, c
 					if (offset + 2 < VALUES) { v[offset] = float(direction.x); v[offset + 1] = float(direction.y); v[offset + 2] = float(direction.z); }
 					continue;
 				}
-				// the property code (command_engine_ceg_expression_v1.gd, evaluate)
-				double val = 0.0;
-				for (size_t i = 0; i + 1 < step.code.size(); i += 2) {
-					const double operand = step.code[i + 1];
-					const int reg = std::clamp(int(operand), 0, 16);
-					switch (int(step.code[i])) {
-						case ADD: val += operand; break;
-						case RAND: val += random() * operand; break;
-						case DAMAGE: val += damage * operand; break;
-						case INDEX: val += double(index) * operand; break;
-						case SAWTOOTH: val -= operand * std::floor(val / operand); break;
-						case DISCRETE: val = operand != 0.0 ? operand * std::floor(val / operand) : 0.0; break;
-						case SINE: val = operand * std::sin(val); break;
-						case YANK: registers[reg] = float(val); val = 0.0; break;
-						case MULTIPLY: val *= registers[reg]; break;
-						case ADDBUFF: val += registers[reg]; break;
-						case POW: val = std::pow(val, operand); break;
-						case POWBUFF: val = std::pow(val, double(registers[reg])); break;
-						default: break;
-					}
-				}
-				v[step.offset] = step.integer ? (std::isfinite(val) ? float(int64_t(val)) : 0.0f) : float(val);
+				v[step.offset] = evaluate(step.code.data(), step.code.size(), damage, index, registers,
+						step.integer, [this] { return random(); });
 			}
 			const float pos[3] = {float(at.x) + v[0], float(at.y) + v[1], float(at.z) + v[2]};
 			const float rot[3] = {v[7] * DEG / 30.0f, v[8] * DEG / 900.0f, v[9] * DEG};

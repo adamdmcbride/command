@@ -42,7 +42,7 @@ RECOIL = os.path.join(ROOT, ".codex/recoil-clean/2026.06.08-rehydrated/rts")
 BAR = os.path.join(ROOT, "sim/data.nosync/vfs/game")
 SIM_DIRS = ["sim/core/src", "sim/core/include", "sim/lua/src", "sim/lua/include",
             "sim/game_ext/src", "sim/game_ext/include", "sim/oracle/barsim_oracle.lua",
-            "sim/oracle/run_oracle.py", "sim/oracle/export_shield_defs.py", "sim/tools"]
+            "sim/oracle/run_oracle.py", "sim/oracle/compare/src/weapons.rs", "sim/tools"]
 # generated name lists: a name found only there is a stub, not an implementation
 STUB_FILES = {"command_engine_api_names.inc", "command_engine_unsynced_names.inc"}
 
