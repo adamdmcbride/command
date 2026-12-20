@@ -1,0 +1,118 @@
+--- a/runtime.cpp
++++ b/runtime.cpp
+@@ -139,6 +139,7 @@
+     return qpu;
+ }
+ 
++#include "sparse.hpp"
+ template<size_t N>
+ std::string compile_pipeline(const vkt &t, const std::string &name,
+                              VkDescriptorSetLayoutBinding (&bindings)[N],
+@@ -173,6 +174,17 @@
+     p.stage.pName = "main";
+     VkPipeline pipeline{};
+     VK(t.vkCreateComputePipelines(t.dev, VK_NULL_HANDLE, 1, &p, nullptr, &pipeline));
++    if constexpr (N == 3) {
++        if (flags[0] == (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
++                         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) && !flags[2]) {
++            for (bool skip : {false, true}) {
++                const auto slot = unsigned(name.at(5) - '0');
++                require(slot == 0 || slot == 2, "split image slot");
++                printf("SLOT index=%u skip=%d\n", slot, int(skip));
++                record_sample(t, pipeline, layout, set, flags[0], flags[2], slot, skip);
++            }
++        }
++    }
+     auto qpu = assembly(t, pipeline);
+     t.vkDestroyPipeline(t.dev, pipeline, nullptr);
+     load<PFN_vkDestroyShaderModule>(t, "vkDestroyShaderModule")(t.dev, p.stage.module, nullptr);
+@@ -224,7 +236,7 @@
+             require(code[a * 4 + b] == code[(change_image ? dynamic(a) : (a & 1u)) * 4 + dynamic(b)],
+                     "split binding selection");
+     }
+-    puts("SPLIT_PASS pipelines=64 submissions=0");
++    puts("RES_PASS pipelines=64 mock_submissions=8");
+ }
+ } // namespace
+ 
+--- a/record.hpp
++++ b/record.hpp
+@@ -2,7 +2,8 @@
+ // Included by the off-device runtime client inside its anonymous namespace.
+ // Exercise the real CSD handle collector with two separate non-BDA allocations.
+ void record_sample(const vkt &t, VkPipeline pipeline, VkPipelineLayout layout,
+-                   VkDescriptorSetLayout set, unsigned image_flags, unsigned filter_flags) {
++                   VkDescriptorSetLayout set, unsigned image_flags, unsigned filter_flags,
++                   unsigned slot, bool skip) {
+ #define CALL(fn) load<PFN_##fn>(t, #fn)
+     require(std::ifstream("/dev/dri").fail(), "no render devices expected");
+     printf("RES_BEGIN image=%u sampler=%u\n", image_flags, filter_flags);
+@@ -35,6 +36,13 @@
+     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+     VkImageView view{};
+     VK(CALL(vkCreateImageView)(t.dev, &vi, nullptr, &view));
++    VkImage other{};
++    VK(CALL(vkCreateImage)(t.dev, &img, nullptr, &other));
++    auto replacement = allocate(req);
++    VK(CALL(vkBindImageMemory)(t.dev, other, replacement, 0));
++    vi.image = other;
++    VkImageView next{};
++    VK(CALL(vkCreateImageView)(t.dev, &vi, nullptr, &next));
+     VkSampler sampler{};
+     auto si = init<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+     si.borderColor = VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+@@ -51,6 +59,7 @@
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+                                     {VK_DESCRIPTOR_TYPE_SAMPLER, 3}};
+     auto pool_info = init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
++    pool_info.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+     pool_info.maxSets = 1;
+     pool_info.pPoolSizes = sizes;
+     pool_info.poolSizeCount = 3;
+@@ -76,7 +85,9 @@
+         if (b == 1) w.pBufferInfo = &out;
+         else w.pImageInfo = in.data();
+     }
+-    CALL(vkUpdateDescriptorSets)(t.dev, 3, writes, 0, nullptr);
++    // No image is valid initially. Write only the selected element
++    // after recording and leave all three empty for the disabled branch.
++    CALL(vkUpdateDescriptorSets)(t.dev, 2, writes + 1, 0, nullptr);
+     auto pi = init<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+     VkCommandPool commands{};
+     VK(CALL(vkCreateCommandPool)(t.dev, &pi, nullptr, &commands));
+@@ -95,10 +106,13 @@
+     barrier.subresourceRange = vi.subresourceRange;
+     CALL(vkCmdPipelineBarrier)(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
++    barrier.image = other;
++    CALL(vkCmdPipelineBarrier)(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+     CALL(vkCmdBindPipeline)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+     CALL(vkCmdBindDescriptorSets)(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                                   0, 1, &descriptors, 0, nullptr);
+-    const int params[] = {1, 0};
++    const int params[] = {skip ? 0 : 1, 0};
+     CALL(vkCmdPushConstants)(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
+     CALL(vkCmdDispatch)(cmd, 1, 1, 1);
+     VK(CALL(vkEndCommandBuffer)(cmd));
+@@ -107,11 +121,20 @@
+     auto submit = init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+     submit.commandBufferCount = 1;
+     submit.pCommandBuffers = &cmd;
++    if (!skip) {
++        writes[0].dstArrayElement = slot;
++        writes[0].descriptorCount = 1;
++        in[0].imageView = next;
++        CALL(vkUpdateDescriptorSets)(t.dev, 1, writes, 0, nullptr);
++    }
+     VK(CALL(vkQueueSubmit)(queue, 1, &submit, VK_NULL_HANDLE));
+     VK(CALL(vkQueueWaitIdle)(queue));
+     CALL(vkDestroyCommandPool)(t.dev, commands, nullptr);
+     CALL(vkDestroyDescriptorPool)(t.dev, pool, nullptr);
+     CALL(vkDestroySampler)(t.dev, sampler, nullptr);
++    CALL(vkDestroyImageView)(t.dev, next, nullptr);
++    CALL(vkDestroyImage)(t.dev, other, nullptr);
++    CALL(vkFreeMemory)(t.dev, replacement, nullptr);
+     CALL(vkDestroyImageView)(t.dev, view, nullptr);
+     CALL(vkDestroyImage)(t.dev, image, nullptr);
+     CALL(vkDestroyBuffer)(t.dev, buffer, nullptr);

@@ -1,0 +1,71 @@
+// Fresh color target and command buffer per pipeline. Only the recording path is used.
+static void record(const vkt &t, VkPipeline pipeline, uint32_t points) {
+#define DISPATCH(name) load<PFN_vk##name>(t, "vk" #name)
+    const VkDevice d = t.dev;
+    auto ic = init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    ic.imageType = VK_IMAGE_TYPE_2D;
+    ic.format = VK_FORMAT_R32G32B32A32_UINT;
+    ic.extent = {16,16,1};
+    ic.mipLevels = ic.arrayLayers = 1;
+    ic.samples = VK_SAMPLE_COUNT_1_BIT;
+    ic.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ic.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkImage image{};
+    VK(DISPATCH(CreateImage)(d, &ic, nullptr, &image));
+    VkMemoryRequirements req{};
+    DISPATCH(GetImageMemoryRequirements)(d, image, &req);
+    require(req.size && req.memoryTypeBits, "no color memory");
+    auto ai = init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    ai.memoryTypeIndex = unsigned(__builtin_ctz(req.memoryTypeBits));
+    ai.allocationSize = req.size;
+    VkDeviceMemory mem{};
+    VK(DISPATCH(AllocateMemory)(d, &ai, nullptr, &mem));
+    VK(DISPATCH(BindImageMemory)(d, image, mem, 0));
+    auto ci = init<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    ci.image = image;
+    ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ci.format = ic.format;
+    ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0,1,0,1};
+    VkImageView view{};
+    VK(DISPATCH(CreateImageView)(d, &ci, nullptr, &view));
+    auto pc = init<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+    VkCommandPool pool{};
+    VK(DISPATCH(CreateCommandPool)(d, &pc, nullptr, &pool));
+    auto alloc = init<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+    alloc.commandPool = pool;
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc.commandBufferCount = 1;
+    VkCommandBuffer cmd{};
+    VK(DISPATCH(AllocateCommandBuffers)(d, &alloc, &cmd));
+    auto begin = init<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+    VK(DISPATCH(BeginCommandBuffer)(cmd, &begin));
+    auto barrier = init<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = ci.subresourceRange;
+    barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    DISPATCH(CmdPipelineBarrier)(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    auto color = init<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    color.imageView = view;
+    color.imageLayout = barrier.newLayout;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    auto rendering = init<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+    rendering.renderArea.extent = {16,16};
+    rendering.layerCount = 1;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachments = &color;
+    DISPATCH(CmdBeginRendering)(cmd, &rendering);
+    DISPATCH(CmdBindPipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    DISPATCH(CmdDraw)(cmd, points ? points : 3, 1, 0, 0);
+    DISPATCH(CmdEndRendering)(cmd);
+    VK(DISPATCH(EndCommandBuffer)(cmd));
+    fprintf(stderr, "ENDED\n");
+    DISPATCH(DestroyCommandPool)(d, pool, nullptr);
+    DISPATCH(DestroyImageView)(d, view, nullptr);
+    DISPATCH(DestroyImage)(d, image, nullptr);
+    DISPATCH(FreeMemory)(d, mem, nullptr);
+#undef DISPATCH
+}

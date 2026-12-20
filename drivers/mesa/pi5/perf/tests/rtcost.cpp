@@ -5,10 +5,12 @@
 #include <EGL/eglext.h>
 #include <GLES3/gl31.h>
 #include <GLES2/gl2ext.h>
+#ifndef RT_COPY_CHECK
 #include <gbm.h>
 #include <drm_fourcc.h>
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,24 +20,41 @@
 #include <zlib.h>
 
 struct Q { double bin = 0, render = 0, csd = 0; };
+#ifdef RT_COPY_CHECK
+static Q v3d() { return {}; } // The software reference has no Pi counters.
+#else
 static Q v3d() { Q r; FILE *f = fopen("/sys/devices/platform/axi/1002000000.gpu/gpu_stats", "r"); if (!f) return r; char l[256];
   while (fgets(l, sizeof l, f)) { char q[32]; unsigned long long ts, j, rt; if (sscanf(l, "%31s %llu %llu %llu", q, &ts, &j, &rt) == 4) {
     if (!strcmp(q, "bin")) r.bin += rt / 1e6; if (!strcmp(q, "render")) r.render += rt / 1e6; if (!strcmp(q, "csd")) r.csd += rt / 1e6; } } fclose(f); return r; }
+#endif
 #define DIE(...) do { fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); exit(1); } while (0)
 
 static GLuint prog(const char *vs, const char *fs) { auto sh = [](GLenum t, const char *s) { GLuint h = glCreateShader(t); glShaderSource(h, 1, &s, nullptr); glCompileShader(h);
   GLint ok; glGetShaderiv(h, GL_COMPILE_STATUS, &ok); if (!ok) { char b[1024]; glGetShaderInfoLog(h, 1024, nullptr, b); DIE("shader: %s", b); } return h; };
-  GLuint p = glCreateProgram(); glAttachShader(p, sh(GL_VERTEX_SHADER, vs)); glAttachShader(p, sh(GL_FRAGMENT_SHADER, fs)); glLinkProgram(p); return p; }
+  GLuint p = glCreateProgram(); glAttachShader(p, sh(GL_VERTEX_SHADER, vs)); glAttachShader(p, sh(GL_FRAGMENT_SHADER, fs)); glLinkProgram(p);
+  GLint linked = 0; glGetProgramiv(p, GL_LINK_STATUS, &linked);
+  if (!linked) DIE("raster link failed");
+  return p; }
 
 int main(int argc, char **argv) {
   const int FR = argc > 1 ? atoi(argv[1]) : 120, W = getenv("RT_W") ? atoi(getenv("RT_W")) : 1920, H = getenv("RT_H") ? atoi(getenv("RT_H")) : 1080;
+  if (FR < 1 || W < 1 || H < 1 || W > 16384 || H > 16384) DIE("invalid dimensions or frame count");
+#ifdef RT_COPY_CHECK
+  EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
+  if (!d || !eglInitialize(d, nullptr, nullptr) || !getenv("RT_COPY")) DIE("software EGL or RT_COPY missing");
+#else
   int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC); gbm_device *g = gbm_create_device(fd);
   auto gpd = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
   EGLDisplay d = gpd(EGL_PLATFORM_GBM_KHR, g, nullptr); if (!eglInitialize(d, nullptr, nullptr)) DIE("egl init");
+#endif
   eglBindAPI(EGL_OPENGL_ES_API); EGLint ca[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
   EGLContext c = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ca); if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c)) DIE("make current");
   printf("GL %s | %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
+#ifdef RT_COPY_CHECK
+  if (!strstr(reinterpret_cast<const char *>(glGetString(GL_RENDERER)), "llvmpipe")) DIE("expected llvmpipe");
+#else
   auto img_rb = (PFNGLEGLIMAGETARGETRENDERBUFFERSTORAGEOESPROC)eglGetProcAddress("glEGLImageTargetRenderbufferStorageOES");
+#endif
   // The "window": a 1920x1080 RGBA8 texture with a fixed pattern.
   std::vector<uint32_t> px(W * H); for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) px[y * W + x] = (x * 7 + y * 13) ^ (x << 8) ^ (y << 16) ^ 0xff000000u;
   GLuint tex; glGenTextures(1, &tex); glBindTexture(GL_TEXTURE_2D, tex); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
@@ -44,6 +63,7 @@ int main(int argc, char **argv) {
   GLuint p = prog("#version 300 es\nout vec2 uv; void main(){ vec2 v = vec2(gl_VertexID & 1, gl_VertexID >> 1); uv = vec2(v.x, 1.0 - v.y); gl_Position = vec4(v * 2.0 - 1.0, 0, 1); }",
                   "#version 300 es\nprecision mediump float; in vec2 uv; uniform sampler2D t; out vec4 o; void main(){ o = texture(t, uv); }");
   glUseProgram(p);
+#ifndef RT_COPY_CHECK
   struct T { const char *name; uint32_t fourcc; uint64_t mod; } ts[] = {
     {"XR24-linear", DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR}, {"XR24-uif", DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_BROADCOM_UIF},
     {"AR30-linear", DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_LINEAR}, {"AR30-uif", DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_BROADCOM_UIF},
@@ -91,35 +111,124 @@ int main(int argc, char **argv) {
            (a1.bin - a0.bin + a1.render - a0.render) / FR, (a1.bin - a0.bin) / FR, (a1.render - a0.render) / FR, crc32(0, rd.data(), rd.size()));
     glDeleteFramebuffers(1, &fb); glDeleteRenderbuffers(1, &rb); eglDestroyImage(d, img); close(bfd); gbm_bo_destroy(bo);
   }
-  // RT_COPY=1: the two-step path. Render the quad into a UIF RGBA8 texture, then a compute pass copies it to a linear
-  // buffer with 16-byte (4 pixel) writes per invocation. Timed separately: render (bin+render) and copy (csd).
+#endif
+  // Render to RGBA8, then copy rows to a tightly packed SSBO. Compare with
+  // the actual RGBA8 source, independent of the scanout format and stride.
   if (getenv("RT_COPY")) {
-    GLuint ct; glGenTextures(1, &ct); glBindTexture(GL_TEXTURE_2D, ct); glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
-    GLuint fb; glGenFramebuffers(1, &fb); glBindFramebuffer(GL_FRAMEBUFFER, fb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ct, 0);
-    GLuint sb; glGenBuffers(1, &sb); glBindBuffer(GL_SHADER_STORAGE_BUFFER, sb); glBufferData(GL_SHADER_STORAGE_BUFFER, W * H * 4, nullptr, GL_STATIC_DRAW);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, sb);
-    for (int lx : {16, 32, 64}) for (int px : {1, 4}) {
-      char src[1024]; snprintf(src, sizeof src, "#version 310 es\nlayout(local_size_x = %d) in; layout(binding = 0, rgba8) readonly uniform highp image2D s;\n"
-        "layout(std430, binding = 0) writeonly buffer O { %s o[]; }; uniform int W;\n"
-        "void main(){ int i = int(gl_GlobalInvocationID.x); int x = (i %% (W / %d)) * %d, y = i / (W / %d);\n"
-        "%s }", lx, px == 4 ? "uvec4" : "uint", px, px, px,
-        px == 4 ? "o[i] = uvec4(packUnorm4x8(imageLoad(s, ivec2(x, y))), packUnorm4x8(imageLoad(s, ivec2(x + 1, y))), packUnorm4x8(imageLoad(s, ivec2(x + 2, y))), packUnorm4x8(imageLoad(s, ivec2(x + 3, y))));"
-                : "o[i] = packUnorm4x8(imageLoad(s, ivec2(x, y)));");
-      GLuint cs = glCreateShader(GL_COMPUTE_SHADER); const char *cp = src; glShaderSource(cs, 1, &cp, nullptr); glCompileShader(cs);
-      GLint ok; glGetShaderiv(cs, GL_COMPILE_STATUS, &ok); if (!ok) { char b[1024]; glGetShaderInfoLog(cs, 1024, nullptr, b); DIE("cs: %s", b); }
-      GLuint cpg = glCreateProgram(); glAttachShader(cpg, cs); glLinkProgram(cpg);
-      glBindImageTexture(0, ct, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
-      const int groups = W * H / px / lx;
-      auto frame = [&](bool copy) { glUseProgram(p); glBindFramebuffer(GL_FRAMEBUFFER, fb); glBindTexture(GL_TEXTURE_2D, tex); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        if (copy) { glUseProgram(cpg); glUniform1i(glGetUniformLocation(cpg, "W"), W); glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT); glDispatchCompute(groups, 1, 1); }
-        glFinish(); };
-      for (int i = 0; i < 5; i++) frame(true);
-      Q a0 = v3d(); for (int i = 0; i < FR; i++) frame(true); Q a1 = v3d();
-      std::vector<uint8_t> rd(W * H * 4); glBindBuffer(GL_SHADER_STORAGE_BUFFER, sb);
-      void *mp = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, W * H * 4, GL_MAP_READ_BIT); memcpy(rd.data(), mp, rd.size()); glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
-      printf("COPY uif-render+cs lx=%d px=%d render %.3f ms (bin %.3f) copy %.3f ms total %.3f ms crc=%08lx\n", lx, px, (a1.render - a0.render) / FR, (a1.bin - a0.bin) / FR,
-             (a1.csd - a0.csd) / FR, (a1.bin - a0.bin + a1.render - a0.render + a1.csd - a0.csd) / FR, crc32(0, rd.data(), rd.size()));
+    if (glGetError() != GL_NO_ERROR) DIE("error before copy setup");
+    const size_t bytes = size_t(W) * H * 4;
+    GLint maxX = 0, maxY = 0, maxBlock = 0;
+    glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 0, &maxX);
+    glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 1, &maxY);
+    glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &maxBlock);
+    if (maxX <= 0 || H > maxY || maxBlock <= 0 || bytes + 64 > size_t(maxBlock))
+      DIE("copy exceeds dispatch or buffer limit");
+    GLuint ct, fb, sb;
+    glGenTextures(1, &ct);
+    glBindTexture(GL_TEXTURE_2D, ct);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
+    glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ct, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) DIE("copy framebuffer");
+    glViewport(0, 0, W, H);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glGenBuffers(1, &sb);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, sb);
+    glBindImageTexture(0, ct, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+    std::vector<uint8_t> raster(bytes), poison(bytes + 64, 0xa5);
+    for (int lx : {16, 32, 64}) for (int lanes : {1, 4}) {
+      const int groups = (W + lx * lanes - 1) / (lx * lanes);
+      if (groups > maxX) DIE("too many X workgroups");
+      const bool packed = lanes == 4 && W % 4 == 0;
+      const std::string src = "#version 310 es\nlayout(local_size_x=" + std::to_string(lx) +
+          ") in;\n#define LANES " + std::to_string(lanes) +
+          (packed ? "\n#define PACKED\n" : "\n") + R"(
+layout(binding=0, rgba8) readonly uniform highp image2D s;
+layout(std430, binding=0) writeonly buffer O {
+#ifdef PACKED
+    uvec4 o[];
+#else
+    uint o[];
+#endif
+};
+void main() {
+    ivec2 size = imageSize(s);
+    int x = int(gl_GlobalInvocationID.x) * LANES;
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= size.x) return;
+    int i = y * size.x + x;
+#ifdef PACKED
+    o[i >> 2] = uvec4(packUnorm4x8(imageLoad(s, ivec2(x, y))),
+                      packUnorm4x8(imageLoad(s, ivec2(x+1, y))),
+                      packUnorm4x8(imageLoad(s, ivec2(x+2, y))),
+                      packUnorm4x8(imageLoad(s, ivec2(x+3, y))));
+#else
+    for (int j=0; j<LANES && x+j<size.x; ++j)
+        o[i+j] = packUnorm4x8(imageLoad(s, ivec2(x+j, y)));
+#endif
+})";
+      GLuint cs = glCreateShader(GL_COMPUTE_SHADER);
+      const char *cp = src.c_str();
+      glShaderSource(cs, 1, &cp, nullptr);
+      glCompileShader(cs);
+      GLint ok = 0;
+      glGetShaderiv(cs, GL_COMPILE_STATUS, &ok);
+      if (!ok) { char b[1024]; glGetShaderInfoLog(cs, sizeof b, nullptr, b); DIE("cs: %s", b); }
+      GLuint cpg = glCreateProgram();
+      glAttachShader(cpg, cs);
+      glLinkProgram(cpg);
+      glGetProgramiv(cpg, GL_LINK_STATUS, &ok);
+      if (!ok) DIE("compute link failed");
+      glBufferData(GL_SHADER_STORAGE_BUFFER, poison.size(), poison.data(), GL_DYNAMIC_COPY);
+      glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, sb);
+      auto frame = [&]() {
+        glUseProgram(p);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glUseProgram(cpg);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        glDispatchCompute(groups, H, 1);
+        glFinish();
+      };
+      for (int i = 0; i < 5; ++i) frame();
+      if (glGetError() != GL_NO_ERROR) DIE("warmup failed");
+      // A successful warmup must not hide a missing timed write.
+      glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+      glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, poison.size(), poison.data());
+      glFinish();
+      [[maybe_unused]] Q a0 = v3d();
+      for (int i = 0; i < FR; ++i) frame();
+      [[maybe_unused]] Q a1 = v3d();
+      glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+      glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, raster.data());
+      const auto *out = static_cast<const uint8_t *>(
+          glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, poison.size(), GL_MAP_READ_BIT));
+      if (!out || glGetError() != GL_NO_ERROR) DIE("copy readback failed");
+      if (memcmp(out, raster.data(), bytes)) {
+        size_t i = 0;
+        while (i < bytes && out[i] == raster[i]) ++i;
+        if (i == bytes) DIE("unstable copy readback");
+        DIE("copy mismatch lx=%d px=%d byte=%zu got=%u expected=%u", lx, lanes, i, out[i], raster[i]);
+      }
+      if (memcmp(out + bytes, poison.data() + bytes, 64)) DIE("copy overwrote guard");
+      if (!glUnmapBuffer(GL_SHADER_STORAGE_BUFFER)) DIE("copy buffer invalidated");
+#ifdef RT_COPY_CHECK
+      printf("REF %dx%d lx=%d px=%d bytes=%zu guard=64 groups=%dx%d crc=%08lx old_x=%d limit=%d\n",
+             W, H, lx, lanes, bytes, groups, H, crc32(0, raster.data(), raster.size()),
+             W * H / lanes / lx, maxX);
+#else
+      printf("COPY uif-render+cs lx=%d px=%d render %.3f ms (bin %.3f) copy %.3f ms total %.3f ms crc=%08lx verified=%zu guard=64 groups=%dx%d\n",
+             lx, lanes, (a1.render - a0.render) / FR, (a1.bin - a0.bin) / FR,
+             (a1.csd - a0.csd) / FR, (a1.bin - a0.bin + a1.render - a0.render + a1.csd - a0.csd) / FR,
+             crc32(0, raster.data(), raster.size()), bytes, groups, H);
+#endif
+      glUseProgram(0);
+      glDeleteShader(cs);
+      glDeleteProgram(cpg);
     }
+    glDeleteBuffers(1, &sb);
+    glDeleteFramebuffers(1, &fb);
+    glDeleteTextures(1, &ct);
   }
   return 0;
 }

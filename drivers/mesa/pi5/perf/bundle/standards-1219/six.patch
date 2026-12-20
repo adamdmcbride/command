@@ -1,0 +1,2073 @@
+diff --git a/src/compiler/glsl/glsl_parser_extras.cpp b/src/compiler/glsl/glsl_parser_extras.cpp
+index f70c0457f78..a85641c7ae6 100644
+--- a/src/compiler/glsl/glsl_parser_extras.cpp
++++ b/src/compiler/glsl/glsl_parser_extras.cpp
+@@ -827,6 +827,7 @@ static const _mesa_glsl_extension _mesa_glsl_supported_extensions[] = {
+    EXT(EXT_gpu_shader4),
+    EXT_AEP(EXT_gpu_shader5),
+    EXT(EXT_mesh_shader),
++   EXT(EXT_multiview_tessellation_geometry_shader),
+    EXT_AEP(EXT_primitive_bounding_box),
+    EXT(EXT_separate_shader_objects),
+    EXT(EXT_shader_clock),
+@@ -1055,7 +1056,8 @@ _mesa_glsl_process_extension(const char *name, YYLTYPE *name_locp,
+       }
+    }
+ 
+-   if (state->OVR_multiview2_enable)
++   if (state->OVR_multiview2_enable ||
++       state->EXT_multiview_tessellation_geometry_shader_enable)
+       state->OVR_multiview_enable = true;
+ 
+    return true;
+diff --git a/src/compiler/glsl/glsl_parser_extras.h b/src/compiler/glsl/glsl_parser_extras.h
+index 0fc49b660af..d4b5c1bd090 100644
+--- a/src/compiler/glsl/glsl_parser_extras.h
++++ b/src/compiler/glsl/glsl_parser_extras.h
+@@ -884,6 +884,8 @@ struct _mesa_glsl_parse_state {
+    bool EXT_geometry_point_size_warn;
+    bool EXT_geometry_shader_enable;
+    bool EXT_geometry_shader_warn;
++   bool EXT_multiview_tessellation_geometry_shader_enable;
++   bool EXT_multiview_tessellation_geometry_shader_warn;
+    bool EXT_gpu_shader4_enable;
+    bool EXT_gpu_shader4_warn;
+    bool EXT_gpu_shader5_enable;
+diff --git a/src/gallium/auxiliary/util/u_framebuffer.c b/src/gallium/auxiliary/util/u_framebuffer.c
+index 42646ec93c7..0cbff324591 100644
+--- a/src/gallium/auxiliary/util/u_framebuffer.c
++++ b/src/gallium/auxiliary/util/u_framebuffer.c
+@@ -72,6 +72,10 @@ util_framebuffer_state_equal(const struct pipe_framebuffer_state *dst,
+       return false;
+    }
+ 
++   if (!pipe_surface_equal(&dst->sbuf, &src->sbuf)) {
++      return false;
++   }
++
+    if (dst->resolve != src->resolve) {
+       return false;
+    }
+@@ -123,6 +127,8 @@ util_copy_framebuffer_state(struct pipe_framebuffer_state *dst,
+       dst->viewmask = src->viewmask;
+       pipe_resource_reference(&dst->zsbuf.texture, src->zsbuf.texture);
+       dst->zsbuf = src->zsbuf;
++      pipe_resource_reference(&dst->sbuf.texture, src->sbuf.texture);
++      dst->sbuf = src->sbuf;
+       pipe_resource_reference(&dst->resolve, src->resolve);
+    } else {
+       util_unreference_framebuffer_state(dst);
+@@ -138,6 +144,7 @@ util_unreference_framebuffer_state(struct pipe_framebuffer_state *fb)
+    for (i = 0 ; i < ARRAY_SIZE(fb->cbufs); i++)
+       pipe_resource_reference(&fb->cbufs[i].texture, NULL);
+    pipe_resource_reference(&fb->zsbuf.texture, NULL);
++   pipe_resource_reference(&fb->sbuf.texture, NULL);
+    pipe_resource_reference(&fb->resolve, NULL);
+    memset(fb, 0, sizeof(*fb));
+ }
+diff --git a/src/gallium/drivers/v3d/meson.build b/src/gallium/drivers/v3d/meson.build
+index 1be97a733d3..a04d747fd69 100644
+--- a/src/gallium/drivers/v3d/meson.build
++++ b/src/gallium/drivers/v3d/meson.build
+@@ -13,6 +13,8 @@ files_libv3d = files(
+   'fixed_compute.cpp',
+   'shader_clock.cpp',
+   'yuv_target.cpp',
++  'v3d_pls.cpp',
++  'v3d_multiview_stages.cpp',
+   'v3d_fault.cpp',
+   'images.cpp',
+   'cl_samplers.c',
+diff --git a/src/gallium/drivers/v3d/v3d_blit.c b/src/gallium/drivers/v3d/v3d_blit.c
+index 76672599cd0..55e9996c17c 100644
+--- a/src/gallium/drivers/v3d/v3d_blit.c
++++ b/src/gallium/drivers/v3d/v3d_blit.c
+@@ -617,7 +617,7 @@ v3d_tlb_blit(struct pipe_context *pctx, struct pipe_blit_info *info)
+                                           is_color_blit ? 1u : 0u,
+                                           &surfaces[0],
+                                           is_color_blit ? NULL : &dst_surf,
+-                                          &src_surf);
++                                          &src_surf, NULL);
+         job->msaa = msaa;
+         job->double_buffer = double_buffer;
+         job->can_use_double_buffer = !job->msaa && V3D_DBG(DOUBLE_BUFFER);
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index fde010853c9..722ff5eb1e5 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -477,6 +477,7 @@ v3d_context_destroy(struct pipe_context *pctx)
+         v3d->tf_scatter = NULL;
+         for (unsigned i = 0; i < PIPE_MAX_SO_BUFFERS; i++)
+                 pipe_resource_reference(&v3d->tf_stage_buf[i], NULL);
++        v3d_pls_destroy(&v3d->pls);
+ 
+         if (v3d->cl_default_sampler)
+                 pctx->delete_sampler_state(pctx, v3d->cl_default_sampler);
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index da723c36326..2d78cdcf1d8 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -47,6 +47,7 @@
+ #include "drm-uapi/v3d_drm.h"
+ #include "v3d_screen.h"
+ #include "yuv_target.h"
++#include "v3d_pls.h"
+ #include "broadcom/common/v3d_limits.h"
+ #include "broadcom/common/v3d_util.h"
+ 
+@@ -324,6 +325,14 @@ struct v3d_uncompiled_shader {
+          * gl_ViewportIndex (v3d_vs_layer.c).
+          */
+         void *layer_gs;
++        /* Geometry shaders without gl_Layer: pre-lowering copy for the
++         * EXT_multiview_tessellation_geometry_shader layered variant
++         * (kept in multiview_gs[0]; v3d_multiview_stages.cpp).
++         */
++        struct nir_shader *multiview_source;
++        bool writes_layer;
++        /* Fragment shader uses pixel local storage (v3d_pls.cpp). */
++        bool uses_pls;
+         /* For caching */
+         unsigned char blake3[BLAKE3_KEY_LEN];
+ };
+@@ -339,6 +348,8 @@ bool v3d_cl_lower_fp64(struct pipe_screen *pscreen, struct nir_shader *s);
+ struct v3d_context;
+ struct v3d_uncompiled_shader *v3d_multiview_gs(struct v3d_context *v3d,
+                                                enum mesa_prim mode);
++bool v3d_multiview_add_layer(struct nir_shader *gs);
++int v3d_multiview_tes_class(const struct nir_shader *tes);
+ 
+ struct v3d_compiled_shader {
+         uint32_t point_extent;
+@@ -425,6 +436,7 @@ struct v3d_job_key {
+         struct pipe_surface cbufs[V3D_MAX_DRAW_BUFFERS];
+         struct pipe_surface zsbuf;
+         struct pipe_surface bbuf;
++        struct pipe_surface sbuf;
+ };
+ 
+ enum v3d_ez_state {
+@@ -530,6 +542,8 @@ struct v3d_job {
+         struct pipe_surface zsbuf;
+         struct pipe_surface bbuf;
+         struct pipe_surface dbuf;
++        /* EXT_separate_depth_stencil: stencil image when it is not zsbuf's. */
++        struct pipe_surface sbuf;
+         /** @} */
+         /** @{
+          * Bounding box of the scissor across all queued drawing.
+@@ -770,6 +784,8 @@ struct v3d_context {
+         struct slab_child_pool transfer_pool;
+         struct blitter_context *blitter;
+         struct v3d_yuv_context yuv;
++        /* EXT_shader_pixel_local_storage (v3d_pls.cpp) */
++        struct v3d_pls_context pls;
+ 
+         /** bitfield of V3D_DIRTY_* */
+         uint64_t dirty;
+@@ -1167,8 +1183,16 @@ struct v3d_job *v3d_get_job(struct v3d_context *v3d,
+                             uint32_t nr_cbufs,
+                             struct pipe_surface *cbufs,
+                             struct pipe_surface *zsbuf,
+-                            struct pipe_surface *bbuf);
++                            struct pipe_surface *bbuf,
++                            struct pipe_surface *sbuf);
+ struct v3d_job *v3d_get_job_for_fbo(struct v3d_context *v3d);
++
++/* The surface stencil is loaded from and stored to: the separate stencil image if there is one. */
++static inline struct pipe_surface *
++v3d_job_stencil_surface(struct v3d_job *job)
++{
++        return job->sbuf.texture ? &job->sbuf : &job->zsbuf;
++}
+ void v3d_job_add_bo(struct v3d_job *job, struct v3d_bo *bo);
+ void v3d_job_add_write_resource(struct v3d_job *job, struct pipe_resource *prsc);
+ void v3d_job_add_tf_write_resource(struct v3d_job *job, struct pipe_resource *prsc);
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index 6a1c7a8d0db..30f48e724e3 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -76,6 +76,14 @@ v3d_job_free(struct v3d_context *v3d, struct v3d_job *job)
+         }
+         if (job->bbuf.texture)
+                 pipe_resource_reference(&job->bbuf.texture, NULL);
++        if (job->sbuf.texture) {
++                struct v3d_resource *srsc = v3d_resource(job->sbuf.texture);
++                if (srsc->separate_stencil)
++                        _mesa_hash_table_remove_key(v3d->write_jobs,
++                                                    &srsc->separate_stencil->base);
++                _mesa_hash_table_remove_key(v3d->write_jobs, job->sbuf.texture);
++                pipe_resource_reference(&job->sbuf.texture, NULL);
++        }
+ 
+         if (job->dbuf.texture)
+                 pipe_resource_reference(&job->dbuf.texture, NULL);
+@@ -320,7 +328,8 @@ v3d_get_job(struct v3d_context *v3d,
+             uint32_t nr_cbufs,
+             struct pipe_surface *cbufs,
+             struct pipe_surface *zsbuf,
+-            struct pipe_surface *bbuf)
++            struct pipe_surface *bbuf,
++            struct pipe_surface *sbuf)
+ {
+         /* Return the existing job for this FBO if we have one */
+         struct v3d_job_key local_key;
+@@ -331,6 +340,8 @@ v3d_get_job(struct v3d_context *v3d,
+                 local_key.zsbuf = *zsbuf;
+         if (bbuf)
+                 local_key.bbuf = *bbuf;
++        if (sbuf && sbuf->texture)
++                local_key.sbuf = *sbuf;
+ 
+         struct hash_entry *entry = _mesa_hash_table_search(v3d->jobs,
+                                                            &local_key);
+@@ -366,6 +377,19 @@ v3d_get_job(struct v3d_context *v3d,
+                 if (zsbuf->texture->nr_samples > 1 || zsbuf->nr_samples > 1)
+                         job->msaa = true;
+         }
++        if (sbuf && sbuf->texture) {
++                struct v3d_resource *srsc = v3d_resource(sbuf->texture);
++                struct pipe_resource *stencil = srsc->separate_stencil ?
++                        &srsc->separate_stencil->base : sbuf->texture;
++                v3d_flush_jobs_reading_resource(v3d, stencil,
++                                                V3D_FLUSH_DEFAULT, false);
++                v3d_job_attach_surface(&job->sbuf, sbuf);
++                _mesa_hash_table_insert(v3d->write_jobs, stencil, job);
++                if (stencil != sbuf->texture)
++                        _mesa_hash_table_insert(v3d->write_jobs, sbuf->texture, job);
++                if (sbuf->texture->nr_samples > 1 || sbuf->nr_samples > 1)
++                        job->msaa = true;
++        }
+         if (bbuf && bbuf->texture) {
+                 v3d_job_attach_surface(&job->bbuf, bbuf);
+                 if (bbuf->texture->nr_samples > 1)
+@@ -414,7 +438,8 @@ v3d_get_job_for_fbo(struct v3d_context *v3d)
+         uint32_t nr_cbufs = v3d->framebuffer.nr_cbufs;
+         struct pipe_surface *cbufs = &v3d->framebuffer.cbufs[0];
+         struct pipe_surface *zsbuf = &v3d->framebuffer.zsbuf;
+-        struct v3d_job *job = v3d_get_job(v3d, nr_cbufs, cbufs, zsbuf, NULL);
++        struct v3d_job *job = v3d_get_job(v3d, nr_cbufs, cbufs, zsbuf, NULL,
++                                          &v3d->framebuffer.sbuf);
+ 
+         if (v3d->framebuffer.samples >= 1) {
+                 job->msaa = true;
+@@ -453,11 +478,19 @@ v3d_get_job_for_fbo(struct v3d_context *v3d)
+                 }
+         }
+ 
++        if (job->sbuf.texture) {
++                struct v3d_resource *srsc = v3d_resource(job->sbuf.texture);
++                if (srsc->separate_stencil)
++                        srsc = srsc->separate_stencil;
++                if (!srsc->writes)
++                        job->clear_tlb |= PIPE_CLEAR_STENCIL;
++        }
++
+         if (zsbuf->texture) {
+                 struct v3d_resource *rsc = v3d_resource(zsbuf->texture);
+                 if (!rsc->writes) {
+                         job->clear_tlb |= PIPE_CLEAR_DEPTH;
+-                        if (!rsc->separate_stencil)
++                        if (!rsc->separate_stencil && !job->sbuf.texture)
+                                 job->clear_tlb |= PIPE_CLEAR_STENCIL;
+                 }
+                 if (rsc->separate_stencil && !rsc->separate_stencil->writes)
+diff --git a/src/gallium/drivers/v3d/v3d_multiview_stages.cpp b/src/gallium/drivers/v3d/v3d_multiview_stages.cpp
+new file mode 100644
+index 00000000000..16ce57b7b5c
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_multiview_stages.cpp
+@@ -0,0 +1,67 @@
++/*
++ * Copyright 2026 Command contributors
++ * SPDX-License-Identifier: MIT
++ *
++ * EXT_multiview_tessellation_geometry_shader on V3D 7.1.
++ *
++ * Multiview draws are replayed once per view with QUNIFORM_VIEW_INDEX set (v3dx_draw.c). The last stage before
++ * rasterisation must route each replay to its layer:
++ *  - with an application geometry shader, a derived copy that stores gl_Layer = gl_ViewID_OVR before every
++ *    EmitVertex() (v3d_multiview_add_layer);
++ *  - with tessellation and no geometry shader, the driver broadcast geometry shader built from the tessellation
++ *    evaluation outputs, using the TES output primitive (v3d_multiview_tes_class).
++ * TCS, TES and GS read gl_ViewID_OVR as the same uniform the vertex shader does.
++ */
++#include "compiler/nir/nir_builder.h"
++
++extern "C" bool v3d_multiview_add_layer(nir_shader *gs);
++extern "C" int v3d_multiview_tes_class(const nir_shader *tes);
++
++bool
++v3d_multiview_add_layer(nir_shader *gs)
++{
++        if (gs->info.stage != MESA_SHADER_GEOMETRY ||
++            (gs->info.outputs_written & VARYING_BIT_LAYER))
++                return false;
++
++        nir_variable *layer = nir_variable_create(gs, nir_var_shader_out, glsl_int_type(), "gl_Layer");
++        layer->data.location = VARYING_SLOT_LAYER;
++
++        bool emitted = false;
++        nir_foreach_function_impl(impl, gs) {
++                nir_builder b = nir_builder_create(impl);
++                nir_foreach_block(block, impl) {
++                        nir_foreach_instr_safe(instr, block) {
++                                if (instr->type != nir_instr_type_intrinsic)
++                                        continue;
++                                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                                if (intr->intrinsic != nir_intrinsic_emit_vertex &&
++                                    intr->intrinsic != nir_intrinsic_emit_vertex_with_counter)
++                                        continue;
++                                /* gl_Layer is per stream 0 output; other streams do not rasterise. */
++                                if (nir_intrinsic_stream_id(intr) != 0)
++                                        continue;
++                                b.cursor = nir_before_instr(instr);
++                                nir_store_var(&b, layer, nir_u2u32(&b, nir_load_view_index(&b)), 0x1);
++                                emitted = true;
++                        }
++                }
++                nir_progress(true, impl, nir_metadata_control_flow);
++        }
++        gs->info.outputs_written |= VARYING_BIT_LAYER;
++        BITSET_SET(gs->info.system_values_read, SYSTEM_VALUE_VIEW_INDEX);
++        return emitted;
++}
++
++/* Broadcast GS input class (v3d_multiview_class numbering) for the primitives a TES emits. */
++int
++v3d_multiview_tes_class(const nir_shader *tes)
++{
++        if (tes->info.stage != MESA_SHADER_TESS_EVAL)
++                return -1;
++        if (tes->info.tess.point_mode)
++                return 0;
++        if (tes->info.tess._primitive_mode == TESS_PRIMITIVE_ISOLINES)
++                return 1;
++        return 2;
++}
+diff --git a/src/gallium/drivers/v3d/v3d_pls.cpp b/src/gallium/drivers/v3d/v3d_pls.cpp
+new file mode 100644
+index 00000000000..3d507d4addc
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_pls.cpp
+@@ -0,0 +1,204 @@
++/*
++ * EXT_shader_pixel_local_storage on V3D 7.1.
++ * Copyright 2026 Command OS contributors. SPDX-License-Identifier: MIT
++ *
++ * V3D has no tile memory outside the TLB, but its TLB reads are coherent (the driver exposes coherent framebuffer
++ * fetch) and it renders up to 8 colour targets. PLS is kept in a hidden 128-bit (RGBA32UI) render target, slot 1:
++ *  - a fragment shader loads all four 32-bit words with one TLB read, converts each variable from its layout
++ *    format, and at the end packs and writes all four words (words it did not change are written back unchanged);
++ *  - inside a job the target lives in the TLB; between jobs it is stored and loaded like any colour buffer, so
++ *    PLS survives job splits;
++ *  - blending and colour masks never apply to it.
++ * The spec only lets PLS be enabled single-sampled with colour attachment 0 alone, so slot 1 is free.
++ */
++
++#include "v3d_pls.h"
++
++#include "compiler/nir/nir.h"
++#include "compiler/nir/nir_builder.h"
++#include "compiler/nir/nir_format_convert.h"
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "util/log.h"
++#include "util/u_inlines.h"
++
++#include <cstring>
++
++static unsigned
++pls_slot_size(const struct glsl_type *type, bool)
++{
++        return glsl_count_attribute_slots(type, false);
++}
++
++namespace {
++
++struct pls_lowering {
++        nir_variable *out = nullptr; /* uvec4 FRAG_RESULT_DATA0 + V3D_PLS_RT */
++        nir_def *words = nullptr;    /* the four words as read at shader start */
++        nir_def *written[4] = {};    /* words after the shader's stores */
++        nir_intrinsic_instr *last_store = nullptr;
++};
++
++nir_def *
++word_index(nir_builder *b, nir_intrinsic_instr *intr)
++{
++        const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++        return nir_iadd_imm(b, nir_get_io_offset_src(intr)->ssa, sem.location - FRAG_RESULT_DATA0);
++}
++
++nir_def *
++select_word(nir_builder *b, nir_def *words, nir_def *index)
++{
++        nir_def *w = nir_channel(b, words, 3);
++        for (int k = 2; k >= 0; k--)
++                w = nir_bcsel(b, nir_ieq_imm(b, index, k), nir_channel(b, words, k), w);
++        return w;
++}
++
++bool
++lower_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++        auto *st = static_cast<pls_lowering *>(data);
++        if (intr->intrinsic != nir_intrinsic_load_pixel_local &&
++            intr->intrinsic != nir_intrinsic_store_pixel_local)
++                return false;
++
++        b->cursor = nir_before_instr(&intr->instr);
++        const enum pipe_format fmt = nir_intrinsic_format(intr);
++        nir_def *index = word_index(b, intr);
++
++        if (intr->intrinsic == nir_intrinsic_load_pixel_local) {
++                nir_def *w = select_word(b, st->words, index);
++                nir_def *rgba = nir_format_unpack_rgba(b, w, fmt);
++                nir_def *v = nir_trim_vector(b, rgba, intr->def.num_components);
++                if (v->bit_size != intr->def.bit_size)
++                        v = intr->def.bit_size == 16 ? nir_f2f16(b, v) : nir_f2f32(b, v);
++                nir_def_replace(&intr->def, v);
++                return true;
++        }
++
++        nir_def *val = intr->src[0].ssa;
++        if (val->bit_size == 16)
++                val = nir_type_convert(b, val, nir_intrinsic_src_type(intr),
++                                       (nir_alu_type)(nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) | 32),
++                                       nir_rounding_mode_undef);
++        nir_def *rgba = nir_pad_vector_imm_int(b, val, 0, 4);
++        nir_def *packed = nir_channel(b, nir_format_pack_rgba(b, fmt, rgba), 0);
++        for (unsigned k = 0; k < 4; k++)
++                st->written[k] = nir_bcsel(b, nir_ieq_imm(b, index, k), packed, st->written[k]);
++        st->last_store = intr;
++        nir_instr_remove(&intr->instr);
++        return true;
++}
++
++} /* namespace */
++
++extern "C" bool
++v3d_nir_lower_pls(nir_shader *s)
++{
++        if (s->info.stage != MESA_SHADER_FRAGMENT || !s->info.fs.accesses_pixel_local_storage)
++                return false;
++
++        /* As panfrost: one load of every PLS variable at the start, one store at the end. */
++        NIR_PASS(_, s, nir_remove_dead_variables, nir_var_mem_pixel_local, NULL);
++        NIR_PASS(_, s, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(s), nir_var_mem_pixel_local);
++        NIR_PASS(_, s, nir_lower_var_copies);
++        NIR_PASS(_, s, nir_lower_global_vars_to_local);
++        NIR_PASS(_, s, nir_lower_io, nir_var_mem_pixel_local, pls_slot_size, (nir_lower_io_options)0);
++
++        nir_function_impl *impl = nir_shader_get_entrypoint(s);
++        nir_builder b = nir_builder_at(nir_before_impl(impl));
++        pls_lowering st;
++        /* One coherent TLB read of the whole PLS target (sample 0: PLS is single-sampled). */
++        st.words = nir_load_tlb_color_brcm(&b, 4, 32, nir_imm_int(&b, V3D_PLS_RT), .base = 0, .component = 0);
++        for (unsigned k = 0; k < 4; k++)
++                st.written[k] = nir_channel(&b, st.words, k);
++
++        nir_shader_intrinsics_pass(s, lower_intr, nir_metadata_control_flow, &st);
++
++        if (st.last_store) {
++                int next = 0;
++                nir_foreach_shader_out_variable(var, s)
++                        next = MAX2(next, (int)var->data.driver_location + 1);
++                st.out = nir_variable_create(s, nir_var_shader_out, glsl_uvec4_type(), "command_pls");
++                st.out->data.location = FRAG_RESULT_DATA0 + V3D_PLS_RT;
++                st.out->data.driver_location = next;
++                /* The stores were all at the end of the shader (lower_io_vars_to_temporaries), so the write goes
++                 * after the last one. */
++                b.cursor = nir_after_impl(impl);
++                nir_store_var(&b, st.out, nir_vec(&b, st.written, 4), 0xf);
++        }
++
++        NIR_PASS(_, s, nir_lower_vars_to_ssa);
++        NIR_PASS(_, s, nir_opt_dce);
++        NIR_PASS(_, s, nir_remove_dead_variables, nir_var_function_temp, NULL);
++        nir_shader_gather_info(s, impl);
++        /* Same ordering and early-Z rules as framebuffer fetch. */
++        s->info.fs.uses_fbfetch_output = true;
++        return true;
++}
++
++extern "C" bool
++v3d_pls_before_draw(struct pipe_context *pctx, struct v3d_pls_context *pls,
++                    const struct pipe_framebuffer_state *fb, bool fs_uses_pls, bool *installed)
++{
++        *installed = false;
++        if (!fs_uses_pls)
++                return true;
++        if (pls->res && fb->nr_cbufs > V3D_PLS_RT && fb->cbufs[V3D_PLS_RT].texture == pls->res &&
++            pls->res->width0 == fb->width && pls->res->height0 == fb->height)
++                return true;
++
++        const struct pipe_resource *c0 = fb->nr_cbufs ? fb->cbufs[0].texture : nullptr;
++        if (fb->samples > 1 || (c0 && c0->nr_samples > 1) ||
++            (fb->nr_cbufs > V3D_PLS_RT && fb->cbufs[V3D_PLS_RT].texture) || !fb->width || !fb->height) {
++                mesa_loge("v3d: pixel local storage draw with a framebuffer the extension does not allow");
++                return false;
++        }
++
++        if (!pls->res || pls->res->width0 != fb->width || pls->res->height0 != fb->height) {
++                pipe_resource_reference(&pls->res, NULL);
++                struct pipe_resource tmpl = {};
++                tmpl.target = PIPE_TEXTURE_2D;
++                tmpl.format = PIPE_FORMAT_R32G32B32A32_UINT;
++                tmpl.width0 = fb->width;
++                tmpl.height0 = fb->height;
++                tmpl.depth0 = 1;
++                tmpl.array_size = 1;
++                tmpl.bind = PIPE_BIND_RENDER_TARGET;
++                tmpl.usage = PIPE_USAGE_DEFAULT;
++                pls->res = pctx->screen->resource_create(pctx->screen, &tmpl);
++                if (!pls->res) {
++                        mesa_loge("v3d: no memory for pixel local storage");
++                        return false;
++                }
++        }
++
++        struct pipe_framebuffer_state with = *fb; /* shallow: set_framebuffer_state takes its own references */
++        struct pipe_surface &s = with.cbufs[V3D_PLS_RT];
++        memset(&s, 0, sizeof(s));
++        s.texture = pls->res;
++        s.format = PIPE_FORMAT_R32G32B32A32_UINT;
++        if (with.nr_cbufs <= V3D_PLS_RT) {
++                for (unsigned i = with.nr_cbufs; i < V3D_PLS_RT; i++)
++                        memset(&with.cbufs[i], 0, sizeof(with.cbufs[i]));
++                with.nr_cbufs = V3D_PLS_RT + 1;
++        }
++        pctx->set_framebuffer_state(pctx, &with);
++        *installed = true;
++        return true;
++}
++
++extern "C" uint32_t
++v3d_pls_rt_mask(const struct v3d_pls_context *pls, const struct pipe_framebuffer_state *fb)
++{
++        return pls->res && fb->nr_cbufs > V3D_PLS_RT && fb->cbufs[V3D_PLS_RT].texture == pls->res ?
++               1u << V3D_PLS_RT : 0;
++}
++
++extern "C" void
++v3d_pls_destroy(struct v3d_pls_context *pls)
++{
++        pipe_resource_reference(&pls->res, NULL);
++}
+diff --git a/src/gallium/drivers/v3d/v3d_pls.h b/src/gallium/drivers/v3d/v3d_pls.h
+new file mode 100644
+index 00000000000..424e05ce92e
+--- /dev/null
++++ b/src/gallium/drivers/v3d/v3d_pls.h
+@@ -0,0 +1,48 @@
++/*
++ * EXT_shader_pixel_local_storage on V3D 7.1.
++ * Copyright 2026 Command OS contributors. SPDX-License-Identifier: MIT
++ */
++#ifndef V3D_PLS_H
++#define V3D_PLS_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct nir_shader;
++struct pipe_context;
++struct pipe_framebuffer_state;
++struct pipe_resource;
++
++/* Render target that holds the 16 bytes of pixel local storage (RGBA32UI). PLS may only be enabled with colour
++ * attachment 0 alone and single-sampled, so slot 1 is always free while it is on. */
++#define V3D_PLS_RT 1
++#define V3D_PLS_BYTES 16
++
++struct v3d_pls_context {
++        struct pipe_resource *res; /* backing store; the TLB holds it inside a job */
++};
++
++/* Fragment shaders: PLS variables become reads of the PLS render target through the TLB (coherent, like
++ * framebuffer fetch) and one write of all four words at the end. Returns true if the shader uses PLS. */
++bool v3d_nir_lower_pls(struct nir_shader *s);
++
++/* Before a draw whose fragment shader uses PLS: bind the PLS render target as colour buffer 1 (it stays bound
++ * until the state tracker sets a new framebuffer). Returns false if the draw must be dropped. *installed is set
++ * when the framebuffer changed, so the caller re-emits blend state. */
++bool v3d_pls_before_draw(struct pipe_context *pctx, struct v3d_pls_context *pls,
++                         const struct pipe_framebuffer_state *fb, bool fs_uses_pls, bool *installed);
++
++/* Bit of the PLS render target in fb, or 0: blending and colour masks do not apply to it. */
++uint32_t v3d_pls_rt_mask(const struct v3d_pls_context *pls, const struct pipe_framebuffer_state *fb);
++
++void v3d_pls_destroy(struct v3d_pls_context *pls);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+index fc8ba7ebcb4..afe3e18fdc6 100644
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -516,6 +516,9 @@ command_uncompiled(struct pipe_context *pctx,
+                 NIR_PASS(_, s, nir_lower_fragcolor, max_rb);
+         }
+ 
++        if (s->info.stage == MESA_SHADER_FRAGMENT)
++                so->uses_pls = v3d_nir_lower_pls(s);
++
+         if (s->info.stage != MESA_SHADER_VERTEX &&
+             s->info.stage != MESA_SHADER_TESS_CTRL &&
+             s->info.stage != MESA_SHADER_TESS_EVAL &&
+@@ -589,6 +592,7 @@ command_uncompiled(struct pipe_context *pctx,
+ 
+         so->base.type = PIPE_SHADER_IR_NIR;
+         so->base.ir.nir = s;
++        so->writes_layer = s->info.outputs_written & VARYING_BIT_LAYER;
+         so->command_image_mask = v3d->screen->base.caps.image_store_formatted ?
+                                  command_image_mask(s) : 0;
+         if (so->command_image_mask && s->info.stage == MESA_SHADER_GEOMETRY)
+@@ -694,6 +698,14 @@ v3d_shader_state_create(struct pipe_context *pctx,
+                 if (!saved)
+                         return NULL;
+         }
++        /* EXT_multiview_tessellation_geometry_shader: the layered variant
++         * starts from the unlowered program. */
++        struct nir_shader *mv_source = NULL;
++        if (cso->type == PIPE_SHADER_IR_NIR &&
++            cso->ir.nir->info.stage == MESA_SHADER_GEOMETRY &&
++            v3d_context(pctx)->screen->devinfo.ver >= 71 &&
++            !(cso->ir.nir->info.outputs_written & VARYING_BIT_LAYER))
++                mv_source = nir_shader_clone(NULL, cso->ir.nir);
+         struct v3d_uncompiled_shader *so =
+                 v3d_uncompiled_shader_create(pctx,
+                                              cso->type,
+@@ -703,8 +715,13 @@ v3d_shader_state_create(struct pipe_context *pctx,
+ 
+         if (!so) {
+                 ralloc_free(saved);
++                ralloc_free(mv_source);
+                 return NULL;
+         }
++        if (mv_source) {
++                ralloc_steal(so->base.ir.nir, mv_source);
++                so->multiview_source = mv_source;
++        }
+         if (saved) {
+                 ralloc_steal(so->base.ir.nir, saved);
+                 so->patch_gs = saved;
+@@ -1236,7 +1253,7 @@ v3d_update_compiled_fs(struct v3d_context *v3d, enum mesa_prim prim_mode)
+ 
+         key->swap_color_rb = v3d->swap_color_rb;
+         key->can_earlyz_with_discard = s->info.fs.uses_discard &&
+-                !s->info.fs.uses_fbfetch_output &&
++                !s->info.fs.uses_fbfetch_output && !v3d->prog.bind_fs->uses_pls &&
+                 (!v3d->zsa || !job->zsbuf.texture ||
+                  !util_writes_depth_stencil(&v3d->zsa->base)) &&
+                 !(v3d->active_queries && v3d->current_oq);
+@@ -2174,8 +2191,35 @@ v3d_build_multiview_gs(struct v3d_context *v3d, const nir_shader *vs,
+ struct v3d_uncompiled_shader *
+ v3d_multiview_gs(struct v3d_context *v3d, enum mesa_prim mode)
+ {
++        struct v3d_uncompiled_shader *gs = v3d->prog.bind_gs;
++        if (gs) {
++                /* EXT_multiview_tessellation_geometry_shader: the
++                 * application GS plus gl_Layer = gl_ViewID_OVR. */
++                if (!gs->multiview_source)
++                        return NULL;
++                if (!gs->multiview_gs[0]) {
++                        nir_shader *s = nir_shader_clone(NULL, gs->multiview_source);
++                        if (!s || !v3d_multiview_add_layer(s)) {
++                                ralloc_free(s);
++                                return NULL;
++                        }
++                        struct pipe_shader_state state = {
++                                .type = PIPE_SHADER_IR_NIR,
++                                .ir.nir = s,
++                        };
++                        gs->multiview_gs[0] =
++                                v3d_shader_state_create(&v3d->base, &state);
++                }
++                return gs->multiview_gs[0];
++        }
++
+         struct v3d_uncompiled_shader *vs = v3d->prog.bind_vs;
+-        const int class = v3d_multiview_class(mode);
++        int class = v3d_multiview_class(mode);
++        if (v3d->prog.bind_tes && mode == MESA_PRIM_PATCHES) {
++                /* Tessellation without GS: broadcast the TES outputs. */
++                vs = v3d->prog.bind_tes;
++                class = v3d_multiview_tes_class(vs->base.ir.nir);
++        }
+         if (!vs || class < 0)
+                 return NULL;
+         if (!vs->multiview_gs[class])
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+index 6c4260ade96..d48e0b661f1 100644
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -532,6 +532,16 @@ v3d_init_screen_caps(struct v3d_screen *screen)
+          * (TLB_TYPE_STENCIL_ALPHA) after Z; see emit_frag_end.
+          */
+         caps->shader_stencil_export = true;
++        /* EXT_separate_depth_stencil: the TLB loads and stores depth and stencil separately (v3dx_rcl.c). */
++        caps->separate_depth_stencil = screen->devinfo.ver >= 71;
++        /* EXT_multiview_tessellation_geometry_shader (v3d_multiview_stages.cpp). */
++        caps->multiview_tess_gs = screen->devinfo.ver >= 71;
++        /* EXT_shader_pixel_local_storage: a hidden 128-bit render target read through the coherent TLB
++         * (v3d_pls.cpp). */
++        if (screen->devinfo.ver >= 71) {
++                caps->shader_pixel_local_storage_size = V3D_PLS_BYTES;
++                caps->shader_pixel_local_storage_fast_size = V3D_PLS_BYTES;
++        }
+         caps->max_dual_source_render_targets = 1;
+ 
+         caps->device_type = PIPE_DEVICE_TYPE_INTEGRATED_GPU;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 46bc2837b40..89fcd1e8cf9 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1438,7 +1438,8 @@ v3d_update_job_tlb_load_store(struct v3d_job *job) {
+ 
+         if (v3d->zsa && job->zsbuf.texture &&
+             v3d->zsa->base.stencil[0].enabled) {
+-                struct v3d_resource *rsc = v3d_resource(job->zsbuf.texture);
++                struct v3d_resource *rsc =
++                        v3d_resource(v3d_job_stencil_surface(job)->texture);
+                 if (rsc->separate_stencil)
+                         rsc = rsc->separate_stencil;
+ 
+@@ -1513,9 +1514,8 @@ v3d_multiview_draw(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                    const struct pipe_draw_start_count_bias *draws)
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
+-        struct v3d_uncompiled_shader *gs = NULL;
+-        if (!v3d->patches.control && !v3d->patches.evaluation)
+-                gs = v3d_multiview_gs(v3d, info->mode);
++        struct v3d_uncompiled_shader *app_gs = v3d->prog.bind_gs;
++        struct v3d_uncompiled_shader *gs = v3d_multiview_gs(v3d, info->mode);
+         if (!gs) {
+                 v3d_reject_capture(v3d);
+                 mesa_loge("Unsupported V3D multiview draw");
+@@ -1532,7 +1532,7 @@ v3d_multiview_draw(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         }
+         v3d->multiview_draw = false;
+         v3d->view_index = 0;
+-        v3d->prog.bind_gs = NULL;
++        v3d->prog.bind_gs = app_gs;
+         v3d->dirty |= V3D_DIRTY_UNCOMPILED_GS | V3D_DIRTY_PRIM_MODE |
+                       V3D_DIRTY_VIEW_INDEX;
+ }
+@@ -1655,6 +1655,13 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+ 
+         struct v3d_context *yuv_v3d = v3d_context(pctx);
+         v3d_yuv_before_draw(pctx, &yuv_v3d->yuv, yuv_v3d->blitter->running);
++        bool pls_installed;
++        if (!v3d_pls_before_draw(pctx, &yuv_v3d->pls, &yuv_v3d->framebuffer,
++                                 yuv_v3d->prog.bind_fs && yuv_v3d->prog.bind_fs->uses_pls,
++                                 &pls_installed))
++                return;
++        if (pls_installed)
++                yuv_v3d->dirty |= V3D_DIRTY_BLEND;
+ 
+         /* Transform feedback supplies the vertex count only. The CPU
+          * instance count remains authoritative, unlike a command buffer. */
+@@ -1666,8 +1673,11 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         if (v3d_blackhole(v3d))
+                 return;
+ 
++        /* A GS writing gl_Layer itself (driver layered clears) keeps its
++         * own path; application GS/TCS/TES are replayed per view
++         * (EXT_multiview_tessellation_geometry_shader). */
+         if (v3d->framebuffer.viewmask && !v3d->multiview_draw &&
+-            !v3d->prog.bind_gs) {
++            (!v3d->prog.bind_gs || !v3d->prog.bind_gs->writes_layer)) {
+                 v3d_multiview_draw(pctx, info, drawid_offset, indirect, draws);
+                 return;
+         }
+@@ -2835,6 +2845,9 @@ v3d_tlb_clear(struct v3d_job *job, unsigned buffers,
+                         job->clear_s = stencil;
+ 
+                 rsc->initialized_buffers |= zsclear;
++                if ((zsclear & PIPE_CLEAR_STENCIL) && job->sbuf.texture)
++                        v3d_resource(job->sbuf.texture)->initialized_buffers |=
++                                PIPE_CLEAR_STENCIL;
+         }
+ 
+         job->draw_min_x = 0;
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index 18205e33fe0..19476e18b50 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -573,7 +573,8 @@ v3dX(emit_state)(struct pipe_context *pctx)
+ 
+                 if (blend->blend_enables && !blend->use_software && !v3d->framebuffer_soft_blend) {
+                         cl_emit(&job->bcl, BLEND_ENABLES, enables) {
+-                                enables.mask = blend->blend_enables;
++                                enables.mask = blend->blend_enables &
++                                               ~v3d_pls_rt_mask(&v3d->pls, &v3d->framebuffer);
+                         }
+ 
+                         const uint32_t max_rts =
+@@ -626,6 +627,8 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                                                                    blend->rt[0].colormask,
+                                                                    blend->rt[rt].colormask);
+ 
++                                if (v3d_pls_rt_mask(&v3d->pls, &v3d->framebuffer) & (1 << i))
++                                        rt_mask = 0xf; /* pixel local storage: never masked */
+                                 mask.mask |= translate_colormask(v3d, rt_mask,
+                                                                  i) << (4 * i);
+                         }
+diff --git a/src/gallium/drivers/v3d/v3dx_rcl.c b/src/gallium/drivers/v3d/v3dx_rcl.c
+index a03e4d571dc..49ff7a694ae 100644
+--- a/src/gallium/drivers/v3d/v3dx_rcl.c
++++ b/src/gallium/drivers/v3d/v3dx_rcl.c
+@@ -249,6 +249,13 @@ v3d_rcl_emit_loads(struct v3d_job *job, struct v3d_cl *cl, int layer)
+                         job->bbuf.texture ? &job->bbuf : &job->zsbuf;
+                 struct v3d_resource *rsc = v3d_resource(src->texture);
+ 
++                /* EXT_separate_depth_stencil: stencil from its own image. */
++                if (!job->bbuf.texture && job->sbuf.texture &&
++                    (loads_pending & PIPE_CLEAR_STENCIL)) {
++                        load_general(cl, &job->sbuf, STENCIL, layer,
++                                     PIPE_CLEAR_STENCIL, &loads_pending);
++                }
++
+                 if (rsc->separate_stencil &&
+                     (loads_pending & PIPE_CLEAR_STENCIL)) {
+                         load_general(cl, src,
+@@ -317,7 +324,21 @@ v3d_rcl_emit_stores(struct v3d_job *job, struct v3d_cl *cl, int layer)
+         if (job->store & PIPE_CLEAR_DEPTHSTENCIL && job->zsbuf.texture) {
+                 assert(!job->early_zs_clear);
+                 struct v3d_resource *rsc = v3d_resource(job->zsbuf.texture);
+-                if (rsc->separate_stencil) {
++                if (job->sbuf.texture) {
++                        /* EXT_separate_depth_stencil */
++                        if (job->store & PIPE_CLEAR_DEPTH) {
++                                store_general(job, cl, &job->zsbuf, layer,
++                                              Z, PIPE_CLEAR_DEPTH,
++                                              &stores_pending,
++                                              general_color_clear, false);
++                        }
++                        if (job->store & PIPE_CLEAR_STENCIL) {
++                                store_general(job, cl, &job->sbuf, layer,
++                                              STENCIL, PIPE_CLEAR_STENCIL,
++                                              &stores_pending,
++                                              general_color_clear, false);
++                        }
++                } else if (rsc->separate_stencil) {
+                         if (job->store & PIPE_CLEAR_DEPTH) {
+                                 store_general(job, cl, &job->zsbuf, layer,
+                                               Z, PIPE_CLEAR_DEPTH,
+diff --git a/src/gallium/include/pipe/p_defines.h b/src/gallium/include/pipe/p_defines.h
+index dde72cea6b0..b28082b813b 100644
+--- a/src/gallium/include/pipe/p_defines.h
++++ b/src/gallium/include/pipe/p_defines.h
+@@ -1227,6 +1227,8 @@ struct pipe_caps {
+    unsigned shader_subgroup_supported_features;
+    unsigned shader_pixel_local_storage_size;
+    unsigned shader_pixel_local_storage_fast_size;
++   bool separate_depth_stencil;
++   bool multiview_tess_gs;
+    unsigned multiview;
+    unsigned max_label_length;
+    uint64_t max_timeline_semaphore_difference;
+diff --git a/src/gallium/include/pipe/p_state.h b/src/gallium/include/pipe/p_state.h
+index 3dc8318023a..53ba06ee45f 100644
+--- a/src/gallium/include/pipe/p_state.h
++++ b/src/gallium/include/pipe/p_state.h
+@@ -466,6 +466,9 @@ struct pipe_framebuffer_state
+    struct pipe_surface cbufs[PIPE_MAX_COLOR_BUFS];
+ 
+    struct pipe_surface zsbuf;      /**< Z/stencil buffer */
++   /** Separate stencil buffer (pipe_caps.separate_depth_stencil): when its texture is set, depth comes from zsbuf
++    *  and stencil from sbuf. */
++   struct pipe_surface sbuf;
+ 
+    struct pipe_resource *resolve;
+ };
+diff --git a/src/mesa/main/consts_exts.h b/src/mesa/main/consts_exts.h
+index 84d26b44e3e..e6d41973a2c 100644
+--- a/src/mesa/main/consts_exts.h
++++ b/src/mesa/main/consts_exts.h
+@@ -181,11 +181,14 @@ struct gl_extensions
+    GLboolean EXT_multisampled_render_to_texture;
+    GLboolean EXT_packed_float;
+    GLboolean EXT_protected_textures;
++   GLboolean EXT_pvrtc_sRGB;
+    GLboolean EXT_provoking_vertex;
+    GLboolean EXT_render_snorm;
+    GLboolean EXT_semaphore;
+    GLboolean EXT_semaphore_fd;
++   GLboolean EXT_multiview_tessellation_geometry_shader;
+    GLboolean EXT_semaphore_win32;
++   GLboolean EXT_separate_depth_stencil;
+    GLboolean EXT_shader_image_load_formatted;
+    GLboolean EXT_shader_image_load_store;
+    GLboolean EXT_shader_integer_mix;
+@@ -233,7 +236,10 @@ struct gl_extensions
+    GLboolean OVR_multiview2;
+    GLboolean OVR_multiview_multisampled_render_to_texture;
+    /* vendor extensions */
++   GLboolean AMD_compressed_3DC_texture;
+    GLboolean AMD_compressed_ATC_texture;
++   GLboolean IMG_texture_compression_pvrtc;
++   GLboolean IMG_texture_compression_pvrtc2;
+    GLboolean AMD_framebuffer_multisample_advanced;
+    GLboolean AMD_depth_clamp_separate;
+    GLboolean AMD_gpu_shader_half_float;
+diff --git a/src/mesa/main/draw_validate.c b/src/mesa/main/draw_validate.c
+index 9c622396d59..e56438a6834 100644
+--- a/src/mesa/main/draw_validate.c
++++ b/src/mesa/main/draw_validate.c
+@@ -228,9 +228,11 @@ _mesa_update_valid_to_render_state(struct gl_context *ctx)
+     *
+     *      - Transform feedback is active and not paused."
+     */
+-   if (shader->CurrentProgram[MESA_SHADER_TESS_CTRL] ||
+-       shader->CurrentProgram[MESA_SHADER_TESS_EVAL] ||
+-       shader->CurrentProgram[MESA_SHADER_GEOMETRY] ||
++   /* EXT_multiview_tessellation_geometry_shader lifts the TCS/TES/GS part. */
++   if ((!ctx->Extensions.EXT_multiview_tessellation_geometry_shader &&
++        (shader->CurrentProgram[MESA_SHADER_TESS_CTRL] ||
++         shader->CurrentProgram[MESA_SHADER_TESS_EVAL] ||
++         shader->CurrentProgram[MESA_SHADER_GEOMETRY])) ||
+        _mesa_is_xfb_active_and_unpaused(ctx)) {
+       for (unsigned i = 0; i < BUFFER_COUNT; i++) {
+          struct gl_renderbuffer *rb = ctx->DrawBuffer->Attachment[i].Renderbuffer;
+diff --git a/src/mesa/main/extensions_table.h b/src/mesa/main/extensions_table.h
+index ac854f504e3..ac83110830b 100644
+--- a/src/mesa/main/extensions_table.h
++++ b/src/mesa/main/extensions_table.h
+@@ -7,6 +7,7 @@
+ #define  x ~0
+ 
+ EXT(3DFX_texture_compression_FXT1           , TDFX_texture_compression_FXT1          , GLL, GLC,  x ,  x , 1999)
++EXT(AMD_compressed_3DC_texture              , AMD_compressed_3DC_texture             ,  x ,  x ,  x ,  31, 2008)
+ 
+ EXT(AMD_compressed_ATC_texture              , AMD_compressed_ATC_texture             ,  x ,  x , ES1, ES2, 2008)
+ EXT(AMD_conservative_depth                  , ARB_conservative_depth                 , GLL, GLC,  x ,  x , 2009)
+@@ -284,6 +285,7 @@ EXT(EXT_multi_draw_indirect                 , ARB_draw_indirect
+ EXT(EXT_multisampled_compatibility          , dummy_true                             ,  x ,  x ,  x ,  30, 2014)
+ EXT(EXT_multisampled_render_to_texture      , EXT_multisampled_render_to_texture     ,  x ,  x ,  x , ES2, 2016)
+ EXT(EXT_multisampled_render_to_texture2     , EXT_multisampled_render_to_texture     ,  x ,  x ,  x , ES2, 2016)
++EXT(EXT_multiview_tessellation_geometry_shader, EXT_multiview_tessellation_geometry_shader,  x ,  x ,  x ,  31, 2019)
+ EXT(EXT_multiview_texture_multisample       , OVR_multiview                          ,  x ,  x ,  x ,  31, 2018)
+ EXT(EXT_multiview_timer_query                 , OVR_multiview                          ,   x,   x,   x,  30, 2017)
+ EXT(EXT_occlusion_query_boolean             , ARB_occlusion_query2                   ,  x ,  x ,  x , ES2, 2011)
+@@ -296,6 +298,7 @@ EXT(EXT_polygon_offset_clamp                , ARB_polygon_offset_clamp
+ EXT(EXT_primitive_bounding_box              , OES_primitive_bounding_box             ,  x ,  x ,  x ,  31, 2014)
+ EXT(EXT_protected_textures                  , EXT_protected_textures                 ,  x ,  x ,  x ,  30, 2017)
+ EXT(EXT_provoking_vertex                    , EXT_provoking_vertex                   , GLL, GLC,  x ,  x , 2009)
++EXT(EXT_pvrtc_sRGB                          , EXT_pvrtc_sRGB                         ,  x ,  x ,  x ,  31, 2013)
+ EXT(EXT_read_format_bgra                    , dummy_true                             ,  x ,  x , ES1, ES2, 2009)
+ EXT(EXT_render_snorm                        , EXT_render_snorm                       ,  x ,  x ,  x,   30, 2014)
+ EXT(EXT_rescale_normal                      , dummy_true                             , GLL,  x ,  x ,  x , 1997)
+@@ -306,6 +309,7 @@ EXT(EXT_secondary_color                     , dummy_true
+ EXT(EXT_semaphore                           , EXT_semaphore                          , GLL, GLC,  x , ES2, 2017)
+ EXT(EXT_semaphore_fd                        , EXT_semaphore_fd                       , GLL, GLC,  x , ES2, 2017)
+ EXT(EXT_semaphore_win32                     , EXT_semaphore_win32                    , GLL, GLC,  x , ES2, 2017)
++EXT(EXT_separate_depth_stencil              , EXT_separate_depth_stencil             ,  x ,  x ,  x ,  30, 2022)
+ EXT(EXT_separate_shader_objects             , dummy_true                             ,  x ,  x ,  x , ES2, 2013)
+ EXT(EXT_separate_specular_color             , dummy_true                             , GLL,  x ,  x ,  x , 1997)
+ EXT(EXT_shader_clock                        , ARB_shader_clock                       , GLL, GLC,  x ,  31, 2025)
+@@ -387,6 +391,8 @@ EXT(IBM_multimode_draw_arrays               , dummy_true
+ EXT(IBM_rasterpos_clip                      , dummy_true                             , GLL,  x ,  x ,  x , 1996)
+ EXT(IBM_texture_mirrored_repeat             , dummy_true                             , GLL,  x ,  x ,  x , 1998)
+ EXT(IMG_read_format                         , dummy_true                             ,  x ,  x , ES1, ES2, 2005)
++EXT(IMG_texture_compression_pvrtc           , IMG_texture_compression_pvrtc          ,  x ,  x ,  x ,  31, 2008)
++EXT(IMG_texture_compression_pvrtc2          , IMG_texture_compression_pvrtc2         ,  x ,  x ,  x ,  31, 2012)
+ 
+ EXT(INGR_blend_func_separate                , dummy_true                             , GLL,  x ,  x ,  x , 1999)
+ 
+diff --git a/src/mesa/main/fbobject.c b/src/mesa/main/fbobject.c
+index 66c8a7a17c3..ee8f3097208 100644
+--- a/src/mesa/main/fbobject.c
++++ b/src/mesa/main/fbobject.c
+@@ -1235,19 +1235,20 @@ do_validate_framebuffer(struct gl_context *ctx, struct gl_framebuffer *fb)
+    bool mixed_formats =
+          screen->caps.mixed_colorbuffer_formats != 0;
+ 
+-   if (depth->Type && stencil->Type && depth->Type != stencil->Type) {
++   const bool separate_ok = ctx->Extensions.EXT_separate_depth_stencil;
++   if (!separate_ok && depth->Type && stencil->Type && depth->Type != stencil->Type) {
+       fbo_invalid("Different Depth/Stencil buffer formats");
+       fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED_EXT;
+       return;
+    }
+-   if (depth->Type == GL_RENDERBUFFER_EXT &&
++   if (!separate_ok && depth->Type == GL_RENDERBUFFER_EXT &&
+        stencil->Type == GL_RENDERBUFFER_EXT &&
+        depth->Renderbuffer != stencil->Renderbuffer) {
+       fbo_invalid("Separate Depth/Stencil buffers");
+       fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED_EXT;
+       return;
+    }
+-   if (depth->Type == GL_TEXTURE &&
++   if (!separate_ok && depth->Type == GL_TEXTURE &&
+        stencil->Type == GL_TEXTURE &&
+        depth->Texture != stencil->Texture) {
+       fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED_EXT;
+@@ -1759,7 +1760,19 @@ _mesa_test_framebuffer_completeness(struct gl_context *ctx,
+     *
+     * This restriction is not present in the OpenGL ES2 spec.
+     */
+-   if (_mesa_is_gles3(ctx) &&
++   if (ctx->Extensions.EXT_separate_depth_stencil &&
++       has_stencil_attachment && has_depth_attachment &&
++       !_mesa_has_depthstencil_combined(fb)) {
++      /* EXT_separate_depth_stencil: "The depth attachment is not stencil-renderable, or the implementation
++       * supports this combination" (and the same for stencil). Only depth-only plus stencil-only images. */
++      const struct gl_renderbuffer *d = fb->Attachment[BUFFER_DEPTH].Renderbuffer;
++      const struct gl_renderbuffer *s = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
++      if (!d || !s || d->_BaseFormat == GL_DEPTH_STENCIL || s->_BaseFormat == GL_DEPTH_STENCIL) {
++         fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED;
++         fbo_incomplete(ctx, "Separate depth/stencil attachments must be depth-only and stencil-only", -1);
++         return;
++      }
++   } else if (_mesa_is_gles3(ctx) &&
+        has_stencil_attachment && has_depth_attachment &&
+        !_mesa_has_depthstencil_combined(fb)) {
+       fb->_Status = GL_FRAMEBUFFER_UNSUPPORTED;
+diff --git a/src/mesa/main/mtypes.h b/src/mesa/main/mtypes.h
+index 48921e17d73..de446920b1e 100644
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -762,6 +762,10 @@ struct gl_texture_image
+                                  *   choosing TexEnv arithmetic.
+                                  */
+    mesa_format TexFormat;         /**< The actual texture memory format */
++   /** PVRTC / 3DC token of a level decoded to RGBA8 on the GPU, or 0. */
++   GLenum16 VendorFormat;
++   /** PVRTC2: the level's compressed words, kept for block-aligned sub-image updates. */
++   struct pipe_resource *VendorWords;
+ 
+    GLuint Border;		/**< 0 or 1 */
+    GLuint Width;
+diff --git a/src/mesa/main/texcompress.c b/src/mesa/main/texcompress.c
+index 1915e5331ea..3a24497acf9 100644
+--- a/src/mesa/main/texcompress.c
++++ b/src/mesa/main/texcompress.c
+@@ -39,6 +39,7 @@
+ #include "texcompress.h"
+ #include "texcompress_fxt1.h"
+ #include "util/format/u_format_fxt1.h"
++#include "state_tracker/st_vendor_tc.h"
+ #include "texcompress_rgtc.h"
+ #include "texcompress_s3tc.h"
+ #include "texcompress_etc.h"
+@@ -473,6 +474,9 @@ _mesa_get_compressed_formats(struct gl_context *ctx, GLint *formats)
+       formats[n++] = GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD;
+    }
+ 
++   /* IMG_texture_compression_pvrtc, AMD_compressed_3DC_texture */
++   n += st_vendor_tc_formats(ctx, formats + n);
++
+    assert(n <= ARRAY_SIZE(discard_formats));
+ 
+    return n;
+diff --git a/src/mesa/main/teximage.c b/src/mesa/main/teximage.c
+index 6fa5fe3ecdd..606472fa823 100644
+--- a/src/mesa/main/teximage.c
++++ b/src/mesa/main/teximage.c
+@@ -69,6 +69,7 @@
+ #include "state_tracker/st_gen_mipmap.h"
+ #include "state_tracker/st_cb_eglimage.h"
+ #include "state_tracker/st_sampler_view.h"
++#include "state_tracker/st_vendor_tc.h"
+ 
+ /**
+  * Returns a corresponding internal floating point format for a given base
+@@ -879,6 +880,7 @@ _mesa_init_teximage_fields_ms(struct gl_context *ctx,
+    assert(base_format != -1);
+    img->_BaseFormat = (GLenum16)base_format;
+    img->InternalFormat = internalFormat;
++   img->VendorFormat = 0;
+    img->Border = border;
+    img->Width = width;
+    img->Height = height;
+@@ -5746,6 +5748,11 @@ _mesa_CompressedTexImage2D(GLenum target, GLint level,
+                               const GLvoid *data)
+ {
+    GET_CURRENT_CONTEXT(ctx);
++   if (st_vendor_tc_format(ctx, internalFormat)) {
++      st_vendor_tc_teximage(ctx, target, level, internalFormat, width, height,
++                            border, imageSize, data);
++      return;
++   }
+    teximage_err(ctx, GL_TRUE, 2, target, level, internalFormat,
+                 width, height, 1, border, GL_NONE, GL_NONE, imageSize, data);
+ }
+@@ -5858,6 +5865,11 @@ _mesa_CompressedTexImage2D_no_error(GLenum target, GLint level,
+                                     GLsizei imageSize, const GLvoid *data)
+ {
+    GET_CURRENT_CONTEXT(ctx);
++   if (st_vendor_tc_format(ctx, internalFormat)) {
++      st_vendor_tc_teximage(ctx, target, level, internalFormat, width, height,
++                            border, imageSize, data);
++      return;
++   }
+    teximage_no_error(ctx, GL_TRUE, 2, target, level, internalFormat, width,
+                      height, 1, border, GL_NONE, GL_NONE, imageSize, data);
+ }
+@@ -5936,6 +5948,15 @@ compressed_tex_sub_image(unsigned dim, GLenum target, GLuint textureOrIndex,
+    bool no_error = false;
+    GET_CURRENT_CONTEXT(ctx);
+ 
++   /* PVRTC / 3DC levels are RGBA8 decoded on the GPU (st_vendor_tc.cpp). */
++   if (dim == 2 && (mode == TEX_MODE_CURRENT_ERROR ||
++                    mode == TEX_MODE_CURRENT_NO_ERROR) &&
++       st_vendor_tc_format(ctx, format)) {
++      st_vendor_tc_subimage(ctx, target, level, xoffset, yoffset, width,
++                            height, format, imageSize, data);
++      return;
++   }
++
+    switch (mode) {
+       case TEX_MODE_DSA_ERROR:
+          assert(target == 0);
+diff --git a/src/mesa/main/texstorage.c b/src/mesa/main/texstorage.c
+index 5c17dca6182..8f8865acae4 100644
+--- a/src/mesa/main/texstorage.c
++++ b/src/mesa/main/texstorage.c
+@@ -37,6 +37,7 @@
+ #include "texobj.h"
+ #include "mipmap.h"
+ #include "texstorage.h"
++#include "state_tracker/st_vendor_tc.h"
+ #include "textureview.h"
+ #include "mtypes.h"
+ #include "glformats.h"
+@@ -814,6 +815,11 @@ _mesa_TexStorage2D_no_error(GLenum target, GLsizei levels,
+                             GLenum internalformat, GLsizei width,
+                             GLsizei height)
+ {
++   GET_CURRENT_CONTEXT(ctx);
++   if (st_vendor_tc_format(ctx, internalformat)) {
++      st_vendor_tc_storage(ctx, target, levels, internalformat, width, height);
++      return;
++   }
+    texstorage_no_error(2, target, levels, internalformat, width, height, 1, NULL,
+                        "glTexStorage2D");
+ }
+@@ -823,6 +829,12 @@ void GLAPIENTRY
+ _mesa_TexStorage2D(GLenum target, GLsizei levels, GLenum internalformat,
+                    GLsizei width, GLsizei height)
+ {
++   GET_CURRENT_CONTEXT(ctx);
++   /* PVRTC levels are RGBA8 decoded on the GPU (st_vendor_tc.cpp). */
++   if (st_vendor_tc_format(ctx, internalformat)) {
++      st_vendor_tc_storage(ctx, target, levels, internalformat, width, height);
++      return;
++   }
+    texstorage_error(2, target, levels, internalformat, width, height, 1, NULL,
+                     "glTexStorage2D");
+ }
+diff --git a/src/mesa/meson.build b/src/mesa/meson.build
+index 0ce6eb94757..071ed33fc78 100644
+--- a/src/mesa/meson.build
++++ b/src/mesa/meson.build
+@@ -357,6 +357,7 @@ files_libmesa = files(
+   'state_tracker/st_shader_cache.h',
+   'state_tracker/st_texcompress_compute.c',
+   'state_tracker/st_command_bc.cpp',
++  'state_tracker/st_vendor_tc.cpp',
+   'state_tracker/st_texcompress_compute.h',
+   'state_tracker/st_texture.c',
+   'state_tracker/st_astc_hdr.cpp',
+diff --git a/src/mesa/state_tracker/st_atom_framebuffer.c b/src/mesa/state_tracker/st_atom_framebuffer.c
+index ad1ebdeb301..44edb66ad53 100644
+--- a/src/mesa/state_tracker/st_atom_framebuffer.c
++++ b/src/mesa/state_tracker/st_atom_framebuffer.c
+@@ -203,6 +203,18 @@ st_update_framebuffer_state( struct st_context *st )
+       memset(&framebuffer.zsbuf, 0, sizeof(framebuffer.zsbuf));
+    }
+ 
++   /* EXT_separate_depth_stencil: a different stencil image goes in sbuf. */
++   memset(&framebuffer.sbuf, 0, sizeof(framebuffer.sbuf));
++   struct gl_renderbuffer *srb = fb->Attachment[BUFFER_STENCIL].Renderbuffer;
++   if (ctx->Extensions.EXT_separate_depth_stencil && rb && srb && srb != rb &&
++       fb->Attachment[BUFFER_DEPTH].Renderbuffer == rb && srb->texture &&
++       !(rb->is_rtt && srb->is_rtt && rb->TexImage == srb->TexImage)) {
++      if (srb->is_rtt)
++         _mesa_update_renderbuffer_surface(ctx, srb);
++      framebuffer.sbuf = srb->surface;
++      framebuffer.sbuf.format = srb->texture->format;
++   }
++
+    framebuffer.viewmask = (uint8_t)BITFIELD_MASK(num_multiview_layer);
+ 
+ #ifndef NDEBUG
+diff --git a/src/mesa/state_tracker/st_cb_texture.c b/src/mesa/state_tracker/st_cb_texture.c
+index aa3da5cf7a8..56545ba656e 100644
+--- a/src/mesa/state_tracker/st_cb_texture.c
++++ b/src/mesa/state_tracker/st_cb_texture.c
+@@ -475,6 +475,7 @@ st_FreeTextureImageBuffer(struct gl_context *ctx,
+    if (stImage->pt) {
+       pipe_resource_reference(&stImage->pt, NULL);
+    }
++   pipe_resource_reference(&stImage->VendorWords, NULL);
+ 
+    free(stImage->transfer);
+    stImage->transfer = NULL;
+diff --git a/src/mesa/state_tracker/st_extensions.c b/src/mesa/state_tracker/st_extensions.c
+index 991e6cf9dfa..250081481fc 100644
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -1143,6 +1143,7 @@ void st_init_extensions(struct pipe_screen *screen,
+ #else
+    EXT_CAP(EXT_semaphore_win32,              fence_signal);
+ #endif
++   EXT_CAP(EXT_separate_depth_stencil,       separate_depth_stencil);
+    EXT_CAP(EXT_shader_pixel_local_storage,   shader_pixel_local_storage_size);
+    EXT_CAP(EXT_shader_realtime_clock,        shader_realtime_clock);
+    EXT_CAP(EXT_shader_samples_identical,     shader_samples_identical);
+@@ -1429,6 +1430,23 @@ void st_init_extensions(struct pipe_screen *screen,
+       extensions->OES_geometry_shader = GL_TRUE;
+    }
+ 
++   /* PVRTC1, PVRTC2 and 3DC: decoded by compute shaders into RGBA8 (st_vendor_tc.cpp). */
++   extensions->IMG_texture_compression_pvrtc =
++   extensions->IMG_texture_compression_pvrtc2 =
++   extensions->EXT_pvrtc_sRGB =
++   extensions->AMD_compressed_3DC_texture =
++      screen->caps.compute &&
++      screen->shader_caps[MESA_SHADER_COMPUTE].max_shader_buffers > 0 &&
++      screen->shader_caps[MESA_SHADER_COMPUTE].max_shader_images > 0 &&
++      screen->is_format_supported(screen, PIPE_FORMAT_R8G8B8A8_UINT, PIPE_TEXTURE_2D, 0, 0,
++                                  PIPE_BIND_SHADER_IMAGE);
++
++   /* After OVR_multiview, tessellation and geometry shaders are decided. */
++   extensions->EXT_multiview_tessellation_geometry_shader = extensions->OVR_multiview &&
++                                                            screen->caps.multiview_tess_gs &&
++                                                            extensions->OES_geometry_shader &&
++                                                            extensions->ARB_tessellation_shader;
++
+    /* Some hardware may not support indirect draws, but still wants ES
+     * 3.1. This allows the extension to be enabled only in ES contexts to
+     * avoid claiming hw support when there is none, and using a software
+diff --git a/src/mesa/state_tracker/st_texcompress_compute.c b/src/mesa/state_tracker/st_texcompress_compute.c
+index f9bd405ddfc..4c8937cabf8 100644
+--- a/src/mesa/state_tracker/st_texcompress_compute.c
++++ b/src/mesa/state_tracker/st_texcompress_compute.c
+@@ -31,6 +31,7 @@
+ 
+ #include "main/context.h"
+ #include "st_command_bc.h"
++#include "st_vendor_tc.h"
+ #include "main/shaderapi.h"
+ #include "main/shaderobj.h"
+ #include "util/texcompress_astc.h"
+@@ -72,6 +73,12 @@ enum compute_program_id {
+    COMMAND_PROGRAM_ASTC_FP16_12x12 = COMMAND_PROGRAM_ASTC_FP16_4x4 + 13,
+    COMMAND_PROGRAM_ASTC_U8_4x4,
+    COMMAND_PROGRAM_ASTC_U8_12x12 = COMMAND_PROGRAM_ASTC_U8_4x4 + 13,
++   COMMAND_PROGRAM_PVRTC4,
++   COMMAND_PROGRAM_PVRTC2,
++   COMMAND_PROGRAM_3DC_X,
++   COMMAND_PROGRAM_3DC_XY,
++   COMMAND_PROGRAM_PVRTCII_4,
++   COMMAND_PROGRAM_PVRTCII_2,
+    COMPUTE_PROGRAM_COUNT
+ };
+ 
+@@ -962,3 +969,35 @@ command_bc_launch(struct st_context *st, struct gl_program *prog,
+ {
+    dispatch_compute_state(st, prog, NULL, src, img, groups, 1, 1);
+ }
++
++/* IMG_texture_compression_pvrtc(2) / AMD_compressed_3DC_texture decoders
++ * (st_vendor_tc.cpp): one 8x8 workgroup per 8x8 texels. */
++struct gl_program *
++command_vendor_tc_program(struct st_context *st, unsigned kind, const char *source)
++{
++   if (kind >= 6 || !st->shader_has_one_variant[MESA_SHADER_COMPUTE])
++      return NULL;
++   if (!st->texcompress_compute.progs) {
++      st->texcompress_compute.progs =
++         calloc(COMPUTE_PROGRAM_COUNT, sizeof(struct gl_program *));
++      if (!st->texcompress_compute.progs)
++         return NULL;
++   }
++   struct gl_program *prog =
++      get_compute_program(st, COMMAND_PROGRAM_PVRTC4 + kind, "%s", source);
++   if (!prog || !prog->variants || !prog->variants->driver_shader ||
++       prog->info.num_ssbos != 1 || prog->info.num_images != 1 ||
++       prog->info.workgroup_size[0] != 8 ||
++       prog->info.workgroup_size[1] != 8 || prog->info.workgroup_size[2] != 1)
++      return NULL;
++   return prog;
++}
++
++void
++command_vendor_tc_launch(struct st_context *st, struct gl_program *prog,
++                         const struct pipe_shader_buffer *src,
++                         const struct pipe_image_view *img,
++                         unsigned groups_x, unsigned groups_y)
++{
++   dispatch_compute_state(st, prog, NULL, src, img, groups_x, groups_y, 1);
++}
+diff --git a/src/mesa/state_tracker/st_vendor_tc.cpp b/src/mesa/state_tracker/st_vendor_tc.cpp
+new file mode 100644
+index 00000000000..914a1bf0e60
+--- /dev/null
++++ b/src/mesa/state_tracker/st_vendor_tc.cpp
+@@ -0,0 +1,719 @@
++// SPDX-License-Identifier: MIT
++// Command: GPU decode for the ES vendor formats V3D has no texture unit for (R-0667: decode on the GPU, never the
++// CPU): IMG_texture_compression_pvrtc (PVRTC1 2/4 bpp), IMG_texture_compression_pvrtc2 (PVRTC2 2/4 bpp) and
++// AMD_compressed_3DC_texture (3DC X/XY); EXT_pvrtc_sRGB for both PVRTC generations; TexStorage2D of PVRTC formats.
++//
++// The texture image is allocated as RGBA8 and a compute shader decodes the compressed words (copied as they are
++// into a shader buffer, or GPU-copied from a bound unpack buffer) into a temporary RGBA8 image, which is then
++// GPU-copied into the texture level. The CPU only copies compressed bytes.
++//
++// PVRTC1: a per-texel port of PVRTDecompress.cpp from the PowerVR SDK (Imagination Technologies, MIT licence,
++// github.com/powervr-graphics/Native_SDK framework/PVRCore/texture/PVRTDecompress.cpp, sha256 74559c5a4b81...):
++// colour A/B unpack, the bilinear 2x2-word upscale with its exact integer rounding, the 2/4 bpp modulation modes
++// (punch-through alpha, H/V/HV interpolated 2 bpp texels) and the Morton word order.
++// PVRTC2: written clean-room from the PVRTC chapter of the Khronos Data Format Specification (KhronosGroup/DataFormat
++// pvrtc.txt, derived from Imagination's PVRTC user guide; sha256 83b6b6ff54d1...): linear word order, edge samples
++// clamped (no tiling), one opacity flag with colour B's 3-bit alpha padded with 1, the hard-transition flag of the
++// top-left word selecting non-interpolated colours (the texel's own word) or, with M set in 4 bpp, the local
++// palette table; punch-through gives transparent black. Cross-checked against RCompress (MIT) and, for the 2 bpp
++// modulation, against the PowerVR SDK PVRTC1 decoder (scripts/shim/pvrtc2_shim.cpp in the Command OS lane).
++// 3DC: X is a BC4 (ATI1N) block, XY two of them; following AMD Compressonator's ATI2N decoder
++// (cmp_compressonatorlib/ati/codec_ati2n.cpp, MIT) the first 64 bits hold Y and the second X. The GL returns
++// (x, 0, 0, 1) and (x, y, 0, 1).
++#include "st_vendor_tc.h"
++#include "main/mtypes.h"
++#include "main/context.h"
++extern "C" {
++#include "main/bufferobj.h" /* no C++ guard of its own */
++}
++#include "main/teximage.h"
++#include "main/texobj.h"
++#include "main/extensions.h"
++#include "st_context.h"
++extern "C" {
++#include "st_texture.h"
++void GLAPIENTRY _mesa_TexImage2D(GLenum target, GLint level, GLint internalFormat, GLsizei width,
++                                GLsizei height, GLint border, GLenum format, GLenum type,
++                                const GLvoid *pixels);
++void GLAPIENTRY _mesa_TexStorage2D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width,
++                                  GLsizei height);
++}
++#include "util/u_inlines.h"
++#include "util/box.h"
++#include "util/u_math.h"
++#include "util/format/u_format.h"
++#include <algorithm>
++#include <string>
++
++namespace {
++
++const char *const kDecoder = R"(
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(std430, binding = 0) readonly buffer Src { uint d[]; };
++layout(rgba8ui, binding = 0) writeonly uniform highp uimage2D dst;
++
++uint W, H, XW, YW;
++
++/* KIND: 0 PVRTC1 4 bpp, 1 PVRTC1 2 bpp, 2 3DC X, 3 3DC XY, 4 PVRTC2 4 bpp, 5 PVRTC2 2 bpp */
++#define PVR2 (KIND >= 4)
++#define BPP2 (KIND == 1 || KIND == 5)
++
++#if KIND < 2 || KIND >= 4
++#if !PVR2
++uint twiddle(uint x, uint y)
++{
++   uint minD = min(XW, YW), t = 0u, bit = 1u, shift = 0u;
++   for (uint s = 1u; s < minD; s <<= 1) {
++      if ((y & s) != 0u) t |= bit;
++      if ((x & s) != 0u) t |= bit << 1;
++      bit <<= 2;
++      shift++;
++   }
++   uint maxv = (YW < XW) ? x : y;
++   return t | ((maxv >> shift) << (2u * shift));
++}
++#endif
++
++/* .x modulation word, .y colour word */
++uvec2 word(int bx, int by)
++{
++#if PVR2
++   /* Not tiled: samples past an edge come from the border word. Linear word order. */
++   uint x = uint(clamp(bx, 0, int(XW) - 1)), y = uint(clamp(by, 0, int(YW) - 1));
++   uint t = 4u + 2u * (y * XW + x);
++#else
++   uint x = uint((bx + int(XW)) % int(XW)), y = uint((by + int(YW)) % int(YW));
++   uint t = 4u + 2u * twiddle(x, y);
++#endif
++   return uvec2(d[t], d[t + 1u]);
++}
++
++ivec4 colorA(uint c)
++{
++#if PVR2
++   if ((c & 0x80000000u) != 0u) /* the word's one opacity flag */
++#else
++   if ((c & 0x8000u) != 0u)
++#endif
++      return ivec4((c & 0x7c00u) >> 10, (c & 0x3e0u) >> 5, (c & 0x1eu) | ((c & 0x1eu) >> 4), 15);
++   return ivec4(((c & 0xf00u) >> 7) | ((c & 0xf00u) >> 11), ((c & 0xf0u) >> 3) | ((c & 0xf0u) >> 7),
++                ((c & 0xeu) << 1) | ((c & 0xeu) >> 2), (c & 0x7000u) >> 11);
++}
++
++ivec4 colorB(uint c)
++{
++   if ((c & 0x80000000u) != 0u)
++      return ivec4((c & 0x7c000000u) >> 26, (c & 0x3e00000u) >> 21, (c & 0x1f0000u) >> 16, 15);
++   return ivec4(((c & 0xf000000u) >> 23) | ((c & 0xf000000u) >> 27), ((c & 0xf00000u) >> 19) | ((c & 0xf00000u) >> 23),
++#if PVR2
++                ((c & 0xf0000u) >> 15) | ((c & 0xf0000u) >> 19), ((c & 0x70000000u) >> 27) | 1u);
++#else
++                ((c & 0xf0000u) >> 15) | ((c & 0xf0000u) >> 19), (c & 0x70000000u) >> 27);
++#endif
++}
++
++#if PVR2
++/* Stored 4555 colour to 8888 by bit replication. */
++ivec4 exp8(ivec4 c) { return ivec4((c.rgb << 3) | (c.rgb >> 2), (c.a << 4) | c.a); }
++#endif
++
++#if KIND == 4
++/* Local palette: entry per (row, column of the hard-transition region, 2-bit value). 0-7 pick colour A/B
++ * (bit 0) of word P, Q, R, S (bits 2:1); 8 is (5A + 3B) / 8 and 9 (3A + 5B) / 8 of word P. */
++const int LP[64] = int[64](0, 8, 9, 1,  0, 1, 2, 3,  0, 1, 2, 3,  0, 1, 2, 3,
++                           0, 1, 4, 5,  0, 1, 2, 5,  0, 1, 2, 3,  6, 1, 2, 3,
++                           0, 1, 4, 5,  0, 1, 4, 5,  0, 7, 4, 3,  6, 7, 2, 3,
++                           0, 1, 4, 5,  0, 7, 4, 5,  6, 7, 4, 5,  6, 7, 4, 3);
++#endif
++
++#if BPP2
++const int WD = 8;
++#else
++const int WD = 4;
++#endif
++
++uvec2 Wd[4]; /* P, Q, R, S */
++
++uvec2 gridword(int gx, int gy) { return Wd[(gy / 4) * 2 + gx / WD]; }
++
++#if BPP2
++const int rep[4] = int[4](0, 3, 5, 8);
++
++int mode2(uvec2 w)
++{
++   if ((w.y & 1u) == 0u) return 0;
++   if ((w.x & 1u) == 0u) return 1;
++   return (w.x & (1u << 20)) != 0u ? 3 : 2;
++}
++
++/* RepVals0 of the (possibly stored) 2-bit value at a grid texel. */
++int val2(int gx, int gy)
++{
++   uvec2 w = gridword(gx, gy);
++   uint ix = uint(gx % WD), iy = uint(gy % 4), m = w.x;
++   if ((w.y & 1u) == 0u)
++      return ((m >> (iy * 8u + ix)) & 1u) != 0u ? 8 : 0;
++   if ((m & 1u) != 0u)
++      m = (m & ~(1u << 20)) | (((m >> 21) & 1u) << 20);
++   m = (m & ~1u) | ((m >> 1) & 1u);
++   return rep[(m >> (2u * (iy * 4u + ix / 2u))) & 3u];
++}
++#endif
++
++uvec4 pvrtc(uint px, uint py)
++{
++   const int HD = 4;
++   int tx = int(px) - WD / 2, ty = int(py) - HD / 2;
++   int wx = tx >= 0 ? tx / WD : -1, wy = ty >= 0 ? ty / HD : -1;
++   int lx = tx - wx * WD, ly = ty - wy * HD;
++   Wd[0] = word(wx, wy);
++   Wd[1] = word(wx + 1, wy);
++   Wd[2] = word(wx, wy + 1);
++   Wd[3] = word(wx + 1, wy + 1);
++   int gx = lx + WD / 2, gy = ly + HD / 2;
++
++   ivec4 a, b;
++#if PVR2
++   uvec2 wm = gridword(gx, gy);
++   bool hard = (Wd[0].y & 0x8000u) != 0u;
++   if (hard) {
++      /* Non-interpolated: the colours of the word holding the texel. */
++      a = exp8(colorA(wm.y));
++      b = exp8(colorB(wm.y));
++   } else
++#endif
++   {
++   {
++      ivec4 P = colorA(Wd[0].y), Q = colorA(Wd[1].y), R = colorA(Wd[2].y), S = colorA(Wd[3].y);
++      ivec4 hP = WD * P + lx * (Q - P), hR = WD * R + lx * (S - R);
++      ivec4 res = 4 * hP + ly * (hR - hP);
++#if BPP2
++      a = ivec4((res.rgb >> 7) + (res.rgb >> 2), (res.a >> 5) + (res.a >> 1));
++#else
++      a = ivec4((res.rgb >> 6) + (res.rgb >> 1), (res.a >> 4) + res.a);
++#endif
++   }
++   {
++      ivec4 P = colorB(Wd[0].y), Q = colorB(Wd[1].y), R = colorB(Wd[2].y), S = colorB(Wd[3].y);
++      ivec4 hP = WD * P + lx * (Q - P), hR = WD * R + lx * (S - R);
++      ivec4 res = 4 * hP + ly * (hR - hP);
++#if BPP2
++      b = ivec4((res.rgb >> 7) + (res.rgb >> 2), (res.a >> 5) + (res.a >> 1));
++#else
++      b = ivec4((res.rgb >> 6) + (res.rgb >> 1), (res.a >> 4) + res.a);
++#endif
++   }
++   }
++
++   int mod;
++   bool punch = false;
++#if BPP2
++   int md = mode2(gridword(gx, gy));
++   if (md == 0 || ((gx ^ gy) & 1) == 0)
++      mod = val2(gx, gy);
++   else if (md == 1)
++      mod = (val2(gx, gy - 1) + val2(gx, gy + 1) + val2(gx - 1, gy) + val2(gx + 1, gy) + 2) / 4;
++   else if (md == 2)
++      mod = (val2(gx - 1, gy) + val2(gx + 1, gy) + 1) / 2;
++   else
++      mod = (val2(gx, gy - 1) + val2(gx, gy + 1) + 1) / 2;
++#elif KIND == 4
++   {
++      int v = int((wm.x >> (2u * uint((gy % 4) * 4 + gx % 4))) & 3u);
++      if ((wm.y & 1u) != 0u && hard) {
++         int code = LP[(ly * 4 + lx) * 4 + v];
++         if (code >= 8) {
++            ivec4 pa = exp8(colorA(Wd[0].y)), pb = exp8(colorB(Wd[0].y));
++            int m = code == 8 ? 3 : 5;
++            return uvec4(clamp((pa * (8 - m) + pb * m) / 8, 0, 255));
++         }
++         uvec2 w = Wd[code >> 1];
++         return uvec4(exp8((code & 1) != 0 ? colorB(w.y) : colorA(w.y)));
++      }
++      if ((wm.y & 1u) != 0u) {
++         mod = v == 0 ? 0 : v == 3 ? 8 : 4;
++         punch = v == 2;
++      } else {
++         mod = v * 3 - (v >= 2 ? 1 : 0);
++      }
++   }
++#else
++   {
++      uvec2 w = gridword(gx, gy);
++      int v = int((w.x >> (2u * uint((gy % 4) * 4 + gx % 4))) & 3u);
++      if ((w.y & 1u) != 0u)
++         mod = v == 0 ? 0 : v == 1 ? 4 : v == 2 ? 14 : 8;
++      else
++         mod = v * 3 - (v >= 2 ? 1 : 0);
++      if (mod > 10) {
++         punch = true;
++         mod -= 10;
++      }
++   }
++#endif
++   ivec4 r = (a * (8 - mod) + b * mod) / 8;
++#if PVR2
++   if (punch)
++      r = ivec4(0); /* PVRTC2 punch-through: transparent black */
++#else
++   if (punch)
++      r.a = 0;
++#endif
++   return uvec4(clamp(r, 0, 255));
++}
++#else
++/* One BC4 (ATI1N) block at word offset o: 8-bit endpoints and 3-bit raster-order indices. */
++uint bc4(uint o, uint i)
++{
++   uint lo = d[o], hi = d[o + 1u];
++   uint a0 = lo & 0xffu, a1 = (lo >> 8) & 0xffu;
++   uint bit = 16u + 3u * i;
++   uint idx = bit + 3u <= 32u ? (lo >> bit) & 7u
++            : bit >= 32u ? (hi >> (bit - 32u)) & 7u
++            : ((lo >> bit) | (hi << (32u - bit))) & 7u;
++   if (idx == 0u) return a0;
++   if (idx == 1u) return a1;
++   if (a0 > a1)
++      return ((8u - idx) * a0 + (idx - 1u) * a1 + 3u) / 7u;
++   if (idx == 6u) return 0u;
++   if (idx == 7u) return 255u;
++   return ((6u - idx) * a0 + (idx - 1u) * a1 + 2u) / 5u;
++}
++#endif
++
++void main()
++{
++   W = d[0]; H = d[1];
++   XW = d[3] & 0xffffu; YW = d[3] >> 16;
++   uvec2 p = gl_GlobalInvocationID.xy;
++   if (p.x >= W || p.y >= H)
++      return;
++#if KIND < 2 || KIND >= 4
++   uvec4 c = pvrtc(p.x, p.y);
++   if (d[2] != 0u)
++      c.a = 255u;
++#else
++   uint bx = p.x / 4u, by = p.y / 4u, i = (p.y % 4u) * 4u + p.x % 4u;
++   uint blocks = (W + 3u) / 4u;
++#if KIND == 2
++   uvec4 c = uvec4(bc4(4u + 2u * (by * blocks + bx), i), 0u, 0u, 255u);
++#else
++   uint o = 4u + 4u * (by * blocks + bx);
++   uvec4 c = uvec4(bc4(o + 2u, i), bc4(o, i), 0u, 255u);
++#endif
++#endif
++   imageStore(dst, ivec2(p), c);
++}
++)";
++
++struct Kind {
++   unsigned id;    /* 0 PVRTC 4 bpp, 1 PVRTC 2 bpp, 2 3DC X, 3 3DC XY, 4 PVRTC2 4 bpp, 5 PVRTC2 2 bpp */
++   bool opaque;    /* RGB PVRTC: alpha is 1 */
++   bool srgb;      /* EXT_pvrtc_sRGB: the level is SRGB8_ALPHA8; the decoded bytes are the same */
++};
++
++bool
++lookup(const gl_context *ctx, GLenum f, Kind *k)
++{
++   switch (f) {
++   case 0x8C00: case 0x8C01: case 0x8C02: case 0x8C03:
++      if (!_mesa_has_IMG_texture_compression_pvrtc(ctx))
++         return false;
++      *k = {f == 0x8C01 || f == 0x8C03 ? 1u : 0u, f == 0x8C00 || f == 0x8C01, false};
++      return true;
++   case 0x8A54: case 0x8A55: case 0x8A56: case 0x8A57: /* COMPRESSED_SRGB(_ALPHA)_PVRTC_2/4BPPV1_EXT */
++      if (!_mesa_has_EXT_pvrtc_sRGB(ctx) || !_mesa_has_IMG_texture_compression_pvrtc(ctx))
++         return false;
++      *k = {f == 0x8A54 || f == 0x8A56 ? 1u : 0u, f == 0x8A54 || f == 0x8A55, true};
++      return true;
++   case 0x93F0: case 0x93F1: /* COMPRESSED_SRGB_ALPHA_PVRTC_2/4BPPV2_IMG */
++      if (!_mesa_has_EXT_pvrtc_sRGB(ctx) || !_mesa_has_IMG_texture_compression_pvrtc2(ctx))
++         return false;
++      *k = {f == 0x93F1 ? 4u : 5u, false, true};
++      return true;
++   case 0x87F9: case 0x87FA:
++      if (!_mesa_has_AMD_compressed_3DC_texture(ctx))
++         return false;
++      *k = {f == 0x87F9 ? 2u : 3u, true, false};
++      return true;
++   case 0x9137: case 0x9138: /* COMPRESSED_RGBA_PVRTC_2BPPV2_IMG, _4BPPV2_IMG */
++      if (!_mesa_has_IMG_texture_compression_pvrtc2(ctx))
++         return false;
++      *k = {f == 0x9138 ? 4u : 5u, false, false};
++      return true;
++   default:
++      return false;
++   }
++}
++
++uint64_t
++expected_size(Kind k, uint64_t w, uint64_t h)
++{
++   switch (k.id) {
++   case 0: return (std::max<uint64_t>(w, 8) * std::max<uint64_t>(h, 8) * 4 + 7) / 8;
++   case 1: return (std::max<uint64_t>(w, 16) * std::max<uint64_t>(h, 8) * 2 + 7) / 8;
++   case 2: return ((w + 3) / 4) * ((h + 3) / 4) * 8;
++   case 4: return ((w + 3) / 4) * ((h + 3) / 4) * 8;
++   case 5: return ((w + 7) / 8) * ((h + 3) / 4) * 8;
++   default: return ((w + 3) / 4) * ((h + 3) / 4) * 16;
++   }
++}
++
++bool
++target_ok(GLenum t)
++{
++   return t == GL_TEXTURE_2D || (t >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && t <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z);
++}
++
++/* Words per row and rows of the compressed level, as the decoder addresses them. */
++void
++word_grid(Kind k, unsigned w, unsigned h, unsigned *xw, unsigned *yw)
++{
++   const unsigned wd = k.id == 1 || k.id == 5 ? 8 : 4;
++   if (k.id < 2) {
++      *xw = std::max(w, k.id == 1 ? 16u : 8u) / wd;
++      *yw = std::max(h, 8u) / 4;
++   } else {
++      *xw = (w + wd - 1) / wd;
++      *yw = (h + 3) / 4;
++   }
++}
++
++/* The bound unpack buffer's storage if [data, data + size) lies in it; raises the error otherwise. */
++bool
++pbo_range(gl_context *ctx, const void *data, size_t size, const char *fn, pipe_resource **res)
++{
++   gl_buffer_object *pbo = ctx->Unpack.BufferObj;
++   const uintptr_t offset = uintptr_t(data);
++   if (!pbo->buffer || offset > uintptr_t(pbo->Size) || size > size_t(pbo->Size) - offset) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(out of bounds PBO access)", fn);
++      return false;
++   }
++   *res = pbo->buffer;
++   return true;
++}
++
++/* Copy size bytes of client memory or of the bound unpack buffer into buf at dst_offset, on the GPU for a PBO. */
++void
++copy_words(gl_context *ctx, pipe_resource *buf, unsigned dst_offset, pipe_resource *pbo, const void *data,
++           size_t src_offset, size_t size)
++{
++   pipe_context *pipe = st_context(ctx)->pipe;
++   if (pbo) {
++      pipe_box box;
++      u_box_1d(int(uintptr_t(data) + src_offset), int(size), &box);
++      pipe->resource_copy_region(pipe, buf, 0, dst_offset, 0, 0, pbo, 0, &box);
++   } else if (data) {
++      pipe->buffer_subdata(pipe, buf, PIPE_MAP_WRITE, dst_offset, unsigned(size),
++                           static_cast<const uint8_t *>(data) + src_offset);
++   }
++}
++
++/* Header plus compressed words in a shader buffer. NULL on allocation failure; *ok false after a GL error. */
++pipe_resource *
++make_words(gl_context *ctx, gl_texture_image *img, Kind k, const void *data, size_t size, const char *fn,
++           bool *ok, unsigned *bytes)
++{
++   struct st_context *st = st_context(ctx);
++   *ok = true;
++   pipe_resource *pbo = NULL;
++   if (ctx->Unpack.BufferObj && !pbo_range(ctx, data, size, fn, &pbo)) {
++      *ok = false;
++      return NULL;
++   }
++   unsigned xw, yw;
++   word_grid(k, img->Width, img->Height, &xw, &yw);
++   const uint32_t header[4] = {img->Width, img->Height, k.opaque ? 1u : 0u, xw | (yw << 16)};
++   *bytes = 16 + align(uint32_t(size), 4);
++   pipe_resource *buf = pipe_buffer_create(st->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, *bytes);
++   if (!buf)
++      return NULL;
++   st->pipe->buffer_subdata(st->pipe, buf, PIPE_MAP_WRITE, 0, sizeof(header), header);
++   copy_words(ctx, buf, 16, pbo, data, 0, size);
++   return buf;
++}
++
++/* Decode the whole level held in buf into img (RGBA8) on the GPU. */
++bool
++run(gl_context *ctx, gl_texture_image *img, Kind k, pipe_resource *buf, unsigned bytes)
++{
++   struct st_context *st = st_context(ctx);
++   pipe_context *pipe = st->pipe;
++   pipe_screen *screen = st->screen;
++   const unsigned w = img->Width, h = img->Height;
++   if (!img->pt)
++      return false;
++
++   static const char *const names[6] = {"0", "1", "2", "3", "4", "5"};
++   std::string src = std::string("#version 310 es\n#define KIND ") + names[k.id] + kDecoder;
++   gl_program *prog = command_vendor_tc_program(st, k.id, src.c_str());
++   if (!prog)
++      return false;
++
++   pipe_resource templ = {};
++   templ.target = PIPE_TEXTURE_2D;
++   templ.format = PIPE_FORMAT_R8G8B8A8_UNORM;
++   templ.width0 = w;
++   templ.height0 = h;
++   templ.depth0 = 1;
++   templ.array_size = 1;
++   templ.usage = PIPE_USAGE_DEFAULT;
++   templ.bind = PIPE_BIND_SHADER_IMAGE | PIPE_BIND_SAMPLER_VIEW;
++   pipe_resource *tmp = screen->resource_create(screen, &templ);
++   if (!tmp)
++      return false;
++
++   pipe_shader_buffer ssbo = {};
++   ssbo.buffer = buf;
++   ssbo.buffer_size = bytes;
++   pipe_image_view view = {};
++   view.resource = tmp;
++   view.format = PIPE_FORMAT_R8G8B8A8_UINT;
++   view.access = view.shader_access = PIPE_IMAGE_ACCESS_WRITE;
++   command_vendor_tc_launch(st, prog, &ssbo, &view, DIV_ROUND_UP(w, 8), DIV_ROUND_UP(h, 8));
++   pipe->memory_barrier(pipe, PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_UPDATE_TEXTURE);
++
++   const unsigned level = st_texture_image_resource_level(img);
++   const unsigned z = img->pt->target == PIPE_TEXTURE_CUBE ? img->Face : 0;
++   pipe_box box;
++   u_box_2d(0, 0, int(w), int(h), &box);
++   if (img->pt->format == PIPE_FORMAT_R8G8B8A8_UNORM) {
++      pipe->resource_copy_region(pipe, img->pt, level, 0, 0, z, tmp, 0, &box);
++   } else {
++      pipe_blit_info blit = {};
++      blit.dst.resource = img->pt;
++      blit.dst.level = level;
++      blit.dst.format = util_format_linear(img->pt->format); /* raw bytes into an sRGB level */
++      u_box_3d(0, 0, int(z), int(w), int(h), 1, &blit.dst.box);
++      blit.src.resource = tmp;
++      blit.src.format = PIPE_FORMAT_R8G8B8A8_UNORM;
++      blit.src.box = box;
++      blit.mask = PIPE_MASK_RGBA;
++      blit.filter = PIPE_TEX_FILTER_NEAREST;
++      pipe->blit(pipe, &blit);
++   }
++   pipe_resource_reference(&tmp, NULL);
++   return true;
++}
++
++/* Decode a whole level from client memory or the unpack buffer; PVRTC2 keeps its words for sub-images. */
++bool
++decode(gl_context *ctx, gl_texture_image *img, Kind k, const void *data, size_t size, const char *fn)
++{
++   if (!img->Width || !img->Height)
++      return true;
++   bool ok;
++   unsigned bytes;
++   pipe_resource *buf = make_words(ctx, img, k, data, size, fn, &ok, &bytes);
++   if (!buf)
++      return !ok; /* a GL error was raised, or out of memory */
++   const bool done = run(ctx, img, k, buf, bytes);
++   if (done && k.id >= 4)
++      pipe_resource_reference(&img->VendorWords, buf);
++   pipe_resource_reference(&buf, NULL);
++   return done;
++}
++
++/* IMG_texture_compression_pvrtc2 sub-images: block-aligned rectangles (4x4, 2 bpp 8x4) whose size is a block
++ * multiple unless it reaches the right or bottom edge. The new words go into the level's kept words and the whole
++ * level is decoded again, since texels up to two blocks around the rectangle depend on them. */
++void
++subimage2(gl_context *ctx, gl_texture_image *img, Kind k, GLint x, GLint y, GLsizei w, GLsizei h,
++          GLenum format, GLsizei imageSize, const GLvoid *data)
++{
++   static const char *const fn = "glCompressedTexSubImage2D";
++   const int bw = k.id == 5 ? 8 : 4;
++   if (!img || img->VendorFormat != format) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(format)", fn);
++      return;
++   }
++   if (x < 0 || y < 0 || w < 0 || h < 0 || int64_t(x) + w > int64_t(img->Width) ||
++       int64_t(y) + h > int64_t(img->Height) || imageSize < 0) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(region)", fn);
++      return;
++   }
++   if (x % bw || y % 4 || (w % bw && unsigned(x + w) != img->Width) ||
++       (h % 4 && unsigned(y + h) != img->Height)) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "%s(block alignment)", fn);
++      return;
++   }
++   const unsigned nbx = unsigned(w + bw - 1) / bw, nby = unsigned(h + 3) / 4;
++   if (uint64_t(imageSize) != uint64_t(nbx) * nby * 8) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(imageSize)", fn);
++      return;
++   }
++   pipe_resource *pbo = NULL;
++   if (ctx->Unpack.BufferObj && !pbo_range(ctx, data, size_t(imageSize), fn, &pbo))
++      return;
++   if (!nbx || !nby)
++      return;
++   if (!img->VendorWords) {
++      /* A TexStorage2D level: start from zero words. */
++      struct st_context *st = st_context(ctx);
++      unsigned xw0, yw0;
++      word_grid(k, img->Width, img->Height, &xw0, &yw0);
++      const unsigned size = xw0 * yw0 * 8;
++      const uint32_t header[4] = {img->Width, img->Height, 0, xw0 | (yw0 << 16)}, zero = 0;
++      img->VendorWords = pipe_buffer_create(st->screen, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT, 16 + size);
++      if (!img->VendorWords) {
++         _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", fn);
++         return;
++      }
++      st->pipe->buffer_subdata(st->pipe, img->VendorWords, PIPE_MAP_WRITE, 0, sizeof(header), header);
++      st->pipe->clear_buffer(st->pipe, img->VendorWords, 16, size, &zero, 4);
++   }
++   unsigned xw, yw;
++   word_grid(k, img->Width, img->Height, &xw, &yw);
++   const unsigned bx = unsigned(x) / bw, by = unsigned(y) / 4;
++   for (unsigned j = 0; j < nby; j++)
++      copy_words(ctx, img->VendorWords, 16 + 8 * ((by + j) * xw + bx), pbo, data, size_t(j) * nbx * 8, nbx * 8);
++   if (!run(ctx, img, k, img->VendorWords, unsigned(img->VendorWords->width0)))
++      _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", fn);
++}
++
++} // namespace
++
++bool
++st_vendor_tc_format(const struct gl_context *ctx, GLenum format)
++{
++   Kind k;
++   return lookup(ctx, format, &k);
++}
++
++void
++st_vendor_tc_teximage(struct gl_context *ctx, GLenum target, GLint level, GLenum internalFormat,
++                      GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid *data)
++{
++   static const char *const fn = "glCompressedTexImage2D";
++   Kind k;
++   if (!lookup(ctx, internalFormat, &k))
++      return;
++   if (!target_ok(target)) {
++      _mesa_error(ctx, GL_INVALID_ENUM, "%s(target)", fn);
++      return;
++   }
++   if (level < 0 || border != 0 || width < 0 || height < 0 || imageSize < 0) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(level, border or size)", fn);
++      return;
++   }
++   /* IMG_texture_compression_pvrtc: power-of-two dimensions even where NPOT is supported (PVRTC2: any size). */
++   if (k.id < 2 && ((width && !util_is_power_of_two_nonzero(width)) ||
++                    (height && !util_is_power_of_two_nonzero(height)))) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(PVRTC dimensions must be powers of two)", fn);
++      return;
++   }
++   if (uint64_t(imageSize) != expected_size(k, width, height)) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(imageSize)", fn);
++      return;
++   }
++
++   /* Allocate an RGBA8 level; the unpack buffer must not feed this NULL upload. */
++   gl_buffer_object *saved = NULL;
++   _mesa_reference_buffer_object(ctx, &saved, ctx->Unpack.BufferObj);
++   _mesa_reference_buffer_object(ctx, &ctx->Unpack.BufferObj, NULL);
++   _mesa_TexImage2D(target, level, k.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++   _mesa_reference_buffer_object(ctx, &ctx->Unpack.BufferObj, saved);
++   _mesa_reference_buffer_object(ctx, &saved, NULL);
++
++   gl_texture_object *obj = _mesa_get_current_tex_object(ctx, target);
++   gl_texture_image *img = obj ? _mesa_select_tex_image(obj, target, level) : NULL;
++   if (!img || img->Width != unsigned(width) || img->Height != unsigned(height))
++      return; /* TexImage2D raised the error */
++   img->VendorFormat = GLenum16(internalFormat);
++   if (!decode(ctx, img, k, data, size_t(imageSize), fn))
++      _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", fn);
++}
++
++void
++st_vendor_tc_subimage(struct gl_context *ctx, GLenum target, GLint level, GLint xoffset, GLint yoffset,
++                      GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid *data)
++{
++   static const char *const fn = "glCompressedTexSubImage2D";
++   Kind k;
++   if (!lookup(ctx, format, &k))
++      return;
++   if (!target_ok(target)) {
++      _mesa_error(ctx, GL_INVALID_ENUM, "%s(target)", fn);
++      return;
++   }
++   gl_texture_object *obj = _mesa_get_current_tex_object(ctx, target);
++   gl_texture_image *img = obj && level >= 0 && level < MAX_TEXTURE_LEVELS ?
++      _mesa_select_tex_image(obj, target, level) : NULL;
++   if (k.id >= 4) {
++      subimage2(ctx, img, k, xoffset, yoffset, width, height, format, imageSize, data);
++      return;
++   }
++   /* 3DC: no sub-image updates. PVRTC: only a whole-image reload of the same format. */
++   if (k.id >= 2 || !img || img->VendorFormat != format || xoffset || yoffset ||
++       unsigned(width) != img->Width || unsigned(height) != img->Height) {
++      _mesa_error(ctx, GL_INVALID_OPERATION, "%s", fn);
++      return;
++   }
++   if (imageSize < 0 || uint64_t(imageSize) != expected_size(k, width, height)) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(imageSize)", fn);
++      return;
++   }
++   if (!decode(ctx, img, k, data, size_t(imageSize), fn))
++      _mesa_error(ctx, GL_OUT_OF_MEMORY, "%s", fn);
++}
++
++unsigned
++st_vendor_tc_formats(const struct gl_context *ctx, GLint *formats)
++{
++   unsigned n = 0;
++   if (_mesa_has_IMG_texture_compression_pvrtc(ctx))
++      for (GLint f = 0x8C00; f <= 0x8C03; f++)
++         formats[n++] = f;
++   if (_mesa_has_AMD_compressed_3DC_texture(ctx)) {
++      formats[n++] = 0x87F9;
++      formats[n++] = 0x87FA;
++   }
++   if (_mesa_has_IMG_texture_compression_pvrtc2(ctx)) {
++      formats[n++] = 0x9137;
++      formats[n++] = 0x9138;
++   }
++   if (_mesa_has_EXT_pvrtc_sRGB(ctx)) {
++      if (_mesa_has_IMG_texture_compression_pvrtc(ctx))
++         for (GLint f = 0x8A54; f <= 0x8A57; f++)
++            formats[n++] = f;
++      if (_mesa_has_IMG_texture_compression_pvrtc2(ctx)) {
++         formats[n++] = 0x93F0;
++         formats[n++] = 0x93F1;
++      }
++   }
++   return n;
++}
++
++/* TexStorage2D(EXT) with a PVRTC format: immutable RGBA8 (sRGB: SRGB8_ALPHA8) levels, filled by
++ * CompressedTexSubImage2D (PVRTC1: whole levels; PVRTC2: block-aligned rectangles). 3DC has no sub-image path,
++ * so its levels could never be filled: refused. */
++void
++st_vendor_tc_storage(struct gl_context *ctx, GLenum target, GLsizei levels, GLenum internalFormat,
++                     GLsizei width, GLsizei height)
++{
++   static const char *const fn = "glTexStorage2D";
++   Kind k;
++   if (!lookup(ctx, internalFormat, &k) || k.id == 2 || k.id == 3) {
++      _mesa_error(ctx, GL_INVALID_ENUM, "%s(internalformat)", fn);
++      return;
++   }
++   if (target != GL_TEXTURE_2D && target != GL_TEXTURE_CUBE_MAP) {
++      _mesa_error(ctx, GL_INVALID_ENUM, "%s(target)", fn);
++      return;
++   }
++   if (k.id < 2 && (width < 1 || height < 1 || !util_is_power_of_two_nonzero(width) ||
++                    !util_is_power_of_two_nonzero(height))) {
++      _mesa_error(ctx, GL_INVALID_VALUE, "%s(PVRTC dimensions must be powers of two)", fn);
++      return;
++   }
++   gl_texture_object *obj = _mesa_get_current_tex_object(ctx, target);
++   const bool was_immutable = obj && obj->Immutable;
++   _mesa_TexStorage2D(target, levels, k.srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, width, height);
++   if (!obj || was_immutable || !obj->Immutable)
++      return; /* TexStorage2D raised the error */
++   const unsigned faces = target == GL_TEXTURE_CUBE_MAP ? 6 : 1;
++   for (unsigned f = 0; f < faces; f++)
++      for (GLsizei l = 0; l < levels && l < MAX_TEXTURE_LEVELS; l++)
++         if (gl_texture_image *img = obj->Image[f][l])
++            img->VendorFormat = GLenum16(internalFormat);
++}
+diff --git a/src/mesa/state_tracker/st_vendor_tc.h b/src/mesa/state_tracker/st_vendor_tc.h
+new file mode 100644
+index 00000000000..0bb5163c9f5
+--- /dev/null
++++ b/src/mesa/state_tracker/st_vendor_tc.h
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: MIT
++// Command: GPU decode of IMG_texture_compression_pvrtc, IMG_texture_compression_pvrtc2 and AMD_compressed_3DC_texture
++// (st_vendor_tc.cpp).
++#pragma once
++#include "util/glheader.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++struct gl_context;
++struct st_context;
++struct gl_program;
++struct pipe_shader_buffer;
++struct pipe_image_view;
++bool st_vendor_tc_format(const struct gl_context *ctx, GLenum format);
++void st_vendor_tc_teximage(struct gl_context *ctx, GLenum target, GLint level, GLenum internalFormat,
++                           GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid *data);
++void st_vendor_tc_subimage(struct gl_context *ctx, GLenum target, GLint level, GLint xoffset, GLint yoffset,
++                           GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid *data);
++unsigned st_vendor_tc_formats(const struct gl_context *ctx, GLint *formats);
++void st_vendor_tc_storage(struct gl_context *ctx, GLenum target, GLsizei levels, GLenum internalFormat,
++                          GLsizei width, GLsizei height);
++/* st_texcompress_compute.c */
++struct gl_program *command_vendor_tc_program(struct st_context *st, unsigned kind, const char *source);
++void command_vendor_tc_launch(struct st_context *st, struct gl_program *prog,
++                              const struct pipe_shader_buffer *src, const struct pipe_image_view *img,
++                              unsigned groups_x, unsigned groups_y);
++#ifdef __cplusplus
++}
++#endif

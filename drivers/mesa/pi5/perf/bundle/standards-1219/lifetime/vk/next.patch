@@ -1,0 +1,61 @@
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer_nested.cpp
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer_nested.cpp
+@@ -52,7 +52,7 @@
+ }
+ 
+ /* Jobs may inherit bindless image uses from nested command buffers.
+- * Track the binding, never its record-time image view. A clone borrows
++ * Track the binding, never its record-time image or buffer view. A clone borrows
+  * the source list and owns any prefix merged into it during resume.
+  */
+ #include "v3dv_descriptor_set.h"
+@@ -70,7 +70,11 @@
+    const auto type = set->layout->binding[binding].type;
+    if (type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+        type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+-       type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
++       type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
++       type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
++       type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
++       type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
++       type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+       return;
+ 
+    for (auto *use = job->image_uses; use; use = use->next) {
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -1224,6 +1224,18 @@
+    memcpy(dst_map, src_map,
+           MIN2(src_binding_layout->bo_size, dst_binding_layout->bo_size) *
+           src_binding_layout->plane_stride);
++}
++
++/* Buffer and texel descriptors read through QUNIFORM_DESC_ADDR need
++ * their own backing allocation too. Share the existing weak ID slot.
++ * Never retain a VkBufferView pointer for later submission.
++ */
++static void
++publish_buffer_memory(struct v3dv_descriptor *descriptor,
++                      const struct v3dv_buffer *buffer)
++{
++   const uint64_t id = buffer && buffer->mem ? buffer->mem->image_id : 0;
++   __atomic_store_n(&descriptor->image_ids[0], id, __ATOMIC_RELEASE);
+ }
+ 
+ static void
+@@ -1239,6 +1251,7 @@
+ 
+    descriptor->type = desc_type;
+    descriptor->buffer = buffer;
++   publish_buffer_memory(descriptor, buffer);
+ 
+    /* Uniform and storage buffers also keep their address and range in the
+     * descriptor BO, for shaders that index them at run time.
+@@ -1417,6 +1430,7 @@
+ 
+    descriptor->type = desc_type;
+    descriptor->buffer_view = bview;
++   publish_buffer_memory(descriptor, bview ? bview->buffer : NULL);
+ 
+    void *desc_map = descriptor_bo_map(device, set, binding_layout, array_index);
+ 

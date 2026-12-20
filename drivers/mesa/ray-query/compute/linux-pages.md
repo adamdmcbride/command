@@ -4,6 +4,14 @@
 
 ## Local window and thermal control
 
+### Studio One with an adaptive thermal interval
+
+Use the [guarded Studio protocol](../../../../work/ray-query-1217/mac95/linux/iris60/studio1219/soak1220/PROTOCOL.md) for the private single-queue Linux build. The Studio graph can supply its live frame rate through `command_studio_present_hz_v1`. Set `COMMAND_QUERY_GRAPH_PACING=1` with deferred X11 shared-memory delivery. With a supervisor following the graph, a 1 ms base period and `COMMAND_QUERY_PACE_POST=1`, Mesa applies the cooling interval from the previous window submission before the next put. The later queue pacing point then accounts for the same wait once. Inactive graph targets, missing callbacks, synchronous display and startup retain the regular queue pacing path. The supervisor still owns the temperature limits, pause and abort.
+
+The optional `COMMAND_QUERY_PREVIEW_EARLY_COPY=1` experiment can submit the next Vulkan transfer before waiting for the display deadline. It requires distinct coherent imported slices, a completed previous GPU copy and confirmation that the server has stopped reading the prior slice. If the destination repeats, the transfer waits for the server. The `preview_overlapped_copies` count records qualifying submissions. The presentation still consumes the replacement semaphore if the X request fails.
+
+For diagnosis only, `COMMAND_QUERY_PROFILE_SERIES=1` with `COMMAND_QUERY_PROFILE=1` emits per-dispatch GPU durations at teardown. The presentation index identifies the frame at recording time. Inspect missing samples, reuse of command buffers, overflow and timestamp validity before grouping measurements. With frame cost collection active, `window_switches` samples cumulative voluntary and involuntary player context switches every 60 puts. Neither counter measures package power.
+
 [Research on older GPUs](older-gpu-research.md) covers compact binary traversal, TinyBVH CPU measurements, grazing rays, the Haswell hybrid study and separate options for engine-controlled lighting.
 
 The earlier runs used a private Xvfb display and the Vulkan headless surface. The physical Omarchy desktop continued to show other applications. The running session exposed a Wayland socket. A separate rootful Xwayland [window](../../../../work/ray-query-1217/mac95/linux/native34/wayland.log) reported [Present and shared memory](../../../../work/ray-query-1217/mac95/linux/native34/screen.log) but lacked DRI3. The direct swapchain experiment stopped before Quake launched.

@@ -11,6 +11,8 @@ held = [re.compile(l.strip()) for l in open(os.path.join(os.path.dirname(os.path
         if l.strip() and not l.startswith('#')]
 plan = []
 def item(id, kind, cwd, cmd, env, cases=None, display=False, prefix=''):
+    if id in plan:
+        sys.exit('Duplicate plan item before writing cases: ' + id)
     d = os.path.join(F, 'items', id); os.makedirs(d, exist_ok=True)
     open(d + '/kind', 'w').write(kind + '\n'); open(d + '/cwd', 'w').write(cwd + '\n'); open(d + '/cmd', 'w').write(cmd + '\n')
     open(d + '/env', 'w').write(''.join(e + '\n' for e in env))
@@ -32,7 +34,8 @@ S = H + '/cts-combined/suite'
 for g in lines(S + '/vk-default.txt'):
     name = os.path.basename(g)[:-4]
     env = vkenv + (['V3DV_RT=1'] if name in ('ray-query', 'ray-tracing-pipeline') else [])
-    item('vk-' + name, 'deqp', S, './deqp-vk %s --deqp-terminate-on-device-lost=enable' % deqp_common, env, lines(S + '/' + g))
+    # api.txt and shader-object/api.txt have separate cases, results and DONE markers.
+    item('vk-' + g.removeprefix('vk-default/')[:-4].replace('/', '+'), 'deqp', S, './deqp-vk %s --deqp-terminate-on-device-lost=enable' % deqp_common, env, lines(S + '/' + g))
 # --- GL / ES / EGL mustpass from the glcts tree's own data
 G = H + '/claude-combined/glcts'; MP = G + '/gl_cts/data/mustpass'
 def mustpass(xmlpath, prefix, exe, cwd, extra=''):

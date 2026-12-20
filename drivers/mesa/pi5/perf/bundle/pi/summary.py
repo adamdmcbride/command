@@ -3,6 +3,10 @@
   summary.py F"""
 import os, sys, glob, collections
 F = sys.argv[1]; plan = [l.strip() for l in open(F + '/plan.tsv') if l.strip()]
+if not plan or len(plan) != len(set(plan)):
+    sys.exit('Empty plan or duplicate items sharing results. Preserve this run and use a fresh run ID.')
+if sys.argv[2:] == ['--check-plan']:
+    sys.exit(0)
 def rows(p, n=3):
     try: return [l.rstrip('\n').split('\t') for l in open(p) if l.strip()]
     except FileNotFoundError: return []

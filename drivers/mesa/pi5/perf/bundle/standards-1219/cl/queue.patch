@@ -1,0 +1,48 @@
+--- a/src/gallium/frontends/rusticl/core/queue.rs
++++ b/src/gallium/frontends/rusticl/core/queue.rs
+@@ -342,17 +342,18 @@
+     send: &mpsc::Sender<(PipeFence, Box<[Arc<Event>]>)>,
+ ) -> cl_int {
+     if !evs.is_empty() {
+-        let fence = pipe.flush();
+-        if pipe.device_reset_status() != pipe_reset_status::PIPE_NO_RESET {
+-            // if the context reset while executing, simply put all events into error state.
++        let fence = pipe.try_flush();
++        let reset = pipe.device_reset_status();
++        // A missing fence cannot establish completion. Release every
++        // waiter with the existing queue error instead of losing the worker.
++        let (Some(fence), pipe_reset_status::PIPE_NO_RESET) = (fence, reset) else {
+             evs.drain(..)
+                 .for_each(|e| e.set_user_status(CL_OUT_OF_RESOURCES));
+             return CL_OUT_OF_RESOURCES;
+-        } else {
+-            // We drain the original vector so we don't start allocating from scratch.
+-            let evs = evs.drain(..).collect();
+-            send.send((fence, evs)).unwrap();
+-        }
++        };
++        // Drain without discarding the allocation.
++        let evs = evs.drain(..).collect();
++        send.send((fence, evs)).unwrap();
+     }
+ 
+     CL_SUCCESS as cl_int
+--- a/src/gallium/frontends/rusticl/mesa/pipe/context.rs
++++ b/src/gallium/frontends/rusticl/mesa/pipe/context.rs
+@@ -739,11 +739,14 @@
+     }
+ 
+     pub fn flush(&self) -> PipeFence {
++        self.try_flush().expect("missing helper context fence")
++    }
++
++    pub fn try_flush(&self) -> Option<PipeFence> {
+         unsafe {
+             let mut fence = ptr::null_mut();
+             self.pipe.as_ref().flush.unwrap()(self.pipe.as_ptr(), &mut fence, 0);
+-            // TODO: handle properly
+-            PipeFence::new(fence, self.screen()).unwrap()
++            PipeFence::new(fence, self.screen())
+         }
+     }
+ 

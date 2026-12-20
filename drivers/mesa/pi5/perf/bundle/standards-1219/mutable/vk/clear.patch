@@ -1,0 +1,50 @@
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -1232,10 +1232,15 @@
+  */
+ static void
+ publish_buffer_memory(struct v3dv_descriptor *descriptor,
+-                      const struct v3dv_buffer *buffer)
++                      const struct v3dv_buffer *buffer,
++                      const struct v3dv_descriptor_set_binding_layout *layout)
+ {
+    const uint64_t id = buffer && buffer->mem ? buffer->mem->image_id : 0;
+    __atomic_store_n(&descriptor->image_ids[0], id, __ATOMIC_RELEASE);
++   if (layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
++      for (unsigned p = 1; p < V3DV_MAX_PLANE_COUNT; ++p)
++         __atomic_store_n(&descriptor->image_ids[p], 0, __ATOMIC_RELEASE);
++   }
+ }
+ 
+ static void
+@@ -1251,7 +1256,7 @@
+ 
+    descriptor->type = desc_type;
+    descriptor->buffer = buffer;
+-   publish_buffer_memory(descriptor, buffer);
++   publish_buffer_memory(descriptor, buffer, binding_layout);
+ 
+    /* Uniform and storage buffers also keep their address and range in the
+     * descriptor BO, for shaders that index them at run time.
+@@ -1354,8 +1359,10 @@
+    /* The image view itself can be gone by submission time for an unused
+     * slot. Publish only allocation identities, including disjoint planes.
+     */
+-   if (image_required) {
+-      const struct v3dv_image *image = iview && (!sampler_required || sampler) ?
++   if (image_required || binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
++      /* A mutable slot rewritten as a sampler has no image backing. */
++      const struct v3dv_image *image = image_required && iview &&
++         (!sampler_required || sampler) ?
+          (const struct v3dv_image *)iview->vk.image : NULL;
+       for (unsigned p = 0; p < V3DV_MAX_PLANE_COUNT; ++p) {
+          const struct v3dv_device_memory *mem =
+@@ -1430,7 +1437,7 @@
+ 
+    descriptor->type = desc_type;
+    descriptor->buffer_view = bview;
+-   publish_buffer_memory(descriptor, bview ? bview->buffer : NULL);
++   publish_buffer_memory(descriptor, bview ? bview->buffer : NULL, binding_layout);
+ 
+    void *desc_map = descriptor_bo_map(device, set, binding_layout, array_index);
+ 

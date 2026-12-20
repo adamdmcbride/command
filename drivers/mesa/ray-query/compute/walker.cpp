@@ -508,8 +508,22 @@ bool cqProceed(inout Query q) {
 #endif
 #ifdef COMMAND_MASKED_STEP
          uint resume=q.todo==0u?0u:((q.node>>skip)^1u);
+#ifdef COMMAND_UNARY_JUMP
+         // A compressed interior link names a descendant in the original
+         // 64-byte heap. Insert zero pending bits for every skipped level.
+         // A promoted leaf stays at the direct child so its sibling link
+         // survives. A pop still goes to the ordinary, fully built heap.
+         uint chosen=side==0?children.x:children.y;
+         uint direct=q.node*2u+side;
+         uint target=(chosen&3u)==1u?chosen>>6:direct;
+         uint extra=uint(findMSB(target)-findMSB(direct));
+         uint pending=(q.todo>>1)|((accept.x&accept.y)<<31);
+         q.node=miss?resume:target;
+         q.todo=miss?((q.todo<<skip)&0x7fffffffu):(pending>>extra);
+#else
          q.node=miss?resume:q.node*2+side;
          q.todo=miss?((q.todo<<skip)&0x7fffffffu):((q.todo>>1)|((accept.x&accept.y)<<31));
+#endif
          sibling=side==0?children.y:children.x;
 #ifdef COMMAND_PRUNE
          // The exact parent slab already supplied the farther entry.

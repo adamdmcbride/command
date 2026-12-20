@@ -1,0 +1,517 @@
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -210,6 +210,7 @@
+    assert(job);
+ 
+    list_del(&job->list_link);
++   v3dv_release_images(job);
+ 
+    /* Cloned jobs don't make deep copies of the original jobs, so they don't
+     * own any of their resources. However, they do allocate clones of BO
+@@ -822,6 +823,8 @@
+    assert(!cmd_buffer || cmd_buffer->state.job != job);
+ 
+    job->type = type;
++   job->image_uses = job->borrowed_uses = NULL;
++   job->image_oom = false;
+ 
+    job->device = device;
+    job->cmd_buffer = cmd_buffer;
+@@ -1940,6 +1943,7 @@
+     * for creating the BCL.
+     */
+    *clone = *job;
++   clone->borrowed_uses = job->image_uses;
+    clone->is_clone = true;
+    clone->cmd_buffer = NULL;
+ 
+@@ -4340,6 +4344,16 @@
+          &set->layout->binding[i];
+       if (blayout->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+           blayout->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
++         continue;
++
++      /* The legacy linear copy only supports a stable singleton. The
++       * first array element may be absent or not in use at record time.
++       */
++      if (blayout->array_size != 1 ||
++          (set->layout->variable_binding == i + 1 && !set->variable_count) ||
++          (blayout->flags & (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
++                             VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
++                             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)))
+          continue;
+ 
+       struct v3dv_descriptor *desc = &set->descriptors[blayout->descriptor_index];
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -263,6 +263,9 @@
+     * execute our job.
+     */
+    struct set *bos;
++   struct v3dv_image_use *image_uses;
++   struct v3dv_image_use *borrowed_uses;
++   bool image_oom;
+    uint32_t bo_count;
+    uint64_t bo_handle_mask;
+ 
+@@ -349,6 +352,12 @@
+                    int32_t subpass_idx);
+ void v3dv_job_destroy(struct v3dv_job *job);
+ 
++void v3dv_track_image_binding(struct v3dv_job *, struct v3dv_descriptor_set *, uint32_t);
++void v3dv_merge_images(struct v3dv_job *, const struct v3dv_job *);
++void v3dv_release_images(struct v3dv_job *);
++bool v3dv_append_images(struct v3dv_device *, const struct v3dv_job *,
++                        uint32_t, uint32_t **, uint32_t *);
++
+ void v3dv_job_add_bo(struct v3dv_job *job, struct v3dv_bo *bo);
+ void v3dv_job_add_bo_unchecked(struct v3dv_job *job, struct v3dv_bo *bo);
+ 
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer_nested.cpp
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer_nested.cpp
+@@ -50,3 +50,101 @@
+    }
+    return true;
+ }
++
++/* Jobs may inherit bindless image uses from nested command buffers.
++ * Track the binding, never its record-time image view. A clone borrows
++ * the source list and owns any prefix merged into it during resume.
++ */
++#include "v3dv_descriptor_set.h"
++#include <cstdlib>
++
++struct v3dv_image_use {
++   v3dv_descriptor_set *set;
++   uint32_t binding;
++   v3dv_image_use *next;
++};
++
++extern "C" void
++v3dv_track_image_binding(v3dv_job *job, v3dv_descriptor_set *set, uint32_t binding)
++{
++   const auto type = set->layout->binding[binding].type;
++   if (type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
++       type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
++       type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
++      return;
++
++   for (auto *use = job->image_uses; use; use = use->next) {
++      if (use->set == set && use->binding == binding)
++         return;
++   }
++
++   auto *use = static_cast<v3dv_image_use *>(malloc(sizeof(v3dv_image_use)));
++   if (!use) {
++      job->image_oom = true;
++      return;
++   }
++   *use = {set, binding, job->image_uses};
++   job->image_uses = use;
++}
++
++extern "C" void
++v3dv_merge_images(v3dv_job *dst, const v3dv_job *src)
++{
++   dst->image_oom |= src->image_oom;
++   for (auto *use = src->image_uses; use; use = use->next)
++      v3dv_track_image_binding(dst, use->set, use->binding);
++}
++
++extern "C" void
++v3dv_release_images(v3dv_job *job)
++{
++   while (job->image_uses != job->borrowed_uses) {
++      auto *use = job->image_uses;
++      job->image_uses = use->next;
++      free(use);
++   }
++}
++
++/* Called under queue_mutex through the ioctl. A partially bound array can
++ * contain an unwritten slot or a view whose allocation has already gone.
++ * Never chase its image pointer or identify it by a reusable GEM handle.
++ * Updates to unrelated slots may run concurrently with this snapshot.
++ */
++extern "C" bool
++v3dv_append_images(v3dv_device *device, const v3dv_job *job,
++                   uint32_t skip, uint32_t **handles, uint32_t *n)
++{
++   if (job->image_oom)
++      return false;
++   uint64_t capacity = *n;
++   for (auto *use = job->image_uses; use; use = use->next) {
++      const auto *set = use->set;
++      const auto &binding = set->layout->binding[use->binding];
++      const uint32_t count = set->layout->variable_binding == use->binding + 1 ?
++                             set->variable_count : binding.array_size;
++      for (uint32_t i = 0; i < count; ++i) {
++         const auto &slot = set->descriptors[binding.descriptor_index + i];
++         for (unsigned p = 0; p < V3DV_MAX_PLANE_COUNT; ++p) {
++            const uint64_t id = __atomic_load_n(&slot.image_ids[p], __ATOMIC_ACQUIRE);
++            if (!id)
++               continue;
++            auto *mem = device->live_images[id % ARRAY_SIZE(device->live_images)];
++            while (mem && mem->image_id != id)
++               mem = mem->image_next;
++            if (!mem || mem->bo->handle == skip)
++               continue;
++            if (*n == capacity) {
++               capacity = capacity * 2 + 8;
++               if (capacity > UINT32_MAX || capacity > SIZE_MAX / sizeof(uint32_t))
++                  return false;
++               auto *grown = static_cast<uint32_t *>(realloc(*handles, capacity * sizeof(uint32_t)));
++               if (!grown)
++                  return false;
++               *handles = grown;
++            }
++            (*handles)[(*n)++] = mem->bo->handle;
++         }
++      }
++   }
++   return true;
++}
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -1018,6 +1018,9 @@
+    set->pool = pool;
+ 
+    set->layout = layout;
++   set->variable_count = var_array_size;
++   /* The linear pool can reuse storage after ResetDescriptorPool. */
++   memset(set->descriptors, 0, descriptor_count * sizeof(*set->descriptors));
+ 
+    /* FIXME: VK_EXT_descriptor_indexing introduces
+     * VARIABLE_DESCRIPTOR_LAYOUT_COUNT. That would affect the layout_size used
+@@ -1334,6 +1337,20 @@
+ 
+    void *desc_map = descriptor_bo_map(device, set,
+                                       binding_layout, array_index);
++
++   /* The image view itself can be gone by submission time for an unused
++    * slot. Publish only allocation identities, including disjoint planes.
++    */
++   if (image_required) {
++      const struct v3dv_image *image = iview && (!sampler_required || sampler) ?
++         (const struct v3dv_image *)iview->vk.image : NULL;
++      for (unsigned p = 0; p < V3DV_MAX_PLANE_COUNT; ++p) {
++         const struct v3dv_device_memory *mem =
++            image && p < image->plane_count ? image->planes[p].mem : NULL;
++         __atomic_store_n(&descriptor->image_ids[p], mem ? mem->image_id : 0,
++                          __ATOMIC_RELEASE);
++      }
++   }
+ 
+    if ((image_required && !iview) || (sampler_required && !sampler)) {
+       /* Multiplanar YCbCr descriptors require immutable samplers and a non-null
+@@ -1622,7 +1639,12 @@
+       dst_descriptor += copyset->dstArrayElement;
+ 
+       for (uint32_t j = 0; j < copyset->descriptorCount; j++) {
+-         *dst_descriptor = *src_descriptor;
++         memcpy(dst_descriptor, src_descriptor, offsetof(struct v3dv_descriptor, image_ids));
++         for (unsigned p = 0; p < V3DV_MAX_PLANE_COUNT; ++p) {
++            const uint64_t id = __atomic_load_n(&src_descriptor->image_ids[p],
++                                                __ATOMIC_ACQUIRE);
++            __atomic_store_n(&dst_descriptor->image_ids[p], id, __ATOMIC_RELEASE);
++         }
+          dst_descriptor++;
+          src_descriptor++;
+ 
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.h
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.h
+@@ -62,6 +62,7 @@
+ 
+       struct v3dv_buffer_view *buffer_view;
+    };
++   uint64_t image_ids[V3DV_MAX_PLANE_COUNT];
+ };
+ 
+ struct v3dv_descriptor_pool_entry
+@@ -118,6 +119,7 @@
+ 
+    /* Offset relative to the descriptor pool bo for this set */
+    uint32_t base_offset;
++   uint32_t variable_count;
+ 
+    /* The descriptors below can be indexed (set/binding) using the set_layout
+     */
+--- a/src/broadcom/vulkan/v3dv_device.c
++++ b/src/broadcom/vulkan/v3dv_device.c
+@@ -3214,6 +3214,16 @@
+    if (mem == NULL)
+       return;
+ 
++   if (mem->image_id) {
++      mtx_lock(&device->queue_mutex);
++      struct v3dv_device_memory **link =
++         &device->live_images[mem->image_id % ARRAY_SIZE(device->live_images)];
++      while (*link != mem)
++         link = &(*link)->image_next;
++      *link = mem->image_next;
++      mtx_unlock(&device->queue_mutex);
++   }
++
+    if (mem->bo->map)
+       device_unmap(device, mem);
+ 
+@@ -3280,6 +3290,7 @@
+    mem->is_for_wsi = false;
+    mem->cached_dmabuf_fd = -1;
+    mem->cached_memfd = -1;
++   mem->image_id = 0;
+ 
+    const struct wsi_memory_allocate_info *wsi_info = NULL;
+    const VkImportMemoryFdInfoKHR *fd_info = NULL;
+@@ -3376,6 +3387,16 @@
+       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    }
+ 
++   if (!host_only && mem->bo) {
++      mtx_lock(&device->queue_mutex);
++      mem->image_id = ++device->next_image_id;
++      struct v3dv_device_memory **head =
++         &device->live_images[mem->image_id % ARRAY_SIZE(device->live_images)];
++      mem->image_next = *head;
++      *head = mem;
++      mtx_unlock(&device->queue_mutex);
++   }
++
+    /* If this memory can be used via VK_KHR_buffer_device_address then we
+     * will need to manually add the BO to any job submit that makes use of
+     * VK_KHR_buffer_device_address, since such jobs may produce buffer
+--- a/src/broadcom/vulkan/v3dv_device.h
++++ b/src/broadcom/vulkan/v3dv_device.h
+@@ -455,6 +455,9 @@
+    struct v3dv_bo *clock_bo;
+ 
+    void *device_address_mem_ctx;
++   /* Non-owning allocation identities, protected by queue_mutex. */
++   uint64_t next_image_id;
++   struct v3dv_device_memory *live_images[256];
+    struct util_dynarray device_address_bo_list; /* Array of struct v3dv_bo * */
+ };
+ 
+@@ -471,6 +474,8 @@
+    const VkMemoryType *type;
+    bool is_for_wsi;
+    bool is_for_device_address;
++   uint64_t image_id;
++   struct v3dv_device_memory *image_next;
+    /* V3DV_MEMORY_TYPE_GPU_CACHED: the udmabuf and its memfd, else -1. */
+    int cached_dmabuf_fd;
+    int cached_memfd;
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -731,6 +731,7 @@
+    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
++   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_SAMPLER:
+       /* Only the dynamically selected element must be provided. Do not
+        * reserve record-time slots for the other array elements. */
+--- a/src/broadcom/vulkan/v3dv_queue.c
++++ b/src/broadcom/vulkan/v3dv_queue.c
+@@ -686,7 +686,7 @@
+  * and the outer CPU operation already holds its count buffer.
+  */
+ static bool
+-indirect_collect(struct v3dv_device *device, const struct v3dv_job *csd,
++collect_job_handles(struct v3dv_device *device, const struct v3dv_job *csd,
+                  uint32_t count_handle, uint32_t **result, uint32_t *count)
+ {
+    const bool address = csd->uses_buffer_device_address;
+@@ -722,7 +722,11 @@
+       }
+       handles[n++] = bo->handle;
+    }
+-   if (address && n > 1) {
++   if (!v3dv_append_images(device, csd, count_handle, &handles, &n)) {
++      free(handles);
++      return false;
++   }
++   if ((address || csd->image_uses) && n > 1) {
+       qsort(handles, n, sizeof(*handles), indirect_handle_compare);
+       uint32_t unique = 1;
+       for (uint32_t i = 1; i < n; i++) {
+@@ -745,12 +749,12 @@
+                 uint32_t count_handle, struct drm_v3d_submit_cpu *submit,
+                 struct drm_v3d_indirect_csd *indirect, int *ret)
+ {
+-   const bool address = csd->uses_buffer_device_address;
++   const bool address = csd->uses_buffer_device_address || csd->image_uses;
+    if (address)
+       mtx_lock(&device->queue_mutex);
+    uint32_t *handles;
+    uint32_t count;
+-   bool ok = indirect_collect(device, csd, count_handle, &handles, &count);
++   bool ok = collect_job_handles(device, csd, count_handle, &handles, &count);
+    if (ok) {
+       indirect->submit.bo_handle_count = count;
+       indirect->submit.bo_handles = (uintptr_t)(void *)handles;
+@@ -844,22 +848,6 @@
+       return vk_queue_set_lost(&queue->vk, "V3D_SUBMIT_CPU failed: %m");
+ 
+    return VK_SUCCESS;
+-}
+-
+-static inline void
+-job_add_device_address_bos(struct v3dv_job *job, struct v3dv_queue *queue)
+-{
+-   if (!job->uses_buffer_device_address)
+-      return;
+-
+-   struct v3dv_device *device = queue->device;
+-
+-   mtx_lock(&device->queue_mutex);
+-   util_dynarray_foreach(&device->device_address_bo_list,
+-                         struct v3dv_bo *, bo) {
+-      v3dv_job_add_bo(job, *bo);
+-   }
+-   mtx_unlock(&device->queue_mutex);
+ }
+ 
+ static VkResult
+@@ -899,23 +887,6 @@
+    if (job->tmu_dirty_rcl)
+       submit.flags |= DRM_V3D_SUBMIT_CL_FLUSH_CACHE;
+ 
+-   /* If the job uses VK_KHR_buffer_device_address we need to ensure all
+-    * buffers flagged with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+-    * are included.
+-    */
+-   job_add_device_address_bos(job, queue);
+-
+-   submit.bo_handle_count = job->bo_count;
+-   uint32_t *bo_handles =
+-      (uint32_t *) malloc(sizeof(uint32_t) * submit.bo_handle_count);
+-   uint32_t bo_idx = 0;
+-   set_foreach(job->bos, entry) {
+-      struct v3dv_bo *bo = (struct v3dv_bo *)entry->key;
+-      bo_handles[bo_idx++] = bo->handle;
+-   }
+-   assert(bo_idx == submit.bo_handle_count);
+-   submit.bo_handles = (uintptr_t)(void *)bo_handles;
+-
+    submit.perfmon_id = job->perf ?
+       job->perf->kperfmon_ids[counter_pass_idx] : 0;
+    mtx_lock(&device->queue_mutex);
+@@ -962,7 +933,6 @@
+    enum v3d_queue wait_stage = needs_rcl_sync ? V3D_RENDER : V3D_BIN;
+    if (!set_multisync(&ms, sync_info, NULL, 0, NULL, queue, job,
+                      V3DV_QUEUE_CL, V3DV_QUEUE_CL, wait_stage)) {
+-      free(bo_handles);
+       return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 
+@@ -973,12 +943,27 @@
+    submit.in_sync_rcl = 0;
+    submit.in_sync_bcl = 0;
+    submit.out_sync = 0;
++
++   const bool lock = job->uses_buffer_device_address || job->image_uses;
++   if (lock)
++      mtx_lock(&device->queue_mutex);
++   uint32_t *bo_handles, handle_count;
++   if (!collect_job_handles(device, job, 0, &bo_handles, &handle_count)) {
++      if (lock)
++         mtx_unlock(&device->queue_mutex);
++      v3d_multisync_free(&ms);
++      return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   submit.bo_handles = (uintptr_t)(void *)bo_handles;
++   submit.bo_handle_count = handle_count;
+ 
+    v3dv_clif_dump(device, job, &submit);
+    submit.flags = v3d_priority_apply(submit.flags, queue->submit_flags);
+    int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CL, &submit);
+ 
+    static bool warned = false;
++   if (lock)
++      mtx_unlock(&device->queue_mutex);
+    if (ret && !warned) {
+       mesa_loge("Draw call returned %s. Expect corruption.\n",
+                 strerror(errno));
+@@ -1043,24 +1028,8 @@
+    MESA_TRACE_FUNC();
+    struct v3dv_device *device = queue->device;
+ 
+-   struct drm_v3d_submit_csd *submit = &job->csd.submit;
+-
+-   /* If the job uses VK_KHR_buffer_device_address we need to ensure all
+-    * buffers flagged with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+-    * are included.
+-    */
+-   job_add_device_address_bos(job, queue);
+-
+-   submit->bo_handle_count = job->bo_count;
+-   uint32_t *bo_handles =
+-      (uint32_t *) malloc(sizeof(uint32_t) * MAX2(4, submit->bo_handle_count * 2));
+-   uint32_t bo_idx = 0;
+-   set_foreach(job->bos, entry) {
+-      struct v3dv_bo *bo = (struct v3dv_bo *)entry->key;
+-      bo_handles[bo_idx++] = bo->handle;
+-   }
+-   assert(bo_idx == submit->bo_handle_count);
+-   submit->bo_handles = (uintptr_t)(void *)bo_handles;
++   struct drm_v3d_submit_csd snapshot = job->csd.submit;
++   struct drm_v3d_submit_csd *submit = &snapshot;
+ 
+    /* Replace single semaphore settings whenever our kernel-driver supports
+     * multiple semaphore extension.
+@@ -1083,11 +1052,26 @@
+    device->last_perfmon_id = submit->perfmon_id;
+    mtx_unlock(&device->queue_mutex);
+ 
++   const bool lock = job->uses_buffer_device_address || job->image_uses;
++   if (lock)
++      mtx_lock(&device->queue_mutex);
++   uint32_t *bo_handles, handle_count;
++   if (!collect_job_handles(device, job, 0, &bo_handles, &handle_count)) {
++      if (lock)
++         mtx_unlock(&device->queue_mutex);
++      v3d_multisync_free(&ms);
++      return vk_error(device->instance, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   submit->bo_handles = (uintptr_t)(void *)bo_handles;
++   submit->bo_handle_count = handle_count;
++
+    submit->flags = v3d_priority_apply(submit->flags, queue->submit_flags);
+ 
+    int ret = v3d_ioctl(device->fd, DRM_IOCTL_V3D_SUBMIT_CSD, submit);
+ 
+    static bool warned = false;
++   if (lock)
++      mtx_unlock(&device->queue_mutex);
+    if (ret && !warned) {
+       mesa_loge("Compute dispatch returned %s. Expect corruption.\n",
+                 strerror(errno));
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -856,6 +856,7 @@
+             descriptor_state->descriptor_sets[set_idx] : NULL;
+          if (set && set->pool->bo && binding < set->layout->binding_count) {
+             v3dv_job_add_bo(job, set->pool->bo);
++            v3dv_track_image_binding(job, set, binding);
+             cl_aligned_u32(&uniforms, set->pool->bo->offset + set->base_offset +
+                            set->layout->binding[binding].descriptor_offset);
+          } else {
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -2460,6 +2460,7 @@
+             }
+ 
+             /* Make sure our primary job has all required BO references */
++            v3dv_merge_images(primary_job, secondary_job);
+             set_foreach(secondary_job->bos, entry) {
+                struct v3dv_bo *bo = (struct v3dv_bo *)entry->key;
+                v3dv_job_add_bo(primary_job, bo);
+@@ -3636,6 +3637,7 @@
+    uint8_t *rewrite_addr = (uint8_t *) suspend->suspend_branch_inst_ptr;
+    cl_packet_pack(BRANCH)(NULL, rewrite_addr, &branch);
+ 
++   v3dv_merge_images(first_suspend, resume);
+    set_foreach(resume->bos, entry) {
+       struct v3dv_bo *bo = (void *)entry->key;
+       v3dv_job_add_bo(first_suspend, bo);

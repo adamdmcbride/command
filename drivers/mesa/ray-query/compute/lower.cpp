@@ -763,8 +763,9 @@ W gatherQuery(const U *words,size_t count,uint64_t address) {
 // consecutive X-major invocations then cover a 4 by 2 footprint.
 // The alternative moves whole workgroups. Both leave ragged edges safe.
 // Only transform shaders whose entire logical launch identity is known.
-W coherentQueries(const U *words, size_t count, bool groups, bool vertical) {
-    if(groups && vertical)return {};
+W coherentQueries(const U *words, size_t count, QueryTile layout) {
+    const bool vertical=layout==QueryTile::Vertical;
+    const bool groups=layout==QueryTile::Groups||layout==QueryTile::Nested;
     Code code=parse(words,count);
     Link l{words[3]};
     U global=0, width=0, height=0, vector=0, entry=0, grid=0;
@@ -877,8 +878,19 @@ W coherentQueries(const U *words, size_t count, bool groups, bool vertical) {
                 swap=expr(SpvOpBitwiseAnd,expr(SpvOpBitwiseXor,
                     expr(SpvOpShiftRightLogical,x,l.index(sx)),y),l.index(vertical?3:1));
             }
-            U nx=expr(SpvOpBitwiseXor,x,expr(SpvOpShiftLeftLogical,swap,l.index(sx)));
-            U ny=expr(SpvOpBitwiseXor,y,sy?expr(SpvOpShiftLeftLogical,swap,l.index(sy)):swap);
+            U dx=expr(SpvOpShiftLeftLogical,swap,l.index(sx));
+            U dy=sy?expr(SpvOpShiftLeftLogical,swap,l.index(sy)):swap;
+            if(layout==QueryTile::Nested){
+                // The group swap touches only bits above the local ID.
+                // A second, disjoint 4x2 lane swap remains valid even when
+                // an incomplete strip makes the group permutation identity.
+                U bit=expr(SpvOpBitwiseAnd,expr(SpvOpBitwiseXor,
+                    expr(SpvOpShiftRightLogical,x,l.index(2)),y),l.index(1));
+                dx=expr(SpvOpBitwiseOr,dx,expr(SpvOpShiftLeftLogical,bit,l.index(2)));
+                dy=expr(SpvOpBitwiseOr,dy,bit);
+            }
+            U nx=expr(SpvOpBitwiseXor,x,dx);
+            U ny=expr(SpvOpBitwiseXor,y,dy);
             U z=expr(SpvOpCompositeExtract,raw,2), coord=v[3]==global?v[2]:l.fresh();
             body.push_back(ins(SpvOpCompositeConstruct,{vector,coord,nx,ny,z}));
             if(v[3]!=global)body.push_back(ins(SpvOpVectorExtractDynamic,{scalar,v[2],coord,fields.at(v[3])}));
@@ -915,8 +927,9 @@ int main(int argc,char **argv) try {
     const bool history=mode=="temporal"||mode=="both"||mode=="group-history";
     if(history)argc=3;
     bool groups=mode=="groups"||mode=="group-history";
-    if(mode=="coherent"||mode=="both"||mode=="vertical"||groups){
-        auto mapped=coherentQueries(w.data(),w.size(),groups,mode=="vertical");
+    if(mode=="coherent"||mode=="both"||mode=="vertical"||mode=="nested"||groups){
+        auto mapped=coherentQueries(w.data(),w.size(),mode=="nested"?QueryTile::Nested:
+            groups?QueryTile::Groups:mode=="vertical"?QueryTile::Vertical:QueryTile::Lanes);
         if(!mapped.empty())w.swap(mapped);
         argc=3;
     }

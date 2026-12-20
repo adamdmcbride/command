@@ -1,0 +1,109 @@
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index a8a48f6..56c0720 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1653,16 +1653,6 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         if (!indirect && (!draws[0].count || !info->instance_count))
+            return;
+ 
+-        struct v3d_context *yuv_v3d = v3d_context(pctx);
+-        v3d_yuv_before_draw(pctx, &yuv_v3d->yuv, yuv_v3d->blitter->running);
+-        bool pls_installed;
+-        if (!v3d_pls_before_draw(pctx, &yuv_v3d->pls, &yuv_v3d->framebuffer,
+-                                 yuv_v3d->prog.bind_fs && yuv_v3d->prog.bind_fs->uses_pls,
+-                                 &pls_installed))
+-                return;
+-        if (pls_installed)
+-                yuv_v3d->dirty |= V3D_DIRTY_BLEND;
+-
+         /* Transform feedback supplies the vertex count only. The CPU
+          * instance count remains authoritative, unlike a command buffer. */
+         if (indirect && !indirect->buffer &&
+@@ -1673,6 +1663,20 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         if (v3d_blackhole(v3d))
+                 return;
+ 
++        if ((v3d->yuv.luma || v3d->yuv.pending) &&
++            (!v3d->blitter->running || !v3d->blend ||
++             v3d->blend->base.rt[0].colormask))
++                v3d_yuv_before_draw(pctx, &v3d->yuv, v3d->blitter->running);
++
++        if (v3d->prog.bind_fs && v3d->prog.bind_fs->uses_pls) {
++                bool installed;
++                if (!v3d_pls_before_draw(pctx, &v3d->pls, &v3d->framebuffer,
++                                          true, &installed))
++                        return;
++                if (installed)
++                        v3d->dirty |= V3D_DIRTY_BLEND;
++        }
++
+         /* A GS writing gl_Layer itself (driver layered clears) keeps its
+          * own path; application GS/TCS/TES are replayed per view
+          * (EXT_multiview_tessellation_geometry_shader). */
+@@ -2760,10 +2764,11 @@ v3d_tlb_clear(struct v3d_job *job, unsigned buffers,
+                  *   performed on the clear color."
+                  */
+                 union pipe_color_union yuv_color;
++                const union pipe_color_union *clear = color;
++                if (i == 1 && v3d->yuv.luma)
++                        clear = v3d_yuv_clear_color(&v3d->yuv, i, color, &yuv_color);
+                 union pipe_color_union clamped_color =
+-                        util_clamp_color(psurf->format,
+-                                         v3d_yuv_clear_color(&v3d->yuv, i, color,
+-                                                             &yuv_color));
++                        util_clamp_color(psurf->format, clear);
+ 
+                 if (v3d->swap_color_rb & (1 << i)) {
+                         union pipe_color_union orig_color = clamped_color;
+@@ -3000,9 +3005,10 @@ v3d_clear(struct pipe_context *pctx, unsigned buffers,
+                 return;
+         }
+ #endif
+-        buffers = v3d_yuv_before_clear(pctx, &v3d->yuv, v3d->blitter->running,
+-                                       buffers, color_clear_mask,
+-                                       scissor_state != NULL);
++        if (v3d->yuv.pending || (v3d->yuv.luma && (buffers & PIPE_CLEAR_COLOR0)))
++                buffers = v3d_yuv_before_clear(pctx, &v3d->yuv, v3d->blitter->running,
++                                               buffers, color_clear_mask,
++                                               scissor_state != NULL);
+         struct v3d_job *job = v3d_get_job_for_fbo(v3d);
+ 
+         /* If the clear call reaches the drives implies that rasterizer
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+index a1e4a9c..dc876f5 100644
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -557,13 +557,14 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                 }
+         }
+ 
++        const uint32_t pls_mask = (v3d->dirty & V3D_DIRTY_BLEND) && v3d->pls.res ?
++                v3d_pls_rt_mask(&v3d->pls, &v3d->framebuffer) : 0;
+         if (v3d->dirty & V3D_DIRTY_BLEND) {
+                 struct v3d_blend_state *blend = v3d->blend;
+ 
+                 if (blend->blend_enables && !blend->use_software && !v3d->framebuffer_soft_blend) {
+                         cl_emit(&job->bcl, BLEND_ENABLES, enables) {
+-                                enables.mask = blend->blend_enables &
+-                                               ~v3d_pls_rt_mask(&v3d->pls, &v3d->framebuffer);
++                                enables.mask = blend->blend_enables & ~pls_mask;
+                         }
+ 
+                         const uint32_t max_rts =
+@@ -612,11 +613,12 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                 cl_emit(&job->bcl, COLOR_WRITE_MASKS, mask) {
+                         for (int i = 0; i < max_rts; i++) {
+                                 int rt = blend->independent_blend_enable ? i : 0;
+-                                int rt_mask = v3d_yuv_rt_colormask(&v3d->yuv, i,
+-                                                                   blend->rt[0].colormask,
+-                                                                   blend->rt[rt].colormask);
++                                int rt_mask = blend->rt[rt].colormask;
++                                if (i == 1 && v3d->yuv.luma)
++                                        rt_mask = v3d_yuv_rt_colormask(&v3d->yuv, i,
++                                                                       blend->rt[0].colormask, rt_mask);
+ 
+-                                if (v3d_pls_rt_mask(&v3d->pls, &v3d->framebuffer) & (1 << i))
++                                if (pls_mask & (1u << i))
+                                         rt_mask = 0xf; /* pixel local storage: never masked */
+                                 mask.mask |= translate_colormask(v3d, rt_mask,
+                                                                  i) << (4 * i);

@@ -16,6 +16,10 @@ struct Preview {
     // Single-queue readback waits for completion before the next use.
     // Pre-record one copy per image, with no per-frame pool reset.
     std::vector<VkCommandBuffer> commands;
+    // One pending host read, one WSI wait semaphore per swapchain image.
+    VkFence copied{};
+    std::vector<VkSemaphore> ready;
+    bool pending = false;
     std::vector<xcb_void_cookie_t> cookies;
     bool batch = false;
 #ifdef COMMAND_X11_SHM
@@ -23,6 +27,20 @@ struct Preview {
     xcb_gcontext_t gc{};
     uint32_t *shared=nullptr;
     size_t length=0;
+    size_t mappedBytes=0;
+    uint32_t stride=0, slot=0;
+    bool deferCheck=false, reading=false;
+    using GraphRate = uint32_t (*)();
+    GraphRate graphRate = nullptr;
+    command_pacing::PreviewPhase phase;
+    struct Post { int64_t ns, cpu; uint32_t rate; };
+    std::vector<Post> posts;
+    struct WakeSample { unsigned index; long voluntary, preempted; };
+    std::vector<WakeSample> switches;
+    bool audit=false;
+    std::vector<uint64_t> checksums;
+    xcb_void_cookie_t put{};
+    xcb_get_geometry_cookie_t consumed{};
 #endif
     int16_t x = 0, y = 0;
     bool rgba = false, matched = false;
@@ -47,7 +65,25 @@ static bool checkedPreview(xcb_connection_t *x,xcb_void_cookie_t cookie) {
     std::free(error);
     return false;
 }
-bool attachPreview(Preview &s) {
+// A reply following the put proves the server is finished with our segment.
+// Send both requests together and wait only before reuse or teardown.
+bool finishPreviewRead(Preview &s) {
+    if (!s.reading) return true;
+    auto *x = s.target.connection;
+    auto *reply = xcb_get_geometry_reply(x, s.consumed, nullptr);
+    const bool complete = reply != nullptr;
+    std::free(reply);
+    s.reading = false;
+    if (!checkedPreview(x, s.put) || !complete) return previewError("preview_shm_finish");
+    return true;
+}
+bool previewImport = false;
+bool pacePost = adaptive && !ramp && period == 1 && want("COMMAND_QUERY_PACE_POST");
+bool sleepBeforeFence = pacePost && want("COMMAND_QUERY_COALESCE_WAITS");
+uint64_t fenceSleeps = 0;
+bool earlyCopy = want("COMMAND_QUERY_PREVIEW_EARLY_COPY");
+uint64_t overlappedCopies = 0;
+bool attachPreview(Preview &s, size_t allocation = 0) {
     auto *x=s.target.connection;
     auto *v=xcb_shm_query_version_reply(x,xcb_shm_query_version(x),nullptr);
     if(!v)return false;
@@ -56,7 +92,8 @@ bool attachPreview(Preview &s) {
     if(!capable)return false;
     int fd=memfd_create("command-preview",MFD_CLOEXEC);
     if(fd<0)return false;
-    size_t bytes=size_t(s.size.width)*s.size.height*4;
+    const size_t length=size_t(s.size.width)*s.size.height*4;
+    const size_t bytes=allocation ? allocation : length;
     if(ftruncate(fd,off_t(bytes))){::close(fd);return false;}
     auto *mapping=mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
     if(mapping==MAP_FAILED){::close(fd);return false;}
@@ -72,24 +109,107 @@ bool attachPreview(Preview &s) {
         munmap(mapping,bytes);
         return false;
     }
-    s.segment=seg;s.gc=gc;s.shared=static_cast<uint32_t*>(mapping);s.length=bytes;
+    s.segment=seg;s.gc=gc;s.shared=static_cast<uint32_t*>(mapping);s.length=length;s.mappedBytes=bytes;
     return true;
+}
+
+// Let the transfer land directly in a read-only X server attachment. Each
+// swapchain image owns a slice. Keep the CPU copy for unsupported imports,
+// channel conversion, large swapchains and noncoherent memory.
+bool importPreview(VkDevice d, Preview &s, VkBufferCreateInfo info) {
+    auto external = INST(GetPhysicalDeviceExternalBufferProperties);
+    auto properties = INST(GetPhysicalDeviceProperties2);
+    auto hostTypes = DEV(GetMemoryHostPointerPropertiesEXT);
+    if (!external || !properties || !hostTypes || s.rgba || !s.matched) return false;
+    constexpr auto host = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkPhysicalDeviceExternalBufferInfo request{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+    request.handleType=host;
+    request.usage=info.usage;
+    VkExternalBufferProperties support{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    external(active->card,&request,&support);
+    auto flags=support.externalMemoryProperties.externalMemoryFeatures;
+    if (!(flags & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) ||
+        (flags & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT)) return false;
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 device{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,&limits};
+    properties(active->card,&device);
+    const auto alignment=limits.minImportedHostPointerAlignment;
+    if (!alignment || alignment > uint64_t(getpagesize())) return false;
+    const auto stride=(info.size + 4095) & ~VkDeviceSize(4095);
+    constexpr VkDeviceSize budget=64u<<20;
+    if (!stride || s.images.size()>budget/stride) return false;
+    info.size=stride*s.images.size();
+    VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    ext.handleTypes=host;
+    info.pNext=&ext;
+    VkBuffer buffer{};
+    if (DEV(CreateBuffer)(d,&info,nullptr,&buffer)) return false;
+    VkMemoryRequirements mr{};
+    DEV(GetBufferMemoryRequirements)(d,buffer,&mr);
+    VkMemoryHostPointerPropertiesEXT types{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    VkImportMemoryHostPointerInfoEXT importInfo{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+    importInfo.handleType=host;
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,&importInfo};
+    alloc.allocationSize=(mr.size + alignment-1) & ~(alignment-1);
+    if (alloc.allocationSize<=budget && attachPreview(s,alloc.allocationSize) &&
+        hostTypes(d,host,s.shared,&types)==VK_SUCCESS) {
+        importInfo.pHostPointer=s.shared;
+        VkPhysicalDeviceMemoryProperties mem;
+        INST(GetPhysicalDeviceMemoryProperties)(active->card,&mem);
+        constexpr auto need=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (uint32_t i=0;i<mem.memoryTypeCount;i++) {
+            if (!(types.memoryTypeBits & mr.memoryTypeBits & (1u<<i)) ||
+                (mem.memoryTypes[i].propertyFlags & need)!=need) continue;
+            alloc.memoryTypeIndex=i;
+            VkDeviceMemory memory{};
+            if (DEV(AllocateMemory)(d,&alloc,nullptr,&memory)) continue;
+            if (DEV(BindBufferMemory)(d,buffer,memory,0)==VK_SUCCESS) {
+                s.buffer=buffer;
+                s.memory=memory;
+                s.stride=uint32_t(stride);
+                return true;
+            }
+            DEV(FreeMemory)(d,memory,nullptr);
+        }
+    }
+    DEV(DestroyBuffer)(d,buffer,nullptr);
+    return false;
 }
 #endif
 
 void releasePreview(VkDevice d) {
 
     auto &s = preview;
+    if (s.copied) {
+        if (DEV(DeviceWaitIdle)(d) != VK_SUCCESS)
+            previewError("preview_drain");
+        else if (s.pending && !previewFailed)
+            showPreview(s);
+        for (auto wait : s.ready)
+            if (wait) DEV(DestroySemaphore)(d, wait, nullptr);
+        DEV(DestroyFence)(d, s.copied, nullptr);
+    }
     if (s.chain)
         record("preview_close frames=%u", s.frames);
 #ifdef COMMAND_X11_SHM
     if(s.shared){
         auto *x=s.target.connection;
+        finishPreviewRead(s);
+        unsigned index = 0;
+        for (const auto &post : s.posts)
+            record("window_post n=%u ns=%lld cpu_ns=%lld hz=%u", ++index,
+                   (long long)post.ns, (long long)post.cpu, post.rate);
+        for (const auto &sample : s.switches)
+            record("window_switches n=%u voluntary=%ld preempted=%ld",
+                   sample.index,sample.voluntary,sample.preempted);
+        index=0;
+        for (auto value : s.checksums)
+            record("window_rgb n=%u checksum=%016llx",++index,(unsigned long long)value);
         auto freeGC=xcb_free_gc_checked(x,s.gc);
         auto detach=xcb_shm_detach_checked(x,s.segment);
         bool ok=checkedPreview(x,freeGC);
         ok=checkedPreview(x,detach)&&ok;
-        if(munmap(s.shared,s.length)||!ok)previewError("preview_shm_release");
+        if(!ok)previewError("preview_shm_release");
         record("preview_shm_closed frames=%u",s.frames);
     }
 #endif
@@ -108,6 +228,9 @@ void releasePreview(VkDevice d) {
     if (s.mapped) DEV(UnmapMemory)(d, s.memory);
     if (s.buffer) DEV(DestroyBuffer)(d, s.buffer, nullptr);
     if (s.memory) DEV(FreeMemory)(d, s.memory, nullptr);
+#ifdef COMMAND_X11_SHM
+    if (s.shared && munmap(s.shared,s.mappedBytes)) previewError("preview_shm_unmap");
+#endif
     s = {};
 }
 
@@ -144,12 +267,20 @@ bool preparePreview(VkDevice d, const VkSwapchainCreateInfoKHR &ci, VkSwapchainK
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = VkDeviceSize(s.size.width) * s.size.height * 4;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (DEV(CreateBuffer)(d, &bi, nullptr, &s.buffer)) return previewError("preview_buffer");
-    VkMemoryRequirements mr{};
-    DEV(GetBufferMemoryRequirements)(d, s.buffer, &mr);
-    if (!allocate(mr, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, s.memory) ||
-        DEV(BindBufferMemory)(d, s.buffer, s.memory, 0) ||
-        DEV(MapMemory)(d, s.memory, 0, bi.size, 0, &s.mapped)) return previewError("preview_memory");
+#ifdef COMMAND_X11_SHM
+    if (previewImport) {
+        bool imported=importPreview(d,s,bi);
+        record("preview_import=%u stride=%u",unsigned(imported),s.stride);
+    }
+#endif
+    if (!s.buffer) {
+        if (DEV(CreateBuffer)(d, &bi, nullptr, &s.buffer)) return previewError("preview_buffer");
+        VkMemoryRequirements mr{};
+        DEV(GetBufferMemoryRequirements)(d, s.buffer, &mr);
+        if (!allocate(mr, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, s.memory) ||
+            DEV(BindBufferMemory)(d, s.buffer, s.memory, 0) ||
+            DEV(MapMemory)(d, s.memory, 0, bi.size, 0, &s.mapped)) return previewError("preview_memory");
+    }
     VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pi.queueFamilyIndex = family;
     if (DEV(CreateCommandPool)(d, &pi, nullptr, &s.pool)) return previewError("preview_pool");
@@ -168,11 +299,33 @@ bool preparePreview(VkDevice d, const VkSwapchainCreateInfoKHR &ci, VkSwapchainK
         if (!recordPreview(s, i)) return false;
 #ifdef COMMAND_X11_SHM
     if(want("COMMAND_QUERY_PREVIEW_SHM") && s.matched){
-        bool attached=attachPreview(s);
+        bool attached=s.shared || attachPreview(s);
+        s.deferCheck=attached && want("COMMAND_QUERY_PREVIEW_DEFER_CHECK");
+        if (s.deferCheck && want("COMMAND_QUERY_GRAPH_PACING")) {
+            s.graphRate = reinterpret_cast<Preview::GraphRate>(
+                    dlsym(RTLD_DEFAULT, "command_studio_present_hz_v1"));
+            record("preview_graph_clock=%u", unsigned(s.graphRate != nullptr));
+            if (pacePost && s.graphRate) record("preview_thermal_clock=1");
+        }
+        if (meter && attached) s.posts.reserve(4096);
+        s.audit=attached && want("COMMAND_QUERY_PREVIEW_AUDIT");
+        if(s.deferCheck)record("preview_deferred_check=1");
         record("preview_shm attached=%u size=%zu rgba=%u",unsigned(attached),s.length,unsigned(s.rgba));
     }
 #endif
     s.batch = want("COMMAND_QUERY_PREVIEW_BATCH");
+    if (want("COMMAND_QUERY_PREVIEW_PIPELINE") && !s.timings &&
+        !active->historyAddress && !active->counts && s.matched) {
+        VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (DEV(CreateFence)(d, &fence, nullptr, &s.copied))
+            return previewError("preview_fence");
+        s.ready.resize(n);
+        VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        for (auto &wait : s.ready)
+            if (DEV(CreateSemaphore)(d, &sem, nullptr, &wait))
+                return previewError("preview_semaphore");
+        record("preview_pipeline images=%u", n);
+    }
     record("preview_copies=%u batched=%u", n, unsigned(s.batch));
     return true;
 }
@@ -196,6 +349,9 @@ bool recordPreview(Preview &s, uint32_t index) {
     DEV(CmdPipelineBarrier)(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                             0, 0, nullptr, 0, nullptr, 1, &b);
     VkBufferImageCopy region{};
+#ifdef COMMAND_X11_SHM
+    region.bufferOffset=VkDeviceSize(s.stride)*index;
+#endif
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {s.size.width, s.size.height, 1};
     DEV(CmdCopyImageToBuffer)(cb, b.image, b.newLayout, s.buffer, 1, &region);
@@ -214,9 +370,10 @@ bool recordPreview(Preview &s, uint32_t index) {
     return true;
 }
 
-// All producers must be on the presenting queue. Preserve the original
-// presentation waits. Each copy completes before the actual present call.
-bool displayPreview(VkQueue q, const VkPresentInfoKHR &info) {
+// All producers must be on the presenting queue. The copy consumes the
+// original waits and signals WSI. Read its pixels one frame later so CPU
+// recording of the next frame can overlap GPU work on this one.
+bool displayPreview(VkQueue q, VkPresentInfoKHR &info, PostWait &post) {
     auto &s = preview;
     auto d = active->device;
     if (info.swapchainCount != 1 || info.pSwapchains[0] != s.chain ||
@@ -226,9 +383,82 @@ bool displayPreview(VkQueue q, const VkPresentInfoKHR &info) {
     if (!expected || q != expected) return previewError("preview_queue");
     if (meter) copyStart = Clock::now();
     auto cb = s.commands[info.pImageIndices[0]];
+    const bool pipelined = s.copied && !info.pNext && info.waitSemaphoreCount <= 32;
+#ifdef COMMAND_X11_SHM
+    // A previous X request can still be reading the destination slice.
+    // Submit before the display wait only with distinct imported slices
+    // and after the server has acknowledged that older request.
+    const bool overlap = earlyCopy && pipelined && s.pending && s.stride && s.deferCheck &&
+                         s.slot != info.pImageIndices[0];
+#endif
     VkSubmitInfo send{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     send.commandBufferCount = 1;
     send.pCommandBuffers = &cb;
+    if (s.copied && s.pending) {
+#ifdef COMMAND_X11_SHM
+        // Use one timed sleep while the previous readback completes.
+        // Never bypass the fence, the X acknowledgement, or the final
+        // rate and supervisor checks. Early submission has its own policy.
+        if (sleepBeforeFence && pipelined && !earlyCopy && s.stride && s.deferCheck &&
+            s.graphRate && s.phase.last) {
+            const auto hz = s.graphRate();
+            if (hz && hz == s.phase.rate && hz <= 1000) {
+                const auto delay = frameDelay();
+                const auto now = Clock::now();
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+                const auto wake = s.phase.beforeFence(ns, hz, delay);
+                if (wake > ns) {
+                    std::this_thread::sleep_until(now + std::chrono::nanoseconds(wake - ns));
+                    if (meter) post.beforeFence = Clock::now() - now;
+                    ++fenceSleeps;
+                }
+            }
+        }
+#endif
+        if (DEV(WaitForFences)(d, 1, &s.copied, VK_TRUE, UINT64_MAX) ||
+            DEV(ResetFences)(d, 1, &s.copied))
+            return previewError("preview_wait");
+        s.pending = false;
+        if (meter) copyEnd = Clock::now();
+#ifdef COMMAND_X11_SHM
+        if (overlap) {
+            if (!finishPreviewRead(s)) return false;
+        } else
+#endif
+        if (!showPreview(s, &post)) return false;
+    }
+#ifdef COMMAND_X11_SHM
+    // Only a repeated slot can race the server read just queued above.
+    // The next show always drains that read before it starts a new put.
+    if (s.stride && s.slot==info.pImageIndices[0] && !finishPreviewRead(s)) return false;
+    if (!overlap) s.slot=info.pImageIndices[0];
+#endif
+    if (pipelined) {
+        if (meter && copyEnd < copyStart) copyEnd = Clock::now();
+        std::array<VkPipelineStageFlags, 32> stages;
+        stages.fill(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        send.waitSemaphoreCount = info.waitSemaphoreCount;
+        send.pWaitSemaphores = info.pWaitSemaphores;
+        send.pWaitDstStageMask = stages.data();
+        send.signalSemaphoreCount = 1;
+        send.pSignalSemaphores = &s.ready[info.pImageIndices[0]];
+        if (DEV(QueueSubmit)(q, 1, &send, s.copied))
+            return previewError("preview_submit");
+        s.pending = true;
+        info.waitSemaphoreCount = 1;
+        info.pWaitSemaphores = send.pSignalSemaphores;
+#ifdef COMMAND_X11_SHM
+        if (overlap) {
+            // The old slice is complete. The next fence protects the new
+            // one. WSI must consume the new semaphore even on an X error.
+            ++overlappedCopies;
+            const bool shown = showPreview(s, &post);
+            s.slot = info.pImageIndices[0];
+            return shown;
+        }
+#endif
+        return true;
+    }
     if (DEV(QueueSubmit)(q, 1, &send, VK_NULL_HANDLE) || DEV(QueueWaitIdle)(q))
         return previewError("preview_copy");
     if (meter) copyEnd = Clock::now();
@@ -240,16 +470,62 @@ bool displayPreview(VkQueue q, const VkPresentInfoKHR &info) {
         s.copies.push_back(double((ticks[1]-ticks[0])&gpu_time::mask)*gpu_time::period/1e6);
     }
 
+    return showPreview(s);
+}
+
+bool showPreview(Preview &s, PostWait *post = nullptr) {
     auto *x = s.target.connection;
     auto *pixels = static_cast<uint8_t *>(s.mapped);
 #ifdef COMMAND_X11_SHM
     if(s.shared){
-        preview_pixels::copy(s.shared,static_cast<const uint32_t*>(s.mapped),s.length/4,s.rgba);
+        if (!finishPreviewRead(s)) return false;
+        if (!s.stride)
+            preview_pixels::copy(s.shared,static_cast<const uint32_t*>(s.mapped),s.length/4,s.rgba);
+        if (s.audit)
+            s.checksums.push_back(preview_pixels::checksum(s.shared+(s.stride/4)*s.slot, s.length/4));
+        if (s.graphRate) {
+            const auto hz = s.graphRate();
+            // Only transfer the wait when the graph owns this output.
+            // Startup, drains, synchronous fallbacks and an idle graph
+            // retain their original pacing rules.
+            const auto floor = pacePost && post && s.phase.last && hz && hz <= 1000
+                ? frameDelay() : 0u;
+            const auto now = Clock::now();
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+            const auto wake = s.phase.deadline(ns, hz, floor);
+            if (wake > ns)
+                std::this_thread::sleep_until(now + std::chrono::nanoseconds(wake - ns));
+            if (floor) {
+                post->delay = floor;
+                if (meter && wake > ns) post->slept = Clock::now() - now;
+            }
+        }
         // A checked round trip finishes the server read before this one
         // segment can be reused. The application keeps its presentation waits.
         auto put=xcb_shm_put_image_checked(x,s.target.window,s.gc,s.size.width,s.size.height,0,0,
-             s.size.width,s.size.height,s.x,s.y,24,XCB_IMAGE_FORMAT_Z_PIXMAP,0,s.segment,0);
-        if(!checkedPreview(x,put))return previewError("preview_shm_put");
+             s.size.width,s.size.height,s.x,s.y,24,XCB_IMAGE_FORMAT_Z_PIXMAP,0,s.segment,s.stride*s.slot);
+        if (s.deferCheck) {
+            s.put=put;
+            s.consumed=xcb_get_geometry(x,s.target.window);
+            s.reading=true;
+            if (xcb_flush(x)<=0) return previewError("preview_shm_flush");
+        } else if(!checkedPreview(x,put))return previewError("preview_shm_put");
+        if (s.graphRate || meter) {
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    Clock::now().time_since_epoch()).count();
+            s.phase.posted(ns);
+            if (meter) {
+                timespec cpu{};
+                const auto used = clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) == 0
+                    ? cpu.tv_sec * 1000000000LL + cpu.tv_nsec : -1LL;
+                s.posts.push_back({ns, used, s.phase.rate});
+                if (s.posts.size()%60 == 0) {
+                    rusage ru{};
+                    if (!getrusage(RUSAGE_SELF,&ru))
+                        s.switches.push_back({unsigned(s.posts.size()),ru.ru_nvcsw,ru.ru_nivcsw});
+                }
+            }
+        }
     }else
 #endif
     if(!putPreview(s,x,pixels))return false;

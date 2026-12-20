@@ -65,14 +65,25 @@ struct PageDevice {
     std::vector<FrameCost> frameCosts;
     Clock::time_point copyStart{}, copyEnd{};
     uint64_t lastDispatch = 0;
+#ifdef COMMAND_X11_SHM
+    // Keep the original application's swapchain and WSI synchronization.
+    // The opt-in clock controls admission of the next frame, after success.
+    using NativeRate = uint32_t (*)();
+    NativeRate nativeRate = adaptive && !ramp && period == 1 &&
+        !want("COMMAND_QUERY_HEADLESS") && want("COMMAND_QUERY_NATIVE_PACING") &&
+        want("COMMAND_QUERY_GRAPH_PACING") ? reinterpret_cast<NativeRate>(
+            dlsym(RTLD_DEFAULT, "command_studio_present_hz_v1")) : nullptr;
+    command_pacing::NativePhase nativePhase;
+    struct NativeReturn { int64_t ns, cpu; uint32_t hz; };
+    std::vector<NativeReturn> nativeReturns;
+    unsigned nativeFrames = 0, nativeOwned = 0;
+#endif
 #endif
     int pacingFd = adaptive ? command_pacing::descriptor() : -1;
     unsigned lastPeriod = 0;
     uint64_t intervals = 0, scheduled = 0;
     bool pacingError = false;
-    void pace() {
-        if (!period && !adaptive)
-            return;
+    unsigned frameDelay() {
         unsigned delay = period;
         if (adaptive) {
             unsigned extra = 0;
@@ -89,6 +100,42 @@ struct PageDevice {
                 lastPeriod = delay;
             }
         }
+        return delay;
+    }
+    struct PostWait {
+        unsigned delay = 0;
+        Clock::duration slept{}, beforeFence{};
+    };
+    void pace(const PostWait &post, bool single = true) {
+        if (!period && !adaptive)
+            return;
+        const auto delay = post.delay ? post.delay : frameDelay();
+        bool handled = post.delay != 0;
+#ifdef COMMAND_X11_SHM
+        if (nativeRate && !handled) {
+            auto ns = [](Clock::time_point t) {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+            };
+            const auto now = Clock::now();
+            const uint32_t hz = single ? nativeRate() : 0;
+            const auto release = nativePhase.releaseAt(ns(now), hz, delay, ns(previous));
+            ++nativeFrames;
+            if (meter && nativeReturns.size() < 8192) {
+                timespec cpu{};
+                const auto used = clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) == 0
+                    ? cpu.tv_sec * 1000000000LL + cpu.tv_nsec : -1LL;
+                nativeReturns.push_back({ns(now), used, hz});
+            }
+            if (release) {
+                ++nativeOwned;
+                if (release > ns(now))
+                    std::this_thread::sleep_until(now + std::chrono::nanoseconds(release - ns(now)));
+                handled = true;
+            }
+        }
+#else
+        (void)single;
+#endif
 #ifdef COMMAND_X11_PREVIEW
         const auto ready = meter ? Clock::now() : Clock::time_point{};
 #endif
@@ -99,7 +146,8 @@ struct PageDevice {
                 record("pace_ramp initial_ms=%u ceiling_ms=%u", initial.extra, initial.ceiling());
             }
         } else {
-            std::this_thread::sleep_until(previous + std::chrono::milliseconds(delay));
+            if (!handled)
+                std::this_thread::sleep_until(previous + std::chrono::milliseconds(delay));
             if (adaptive) {
                 ++intervals;
                 scheduled += delay;
@@ -115,7 +163,8 @@ struct PageDevice {
                     return std::chrono::duration_cast<std::chrono::microseconds>(dt).count();
                 };
                 frameCosts.push_back({count - lastDispatch, us(copyStart - previous),
-                                      us(copyEnd - copyStart), us(ready - copyEnd), us(finish - ready), delay});
+                                      us(copyEnd - copyStart - post.beforeFence), us(ready - copyEnd - post.slept),
+                                      us(finish - ready + post.slept + post.beforeFence), delay});
             }
             lastDispatch = count;
         }
@@ -575,9 +624,23 @@ struct PageDevice {
     }
     void close(VkDevice d) {
 #ifdef COMMAND_X11_PREVIEW
-        if (preview.chain || previewFrames)
-            record("preview_total frames=%u matched=%u", previewFrames, previewMatched);
+        const bool reportPreview = preview.chain || previewFrames;
         releasePreview(d);
+        if (reportPreview)
+            record("preview_total frames=%u matched=%u", previewFrames, previewMatched);
+#ifdef COMMAND_X11_SHM
+        if (earlyCopy)
+            record("preview_overlapped_copies=%llu", (unsigned long long)overlappedCopies);
+        if (sleepBeforeFence)
+            record("preview_fence_sleeps=%llu", (unsigned long long)fenceSleeps);
+        if (nativeRate) {
+            record("native_total frames=%u owned=%u", nativeFrames, nativeOwned);
+            unsigned n = 0;
+            for (const auto &sample : nativeReturns)
+                record("native_return n=%u ns=%lld cpu_ns=%lld hz=%u", ++n, (long long)sample.ns,
+                       (long long)sample.cpu, sample.hz);
+        }
+#endif
         if (meter) {
             unsigned frame = 0;
             for (const auto &cost : frameCosts)

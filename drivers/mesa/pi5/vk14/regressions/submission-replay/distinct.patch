@@ -1,0 +1,62 @@
+--- a/arrays.cpp
++++ b/arrays.cpp
+@@ -199,6 +199,8 @@
+     for(auto &s:src) s.create(t,usage[kind],texel);
+     out.create(t,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+     count.create(t,VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
++    Buffer neighbors[2];
++    for(auto &s:neighbors) s.create(t,usage[kind],texel);
+     constexpr auto stage=VK_SHADER_STAGE_COMPUTE_BIT;
+     VkDescriptorSetLayoutBinding bindings[]={{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,stage,nullptr},
+                                            {1,type[kind],3,stage,nullptr}};
+@@ -234,15 +236,19 @@
+     if(uab) pi.flags=VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+     VkDescriptorPool pool{};
+     VK(CALL(vkCreateDescriptorPool)(t.dev,&pi,nullptr,&pool));
++    VkDescriptorPool source{};
++    VK(CALL(vkCreateDescriptorPool)(t.dev,&pi,nullptr,&source));
+     VkDescriptorSetLayout layouts[]={set,set};
+     VkDescriptorSet sets[2]{};
+     uint32_t lengths[]={size,size};
+     auto var=init<VkDescriptorSetVariableDescriptorCountAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO);
+-    var.descriptorSetCount=2;var.pDescriptorCounts=lengths;
++    var.descriptorSetCount=1;var.pDescriptorCounts=lengths;
+     auto ai=init<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+     if (variable) ai.pNext=&var;
+-    ai.descriptorPool=pool;ai.descriptorSetCount=2;ai.pSetLayouts=layouts;
++    ai.descriptorPool=pool;ai.descriptorSetCount=1;ai.pSetLayouts=layouts;
+     VK(CALL(vkAllocateDescriptorSets)(t.dev,&ai,sets));
++    ai.descriptorPool=source;
++    VK(CALL(vkAllocateDescriptorSets)(t.dev,&ai,sets+1));
+     auto write=[&](VkDescriptorSet dest, unsigned index,const Buffer &resource,bool input=true){
+         auto w=init<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+         w.dstSet=dest;w.dstBinding=input;w.dstArrayElement=index;w.descriptorCount=1;
+@@ -256,9 +262,10 @@
+     auto update=[&](unsigned current){
+         for(unsigned i=0;i<size;++i) {
+             if (partial && i!=slot) continue;
+-            if(current!=2) write(sets[0],i,src[current]);
++            const auto &input=i==slot ? src[current] : neighbors[i-(i>slot)];
++            if(current!=2) write(sets[0],i,input);
+             else {
+-                write(sets[1],i,src[current]);
++                write(sets[1],i,input);
+                 auto copy=init<VkCopyDescriptorSet>(VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET);
+                 copy.srcSet=sets[1];copy.dstSet=sets[0];copy.srcBinding=copy.dstBinding=1;
+                 copy.srcArrayElement=copy.dstArrayElement=i;copy.descriptorCount=1;
+@@ -297,6 +304,7 @@
+     submit.commandBufferCount=1;
+     for(unsigned rep=1;rep<=2;++rep){
+         if(uab) update(rep);
++        if(rep==2) CALL(vkDestroyDescriptorPool)(t.dev,source,nullptr);
+         for(auto &cmd:cmds){
+             submit.pCommandBuffers=&cmd;
+             VK(CALL(vkQueueSubmit)(queue,1,&submit,VK_NULL_HANDLE));
+@@ -310,6 +318,7 @@
+     CALL(vkDestroyPipelineLayout)(t.dev,layout,nullptr);
+     CALL(vkDestroyDescriptorSetLayout)(t.dev,set,nullptr);
+     spare.destroy(t); count.destroy(t);out.destroy(t);
++    for(auto &s:neighbors) s.destroy(t);
+     for(unsigned i=0;i<3;++i) src[i].destroy(t);
+     puts("END");
+ }

@@ -1,0 +1,79 @@
+--- a/src/gallium/frontends/rusticl/core/queue.rs
++++ b/src/gallium/frontends/rusticl/core/queue.rs
+@@ -28,6 +28,7 @@
+ use std::ops::Deref;
+ use std::ptr;
+ use std::ptr::NonNull;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::mpsc;
+ use std::sync::Arc;
+ use std::sync::Mutex;
+@@ -266,6 +267,7 @@
+     pub props: cl_command_queue_properties,
+     pub props_v2: Properties<cl_queue_properties>,
+     state: Mutex<QueueState>,
++    fence_failed: AtomicBool,
+     _thread_worker: JoinHandle<()>,
+     _thrd_signal: JoinHandle<()>,
+ }
+@@ -335,6 +337,14 @@
+ }
+ 
+ impl_cl_type_trait!(cl_command_queue, Queue, CL_INVALID_COMMAND_QUEUE);
++
++// Each batch belongs to one queue. Publish failure before any waiter or
++// callback can observe a terminal status. Do not retain events on the queue.
++fn note_fence_failure(events: &[Arc<Event>]) {
++    if let Some(queue) = events.first().and_then(|e| e.queue()).and_then(Weak::upgrade) {
++        queue.fence_failed.store(true, Ordering::Release);
++    }
++}
+ 
+ fn flush_events(
+     evs: &mut Vec<Arc<Event>>,
+@@ -347,6 +357,7 @@
+         // A missing fence cannot establish completion. Release every
+         // waiter with the existing queue error instead of losing the worker.
+         let (Some(fence), pipe_reset_status::PIPE_NO_RESET) = (fence, reset) else {
++            note_fence_failure(evs);
+             evs.drain(..)
+                 .for_each(|e| e.set_user_status(CL_OUT_OF_RESOURCES));
+             return CL_OUT_OF_RESOURCES;
+@@ -395,6 +406,7 @@
+             device: device,
+             props: props,
+             props_v2: props_v2,
++            fence_failed: AtomicBool::new(false),
+             state: Mutex::new(QueueState {
+                 pending: Vec::new(),
+                 last: Weak::new(),
+@@ -522,6 +534,7 @@
+                         if fence.wait() {
+                             evs.for_each(|e| e.signal());
+                         } else {
++                            note_fence_failure(&events);
+                             evs.for_each(|e| e.set_user_status(CL_OUT_OF_RESOURCES));
+                         }
+                     }
+@@ -569,13 +582,14 @@
+         }
+ 
+         if let Some(last) = last {
+-            // Waiting on the last event is good enough here as the queue will process it in order
+-            // It's not a problem if the weak ref is invalid as that means the work is already done
+-            // and waiting isn't necessary anymore.
+-            //
+-            // We also ignore any error state of events as it's the callers responsibility to check
+-            // for it if it cares.
+-            last.upgrade().map(|e| e.wait());
++            // Keep ordinary event and dependency errors with their callers.
++            // Fence failure is sticky even if the last event has expired.
++            if let Some(event) = last.upgrade() {
++                event.wait();
++            }
++            if self.fence_failed.load(Ordering::Acquire) {
++                return Err(CL_OUT_OF_RESOURCES);
++            }
+         }
+         Ok(())
+     }

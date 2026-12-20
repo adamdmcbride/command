@@ -26,4 +26,10 @@ export __EGL_VENDOR_LIBRARY_FILENAMES="$_cmd_graphics/share/glvnd/egl_vendor.d/5
 export __GLX_VENDOR_LIBRARY_NAME=mesa
 export VK_DRIVER_FILES="$_cmd_graphics/share/vulkan/icd.d/broadcom_icd.aarch64.json"
 export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
+unset COMMAND_MESA_GRAPH_CAPS
+_cmd_caps="$_cmd_graphics/share/command/mesa/caps.graph"
+if [ -f "$_cmd_caps" ] && [ ! -L "$_cmd_caps" ] && [ -r "$_cmd_caps" ]; then
+    export COMMAND_MESA_GRAPH_CAPS="$_cmd_caps"
+fi
+unset _cmd_caps
 unset _cmd_graphics _cmd_libs _cmd_rest _cmd_item

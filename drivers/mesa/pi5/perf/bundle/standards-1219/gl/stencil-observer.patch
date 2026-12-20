@@ -1,0 +1,56 @@
+diff --git a/src/broadcom/compiler/v3d_stencil_ref_test.cpp b/src/broadcom/compiler/v3d_stencil_ref_test.cpp
+--- a/src/broadcom/compiler/v3d_stencil_ref_test.cpp
++++ b/src/broadcom/compiler/v3d_stencil_ref_test.cpp
+@@ -11,6 +11,14 @@
+ #include "pipe/p_defines.h"
+ #include "v3d_compiler.h"
+ #include <string.h>
++#include <stdio.h>
++
++/* Test build only. A reference of -1 means there was no new packet. */
++extern "C" void
++v3d_observe_stencil_ref(unsigned encoded, unsigned faces, int front, int back)
++{
++        fprintf(stderr, "V3D_STENCIL_OBS %u %u %d %d\n", encoded, faces, front, back);
++}
+ 
+ uint8_t
+ v3d_stencil_ref_test_key(bool writes_stencil, bool early_tests, bool enabled,
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -613,6 +613,7 @@
+                 }
+         }
+ 
++        int observed_front = -1, observed_back = -1;
+         if (v3d->dirty & (V3D_DIRTY_ZSA | V3D_DIRTY_STENCIL_REF |
+                           V3D_DIRTY_COMPILED_FS)) {
+                 struct pipe_stencil_state *front = &v3d->zsa->base.stencil[0];
+@@ -630,6 +631,7 @@
+                                 config.stencil_ref_value =
+                                         v3d->draw_stencil_ref ? v3d->draw_stencil_ref - 1 :
+                                         v3d->stencil_ref.ref_value[0];
++                                observed_front = config.stencil_ref_value;
+                                 if (in_shader & 1)
+                                         config.stencil_test_function = V3D_COMPARE_FUNC_ALWAYS;
+                         }
+@@ -641,10 +643,18 @@
+                                 config.stencil_ref_value =
+                                         v3d->draw_stencil_ref ? v3d->draw_stencil_ref - 1 :
+                                         v3d->stencil_ref.ref_value[1];
++                                observed_back = config.stencil_ref_value;
+                                 if (in_shader & 2)
+                                         config.stencil_test_function = V3D_COMPARE_FUNC_ALWAYS;
+                         }
+                 }
++        }
++
++        if (v3d->zsa->base.stencil[0].enabled) {
++                extern void v3d_observe_stencil_ref(unsigned, unsigned, int, int);
++                v3d_observe_stencil_ref(v3d->draw_stencil_ref,
++                                        v3d->prog.fs->prog_data.fs->stencil_ref_test_faces,
++                                        observed_front, observed_back);
+         }
+ 
+         if (v3d->dirty & V3D_DIRTY_FLAT_SHADE_FLAGS) {

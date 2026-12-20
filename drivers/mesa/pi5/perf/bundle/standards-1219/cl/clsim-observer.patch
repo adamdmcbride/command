@@ -1,0 +1,47 @@
+diff --git a/src/gallium/drivers/v3d/fixed_compute.cpp b/src/gallium/drivers/v3d/fixed_compute.cpp
+--- a/src/gallium/drivers/v3d/fixed_compute.cpp
++++ b/src/gallium/drivers/v3d/fixed_compute.cpp
+@@ -6,7 +6,25 @@
+ #include "compiler/v3d_compiler.h"
+ #include "common/v3d_limits.h"
+ }
++#include <cstdio>
++#include <cstdlib>
+ 
++// No-device recording build only. Stop the isolated process before
++// creating the job. No synchronization fence or completion is simulated.
++extern "C" void
++command_observe_csd(unsigned cl, unsigned barrier, unsigned eligible,
++                    unsigned threads, unsigned groups, unsigned width,
++                    unsigned packed, unsigned batches, unsigned total,
++                    unsigned cfg3, unsigned cfg4)
++{
++    std::fprintf(stderr, "CLSIM_CSD %u %u %u %u %u %u %u %u %u %u %u\n",
++                 cl, barrier, eligible, threads, groups, width, packed,
++                 batches, total, cfg3, cfg4);
++    if (std::fflush(stderr) != 0)
++        std::_Exit(79);
++    std::_Exit(78);
++}
++
+ namespace {
+ constexpr unsigned capacity = V3D_MAX_CSD_WG_SIZE;
+ constexpr unsigned max_fixed = 1024;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -2397,6 +2397,14 @@
+ 
+         /* Make sure we didn't accidentally underflow. */
+         assert(submit.cfg[4] != ~0);
++
++        extern void command_observe_csd(unsigned, unsigned, unsigned, unsigned,
++                                        unsigned, unsigned, unsigned, unsigned,
++                                        unsigned, unsigned, unsigned);
++        command_observe_csd(v3d->prog.bind_compute && v3d->prog.bind_compute->cl_kernel,
++                            compute->base.has_control_barrier, compute->can_use_supergroups,
++                            compute->base.threads, num_wgs, wg_size, wgs_per_sg,
++                            batches_per_sg, num_batches, submit.cfg[3], submit.cfg[4]);
+ 
+         struct v3d_job *job = v3d_job_create(v3d);
+         v3d_job_add_bo(job, v3d_resource(v3d->prog.compute->resource)->bo);

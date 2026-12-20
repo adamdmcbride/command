@@ -1,0 +1,49 @@
+--- a/src/compiler/nir/nir_shader_compiler_options.h
++++ b/src/compiler/nir/nir_shader_compiler_options.h
+@@ -240,6 +240,9 @@
+     */
+    nir_io_non_interpolated_as_uint = BITFIELD_BIT(14),
+ 
++   /** Preserve per-draw stencil reference selection in the fragment stage. */
++   nir_io_preserve_stencil_export = BITFIELD_BIT(15),
++
+    /* Options affecting the GLSL compiler or Gallium are below. */
+ 
+    /**
+--- a/src/compiler/nir/nir_opt_varyings.c
++++ b/src/compiler/nir/nir_opt_varyings.c
+@@ -4520,6 +4520,26 @@
+ backward_inter_shader_code_motion(struct linkage_info *linkage,
+                                   nir_opt_varyings_progress *progress)
+ {
++   /* Moving a uniform-controlled selector to the producer can turn a
++    * draw-wide stencil reference into a varying. Backends that use that
++    * proof to program stencil failure operations need it intact here.
++    * Inspect the actual stores before the final shader-info gather.
++    */
++   nir_shader *fs = linkage->consumer_builder.shader;
++   if (linkage->consumer_stage == MESA_SHADER_FRAGMENT &&
++       (fs->options->io_options & nir_io_preserve_stencil_export)) {
++      nir_foreach_block(block, nir_shader_get_entrypoint(fs)) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic == nir_intrinsic_store_output &&
++                nir_intrinsic_io_semantics(intr).location == FRAG_RESULT_STENCIL)
++               return false;
++         }
++      }
++   }
++
+    /* These producers are not supported. The description at the beginning
+     * suggests a possible workaround.
+     */
+--- a/src/gallium/drivers/v3d/screen_opts.inc
++++ b/src/gallium/drivers/v3d/screen_opts.inc
+@@ -97,4 +97,5 @@
+     .max_samples = 4,
+     .force_indirect_unrolling_sampler = true,
+     .scalarize_ddx = true,
++    .io_options = nir_io_preserve_stencil_export,
+     .max_varying_expression_cost = 4,

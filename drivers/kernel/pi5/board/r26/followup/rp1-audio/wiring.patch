@@ -1,0 +1,81 @@
+--- a/drivers/clk/Kconfig
++++ b/drivers/clk/Kconfig
+@@ -96,6 +96,14 @@
+ 	  This multi-function device has 3 main PLLs and several clock
+ 	  generators to drive the internal sub-peripherals.
+ 
++config COMMAND_RP1_AUDIO_DIVIDERS
++	bool "Use bounded RP1 audio divider selection"
++	depends on COMMON_CLK_RP1=y && ARM64 && RUST
++	help
++	  Use a bounded integer search for the I2S audio PLL. Keep the
++	  existing fixed-point rounding and clock programming. If unsure,
++	  say N.
++
+ config COMMON_CLK_HI655X
+ 	tristate "Clock driver for Hi655x" if EXPERT
+ 	depends on (MFD_HI655X_PMIC || COMPILE_TEST)
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -97,6 +97,7 @@
+ obj-$(CONFIG_CLK_QORIQ)			+= clk-qoriq.o
+ obj-$(CONFIG_COMMON_CLK_RK808)		+= clk-rk808.o
+ obj-$(CONFIG_COMMON_CLK_RP1)            += clk-rp1.o
++obj-$(CONFIG_COMMAND_RP1_AUDIO_DIVIDERS) += rp1_audio.o
+ obj-$(CONFIG_COMMON_CLK_RPMI)		+= clk-rpmi.o
+ obj-$(CONFIG_COMMON_CLK_HI655X)		+= clk-hi655x.o
+ obj-$(CONFIG_COMMON_CLK_S2MPS11)	+= clk-s2mps11.o
+--- a/drivers/clk/clk-rp1.c
++++ b/drivers/clk/clk-rp1.c
+@@ -976,14 +976,26 @@
+ 	return rp1_clock_set_rate_and_parent(hw, rate, parent_rate, 0xff);
+ }
+ 
++#ifdef CONFIG_COMMAND_RP1_AUDIO_DIVIDERS
++struct rp1_audio_dividers {
++	u32 primary;
++	u32 clock;
++};
++
++extern struct rp1_audio_dividers
++command_rp1_audio_dividers(u64 target, u64 minimum, u64 maximum);
++#endif
++
+ static unsigned long calc_core_pll_rate(struct clk_hw *pll_hw,
+ 					unsigned long target_rate,
+ 					int *pdiv_prim, int *pdiv_clk)
+ {
++#ifndef CONFIG_COMMAND_RP1_AUDIO_DIVIDERS
+ 	static const int prim_divs[] = {
+ 		2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16,
+ 		18, 20, 21, 24, 25, 28, 30, 35, 36, 42, 49,
+ 	};
++#endif
+ 	const unsigned long xosc_rate = clk_hw_get_rate(clk_xosc);
+ 	const unsigned long core_min = xosc_rate * 16;
+ 	const unsigned long core_max = 2400000000;
+@@ -992,6 +1004,16 @@
+ 	unsigned long core_rate = 0;
+ 	int div_int, div_frac;
+ 	u64 div;
++#ifdef CONFIG_COMMAND_RP1_AUDIO_DIVIDERS
++	struct rp1_audio_dividers d;
++
++	d = command_rp1_audio_dividers(target_rate, core_min, core_max);
++	if (d.primary) {
++		best_div_prim = d.primary;
++		best_div_clk = d.clock;
++		best_rate = target_rate * d.primary * d.clock;
++	}
++#else
+ 	int i;
+ 
+ 	/* Given the target rate, choose a set of divisors/multipliers */
+@@ -1011,6 +1033,7 @@
+ 			}
+ 		}
+ 	}
++#endif
+ 
+ 	if (best_rate < core_max) {
+ 		div = ((best_rate << 24) + xosc_rate / 2) / xosc_rate;

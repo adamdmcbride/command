@@ -1,0 +1,224 @@
+Subject: [PATCH] v3d: use draw-wide stencil exports for hardware failure operations
+
+Derive an invariant export from the bound fragment shader and current
+default uniforms. Leave genuinely varying exports on the original 0070 path.
+
+Generated-by: LLM
+
+diff --git a/src/broadcom/compiler/v3d_stencil_ref_test.cpp b/src/broadcom/compiler/v3d_stencil_ref_test.cpp
+--- a/src/broadcom/compiler/v3d_stencil_ref_test.cpp
++++ b/src/broadcom/compiler/v3d_stencil_ref_test.cpp
+@@ -10,6 +10,7 @@
+ #include "compiler/nir/nir_builder.h"
+ #include "pipe/p_defines.h"
+ #include "v3d_compiler.h"
++#include <string.h>
+ 
+ uint8_t
+ v3d_stencil_ref_test_key(bool writes_stencil, bool early_tests, bool enabled,
+@@ -29,6 +30,86 @@
+                !s->info.fs.early_fragment_tests;
+ }
+ 
++/* Evaluate only draw-invariant int32 values and boolean selectors. A
++ * uniform condition may select a constant even if the other arm varies
++ * by primitive. Never speculate a load from a non-selected arm.
++ */
++static bool
++draw_value(nir_scalar v, const void *data, unsigned bytes, unsigned fuel,
++           uint32_t &value)
++{
++        if (!fuel || (v.def->bit_size != 32 && v.def->bit_size != 1))
++                return false;
++        if (nir_scalar_is_const(v)) {
++                value = (uint32_t)nir_scalar_as_uint(v);
++                return true;
++        }
++        if (nir_intrinsic_instr *intr = nir_scalar_as_intrinsic(v)) {
++                if (intr->intrinsic != nir_intrinsic_load_uniform ||
++                    !data || v.def->bit_size != 32 ||
++                    intr->src[0].ssa->bit_size != 32 ||
++                    !nir_src_is_const(intr->src[0]))
++                        return false;
++                /* v3d_nir_lower_uniform_offset_to_bytes already ran. */
++                const uint64_t off = nir_src_as_uint(intr->src[0]) +
++                                     nir_intrinsic_base(intr) + 4u * v.comp;
++                if ((off & 3) || off + sizeof(value) > bytes)
++                        return false;
++                memcpy(&value, (const uint8_t *)data + off, sizeof(value));
++                return true;
++        }
++        if (!nir_scalar_is_alu(v))
++                return false;
++        auto child = [&](unsigned i, uint32_t &word) {
++                return draw_value(nir_scalar_chase_alu_src(v, i), data, bytes,
++                                  fuel - 1, word);
++        };
++        uint32_t a, b;
++        switch (nir_scalar_alu_op(v)) {
++        case nir_op_bcsel:
++                return child(0, a) && child(a ? 1 : 2, value);
++        case nir_op_ieq:
++        case nir_op_ine:
++                if (v.def->bit_size != 1 || !child(0, a) || !child(1, b))
++                        return false;
++                value = nir_scalar_alu_op(v) == nir_op_ieq ? a == b : a != b;
++                return true;
++        default:
++                return false;
++        }
++}
++
++uint16_t
++v3d_draw_stencil_ref(nir_shader *s, const void *data, unsigned bytes)
++{
++        if (!writes_stencil(s))
++                return 0;
++        nir_function_impl *impl = nir_shader_get_entrypoint(s);
++        nir_def *ref = nullptr;
++        nir_foreach_block(block, impl) {
++                nir_foreach_instr(instr, block) {
++                        if (instr->type != nir_instr_type_intrinsic)
++                                continue;
++                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                        if (intr->intrinsic != nir_intrinsic_store_output ||
++                            nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_STENCIL)
++                                continue;
++                        if (ref || block != nir_impl_last_block(impl) ||
++                            nir_intrinsic_component(intr) != 0 ||
++                            nir_intrinsic_write_mask(intr) != 1 ||
++                            !nir_src_is_zero(intr->src[1]) ||
++                            intr->src[0].ssa->bit_size != 32)
++                                return 0;
++                        ref = intr->src[0].ssa;
++                }
++        }
++        uint32_t value;
++        if (!ref || !draw_value(nir_scalar_resolved(ref, 0), data, bytes, 8, value))
++                return 0;
++        /* Same signed clamp as the original TLB write, then encode zero. */
++        return (uint16_t)(1 + (value > INT32_MAX ? 0 : value > 255 ? 255 : value));
++}
++
+ uint8_t
+ v3d_stencil_ref_test_faces(const struct v3d_compile *c)
+ {
+diff --git a/src/broadcom/compiler/v3d_stencil_ref_test.h b/src/broadcom/compiler/v3d_stencil_ref_test.h
+--- a/src/broadcom/compiler/v3d_stencil_ref_test.h
++++ b/src/broadcom/compiler/v3d_stencil_ref_test.h
+@@ -15,6 +15,9 @@
+ struct nir_shader;
+ struct v3d_compile;
+ 
++/* 0 means retain per-fragment lowering. Otherwise return reference + 1. */
++uint16_t v3d_draw_stencil_ref(struct nir_shader *s, const void *data, unsigned bytes);
++
+ /* v3d_fs_key.stencil_ref_test[face]: 0, or the pipe compare function + 1 of a face whose
+  * stencil test and zpass op the fragment shader runs with its exported reference
+  * (ARB_shader_stencil_export). Set for every function but NEVER.
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -534,6 +534,8 @@
+         uint8_t stencil_ref_mask[2];
+         uint8_t stencil_write_mask[2];
+         uint8_t stencil_zpass_op[2]; /* PIPE_STENCIL_OP_* */
++        /* STENCIL_CFG supplies a proven draw-wide export on both faces. */
++        bool stencil_fixed_ref;
+ 
+         /* If the fragment shader reads gl_PrimitiveID then we have 2 scenarios:
+          *
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2429,6 +2429,7 @@
+          * shader, so the value is not used.
+          */
+         const bool has_stencil_write = c->output_stencil_index != -1 &&
++                                       !c->fs_key->stencil_fixed_ref &&
+                                        !c->s->info.fs.early_fragment_tests;
+         uint8_t specs[2 + V3D_MAX_DRAW_BUFFERS];
+         int num_specs = 0;
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -715,6 +715,7 @@
+                 uint16_t hf[4];
+         } blend_color;
+         struct pipe_stencil_ref stencil_ref;
++        uint16_t draw_stencil_ref; /* 0 for the API, else exported reference + 1 */
+         unsigned sample_mask;
+         struct pipe_framebuffer_state framebuffer;
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -896,6 +896,37 @@
+         struct v3d_fs_key local_key;
+         struct v3d_fs_key *key = &local_key;
+         nir_shader *s = v3d->prog.bind_fs->base.ir.nir;
++
++        /* Raw TLB writes land only on depth pass. For failure operations
++         * use the hardware path when the whole draw exports one reference.
++         * Re-evaluate before the dirty-state return, including uniform-only
++         * changes. Never read a mapped resource to select a variant.
++         */
++        uint16_t draw_ref = 0;
++        if ((s->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL)) &&
++            !s->info.fs.early_fragment_tests && v3d->zsa->base.stencil[0].enabled) {
++                const struct pipe_stencil_state *st = v3d->zsa->base.stencil;
++                for (unsigned f = 0; f < 2; f++) {
++                        if (!st[f].enabled || !st[f].writemask ||
++                            (st[f].fail_op == PIPE_STENCIL_OP_KEEP &&
++                             st[f].zfail_op != PIPE_STENCIL_OP_REPLACE))
++                                continue;
++                        const struct v3d_constbuf_stateobj *state =
++                                &v3d->constbuf[MESA_SHADER_FRAGMENT];
++                        const struct pipe_constant_buffer *cb = &state->cb[0];
++                        bool user = BITSET_TEST(state->enabled_mask, 0) &&
++                                    !cb->buffer && !cb->buffer_offset;
++                        draw_ref = v3d_draw_stencil_ref(s, user ? cb->user_buffer : NULL,
++                                                        user ? cb->buffer_size : 0);
++                        break;
++                }
++        }
++        if (draw_ref != v3d->draw_stencil_ref) {
++                if (!!draw_ref != !!v3d->draw_stencil_ref)
++                        v3d->dirty |= V3D_DIRTY_UNCOMPILED_FS;
++                v3d->dirty |= V3D_DIRTY_STENCIL_REF;
++                v3d->draw_stencil_ref = draw_ref;
++        }
+ 
+         /* Value changes can cross the arithmetic guard without a sampler
+          * or shader rebind. Never map a resource to decide eligibility. */
+@@ -932,8 +963,9 @@
+                  * in the shader (v3d_stencil_ref_test.cpp). Without back state the front
+                  * state is used for both faces.
+                  */
+-                const bool writes = s->info.outputs_written &
+-                                    BITFIELD64_BIT(FRAG_RESULT_STENCIL);
++                key->stencil_fixed_ref = draw_ref != 0;
++                const bool writes = !key->stencil_fixed_ref &&
++                                    (s->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL));
+                 const struct pipe_stencil_state *st = v3d->zsa->base.stencil;
+                 for (unsigned f = 0; f < 2; f++) {
+                         const struct pipe_stencil_state *face =
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -628,6 +628,7 @@
+                         cl_emit_with_prepacked(&job->bcl, STENCIL_CFG,
+                                                v3d->zsa->stencil_front, config) {
+                                 config.stencil_ref_value =
++                                        v3d->draw_stencil_ref ? v3d->draw_stencil_ref - 1 :
+                                         v3d->stencil_ref.ref_value[0];
+                                 if (in_shader & 1)
+                                         config.stencil_test_function = V3D_COMPARE_FUNC_ALWAYS;
+@@ -638,6 +639,7 @@
+                         cl_emit_with_prepacked(&job->bcl, STENCIL_CFG,
+                                                v3d->zsa->stencil_back, config) {
+                                 config.stencil_ref_value =
++                                        v3d->draw_stencil_ref ? v3d->draw_stencil_ref - 1 :
+                                         v3d->stencil_ref.ref_value[1];
+                                 if (in_shader & 2)
+                                         config.stencil_test_function = V3D_COMPARE_FUNC_ALWAYS;

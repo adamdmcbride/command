@@ -22,8 +22,36 @@ struct Controller {
     int high = 0;
     unsigned samples = 0;
     unsigned windows = 0;
+    // A graph that already owns the frame target needs no second limiter
+    // while cool. Use the existing delay channel only to relieve pressure.
+    unsigned targetMs = 0;
+    unsigned warmSamples = 0;
+    void follow(unsigned intervalMs) {
+        targetMs = intervalMs;
+        extra = 0;
+    }
     bool update(int mc) {
         high = std::max(high, mc);
+        if (targetMs) {
+            // Respond to a sudden spike on the next 50 ms sample. Wait a
+            // second before lowering the rate again at the same temperature.
+            ++samples;
+            warmSamples += mc >= 76000;
+            const bool urgent = (mc >= 80000 && extra < targetMs+10) ||
+                                (mc >= 79000 && extra < targetMs+5) ||
+                                (mc >= 78000 && extra < targetMs+2);
+            if (!urgent && samples < 20) return false;
+            ++windows;
+            if (high >= 78000 || warmSamples * 2 >= samples) {
+                unsigned step = high>=80000 ? 10 : high>=79000 ? 5 : high>=78000 ? 2 : 1;
+                extra = std::min(ceiling(),std::max(targetMs,extra)+step);
+            } else if (extra && high <= 76000 && warmSamples * 4 < samples) {
+                extra = extra <= targetMs+1 ? 0 : extra-1;
+            }
+            high = 0;
+            warmSamples = samples = 0;
+            return true;
+        }
         if (++samples != 40)
             return false;
         ++windows;

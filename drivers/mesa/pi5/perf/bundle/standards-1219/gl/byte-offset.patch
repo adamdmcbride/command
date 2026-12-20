@@ -1,0 +1,32 @@
+diff --git a/src/broadcom/compiler/v3d_stencil_ref_test.cpp b/src/broadcom/compiler/v3d_stencil_ref_test.cpp
+--- a/src/broadcom/compiler/v3d_stencil_ref_test.cpp
++++ b/src/broadcom/compiler/v3d_stencil_ref_test.cpp
+@@ -47,11 +47,24 @@
+         if (nir_intrinsic_instr *intr = nir_scalar_as_intrinsic(v)) {
+                 if (intr->intrinsic != nir_intrinsic_load_uniform ||
+                     !data || v.def->bit_size != 32 ||
+-                    intr->src[0].ssa->bit_size != 32 ||
+-                    !nir_src_is_const(intr->src[0]))
++                    intr->src[0].ssa->bit_size != 32)
+                         return false;
+-                /* v3d_nir_lower_uniform_offset_to_bytes already ran. */
+-                const uint64_t off = nir_src_as_uint(intr->src[0]) +
++                /* v3d_nir_lower_uniform_offset_to_bytes inserts an ishl
++                 * after the last optimization pass before binding. Accept
++                 * its literal vec4 index or an already folded byte offset.
++                 */
++                nir_scalar idx = nir_scalar_resolved(intr->src[0].ssa, 0);
++                uint64_t scale = 1;
++                if (nir_scalar_is_alu(idx) && nir_scalar_alu_op(idx) == nir_op_ishl) {
++                        nir_scalar shift = nir_scalar_chase_alu_src(idx, 1);
++                        if (!nir_scalar_is_const(shift) || nir_scalar_as_uint(shift) != 4)
++                                return false;
++                        idx = nir_scalar_chase_alu_src(idx, 0);
++                        scale = 16;
++                }
++                if (!nir_scalar_is_const(idx) || idx.def->bit_size != 32)
++                        return false;
++                const uint64_t off = scale * nir_scalar_as_uint(idx) +
+                                      nir_intrinsic_base(intr) + 4u * v.comp;
+                 if ((off & 3) || off + sizeof(value) > bytes)
+                         return false;

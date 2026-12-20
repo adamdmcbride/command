@@ -22,12 +22,17 @@
 #include <unordered_map>
 #include <vector>
 #include "lower.h"
+#include "present_timeline.h"
 #ifdef COMMAND_DESCRIPTOR_PAGES
 #include "page_layout.h"
 #include "thermal_pacing.h"
 #ifdef COMMAND_X11_PREVIEW
 #include <xcb/xcb.h>
 #ifdef COMMAND_X11_SHM
+#include <dlfcn.h>
+#include <sys/resource.h>
+#include <ctime>
+#include "preview_phase.h"
 #include <xcb/shm.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -99,6 +104,7 @@ struct QueryRelay;
 struct PageDevice;
 #endif
 struct DeviceState {
+    std::unique_ptr<PresentTimeline<VkSwapchainKHR>> timeline;
 #ifdef COMMAND_DESCRIPTOR_PAGES
     std::shared_ptr<PageDevice> pages;
 #endif
@@ -130,6 +136,9 @@ struct DeviceState {
     VkQueue producer{};
     bool historyFrozen{};
     std::unordered_set<VkShaderModule> shaders;
+    // The dispatch-base flag is only known when a pipeline is assembled.
+    // Keep source only for modules that move whole workgroups.
+    std::unordered_map<VkShaderModule,std::vector<uint32_t>> groupSources;
     std::unordered_map<VkPipeline,uint32_t> pipelines;
     uint32_t nextPipeline=0, nextOther=0;
     std::unordered_map<VkPipeline,uint32_t> otherPipelines;
@@ -506,6 +515,8 @@ PROC(CreateDevice)(VkPhysicalDevice gpu, const VkDeviceCreateInfo *create,
     auto next = reinterpret_cast<PFN_vkCreateDevice>(
         link->u.pLayerInfo->pfnNextGetInstanceProcAddr(instance, "vkCreateDevice"));
     auto pending=std::make_unique<DeviceState>();
+    if(want("COMMAND_QUERY_PRESENT_TIMELINE"))
+        pending->timeline=std::make_unique<PresentTimeline<VkSwapchainKHR>>();
     DeviceScope scope(pending.get());
     active->next = link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
     link->u.pLayerInfo = link->u.pLayerInfo->pNext;
@@ -638,6 +649,23 @@ PROC(CreateDevice)(VkPhysicalDevice gpu, const VkDeviceCreateInfo *create,
         active->pages->groupWidth=limits.minSubgroupSize;
         active->pages->maxGroups=limits.maxComputeWorkgroupSubgroups;
         record("subgroup_width=%u",limits.minSubgroupSize);
+    }
+#endif
+#ifdef COMMAND_X11_SHM
+    if(active->pages && want("COMMAND_QUERY_X11_PREVIEW") && want("COMMAND_QUERY_PREVIEW_SHM") &&
+       want("COMMAND_QUERY_PREVIEW_IMPORT") && props.apiVersion >= VK_API_VERSION_1_1) {
+        const char *ext = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+        auto enumerate = INST(EnumerateDeviceExtensionProperties);
+        uint32_t n = 0;
+        if (enumerate(gpu, nullptr, &n, nullptr) == VK_SUCCESS) {
+            std::vector<VkExtensionProperties> available(n);
+            if (enumerate(gpu, nullptr, &n, available.data()) == VK_SUCCESS &&
+                std::any_of(available.begin(), available.end(), [ext](const auto &p){return !std::strcmp(ext,p.extensionName);})) {
+                if (std::none_of(names.begin(),names.end(),[ext](auto s){return !std::strcmp(s,ext);}))
+                    names.push_back(ext);
+                active->pages->previewImport = true;
+            }
+        }
     }
 #endif
     ci.ppEnabledExtensionNames=names.data();
@@ -1030,8 +1058,8 @@ PROC(CmdPushDescriptorSetKHR)(VkCommandBuffer cb,VkPipelineBindPoint bind,VkPipe
     auto data=w.convert(n,src);
     if(data||!n)DEV(CmdPushDescriptorSetKHR)(cb,bind,layout,set,n,data);
 }
-PROC(CreateShaderModule)(VkDevice d,const VkShaderModuleCreateInfo *ci,const VkAllocationCallbacks *a,
-                        VkShaderModule *out)->VkResult {
+static VkResult makeShader(VkDevice d,const VkShaderModuleCreateInfo *ci,const VkAllocationCallbacks *a,
+                           VkShaderModule *out,bool schedule) {
     DeviceScope scope(lookup(d));
     try{
 #ifdef COMMAND_DESCRIPTOR_PAGES
@@ -1041,14 +1069,26 @@ PROC(CreateShaderModule)(VkDevice d,const VkShaderModuleCreateInfo *ci,const VkA
         auto adjusted=*ci;
         // Page translation inserts subgroup ballots to resolve descriptors.
         // Inspect the application's original launch semantics before that pass.
-        std::vector<uint32_t> coherent;
-        const bool groups=want("COMMAND_QUERY_GROUP_TILES");
+        std::vector<uint32_t> coherent,original;
+        bool nested=want("COMMAND_QUERY_NESTED_TILES");
+        const bool groups=nested||want("COMMAND_QUERY_GROUP_TILES");
+#ifdef COMMAND_DESCRIPTOR_PAGES
+        // Changing membership of the ballot groups produced reproducible
+        // image differences. Keep the outer permutation, but never exchange
+        // lanes in nested mode while descriptor pages are active.
+        if(active->pages)nested=false;
+#endif
         const bool vertical=!groups && want("COMMAND_QUERY_VERTICAL");
-        if(active->enabled && (groups||vertical||want("COMMAND_QUERY_COHERENT"))){
-            coherent=coherentQueries(ci->pCode,ci->codeSize/4,groups,vertical);
+        if(schedule && active->enabled && (groups||vertical||want("COMMAND_QUERY_COHERENT")) &&
+           (!groups||(!ci->pNext&&!ci->flags))){
+            coherent=coherentQueries(ci->pCode,ci->codeSize/4,nested?QueryTile::Nested:
+                groups?QueryTile::Groups:vertical?QueryTile::Vertical:QueryTile::Lanes);
             if(!coherent.empty()){
+                if(groups)original.assign(ci->pCode,ci->pCode+ci->codeSize/4);
+                if(groups && !nested && want("COMMAND_QUERY_NESTED_TILES"))
+                    record("group_fallback=descriptor_pages");
                 record("coherent_rays tile=%s unit=%s bytes=%zu output=%zu",
-                       vertical?"2x4":"4x2",groups?"group":"lane",ci->codeSize,coherent.size()*4);
+                       vertical?"2x4":"4x2",nested?"nested":groups?"group":"lane",ci->codeSize,coherent.size()*4);
                 adjusted.pCode=coherent.data();adjusted.codeSize=coherent.size()*4;ci=&adjusted;
             }
         }
@@ -1131,15 +1171,21 @@ PROC(CreateShaderModule)(VkDevice d,const VkShaderModuleCreateInfo *ci,const VkA
             active->relay->gathers.emplace(*out,copy);
 #endif
             ++modules;active->shaders.insert(*out);
+            if(!original.empty())active->groupSources.emplace(*out,std::move(original));
         }else ++failures;
         return r;
     }catch(const std::exception &e) {
         ++failures;record("lower_error=%s",e.what());return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 }
+PROC(CreateShaderModule)(VkDevice d,const VkShaderModuleCreateInfo *ci,const VkAllocationCallbacks *a,
+                        VkShaderModule *out)->VkResult {
+    return makeShader(d,ci,a,out,true);
+}
 PROC(DestroyShaderModule)(VkDevice d,VkShaderModule m,const VkAllocationCallbacks *a)->void {
     DeviceScope scope(lookup(d));
     {std::lock_guard<std::mutex> guard(state);active->shaders.erase(m);active->moduleSizes.erase(m);
+        active->groupSources.erase(m);
 #ifdef COMMAND_DESCRIPTOR_PAGES
         if(active->pages)active->pages->arithmeticModules.erase(m);
 #endif
@@ -1154,13 +1200,50 @@ PROC(DestroyShaderModule)(VkDevice d,VkShaderModule m,const VkAllocationCallback
 #endif
     DEV(DestroyShaderModule)(d,m,a);
 }
+static bool allowsDispatchBase(const VkComputePipelineCreateInfo &info) {
+#ifdef VK_KHR_maintenance5
+    if(auto flags=chain<VkPipelineCreateFlags2CreateInfoKHR>(info.pNext,VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR))
+        return flags->flags&VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
+#endif
+    return info.flags&VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
+}
 PROC(CreateComputePipelines)(VkDevice d,VkPipelineCache cache,uint32_t n,const VkComputePipelineCreateInfo *info,
                              const VkAllocationCallbacks *a,VkPipeline *out)->VkResult {
     DeviceScope scope(lookup(d));
+    // NumWorkgroups does not expose the dispatch origin. Moving groups
+    // across a nonzero base can address invocations outside the dispatch.
+    // A single shader may be shared by base and zero-origin pipelines.
+    struct TemporaryShaders {
+        VkDevice device;
+        std::vector<VkShaderModule> modules;
+        ~TemporaryShaders(){for(auto m:modules)DestroyShaderModule(device,m,nullptr);}
+    } temporary{d,{}};
+    std::vector<VkComputePipelineCreateInfo> adjusted;
+    for(uint32_t i=0;i<n;++i){
+        if(!allowsDispatchBase(info[i]))continue;
+        VkShaderModuleCreateInfo source{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        {
+            std::lock_guard<std::mutex> guard(state);
+            auto it=active->groupSources.find(info[i].stage.module);
+            if(it==active->groupSources.end())continue;
+            // The caller keeps the source module alive throughout creation.
+            source.codeSize=it->second.size()*4;
+            source.pCode=it->second.data();
+        }
+        if(adjusted.empty())adjusted.assign(info,info+n);
+        VkShaderModule fallback{};
+        auto result=makeShader(d,&source,nullptr,&fallback,false);
+        if(result!=VK_SUCCESS){
+            std::fill_n(out,n,VkPipeline{});
+            return result;
+        }
+        temporary.modules.push_back(fallback);
+        adjusted[i].stage.module=fallback;
+        record("group_fallback=dispatch_base index=%u",i);
+    }
 #ifdef COMMAND_DESCRIPTOR_PAGES
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required{
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-    std::vector<VkComputePipelineCreateInfo> adjusted;
     if(auto p=active->pages; p && p->groupWidth && n) {
         std::lock_guard<std::mutex> guard(state);
         required.requiredSubgroupSize=p->groupWidth;
@@ -1172,9 +1255,9 @@ PROC(CreateComputePipelines)(VkDevice d,VkPipelineCache cache,uint32_t n,const V
             adjusted[i].stage.flags=VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
             record("full_subgroup_pipeline=%u",required.requiredSubgroupSize);
         }
-        if(!adjusted.empty())info=adjusted.data();
     }
 #endif
+    if(!adjusted.empty())info=adjusted.data();
     auto r=DEV(CreateComputePipelines)(d,cache,n,info,a,out);
     std::lock_guard<std::mutex> guard(state);
     for(uint32_t i=0;i<n;i++)if(active->shaders.count(info[i].stage.module)){
@@ -1321,6 +1404,7 @@ PROC(CmdDispatch)(VkCommandBuffer cb,uint32_t x,uint32_t y,uint32_t z)->void {
             active->relay->dispatch(cb,p->first,active->relay->passes.at(p->first),p->second,x,y,z);
 #endif
             group=gpu_time::query+p->second;
+            if(active->timeline)active->timeline->query();
             if(++dispatches==1)record("first_query_grid=%ux%ux%u",x,y,z);
         }else if(gpu_time::sampleCompute()){
             auto handle=active->contexts[cb].compute;
@@ -1427,25 +1511,56 @@ PROC(CreateSwapchainKHR)(VkDevice d, const VkSwapchainCreateInfoKHR *ci,
     DeviceScope scope(lookup(d));
     auto create = DEV(CreateSwapchainKHR);
     if (!create) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    // A window renderer can legitimately request color-attachment usage
+    // alone. Only the private X11 copy path also needs a transfer source.
+    const bool preview = active->pages && want("COMMAND_QUERY_HEADLESS") &&
+        want("COMMAND_QUERY_X11_PREVIEW") && ci->surface == previewTarget.surface;
+    VkSwapchainCreateInfoKHR copy;
+    if (preview && !(ci->imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+        !(ci->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR)) {
+        VkSurfaceCapabilitiesKHR caps{};
+        VkFormatProperties format{};
+        auto query = INST(GetPhysicalDeviceSurfaceCapabilitiesKHR);
+        INST(GetPhysicalDeviceFormatProperties)(active->card, ci->imageFormat, &format);
+        if (!query || query(active->card, ci->surface, &caps) != VK_SUCCESS ||
+            !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+            !(format.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        copy = *ci;
+        copy.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ci = &copy;
+        record("preview_transfer_src=enabled");
+    }
     auto r = create(d, ci, allocator, out);
-    if (r == VK_SUCCESS && active->pages && want("COMMAND_QUERY_HEADLESS") &&
-        want("COMMAND_QUERY_X11_PREVIEW"))
+    if (r == VK_SUCCESS && preview)
         active->pages->preparePreview(d, *ci, *out);
+#ifdef COMMAND_X11_SHM
+    if (r == VK_SUCCESS && active->pages && active->pages->nativeRate)
+        record("native_swapchain w=%u h=%u mode=%u", ci->imageExtent.width, ci->imageExtent.height,
+               unsigned(ci->presentMode));
+#endif
     return r;
 }
 #endif
 PROC(QueuePresentKHR)(VkQueue q,const VkPresentInfoKHR *p)->VkResult {
     DeviceScope scope(lookup(q));
     bool idle=false;
+#ifdef COMMAND_DESCRIPTOR_PAGES
+    PageDevice::PostWait post;
+#endif
 #ifdef COMMAND_X11_PREVIEW
+    VkPresentInfoKHR adjusted;
     if (active->pages && active->pages->preview.chain && !active->pages->previewFailed && !active->pages->bad) {
         auto before=active->pages->previewFrames;
-        active->pages->displayPreview(q, *p);
-        idle=active->pages->previewFrames!=before;
+        adjusted=*p;
+        active->pages->displayPreview(q, adjusted, post);
+        p=&adjusted;
+        idle=!active->pages->preview.pending && active->pages->previewFrames!=before;
     }
 #endif
     auto r=DEV(QueuePresentKHR)(q,p);
     if(r==VK_SUCCESS||r==VK_SUBOPTIMAL_KHR){
+        if(active->timeline)active->timeline->present(p->swapchainCount,p->pSwapchains);
         auto n=++presents;
         // Only one queue may feed these banks. Preview already completed
         // QueueWaitIdle on the copy, otherwise synchronize before rotation.
@@ -1466,7 +1581,7 @@ PROC(QueuePresentKHR)(VkQueue q,const VkPresentInfoKHR *p)->VkResult {
             }
         }
 #ifdef COMMAND_DESCRIPTOR_PAGES
-        if(active->pages)active->pages->pace();
+        if(active->pages)active->pages->pace(post,p->swapchainCount==1);
 #endif
 #if defined(COMMAND_QUERY_SNAPSHOT) && !defined(COMMAND_QUERY_RELAY)
         auto &s=active->snapshot;
@@ -1573,6 +1688,7 @@ PROC(DestroyDevice)(VkDevice d,const VkAllocationCallbacks *a)->void {
 #ifdef COMMAND_DESCRIPTOR_PAGES
     if(active->pages)active->pages->close(d);
 #endif
+    if(active->timeline)active->timeline->finish(record);
     report("summary");
     auto key=dispatchKey(d);
     DEV(DestroyDevice)(d,a);
@@ -1597,6 +1713,9 @@ static PFN_vkVoidFunction route(const char *name) {
 #endif
     ROUTE(QueuePresentKHR);
 #ifdef COMMAND_X11_PREVIEW
+    if (want("COMMAND_QUERY_NATIVE_PACING") && !want("COMMAND_QUERY_HEADLESS")){
+        ROUTE(CreateSwapchainKHR);
+    }
     if (want("COMMAND_QUERY_X11_PREVIEW") && want("COMMAND_QUERY_HEADLESS")){
         ROUTE(CreateSwapchainKHR);
 #ifdef COMMAND_X11_SHM

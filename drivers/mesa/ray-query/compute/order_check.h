@@ -161,7 +161,7 @@ inline bool verify(const uint8_t *vertices,const uint8_t *data,unsigned n) {
 #if defined(COMMAND_SAH_LEVELS) && defined(COMMAND_WIDE)
             Box next;
             std::memcpy(&next,data+offset(child),sizeof(Box));
-            if(!command_order::leafShortcut(link,next.children[0],next.children[1]))return false;
+            if(!command_order::orderedShortcut(link,next.children[0],next.children[1]))return false;
 #else
             return false;
 #endif

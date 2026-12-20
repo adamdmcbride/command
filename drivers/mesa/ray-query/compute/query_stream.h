@@ -56,7 +56,7 @@ struct Stream {
                 if(j<leaves/2){
                     U child=j*2+16*side;
                     // Every underlying child is checked in heap order below.
-                    require((k==1&&off==child)||(!top&&command_order::leafShortcut(
+                    require((k==1&&off==child)||(!top&&command_order::orderedShortcut(
                         link,p[child+12],p[child+13])),"Bad child");
                     continue;
                 }

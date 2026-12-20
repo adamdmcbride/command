@@ -1,0 +1,116 @@
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -3167,7 +3167,7 @@
+ /* Checks that the pipeline has enough spill size to use for any of their
+  * variants
+  */
+-static void
++static VkResult
+ pipeline_check_spill_size(struct v3dv_pipeline *pipeline)
+ {
+    uint32_t max_spill_size = 0;
+@@ -3192,16 +3192,21 @@
+        */
+       const uint32_t total_spill_size =
+          4 * device->devinfo.qpu_count * max_spill_size;
++      struct v3dv_bo *bo =
++         v3dv_bo_alloc(device, total_spill_size, "spill", true,
++                       VK_OBJECT_TYPE_PIPELINE,
++                       vk_object_to_u64_handle(&pipeline->base));
++      if (!bo)
++         return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++
+       if (pipeline->spill.bo) {
+          assert(pipeline->spill.size_per_thread > 0);
+          v3dv_bo_free(device, pipeline->spill.bo, 0);
+       }
+-      pipeline->spill.bo =
+-         v3dv_bo_alloc(device, total_spill_size, "spill", true,
+-                       VK_OBJECT_TYPE_PIPELINE,
+-                       vk_object_to_u64_handle(&pipeline->base));
++      pipeline->spill.bo = bo;
+       pipeline->spill.size_per_thread = max_spill_size;
+    }
++   return VK_SUCCESS;
+ }
+ 
+ /**
+@@ -4360,7 +4365,7 @@
+ /* Takes the compiled shaders from a pipeline binary, as a pipeline cache hit
+  * would; the shader stages of the create info are ignored.
+  */
+-static void
++static VkResult
+ pipeline_use_binary(struct v3dv_pipeline *pipeline,
+                     const VkPipelineBinaryInfoKHR *info,
+                     const void *next, int64_t start)
+@@ -4392,7 +4397,7 @@
+             (VkPipelineCreationFeedback) { 0 };
+    }
+ 
+-   pipeline_check_spill_size(pipeline);
++   return pipeline_check_spill_size(pipeline);
+ }
+ 
+ /* Pipeline binaries carry the compiled stages, not the fixed-function
+@@ -4433,8 +4438,12 @@
+       pipeline_binary_info(pCreateInfo->pNext);
+    if (binary_info) {
+       pipeline_setup_attachment_maps(pipeline, pCreateInfo, state);
+-      pipeline_use_binary(pipeline, binary_info, pCreateInfo->pNext,
+-                          pipeline_start);
++      VkResult result =
++         pipeline_use_binary(pipeline, binary_info, pCreateInfo->pNext,
++                             pipeline_start);
++      if (result != VK_SUCCESS)
++         return result;
++
+       /* A tessellated pipeline needs all four variants. Do not depend on
+        * pStages or dereference pTessellationState for a non-tess binary.
+        */
+@@ -4448,8 +4457,7 @@
+ 
+       pipeline->has_tess = tcs;
+       if (pipeline->has_tess) {
+-         VkResult result =
+-            pipeline_set_tess_state(pipeline, pCreateInfo->pTessellationState);
++         result = pipeline_set_tess_state(pipeline, pCreateInfo->pTessellationState);
+          if (result != VK_SUCCESS)
+             return result;
+       }
+@@ -4910,7 +4918,9 @@
+    if (!needs_executable_info)
+       pipeline_free_stages(device, pipeline, pAllocator);
+ 
+-   pipeline_check_spill_size(pipeline);
++   vk_result = pipeline_check_spill_size(pipeline);
++   if (vk_result != VK_SUCCESS)
++      return vk_result;
+ 
+    return compute_vpm_config(pipeline);
+ }
+@@ -5525,10 +5535,9 @@
+    mesa_shader_stage stage = vk_to_mesa_shader_stage(sinfo->stage);
+ 
+    const VkPipelineBinaryInfoKHR *binary_info = pipeline_binary_info(info->pNext);
+-   if (binary_info) {
+-      pipeline_use_binary(pipeline, binary_info, info->pNext, pipeline_start);
+-      return VK_SUCCESS;
+-   }
++   if (binary_info)
++      return pipeline_use_binary(pipeline, binary_info, info->pNext,
++                                 pipeline_start);
+ 
+    struct v3dv_pipeline_stage *p_stage =
+       vk_zalloc2(&device->vk.alloc, alloc, sizeof(*p_stage), 8,
+@@ -5644,9 +5653,7 @@
+    if (!needs_executable_info)
+       pipeline_free_stages(device, pipeline, alloc);
+ 
+-   pipeline_check_spill_size(pipeline);
+-
+-   return VK_SUCCESS;
++   return pipeline_check_spill_size(pipeline);
+ }
+ 
+ static VkResult

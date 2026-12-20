@@ -103,11 +103,15 @@ void finish(){
     std::map<uint32_t,std::vector<double>> groups,extra;
     std::map<uint32_t,double> frameCost;
     unsigned extras=0;
+    const bool series = want("COMMAND_QUERY_PROFILE_SERIES");
     for(size_t i=0;i<samples.size();++i){
         auto a=ticks[2*i],b=ticks[2*i+1];
         if(!a.valid||!b.valid){++missing;continue;}
         if(samples[i].present<64){++skip;continue;}
         double ms=double((b.t-a.t)&mask)*period/1e6;
+        if(series && samples[i].group>=query && samples[i].group<auxiliary)
+            record("query_sample present=%u id=%u ms=%.6f",
+                   samples[i].present, samples[i].group-query, ms);
         if(samples[i].group>=auxiliary){
             extra[samples[i].group-auxiliary].push_back(ms);
             frameCost[samples[i].present]+=ms;

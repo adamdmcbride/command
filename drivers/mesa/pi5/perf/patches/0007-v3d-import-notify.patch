@@ -1,0 +1,114 @@
+diff --git a/src/gallium/drivers/v3d/external_shadow.cpp b/src/gallium/drivers/v3d/external_shadow.cpp
+index 63aa17d..2f2d204 100644
+--- a/src/gallium/drivers/v3d/external_shadow.cpp
++++ b/src/gallium/drivers/v3d/external_shadow.cpp
+@@ -14,10 +14,7 @@
+  * draw that samples it.
+  *
+- * An outside writer's new content can only become visible to GL work at a
+- * synchronisation point: a flush (glFlush, eglSwapBuffers, fence creation),
+- * a CPU wait on a fence, or a server-side wait (eglWaitSync, explicit-sync
+- * acquire points). The screen counts those points; a shadow made after the
+- * last one is still current. Every draw between two synchronisation points
+- * sees the same content as before, so the pixels are unchanged.
++ * In addition to flushes and fence waits, Gallium can signal that an
++ * external producer changed a resource. Record that notification on the
++ * BO so aliases agree without invalidating unrelated video streams.
+  */
+ #include <cstdint>
+@@ -47,2 +44,22 @@ v3d_external_epoch_read(uint64_t *epoch)
+         return __atomic_load_n(epoch, __ATOMIC_ACQUIRE);
+ }
++
++extern "C" bool
++v3d_shadow_needs_copy(bool private_bo, uint64_t shadow_writes,
++                      uint64_t orig_writes, uint64_t *screen_epoch,
++                      uint64_t *content_epoch, uint64_t *seen_screen,
++                      uint64_t *seen_content)
++{
++        /* Sample before issuing the copy. A notification during the blit
++         * must still invalidate this snapshot on the next draw.
++         */
++        const uint64_t content = v3d_external_epoch_read(content_epoch);
++        const uint64_t screen = private_bo ? 0 : v3d_external_epoch_read(screen_epoch);
++        if (shadow_writes == orig_writes && content == *seen_content &&
++            (private_bo || screen == *seen_screen))
++                return false;
++
++        *seen_content = content;
++        *seen_screen = screen;
++        return true;
++}
+diff --git a/src/gallium/drivers/v3d/v3d_bufmgr.h b/src/gallium/drivers/v3d/v3d_bufmgr.h
+index 5363bf9..abd37a6 100644
+--- a/src/gallium/drivers/v3d/v3d_bufmgr.h
++++ b/src/gallium/drivers/v3d/v3d_bufmgr.h
+@@ -55,4 +55,7 @@ struct v3d_bo {
+          */
+         bool private;
++
++        /* Shared by every resource importing this GEM handle. */
++        uint64_t content_epoch;
+ };
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index adb1368..69a272f 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -1099,4 +1099,15 @@ fail:
+ }
+ 
++static void
++v3d_resource_changed(struct pipe_screen *pscreen, struct pipe_resource *prsc)
++{
++        /* The state tracker notifies the head of a multi-plane image. */
++        for (; prsc; prsc = prsc->next) {
++                struct v3d_bo *bo = v3d_resource(prsc)->bo;
++                if (bo)
++                        v3d_external_epoch_bump(&bo->content_epoch);
++        }
++}
++
+ void
+ v3d_update_shadow_texture(struct pipe_context *pctx,
+@@ -1110,9 +1121,9 @@ v3d_update_shadow_texture(struct pipe_context *pctx,
+         assert(view->texture != pview->texture);
+ 
+-        if (v3d_shadow_is_current(orig->bo->private, shadow->writes,
+-                                  orig->writes, shadow->ext_epoch,
+-                                  &v3d->screen->ext_epoch))
++        if (!v3d_shadow_needs_copy(orig->bo->private, shadow->writes,
++                                   orig->writes, &v3d->screen->ext_epoch,
++                                   &orig->bo->content_epoch, &shadow->ext_epoch,
++                                   &shadow->shadow_content_epoch))
+                 return;
+-        shadow->ext_epoch = v3d_external_epoch_read(&v3d->screen->ext_epoch);
+ 
+         perf_debug("Updating %dx%d@%d shadow for linear texture\n",
+@@ -1254,4 +1265,5 @@ v3d_resource_screen_init(struct pipe_screen *pscreen)
+                 v3d_resource_create_with_modifiers;
+         pscreen->resource_create = u_transfer_helper_resource_create;
++        pscreen->resource_changed = v3d_resource_changed;
+         pscreen->resource_from_handle = v3d_resource_from_handle;
+         pscreen->resource_get_handle = v3d_resource_get_handle;
+diff --git a/src/gallium/drivers/v3d/v3d_resource.h b/src/gallium/drivers/v3d/v3d_resource.h
+index 7967313..3d5afee 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.h
++++ b/src/gallium/drivers/v3d/v3d_resource.h
+@@ -78,4 +78,7 @@ struct v3d_resource {
+         uint64_t writes;
+ 
++        /* Last BO notification observed by this sampler shadow. */
++        uint64_t shadow_content_epoch;
++
+         /** For a shadow of an imported buffer: the screen's ext_epoch when it
+          * was last filled (external_shadow.cpp).
+@@ -132,4 +135,8 @@ struct pipe_resource *v3d_resource_create(struct pipe_screen *pscreen,
+ void v3d_external_epoch_bump(uint64_t *epoch);
+ uint64_t v3d_external_epoch_read(uint64_t *epoch);
++bool v3d_shadow_needs_copy(bool private_bo, uint64_t shadow_writes,
++                           uint64_t orig_writes, uint64_t *screen_epoch,
++                           uint64_t *content_epoch, uint64_t *seen_screen,
++                           uint64_t *seen_content);
+ bool v3d_shadow_is_current(bool orig_private, uint64_t shadow_writes,
+                            uint64_t orig_writes, uint64_t shadow_epoch,

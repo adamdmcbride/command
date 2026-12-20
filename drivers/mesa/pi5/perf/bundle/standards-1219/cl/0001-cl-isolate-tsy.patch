@@ -1,0 +1,58 @@
+diff --git a/src/gallium/drivers/v3d/fixed_compute.cpp b/src/gallium/drivers/v3d/fixed_compute.cpp
+index 6097a1fae339d4c5eeec17a32644d0a3e3dfdcf9..e318eff3c31ee6506304651d89153e8435ec8b16 100644
+--- a/src/gallium/drivers/v3d/fixed_compute.cpp
++++ b/src/gallium/drivers/v3d/fixed_compute.cpp
+@@ -24,6 +24,15 @@ unsigned volume(const T dims[3]) {
+ }
+ }
+ 
++bool command_can_pack_compute(const v3d_compute_prog_data *compute,
++                              bool cl_kernel, bool guarded_control) {
++    // TSY synchronizes a supergroup. OpenCL permits independent barriers
++    // in different workgroups, and a discarded patch skips its barriers.
++    // A residency cap alone does not isolate these rendezvous.
++    return compute->can_use_supergroups &&
++           !(compute->base.has_control_barrier && (cl_kernel || guarded_control));
++}
++
+ bool command_compute_supported(const v3d_device_info *device) {
+     return device->ver == 71 && device->rev == 10 && device->compat_rev == 2;
+ }
+diff --git a/src/gallium/drivers/v3d/fixed_compute.hpp b/src/gallium/drivers/v3d/fixed_compute.hpp
+index d9d5a1bff20b56c754aa9fce81607c83ce1a882f..93c4e0b7298a8eb578d2546834dd30f54848bc6b 100644
+--- a/src/gallium/drivers/v3d/fixed_compute.hpp
++++ b/src/gallium/drivers/v3d/fixed_compute.hpp
+@@ -5,6 +5,9 @@
+ extern "C" {
+ #endif
+ struct v3d_device_info;
++struct v3d_compute_prog_data;
++bool command_can_pack_compute(const struct v3d_compute_prog_data *compute,
++                              bool cl_kernel, bool guarded_control);
+ bool command_compute_supported(const struct v3d_device_info *device);
+ bool command_lower_fixed_compute(const struct v3d_device_info *device, nir_shader *shader);
+ unsigned command_dispatch_width(const unsigned logical[3], const uint16_t physical[3]);
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index dc1ec61f55d8001c9c4941c324c2a3b22a095c24..03607333fe20fe4af2c68e49777578db411af9a9 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -2363,16 +2363,12 @@ v3d_launch_grid(struct pipe_context *pctx, const struct pipe_grid_info *info)
+                 return;
+         }
+         memcpy(v3d->compute_workgroup_size, info->block, 3 * sizeof(uint32_t));
+-        /* A discarded patch skips the control shader, including its
+-         * barriers. TSY synchronizes a whole supergroup, so don't pack
+-         * live and discarded workgroups into the same rendezvous.
+-         */
+-        const bool guarded_barrier = v3d->patches.guarded_control == info &&
+-                                     compute->base.has_control_barrier;
++        const struct v3d_uncompiled_shader *cs = v3d->prog.bind_compute;
+         uint32_t wgs_per_sg =
+                 v3d_csd_choose_workgroups_per_supergroup(
+                         &v3d->screen->devinfo,
+-                        compute->can_use_supergroups && !guarded_barrier,
++                        command_can_pack_compute(compute, cs && cs->cl_kernel,
++                                                 v3d->patches.guarded_control == info),
+                         compute->base.has_control_barrier,
+                         compute->base.threads,
+                         num_wgs, wg_size);

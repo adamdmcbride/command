@@ -1,0 +1,35 @@
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -980,17 +980,26 @@
+       return false;
+ 
+    /* Bindless bindings index their descriptors at run time */
++   unsigned count = glsl_get_length(nir_deref_instr_parent(dyn)->type);
+    nir_variable *var = nir_deref_instr_get_variable(deref);
+    if (var && state->layout->set[var->data.descriptor_set].layout) {
+       const struct v3dv_descriptor_set_layout *set_layout =
+          state->layout->set[var->data.descriptor_set].layout;
+-      if (var->data.binding < set_layout->binding_count &&
+-          binding_wants_bindless(state->device,
+-                                 &set_layout->binding[var->data.binding]))
+-         return false;
++      if (var->data.binding < set_layout->binding_count) {
++         const struct v3dv_descriptor_set_binding_layout *binding =
++            &set_layout->binding[var->data.binding];
++         if (binding_wants_bindless(state->device, binding))
++            return false;
++         /* OpTypeRuntimeArray has no static length. A non-bindless
++          * descriptor array still has a fixed count in the set layout.
++          * Expanding zero arms would drop stores and yield undef loads.
++          */
++         if (!count)
++            count = binding->array_size;
++      }
+    }
+-
+-   unsigned count = glsl_get_length(nir_deref_instr_parent(dyn)->type);
++   if (!count)
++      return false;
+    struct deref_fixup_data data = { src_idx, deref, dyn };
+    expand_dynamic_access(b, instr, dyn->arr.index.ssa, count, old_def,
+                          src_idx, src_idx2, NULL, fixup_deref_src, &data);

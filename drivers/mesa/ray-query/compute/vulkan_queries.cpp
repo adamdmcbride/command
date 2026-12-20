@@ -7,6 +7,9 @@
 #endif
 #include "relay_layout.h"
 #include <vulkan/vulkan.h>
+#ifdef COMMAND_UNARY_JUMP
+#include "order_steps.h"
+#endif
 #include <charconv>
 #include <cstdio>
 #include <string>
@@ -63,9 +66,10 @@ struct Arena {
     }
 };
 struct Context : Arena {
+    bool offsetGrid=false;
 #ifdef COMMAND_TEMPORAL
     Arena history;
-    bool temporal=false, tiles=false, groups=false, ragged=false, vertical=false;
+    bool temporal=false, tiles=false, groups=false, ragged=false, vertical=false, nested=false;
     // A partial X strip, odd row count and two independent Z slices.
     static constexpr U nx=19, ny=25, nz=2;
 #endif
@@ -133,7 +137,7 @@ static int verify(const Stream &s, const Data &results, bool exact=false) {
     if (exact) std::cout << "changed_results=" << changed << std::endl;
     return wrong || !checked || changed;
 }
-static void prepare(Context &c, const Data &code) {
+static void prepare(Context &c, const Data &code, U pushBytes = 0) {
     require(code.size() >= 5 && code[0] == 0x07230203, "invalid kernel");
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_2;
@@ -173,6 +177,17 @@ static void prepare(Context &c, const Data &code) {
     VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &addr};
     dc.queueCreateInfoCount = 1;
     dc.pQueueCreateInfos = &qi;
+    // The offset replay deliberately sends an unlowered module through
+    // the private layer, sharing it between two different pipeline flags.
+    const char *extensions[]={VK_KHR_RAY_QUERY_EXTENSION_NAME,VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+                              VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
+    VkPhysicalDeviceRayQueryFeaturesKHR query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,nullptr,VK_TRUE};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR accel{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,&query,VK_TRUE};
+    if(c.offsetGrid){
+        addr.pNext=&accel;
+        dc.ppEnabledExtensionNames=extensions;
+        dc.enabledExtensionCount=3;
+    }
     VK(vkCreateDevice(gpu, &dc, nullptr, &c.dev));
     auto dev = c.dev;
     vkGetDeviceQueue(dev, family, 0, &c.queue);
@@ -186,6 +201,8 @@ static void prepare(Context &c, const Data &code) {
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     li.setLayoutCount = 1;
     li.pSetLayouts = &c.setLayout;
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,pushBytes};
+    if(pushBytes){li.pushConstantRangeCount=1;li.pPushConstantRanges=&range;}
     VK(vkCreatePipelineLayout(dev, &li, nullptr, &c.layout));
     VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     sm.codeSize = 4 * code.size();
@@ -203,7 +220,8 @@ static void prepare(Context &c, const Data &code) {
             require(address!=0,"history address");
         }
         if(c.tiles){
-            transformed=coherentQueries(code.data(),code.size(),c.groups,c.vertical);
+            transformed=coherentQueries(code.data(),code.size(),c.nested?QueryTile::Nested:
+                c.groups?QueryTile::Groups:c.vertical?QueryTile::Vertical:QueryTile::Lanes);
             require(!transformed.empty(),"replay shader was not scheduled");
         }
         const auto &input=c.tiles?transformed:code;
@@ -219,7 +237,15 @@ static void prepare(Context &c, const Data &code) {
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.module = c.shader;
     ci.stage.pName = "main";
-    VK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &c.pipeline));
+    if(c.offsetGrid){
+        VkComputePipelineCreateInfo infos[2]={ci,ci};
+        infos[1].flags=VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
+        VkPipeline handles[2]{};
+        auto rc=vkCreateComputePipelines(dev,VK_NULL_HANDLE,2,infos,nullptr,handles);
+        c.pipeline=handles[1];
+        vkDestroyPipeline(dev,handles[0],nullptr);
+        VK(rc);
+    }else VK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &c.pipeline));
     VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.maxSets = 1;
@@ -242,6 +268,7 @@ static Data execute(const Stream &s, Context &c,Data *trail=nullptr) {
     // A capture can include a partial last group. Duplicate its final input
     // in the unused lanes and copy back only valid records.
     U chunk = std::min(65536u, ((s.n + 63) / 64) * 64);
+    if(c.offsetGrid)chunk=65536;
 #ifdef COMMAND_TEMPORAL
     if(c.ragged)chunk=64*c.nx*c.ny*c.nz;
 #endif
@@ -347,7 +374,8 @@ static Data execute(const Stream &s, Context &c,Data *trail=nullptr) {
     else if(c.groups && chunk%(64*16)==0)vkCmdDispatch(cb, chunk/(64*16), 16, 1);
     else
 #endif
-    vkCmdDispatch(cb, chunk / 64, 1, 1);
+    if(c.offsetGrid)vkCmdDispatchBase(cb,1,0,0,64,16,1);
+    else vkCmdDispatch(cb, chunk / 64, 1, 1);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
                        VK_ACCESS_HOST_READ_BIT};
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
@@ -561,18 +589,81 @@ static int extractTree(const Stream &src, const std::string &index, const char *
               << " bottom_trees=" << remap.size() << "\n";
     return 0;
 }
+#ifdef COMMAND_UNARY_JUMP
+// Exercise the real reduction shader across both sides of the 128-node
+// workgroup boundary. Each pair's expected link is the first branch or
+// leaf below it. Empty and single-child subtrees remain in the full heap.
+static int checkJumps(const Data &shader) {
+    using command_order::Pass;
+    Context ctx;
+    prepare(ctx,shader,sizeof(Pass));
+    constexpr U cap=4096, leaf=16*cap, temp=leaf+12*cap;
+    ctx.allocate(ctx.gpu,ctx.dev,4*(temp+12*cap));
+    VkBufferDeviceAddressInfo ai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,nullptr,ctx.buf};
+    Pass pass{vkGetBufferDeviceAddress(ctx.dev,&ai),cap,cap,0,0,cap/2,0,0};
+    require(pass.base!=0,"missing heap address");
+    auto p=ctx.map;
+    std::fill_n(p,temp+12*cap,UINT32_MAX);
+    Data target(2*cap,UINT32_MAX);
+    for(U i=0;i<cap;++i){
+        // Include isolated leaves, pairs and asymmetrical chains.
+        if(i!=0 && i!=1 && i!=1535 && (i<2048 || (i*73%113)>21))continue;
+        p[temp+2*i+1]=i;
+        for(U k=0;k<6;++k){
+            const float v=float(i+k);
+            std::memcpy(p+temp+6*(cap+i)+k,&v,4);
+        }
+        target[cap+i]=4*(leaf+12*i);
+    }
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VK(vkBeginCommandBuffer(ctx.cb,&begin));
+    vkCmdBindPipeline(ctx.cb,VK_PIPELINE_BIND_POINT_COMPUTE,ctx.pipeline);
+    for(;;pass.level/=2){
+        vkCmdPushConstants(ctx.cb,ctx.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(pass),&pass);
+        vkCmdDispatch(ctx.cb,pass.level/128,1,1);
+        const bool last=pass.level==128;
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask=last?VK_ACCESS_HOST_READ_BIT:VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(ctx.cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            last?VK_PIPELINE_STAGE_HOST_BIT:VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0,1,&barrier,0,nullptr,0,nullptr);
+        if(last)break;
+    }
+    VK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount=1;submit.pCommandBuffers=&ctx.cb;
+    VK(vkQueueSubmit(ctx.queue,1,&submit,ctx.done));
+    VK(vkWaitForFences(ctx.dev,1,&ctx.done,VK_TRUE,10000000000ull));
+    for(U i=cap-1;i;--i){
+        const auto a=target[2*i], b=target[2*i+1];
+        require(p[i*16+12]==a && p[i*16+13]==b,"incorrect compressed links");
+        require(p[i*16+14]==(a==UINT32_MAX?0u:255u) &&
+                p[i*16+15]==(b==UINT32_MAX?0u:255u),"incorrect visibility");
+        target[i]=(a==UINT32_MAX||b==UINT32_MAX)?a&b:(64*i+1);
+    }
+    std::cout<<"verified_reduction_nodes="<<cap-1<<"\n";
+    return 0;
+}
+#endif
 int main(int argc,char **argv) try {
+    const bool offsetGrid=argc==5 && std::string(argv[1])=="--layer-base";
+    if(offsetGrid){++argv;--argc;}
+#ifdef COMMAND_UNARY_JUMP
+    if(argc==3 && std::string(argv[1])=="--check-jumps")return checkJumps(read(argv[2]));
+#endif
 #ifdef COMMAND_TEMPORAL
     std::string mode;
     if(argc==5 && (std::string(argv[1])=="--temporal"||std::string(argv[1])=="--tiles"||std::string(argv[1])=="--both"||
                    std::string(argv[1])=="--groups"||std::string(argv[1])=="--group-history"||
-                   std::string(argv[1])=="--vertical"||std::string(argv[1])=="--ragged-history")){
+                   std::string(argv[1])=="--vertical"||std::string(argv[1])=="--ragged-history"||
+                   std::string(argv[1])=="--nested"||std::string(argv[1])=="--ragged-nested")){
         mode=argv[1];++argv;--argc;
     }
 #endif
     if(argc==5 && std::string(argv[1])=="--extract-tree")
         return extractTree(Stream(argv[3]),argv[2],argv[4]);
-    require(argc==4,"vulkan-queries capture.cqr lowered.spv output.bin | --verify[-exact] capture.cqr output.bin | --verify-expanded capture.cqr control.cqr | --extract-tree index capture.cqr tree.cqr");
+    require(argc==4,"vulkan-queries capture.cqr lowered.spv output.bin | --layer-base capture.cqr offset.spv output.bin | --verify[-exact] capture.cqr output.bin | --verify-expanded capture.cqr control.cqr | --extract-tree index capture.cqr tree.cqr");
 #ifdef COMMAND_QUERY_RELAY
     if(std::string(argv[1])=="--serve")return serve(argv[2],read(argv[3]));
 #endif
@@ -584,9 +675,11 @@ int main(int argc,char **argv) try {
     if(std::string(argv[1])=="--verify")return verify(Stream(argv[2]),read(argv[3]));
     Stream s(argv[1]);
     Context gpu;
+    gpu.offsetGrid=offsetGrid;
 #ifdef COMMAND_TEMPORAL
-    gpu.ragged=mode=="--ragged-history";
-    gpu.groups=mode=="--groups"||mode=="--group-history"||gpu.ragged;
+    gpu.ragged=mode=="--ragged-history"||mode=="--ragged-nested";
+    gpu.nested=mode=="--nested"||mode=="--ragged-nested";
+    gpu.groups=mode=="--groups"||mode=="--group-history"||gpu.ragged||gpu.nested;
     gpu.temporal=mode=="--temporal"||mode=="--both"||mode=="--group-history"||gpu.ragged;
     gpu.vertical=mode=="--vertical";
     gpu.tiles=mode=="--tiles"||mode=="--both"||gpu.groups||gpu.vertical;

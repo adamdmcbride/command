@@ -1,0 +1,371 @@
+diff --git a/src/broadcom/compiler/v3d_compiler.h b/src/broadcom/compiler/v3d_compiler.h
+index 3b04c03..bbff09b 100644
+--- a/src/broadcom/compiler/v3d_compiler.h
++++ b/src/broadcom/compiler/v3d_compiler.h
+@@ -1522,6 +1522,9 @@ v3d_compute_vpm_config(struct v3d_device_info *devinfo,
+                        uint32_t patch_control_points,
+                        struct vpm_config *vpm_cfg_bin,
+                        struct vpm_config *vpm_cfg);
++#ifdef __cplusplus
++extern "C"
++#endif
+ void
+ v3d_pack_unnormalized_coordinates(struct v3d_device_info *devinfo,
+                                   uint32_t *p1_packed,
+diff --git a/src/broadcom/vulkan/meson.build b/src/broadcom/vulkan/meson.build
+index 2e4ad77..997d78f 100644
+--- a/src/broadcom/vulkan/meson.build
++++ b/src/broadcom/vulkan/meson.build
+@@ -74,7 +74,7 @@ libv3dv_files = files(
+   'v3dv_queue.c',
+   'v3dv_timeline.cpp',
+   'v3dv_timeline.h',
+-  'v3dv_uniforms.c',
++  'v3dv_uniforms.cpp',
+   'v3dv_video.cpp',
+   'v3dv_video.h',
+   'v3dv_video_h265.cpp',
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.h b/src/broadcom/vulkan/v3dv_descriptor_set.h
+index e966a3c..8318634 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.h
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.h
+@@ -303,6 +303,9 @@ struct v3dv_sampler {
+ #define V3DV_NO_SAMPLER_16BIT_IDX 0
+ #define V3DV_NO_SAMPLER_32BIT_IDX 1
+ 
++#ifdef __cplusplus
++extern "C" {
++#endif
+ struct v3dv_descriptor *
+ v3dv_descriptor_map_get_descriptor(struct v3dv_descriptor_state *descriptor_state,
+                                    struct v3dv_descriptor_map *map,
+@@ -343,6 +346,9 @@ v3dv_descriptor_map_get_texture_bo(struct v3dv_descriptor_state *descriptor_stat
+                                    struct v3dv_descriptor_map *map,
+                                    struct v3dv_pipeline_layout *pipeline_layout,
+                                    uint32_t index);
++#ifdef __cplusplus
++}
++#endif
+ 
+ static inline const struct v3dv_sampler *
+ v3dv_immutable_samplers(const struct v3dv_descriptor_set_layout *set,
+diff --git a/src/broadcom/vulkan/v3dv_pipeline.h b/src/broadcom/vulkan/v3dv_pipeline.h
+index 062cfeb..306e9cb 100644
+--- a/src/broadcom/vulkan/v3dv_pipeline.h
++++ b/src/broadcom/vulkan/v3dv_pipeline.h
+@@ -650,6 +650,9 @@ v3dv_pipeline_get_binding_point(struct v3dv_pipeline *pipeline)
+ const nir_shader_compiler_options *
+ v3dv_pipeline_get_nir_options(const struct v3d_device_info *devinfo);
+ 
++#ifdef __cplusplus
++extern "C" {
++#endif
+ struct v3dv_cl_reloc v3dv_write_uniforms(struct v3dv_cmd_buffer *cmd_buffer,
+                                          struct v3dv_pipeline *pipeline,
+                                          struct v3dv_shader_variant *variant);
+@@ -658,6 +661,9 @@ struct v3dv_cl_reloc v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_
+                                                     struct v3dv_pipeline *pipeline,
+                                                     struct v3dv_shader_variant *variant,
+                                                     uint32_t **wg_count_offsets);
++#ifdef __cplusplus
++}
++#endif
+ 
+ struct v3dv_shader_variant *
+ v3dv_get_shader_variant(struct v3dv_pipeline_stage *p_stage,
+@@ -736,6 +742,9 @@ v3dv_create_compute_pipeline_from_nir(struct v3dv_device *device,
+ /* The transform feedback specs of a graphics pipeline, or NULL. */
+ const struct v3dv_xfb_info *v3dv_pipeline_get_xfb(const struct v3dv_pipeline *pipeline);
+ 
++#ifdef __cplusplus
++extern "C"
++#endif
+ float
+ v3dv_get_aa_line_width(struct v3dv_pipeline *pipeline,
+                        struct v3dv_cmd_buffer *buffer);
+diff --git a/src/broadcom/vulkan/v3dv_query.h b/src/broadcom/vulkan/v3dv_query.h
+index 3d30a7e..427982b 100644
+--- a/src/broadcom/vulkan/v3dv_query.h
++++ b/src/broadcom/vulkan/v3dv_query.h
+@@ -144,6 +144,9 @@ struct v3dv_query_pool {
+ #define V3DV_STATS_RECORD_SIZE 64
+ #define V3DV_STATS_AVAIL_WORD 15
+ 
++#ifdef __cplusplus
++extern "C"
++#endif
+ uint32_t v3dv_stats_record_address(const struct v3dv_query_pool *pool,
+                                    uint32_t query);
+ 
+diff --git a/src/broadcom/vulkan/v3dv_uniform_bos.hpp b/src/broadcom/vulkan/v3dv_uniform_bos.hpp
+new file mode 100644
+index 0000000..87b69ca
+--- /dev/null
++++ b/src/broadcom/vulkan/v3dv_uniform_bos.hpp
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++// Cache only the last non-null buffer per binding type while writing one
++// shader's uniforms. The job's existing set owns deduplication across slots,
++// descriptor sets, and stages. An eviction can only cause a redundant lookup.
++class UniformBuffers final {
++   v3dv_job *const job;
++   v3dv_bo *last_texture = nullptr;
++   v3dv_bo *last_state = nullptr;
++   v3dv_bo *last_uniform = nullptr;
++   v3dv_bo *last_storage = nullptr;
++
++   void track(v3dv_bo *bo, v3dv_bo *&last) {
++      if (bo && bo != last) {
++         v3dv_job_add_bo(job, bo);
++         last = bo;
++      }
++   }
++
++public:
++   explicit UniformBuffers(v3dv_job *owner) : job(owner) {}
++   void texture(v3dv_bo *bo) { track(bo, last_texture); }
++   void state(v3dv_bo *bo) { track(bo, last_state); }
++   void uniform(v3dv_bo *bo) { track(bo, last_uniform); }
++   void storage(v3dv_bo *bo) { track(bo, last_storage); }
++};
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.cpp
+similarity index 91%
+rename from src/broadcom/vulkan/v3dv_uniforms.c
+rename to src/broadcom/vulkan/v3dv_uniforms.cpp
+index 11bf025..2421f38 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.cpp
+@@ -25,38 +25,16 @@
+  * IN THE SOFTWARE.
+  */
+ 
++// v3dv_bo.h does not provide its own C linkage guard.
++extern "C" {
++#include "v3dv_bo.h"
++}
+ #include "v3dv_device.h"
+ #include "v3dv_cmd_buffer.h"
+ #include "v3dv_image.h"
+ #include "vk_format.h"
+ 
+-/* Our Vulkan resource indices represent indices in descriptor maps which
+- * include all shader stages, so we need to size the arrays below
+- * accordingly. For now we only support a maximum of 3 stages: VS, GS, FS.
+- */
+-struct texture_bo_list {
+-   struct v3dv_bo *tex[MAX_TOTAL_TEXTURE_SAMPLERS];
+-};
+-
+-struct state_bo_list {
+-   uint32_t count;
+-   struct v3dv_bo *states[MAX_TOTAL_STATES];
+-};
+-
+-struct buffer_bo_list {
+-   struct v3dv_bo *ubo[MAX_TOTAL_UNIFORM_BUFFERS];
+-   struct v3dv_bo *ssbo[MAX_TOTAL_STORAGE_BUFFERS];
+-};
+-
+-static bool
+-state_bo_in_list(struct state_bo_list *list, struct v3dv_bo *bo)
+-{
+-   for (int i = 0; i < list->count; i++) {
+-      if (list->states[i] == bo)
+-         return true;
+-   }
+-   return false;
+-}
++#include "v3dv_uniform_bos.hpp"
+ 
+ /* Dynamic push-constant loads use a command-buffer-owned upload. Previous
+  * jobs keep their original ranges until reset, even on a BO rollover.
+@@ -100,7 +78,7 @@ check_push_constants_ubo(struct v3dv_cmd_buffer *cmd_buffer,
+    }
+ 
+    resource->offset = start;
+-   memcpy(resource->bo->map + start, cmd_buffer->state.push_constants_data, size);
++   memcpy(static_cast<uint8_t *>(resource->bo->map) + start, cmd_buffer->state.push_constants_data, size);
+    cmd_buffer->push_constants_end = start + size;
+    cmd_buffer->state.dirty &= ~V3DV_CMD_DIRTY_PUSH_CONSTANTS_UBO;
+    return true;
+@@ -113,8 +91,7 @@ write_tmu_p0(struct v3dv_cmd_buffer *cmd_buffer,
+              enum broadcom_shader_stage stage,
+              struct v3dv_cl_out **uniforms,
+              uint32_t data,
+-             struct texture_bo_list *tex_bos,
+-             struct state_bo_list *state_bos)
++             UniformBuffers &buffers)
+ {
+    uint32_t texture_idx = v3d_unit_data_get_unit(data);
+ 
+@@ -132,7 +109,7 @@ write_tmu_p0(struct v3dv_cmd_buffer *cmd_buffer,
+       texture_bo = cmd_buffer->device->null_bo;
+ 
+    assert(texture_idx < V3D_MAX_TEXTURE_SAMPLERS);
+-   tex_bos->tex[texture_idx] = texture_bo;
++   buffers.texture(texture_bo);
+ 
+    struct v3dv_cl_reloc state_reloc =
+       v3dv_descriptor_map_get_texture_shader_state(cmd_buffer->device, descriptor_state,
+@@ -152,14 +129,7 @@ write_tmu_p0(struct v3dv_cmd_buffer *cmd_buffer,
+                             state_reloc.offset +
+                             v3d_unit_data_get_offset(data));
+ 
+-   /* Texture and Sampler states are typically suballocated, so they are
+-    * usually the same BO: only flag them once to avoid trying to add them
+-    * multiple times to the job later.
+-    */
+-   if (!state_bo_in_list(state_bos, state_reloc.bo)) {
+-      assert(state_bos->count < 2 * V3D_MAX_TEXTURE_SAMPLERS);
+-      state_bos->states[state_bos->count++] = state_reloc.bo;
+-   }
++   buffers.state(state_reloc.bo);
+ }
+ 
+ /** V3D 4.x TMU configuration parameter 1 (sampler) */
+@@ -169,7 +139,7 @@ write_tmu_p1(struct v3dv_cmd_buffer *cmd_buffer,
+              enum broadcom_shader_stage stage,
+              struct v3dv_cl_out **uniforms,
+              uint32_t data,
+-             struct state_bo_list *state_bos)
++             UniformBuffers &buffers)
+ {
+    uint32_t sampler_idx = v3d_unit_data_get_unit(data);
+    struct v3dv_descriptor_state *descriptor_state =
+@@ -206,14 +176,7 @@ write_tmu_p1(struct v3dv_cmd_buffer *cmd_buffer,
+                             sampler_state_reloc.offset +
+                             p1_packed);
+ 
+-   /* Texture and Sampler states are typically suballocated, so they are
+-    * usually the same BO: only flag them once to avoid trying to add them
+-    * multiple times to the job later.
+-    */
+-   if (!state_bo_in_list(state_bos, sampler_state_reloc.bo)) {
+-      assert(state_bos->count < 2 * V3D_MAX_TEXTURE_SAMPLERS);
+-      state_bos->states[state_bos->count++] = sampler_state_reloc.bo;
+-   }
++   buffers.state(sampler_state_reloc.bo);
+ }
+ 
+ static void
+@@ -223,7 +186,7 @@ write_ubo_ssbo_uniforms(struct v3dv_cmd_buffer *cmd_buffer,
+                         struct v3dv_cl_out **uniforms,
+                         enum quniform_contents content,
+                         uint32_t data,
+-                        struct buffer_bo_list *buffer_bos)
++                        UniformBuffers &buffers)
+ {
+    struct v3dv_descriptor_state *descriptor_state =
+       v3dv_cmd_buffer_get_descriptor_state(cmd_buffer, pipeline);
+@@ -338,13 +301,10 @@ write_ubo_ssbo_uniforms(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+          cl_aligned_u32(uniforms, addr);
+ 
+-         if (content == QUNIFORM_UBO_ADDR) {
+-            assert(index < MAX_TOTAL_UNIFORM_BUFFERS);
+-            buffer_bos->ubo[index] = bo;
+-         } else {
+-            assert(index < MAX_TOTAL_STORAGE_BUFFERS);
+-            buffer_bos->ssbo[index] = bo;
+-         }
++         if (content == QUNIFORM_UBO_ADDR)
++            buffers.uniform(bo);
++         else
++            buffers.storage(bo);
+       }
+    }
+ }
+@@ -372,8 +332,10 @@ write_inline_uniform(struct v3dv_cl_out **uniforms,
+                                             NULL);
+ 
+    /* Offset comes in 32-bit units */
+-   uint32_t *addr = reloc.bo->map + reloc.offset + 4 * offset;
+-   cl_aligned_u32(uniforms, *addr);
++   const auto *bytes = static_cast<const uint8_t *>(reloc.bo->map);
++   uint32_t value;
++   memcpy(&value, bytes + reloc.offset + 4 * offset, sizeof(value));
++   cl_aligned_u32(uniforms, value);
+ }
+ 
+ static uint32_t
+@@ -495,9 +457,7 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+    assert(job->cmd_buffer == cmd_buffer);
+    struct v3d_device_info *devinfo = &cmd_buffer->device->devinfo;
+ 
+-   struct texture_bo_list tex_bos = { 0 };
+-   struct state_bo_list state_bos = { 0 };
+-   struct buffer_bo_list buffer_bos = { 0 };
++   UniformBuffers buffers(job);
+ 
+    /* The hardware always pre-fetches the next uniform (also when there
+     * aren't any), so we always allocate space for an extra slot. This
+@@ -508,7 +468,7 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+     * the MMU exception.
+     */
+    uint32_t view_table = 0;
+-   for (int i = 0; i < uinfo->count; i++) {
++   for (uint32_t i = 0; i < uinfo->count; i++) {
+       if (uinfo->contents[i] == QUNIFORM_VIEW_TABLE_ADDR) {
+          view_table = v3dv_cmd_buffer_write_view_table(cmd_buffer);
+          break;
+@@ -519,8 +479,8 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+    struct v3dv_cl_reloc uniform_stream = v3dv_cl_get_address(&job->indirect);
+ 
+-   struct v3dv_cl_out *uniforms = cl_start(&job->indirect);
+-   for (int i = 0; i < uinfo->count; i++) {
++   auto *uniforms = static_cast<v3dv_cl_out *>(cl_start(&job->indirect));
++   for (uint32_t i = 0; i < uinfo->count; i++) {
+       uint32_t data = uinfo->data[i];
+ 
+       switch (uinfo->contents[i]) {
+@@ -567,19 +527,19 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+       case QUNIFORM_GET_SSBO_SIZE:
+       case QUNIFORM_GET_UBO_SIZE:
+          write_ubo_ssbo_uniforms(cmd_buffer, pipeline, variant->stage, &uniforms,
+-                                 uinfo->contents[i], data, &buffer_bos);
++                                 uinfo->contents[i], data, buffers);
+ 
+         break;
+ 
+       case QUNIFORM_IMAGE_TMU_CONFIG_P0:
+       case QUNIFORM_TMU_CONFIG_P0:
+          write_tmu_p0(cmd_buffer, pipeline, variant->stage,
+-                      &uniforms, data, &tex_bos, &state_bos);
++                      &uniforms, data, buffers);
+          break;
+ 
+       case QUNIFORM_TMU_CONFIG_P1:
+          write_tmu_p1(cmd_buffer, pipeline, variant->stage,
+-                      &uniforms, data, &state_bos);
++                      &uniforms, data, buffers);
+          break;
+ 
+       case QUNIFORM_IMAGE_WIDTH:
+@@ -887,24 +847,6 @@ v3dv_write_uniforms_wg_offsets(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+    cl_end(&job->indirect, uniforms);
+ 
+-   for (int i = 0; i < MAX_TOTAL_TEXTURE_SAMPLERS; i++) {
+-      if (tex_bos.tex[i])
+-         v3dv_job_add_bo(job, tex_bos.tex[i]);
+-   }
+-
+-   for (int i = 0; i < state_bos.count; i++)
+-      v3dv_job_add_bo(job, state_bos.states[i]);
+-
+-   for (int i = 0; i < MAX_TOTAL_UNIFORM_BUFFERS; i++) {
+-      if (buffer_bos.ubo[i])
+-         v3dv_job_add_bo(job, buffer_bos.ubo[i]);
+-   }
+-
+-   for (int i = 0; i < MAX_TOTAL_STORAGE_BUFFERS; i++) {
+-      if (buffer_bos.ssbo[i])
+-         v3dv_job_add_bo(job, buffer_bos.ssbo[i]);
+-   }
+-
+    if (job->csd.shared_memory)
+       v3dv_job_add_bo(job, job->csd.shared_memory);
+ 

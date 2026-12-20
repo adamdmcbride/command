@@ -1,0 +1,105 @@
+--- a/src/broadcom/vulkan/v3dvx_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dvx_cmd_buffer.c
+@@ -3053,6 +3053,37 @@
+             prog_data_tes->simd_width,
+             gs_simd, gs_out, gbg,
+             &pipeline->vpm_cfg);
++         /* Read the actual 32-byte descriptor and common and two parameter records. */
++         if (pipeline->has_gs ||
++             v3dv_cl_offset(&job->indirect) != shader_rec_offset + 52)
++            abort();
++         const uint8_t *rec = (const uint8_t *)job->indirect.base + shader_rec_offset;
++         const struct v3dv_shader_variant *vars[] = {
++            tcs_bin_variant, tcs_variant, tes_bin_variant, tes_variant,
++         };
++         const struct v3dv_cl_reloc args[] = {
++            cmd_buffer->state.uniforms.tcs_bin, cmd_buffer->state.uniforms.tcs,
++            cmd_buffer->state.uniforms.tes_bin, cmd_buffer->state.uniforms.tes,
++         };
++         unsigned reloc_mask = 0;
++         for (unsigned i = 0; i < 4; ++i) {
++            uint32_t words[2];
++            memcpy(words, rec + 8*i, sizeof(words));
++            uint64_t code = (uint64_t)assembly_bo->offset + vars[i]->assembly_offset;
++            if ((words[0] & ~7u) == code &&
++                (uint64_t)vars[i]->assembly_offset + vars[i]->qpu_insts_size <= assembly_bo->size)
++               reloc_mask |= 1u << i;
++            if (args[i].bo &&
++                words[1] == (uint64_t)args[i].bo->offset + args[i].offset &&
++                (uint64_t)args[i].offset + 4 <= args[i].bo->size)
++               reloc_mask |= 16u << i;
++         }
++         fprintf(stderr, "RECORD bytes=");
++         for (unsigned i = 32; i < 52; ++i)
++            fprintf(stderr, "%02x", rec[i]);
++         fprintf(stderr, " relocs=%u codes=%u,%u,%u,%u\n", reloc_mask,
++                 vars[0]->assembly_offset, vars[1]->assembly_offset,
++                 vars[2]->assembly_offset, vars[3]->assembly_offset);
+       } else {
+          assert(pipeline->has_gs);
+          emit_gs_shader_params(job,
+@@ -3283,6 +3314,13 @@
+          state.number_of_attribute_arrays = num_elements_to_emit;
+       }
+    }
++   const uint8_t *s_rec = (const uint8_t *)job->bcl.next - 5;
++   uint32_t s_packed;
++   memcpy(&s_packed, &s_rec[1], sizeof(s_packed));
++   fprintf(stderr, "STATE opcode=%u target=%u\n", (unsigned)s_rec[0],
++           (unsigned)((s_packed & ~31u) ==
++                      (uint64_t)job->indirect.bo->offset + shader_rec_offset &&
++                      (s_packed & 31u) == num_elements_to_emit));
+ 
+    /* Clearing push constants and descriptor sets for all stages is not quite
+     * correct (some shader stages may not be used at all or they may not be
+@@ -3354,6 +3392,11 @@
+          prim.length = info->vertex_count;
+          prim.index_of_first_vertex = info->first_vertex;
+       }
++      const uint8_t *packet = (const uint8_t *)job->bcl.next - 10;
++      fprintf(stderr, "DRAW bytes=");
++      for (unsigned i = 0; i < 10; ++i)
++         fprintf(stderr, "%02x", packet[i]);
++      fprintf(stderr, "\n");
+    }
+ }
+ 
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -3471,6 +3471,19 @@
+ 
+    const uint32_t max_tess_instances = 1 << 15;
+    struct v3dv_pipeline *pipeline = cmd_buffer->state.gfx.pipeline;
++   /* Offline only. Never encode a known-incomplete patch state. */
++   const bool want_patch =
++      cmd_buffer->vk.dynamic_graphics_state.ia.primitive_topology ==
++      VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
++   if (!pipeline)
++      abort();
++   fprintf(stderr, "READY topology=%u tess=%u points=%u\n", (unsigned)want_patch,
++           (unsigned)pipeline->has_tess, (unsigned)pipeline->patch_control_points);
++   if (want_patch != pipeline->has_tess ||
++       (want_patch && !pipeline->patch_control_points)) {
++      fprintf(stderr, "BLOCKED\n");
++      return;
++   }
+    if (pipeline && pipeline->has_tess) {
+       while (info.instance_count > max_tess_instances) {
+          struct v3dv_draw_info chunk = info;
+--- a/src/broadcom/vulkan/v3dv_uniforms.cpp
++++ b/src/broadcom/vulkan/v3dv_uniforms.cpp
+@@ -703,6 +703,14 @@
+             n = tcs_variant->prog_data.tcs->vertices_out;
+          }
+          cl_aligned_u32(&uniforms, n);
++         const char *role =
++            variant->stage == BROADCOM_SHADER_TESS_CTRL_BIN ? "tcB" :
++            variant->stage == BROADCOM_SHADER_TESS_CTRL ? "tcR" :
++            variant->stage == BROADCOM_SHADER_TESS_EVAL_BIN ? "teB" :
++            variant->stage == BROADCOM_SHADER_TESS_EVAL ? "teR" : "unexpected";
++         uint32_t packed_n;
++         memcpy(&packed_n, (const uint8_t *)uniforms - 4, sizeof(packed_n));
++         fprintf(stderr, "COUNT stage=%s n=%u\n", role, packed_n);
+          break;
+       }
+ 

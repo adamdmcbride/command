@@ -1,0 +1,234 @@
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+index a7c2c92..7dbcbfc 100644
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -455,6 +455,7 @@ v3d_yuv_plane(struct pipe_resource *prsc, struct v3d_yuv_plane_info *out)
+         if (!rsc->bo)
+                 return false;
+         out->writes = &rsc->writes;
++        out->content_epoch = &rsc->bo->content_epoch;
+         out->private_bo = rsc->bo->private;
+         out->sand = rsc->sand_col128_stride != 0;
+         out->chroma = &rsc->yuv_chroma;
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 6c9c373..49510c7 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1646,9 +1646,6 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         if (!indirect && (!draws[0].count || !info->instance_count))
+            return;
+ 
+-        struct v3d_context *yuv_v3d = v3d_context(pctx);
+-        v3d_yuv_before_draw(pctx, &yuv_v3d->yuv, yuv_v3d->blitter->running);
+-
+         /* Transform feedback supplies the vertex count only. The CPU
+          * instance count remains authoritative, unlike a command buffer. */
+         if (indirect && !indirect->buffer &&
+@@ -1659,6 +1656,12 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         if (v3d_blackhole(v3d))
+                 return;
+ 
++        /* Avoid YUV work on ordinary draws and depth-only blitter clears. */
++        if ((v3d->yuv.luma || v3d->yuv.pending) &&
++            (!v3d->blitter->running || !v3d->blend ||
++             v3d->blend->base.rt[0].colormask))
++                v3d_yuv_before_draw(pctx, &v3d->yuv, v3d->blitter->running);
++
+         if (v3d->framebuffer.viewmask && !v3d->multiview_draw &&
+             !v3d->prog.bind_gs) {
+                 v3d_multiview_draw(pctx, info, drawid_offset, indirect, draws);
+@@ -2719,10 +2722,11 @@ v3d_tlb_clear(struct v3d_job *job, unsigned buffers,
+                  *   performed on the clear color."
+                  */
+                 union pipe_color_union yuv_color;
++                const union pipe_color_union *clear = color;
++                if (i == 1 && v3d->yuv.luma)
++                        clear = v3d_yuv_clear_color(&v3d->yuv, i, color, &yuv_color);
+                 union pipe_color_union clamped_color =
+-                        util_clamp_color(psurf->format,
+-                                         v3d_yuv_clear_color(&v3d->yuv, i, color,
+-                                                             &yuv_color));
++                        util_clamp_color(psurf->format, clear);
+ 
+                 if (v3d->swap_color_rb & (1 << i)) {
+                         union pipe_color_union orig_color = clamped_color;
+@@ -2956,9 +2960,10 @@ v3d_clear(struct pipe_context *pctx, unsigned buffers,
+                 return;
+         }
+ #endif
+-        buffers = v3d_yuv_before_clear(pctx, &v3d->yuv, v3d->blitter->running,
+-                                       buffers, color_clear_mask,
+-                                       scissor_state != NULL);
++        if (v3d->yuv.pending || (v3d->yuv.luma && (buffers & PIPE_CLEAR_COLOR0)))
++                buffers = v3d_yuv_before_clear(pctx, &v3d->yuv, v3d->blitter->running,
++                                               buffers, color_clear_mask,
++                                               scissor_state != NULL);
+         struct v3d_job *job = v3d_get_job_for_fbo(v3d);
+ 
+         /* If the clear call reaches the drives implies that rasterizer
+diff --git a/src/gallium/drivers/v3d/yuv_target.cpp b/src/gallium/drivers/v3d/yuv_target.cpp
+index 35a34b5..8d5b7b1 100644
+--- a/src/gallium/drivers/v3d/yuv_target.cpp
++++ b/src/gallium/drivers/v3d/yuv_target.cpp
+@@ -39,9 +39,10 @@
+ #include "util/u_inlines.h"
+ 
+ extern "C" uint64_t v3d_external_epoch_read(uint64_t *epoch);
+-extern "C" bool v3d_shadow_is_current(bool orig_private, uint64_t shadow_writes,
+-                                      uint64_t orig_writes, uint64_t shadow_epoch,
+-                                      uint64_t *screen_epoch);
++extern "C" bool v3d_shadow_needs_copy(bool private_bo, uint64_t shadow_writes,
++                                       uint64_t orig_writes, uint64_t *screen_epoch,
++                                       uint64_t *content_epoch, uint64_t *seen_screen,
++                                       uint64_t *seen_content);
+ 
+ namespace {
+ 
+@@ -50,9 +51,8 @@ struct Chroma {
+         pipe_resource *full = nullptr;
+         uint64_t src_writes = ~0ull;   /* plane writes it was loaded from */
+         uint64_t epoch = ~0ull;        /* screen epoch then */
++        uint64_t content_epoch = ~0ull; /* external BO change at last copy */
+         bool dirty = false;            /* newer than the plane */
+-        bool resolved = false;         /* the plane holds our resolve */
+-        bool discarded = false;        /* invalidated: no load needed */
+ };
+ 
+ Chroma *
+@@ -85,6 +85,16 @@ blit_rg(pipe_context *pctx, pipe_resource *dst, unsigned dw, unsigned dh,
+         pctx->blit(pctx, &info);
+ }
+ 
++/* Track explicit producer changes separately from screen synchronization.
++ * Snapshot before a blit so a notification during it is not lost.
++ */
++void
++snapshot(pipe_context *pctx, Chroma *c, const v3d_yuv_plane_info &info)
++{
++        c->epoch = v3d_external_epoch_read(v3d_yuv_screen_epoch(pctx));
++        c->content_epoch = v3d_external_epoch_read(info.content_epoch);
++}
++
+ /* Shadow -> chroma plane. */
+ void
+ resolve(pipe_context *pctx, v3d_yuv_context *y)
+@@ -97,28 +107,15 @@ resolve(pipe_context *pctx, v3d_yuv_context *y)
+                 unsigned sw = std::min(c->full->width0, 2 * plane->width0);
+                 unsigned sh = std::min<unsigned>(c->full->height0,
+                                                  2 * plane->height0);
++                snapshot(pctx, c, info);
+                 blit_rg(pctx, plane, plane->width0, plane->height0,
+                         c->full, sw, sh, PIPE_TEX_FILTER_LINEAR);
+                 c->dirty = false;
+-                c->resolved = true;
+-                c->epoch = v3d_external_epoch_read(v3d_yuv_screen_epoch(pctx));
++                c->src_writes = *info.writes;
+         }
+         pipe_resource_reference(&plane, nullptr);
+ }
+ 
+-/* Whether the shadow already holds the plane's content. */
+-bool
+-shadow_current(pipe_context *pctx, Chroma *c, const v3d_yuv_plane_info &info)
+-{
+-        if (c->dirty)
+-                return true;
+-        uint64_t *epoch = v3d_yuv_screen_epoch(pctx);
+-        if (c->resolved && c->epoch == v3d_external_epoch_read(epoch))
+-                return true;
+-        return v3d_shadow_is_current(info.private_bo, c->src_writes,
+-                                     *info.writes, c->epoch, epoch);
+-}
+-
+ /* Chroma plane -> shadow, once per binding, outside the blitter. */
+ void
+ prepare(pipe_context *pctx, v3d_yuv_context *y)
+@@ -129,17 +126,14 @@ prepare(pipe_context *pctx, v3d_yuv_context *y)
+         Chroma *c = chroma_of(plane, &info);
+         if (!c || !c->full)
+                 return;
+-        if (c->discarded) {
+-                c->discarded = false;
+-                return;
+-        }
+-        if (shadow_current(pctx, c, info))
++        if (c->dirty ||
++            !v3d_shadow_needs_copy(info.private_bo, c->src_writes, *info.writes,
++                                   v3d_yuv_screen_epoch(pctx), info.content_epoch,
++                                   &c->epoch, &c->content_epoch))
+                 return;
+         blit_rg(pctx, c->full, c->full->width0, c->full->height0,
+                 plane, plane->width0, plane->height0, PIPE_TEX_FILTER_NEAREST);
+         c->src_writes = *info.writes;
+-        c->epoch = v3d_external_epoch_read(v3d_yuv_screen_epoch(pctx));
+-        c->resolved = false;
+ }
+ 
+ void
+@@ -151,8 +145,6 @@ mark_written(v3d_yuv_context *y)
+         if (!c)
+                 return;
+         c->dirty = true;
+-        c->resolved = false;
+-        c->discarded = false;
+         if (y->pending != plane)
+                 pipe_resource_reference(&y->pending, plane);
+ }
+@@ -284,9 +276,12 @@ v3d_yuv_before_clear(pipe_context *pctx, v3d_yuv_context *y,
+                 if (!scissored && (color_clear_mask & 0xf) == 0xf)
+                         y->prepared = true;
+                 buffers |= PIPE_CLEAR_COLOR1;
+-        }
+-        if (y->luma || y->pending)
+                 v3d_yuv_before_draw(pctx, y, blitter_running);
++        } else if (!blitter_running && y->pending &&
++                   (!y->luma || y->pending != y->luma->next)) {
++                /* Finish the previous target before clearing a possible alias. */
++                resolve(pctx, y);
++        }
+         return buffers;
+ }
+ 
+@@ -339,8 +334,11 @@ v3d_yuv_invalidate(pipe_context *pctx, v3d_yuv_context *y, pipe_resource *prsc)
+         if (y->pending == plane)
+                 pipe_resource_reference(&y->pending, nullptr);
+         c->dirty = false;
+-        c->resolved = false;
+-        c->discarded = true;
++        /* Undefined contents need no load until the plane changes again. */
++        snapshot(pctx, c, info);
++        c->src_writes = *info.writes;
++        if (y->luma && y->luma->next == plane)
++                y->prepared = false;
+         if (c->full)
+                 pctx->invalidate_resource(pctx, c->full);
+ }
+diff --git a/src/gallium/drivers/v3d/yuv_target.h b/src/gallium/drivers/v3d/yuv_target.h
+index 904af06..a8af3d7 100644
+--- a/src/gallium/drivers/v3d/yuv_target.h
++++ b/src/gallium/drivers/v3d/yuv_target.h
+@@ -37,6 +37,7 @@ struct v3d_yuv_context {
+ /* What yuv_target.cpp needs from a v3d_resource (v3d_resource.c). */
+ struct v3d_yuv_plane_info {
+         uint64_t *writes;
++        uint64_t *content_epoch;  /* shared by aliases of the imported BO */
+         bool private_bo;
+         bool sand;
+         void **chroma;
+diff --git a/src/gallium/drivers/v3d/v3dx_emit.c b/src/gallium/drivers/v3d/v3dx_emit.c
+--- a/src/gallium/drivers/v3d/v3dx_emit.c
++++ b/src/gallium/drivers/v3d/v3dx_emit.c
+@@ -622,9 +622,10 @@ v3dX(emit_state)(struct pipe_context *pctx)
+                 cl_emit(&job->bcl, COLOR_WRITE_MASKS, mask) {
+                         for (int i = 0; i < max_rts; i++) {
+                                 int rt = blend->independent_blend_enable ? i : 0;
+-                                int rt_mask = v3d_yuv_rt_colormask(&v3d->yuv, i,
+-                                                                   blend->rt[0].colormask,
+-                                                                   blend->rt[rt].colormask);
++                                int rt_mask = blend->rt[rt].colormask;
++                                if (i == 1 && v3d->yuv.luma)
++                                        rt_mask = v3d_yuv_rt_colormask(&v3d->yuv, i,
++                                                                       blend->rt[0].colormask, rt_mask);
+ 
+                                 mask.mask |= translate_colormask(v3d, rt_mask,
+                                                                  i) << (4 * i);

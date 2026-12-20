@@ -28,5 +28,14 @@ int main(){
             samples+=n;
         }
     }
+    uint32_t image[]{0,1,2,3,4,5,6};
+    auto original=preview_pixels::checksum(image,7);
+    for(auto &p:image) {
+        p^=0xff000000u;
+        if(preview_pixels::checksum(image,7)!=original)return 2;
+        p^=1;
+        if(preview_pixels::checksum(image,7)==original)return 3;
+        p^=1;
+    }
     std::cout<<"preview_pixels="<<samples<<" byte_errors=0 guard_errors=0\n";
 }

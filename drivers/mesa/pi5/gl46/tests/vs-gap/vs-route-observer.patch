@@ -1,0 +1,52 @@
+--- a/src/gallium/drivers/v3d/patches/route.hpp
++++ b/src/gallium/drivers/v3d/patches/route.hpp
+@@ -7,6 +7,7 @@
+ #include "util/u_debug.h"
+ #include "util/log.h"
+ #include "interleave.hpp"
++#include <cstdio>
+ 
+ namespace mesh {
+ patch_result execute(pipe_context *,patch_state &,patch_bindings &,
+@@ -172,8 +173,13 @@
+             if(!state.in_capture && state.capture && state.capture(c,nullptr)){
+                 Capture scope(state);
+                 state.last=feedback::draw(c,state,info,id,args,range,n);
++                std::fprintf(stderr,"VS_ROUTE packed=1 status=%u active=%u in_capture=%u\n",
++                             unsigned(state.last),state.capture_targets?*state.capture_targets:0u,
++                             unsigned(state.in_capture));
+                 return;
+             }
++            std::fprintf(stderr,"VS_ROUTE packed=0 status=na active=%u in_capture=%u\n",
++                         state.capture_targets?*state.capture_targets:0u,unsigned(state.in_capture));
+             state.forward(c,info,id,args,range,n);
+             return;
+         }
+--- a/src/gallium/drivers/v3d/patches/interleave.hpp
++++ b/src/gallium/drivers/v3d/patches/interleave.hpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include "scatter.hpp"
++#include <cstdio>
+ 
+ namespace mesh::feedback {
+ // Direct (non-GS, no restart) writes one record per decomposed vertex,
+@@ -116,6 +117,17 @@
+     c->bind_compute_state(c,b.cs);
+     c->set_shader_buffers(c,MESA_SHADER_COMPUTE,0,2,b.ssbo,3);
+     s.in_capture=false;
++    patch_bindings restored{};
++    const bool linked=s.capture(c,&restored)==out;
++    bool same=linked && restored.target_count==total && restored.cs==b.cs;
++    for(unsigned i=0;i<total;++i) same&=restored.stream[i]==orig[i];
++    for(unsigned i=0;i<2;++i)
++        same&=restored.ssbo[i].buffer==b.ssbo[i].buffer &&
++              restored.ssbo[i].buffer_offset==b.ssbo[i].buffer_offset &&
++              restored.ssbo[i].buffer_size==b.ssbo[i].buffer_size;
++    std::fprintf(stderr,"VS_COPY gs=%u targets=%u slots=%u stride=%u packed=%u written=%u ok=%u restored=%u\n",
++                 unsigned(!!b.bound_gs),total,plan.count,unsigned(plan.layout.stride[0]),
++                 unsigned(plan.dense.stride[0]),written,unsigned(ok),unsigned(same));
+     for(auto &p:saved)pipe_resource_reference(&p,nullptr);
+     for(unsigned i=0;i<total;++i){
+         if(ok&&recorded[i])*recorded[i]=*b.targets[0].recorded;

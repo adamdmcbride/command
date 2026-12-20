@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #ifdef __linux__
@@ -18,6 +19,28 @@
 #endif
 
 enum class Action { run, cool, abortRun };
+// The Intel lab shares system memory with the GPU. Sample the available
+// estimate (which includes reclaimable cache) instead of the free list.
+static constexpr long reserveKiB = 1536L*1024;
+// The guarded preview consumed 2,783,704 KiB in the reference run.
+// Budget 3.25 GiB for the workload, in addition to the live reserve.
+static constexpr long defaultWorkMiB = 3328;
+// A measured smaller workload can reserve less up front. The live floor,
+// sampling interval and thermal cutoffs are independent of this estimate.
+// The maximum drop in 12 smaller Linux preview runs was 1,969,792 KiB.
+// A 2,560 MiB budget leaves over 636 MiB extra before the live reserve.
+static constexpr long minimumWorkMiB = 2560;
+static long workloadMiB(const char *setting) {
+    if (!setting) return defaultWorkMiB;
+    if (!*setting || std::strspn(setting, "0123456789") != std::strlen(setting)) return -1;
+    char *end = nullptr;
+    long mib = std::strtol(setting, &end, 10);
+    return *end || mib < minimumWorkMiB || mib > 65536 ? -1 : mib;
+}
+static bool memoryReady(long kib, bool launching, long estimate = defaultWorkMiB) {
+    return kib >= reserveKiB && (!launching || (estimate >= minimumWorkMiB && estimate <= 65536 &&
+           kib - reserveKiB >= estimate * 1024L));
+}
 static Action decide(bool paused, int mc, bool ready, int pauses = 0) {
     if (!ready || mc < 1000)
         return Action::abortRun;
@@ -54,6 +77,21 @@ static bool testPacing() {
     for (int i = 238; i > 0; i -= 12)
         if (!window(68000, unsigned(i))) return false;
     if (!window(68000, 0) || !window(68000, 0)) return false;
+    c = command_pacing::Controller();
+    c.follow(15);
+    auto second = [&](int temp, unsigned expected) {
+        for (int i=0;i<19;++i) if (c.update(temp)) return false;
+        return c.update(temp) && c.extra==expected;
+    };
+    if (c.update(77000)) return false;
+    for (int i=0;i<18;++i) if(c.update(73000)) return false;
+    if (!c.update(74000) || c.extra) return false;
+    if (!second(74000,0) || !second(76000,16) || !second(75000,0) ||
+        !second(73000,0) || !c.update(78000) || c.extra!=17 ||
+        !c.update(79000) || c.extra!=22 || !c.update(80000) || c.extra!=32 ||
+        !second(72000,31)) return false;
+    for (int i=0;i<400;++i) c.update(80000);
+    if (c.extra!=c.ceiling()) return false;
 #ifdef __linux__
     int fd = memfd_create("pace-test", 0);
     unsigned delay = 0;
@@ -75,7 +113,15 @@ static bool testPacing() {
 }
 static bool test() {
     using A = Action;
-    return decide(false, 80999, true) == A::run && decide(false, 81000, true) == A::cool &&
+    return workloadMiB(nullptr)==3328 && workloadMiB("2816")==2816 && workloadMiB("")<0 &&
+           workloadMiB("2559")<0 && workloadMiB("2560")==2560 &&
+           !memoryReady(4194303,true,2560) && memoryReady(4194304,true,2560) &&
+           workloadMiB("9999999999999999999999999")<0 &&
+           workloadMiB("2816m")<0 && !memoryReady(5000000,true,-1) &&
+           !memoryReady(4456447,true,2816) && memoryReady(4456448,true,2816) &&
+           !memoryReady(-1,false) && !memoryReady(4980735,true) && memoryReady(4980736,true) &&
+           !memoryReady(1572863,false) && memoryReady(1572864,false) &&
+           decide(false, 80999, true) == A::run && decide(false, 81000, true) == A::cool &&
            decide(true, 74001, true) == A::cool && decide(true, 74000, true) == A::run &&
            decide(false, 81000, true, 2) == A::cool && decide(true, 82000, true, 3) == A::cool &&
            decide(false, 81000, true, 3) == A::abortRun && decide(false, 85000, true) == A::abortRun &&
@@ -92,6 +138,18 @@ static int number(const char *path) {
     bool ok = fscanf(f, "%d %c", &n, &extra) == 1 && !ferror(f);
     fclose(f);
     return ok ? n : -1;
+}
+static long availableKiB() {
+    FILE *file=fopen("/proc/meminfo","r");
+    if(!file)return -1;
+    char line[128];
+    long value=-1;
+    while(fgets(line,sizeof(line),file)){
+        long n;
+        if(sscanf(line,"MemAvailable: %ld kB",&n)==1){value=n;break;}
+    }
+    fclose(file);
+    return value;
 }
 static bool ready(int argc, char **argv) {
     if (number(argv[2]) != 1)
@@ -116,10 +174,28 @@ static int run(int argc, char **argv) {
     int peak = number(argv[1]);
     if (peak > 73000 || decide(false, peak, ready(sep, argv)) != Action::run)
         return 3;
+    const char *guard=std::getenv("COMMAND_QUERY_MEMORY_GUARD");
+    const bool monitor=guard && !strcmp(guard,"1");
+    long minimum=monitor?availableKiB():0;
+    if(monitor){
+        const long estimate=workloadMiB(std::getenv("COMMAND_QUERY_WORKLOAD_MIB"));
+        fprintf(stderr,"memory_start available_kib=%ld workload_mib=%ld reserve_kib=%ld\n",
+                minimum,estimate,reserveKiB);
+        if(!memoryReady(minimum,true,estimate))return 8;
+    }
     const char *option = std::getenv("COMMAND_QUERY_RAMP");
     command_pacing::Controller pacing(option && !strcmp(option, "1"));
     int feedback = -1;
     const char *adaptive = std::getenv("COMMAND_QUERY_ADAPTIVE");
+    if (const char *target = std::getenv("COMMAND_QUERY_THERMAL_TARGET_HZ")) {
+        const char *period = std::getenv("COMMAND_QUERY_FRAME_PERIOD_MS");
+        if (!adaptive || strcmp(adaptive,"1") || pacing.ramp || !period || strcmp(period,"1") ||
+            !*target || std::strspn(target,"0123456789")!=std::strlen(target)) return 7;
+        const long hz = std::strtol(target,nullptr,10);
+        if (hz < 20 || hz > 240) return 7;
+        pacing.follow(unsigned(1000/hz)-1);
+        fprintf(stderr,"pace_follow hz=%ld minimum_ms=1\n",hz);
+    }
     if (adaptive && !strcmp(adaptive, "1")) {
         feedback = memfd_create("command-pacing", 0);
         if (feedback < 3 || !command_pacing::publish(feedback, pacing.extra, pacing.ramp))
@@ -158,6 +234,10 @@ static int run(int argc, char **argv) {
         int t = number(argv[1]);
         peak = std::max(peak, t);
         auto a = decide(paused, t, ready(sep, argv), sleeps);
+        if(monitor){
+            minimum=std::min(minimum,availableKiB());
+            if(!memoryReady(minimum,false))a=Action::abortRun;
+        }
         if (paused && now - changed > seconds(25))
             a = Action::abortRun;
         if (feedback >= 0 && a != Action::abortRun) {
@@ -191,6 +271,7 @@ static int run(int argc, char **argv) {
         std::this_thread::sleep_for(milliseconds(50));
     }
     int rc = aborting ? 6 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    if(monitor)fprintf(stderr,"memory_end minimum_kib=%ld\n",minimum);
     fprintf(stderr, "thermal_end samples=%d peak_mc=%d pauses=%d held_ms=%lld rc=%d\n",
             count, peak, sleeps, (long long)held.count(), rc);
     return rc;

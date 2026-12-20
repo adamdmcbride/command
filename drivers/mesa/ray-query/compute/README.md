@@ -4,6 +4,48 @@ This opt-in Vulkan layer compiles the [Mesa device builder](../command_bvh.cpp) 
 
 [M5 Max traversal, lighting and exact replay](mac-box-tests.md) covers the 16-bin and 32-bin hierarchy trials, the optional projected hit distance, whole-tree capture replay, Apple hardware timings and four-run FLIP comparisons. The 16-bin paired-leaf profile remains the performance baseline.
 
+[Iris unary BVH links and nested scheduling](iris-unary-jump.md) describes the opt-in changes, GPU replay checks and limits of the timing evidence.
+
+Set `COMMAND_QUERY_PRESENT_TIMELINE=1` with `COMMAND_QUERY_LOG` to record native Vulkan presentation intervals. Timing starts on the first successful or suboptimal presentation after ray-query recording begins, skipping startup screens. Each device buffers up to 8,192 presentations and writes its series at teardown. A subsequent swapchain change, a batch containing multiple swapchains or capacity overflow invalidates the series.
+
+Each interval gives elapsed nanoseconds and the number of direct query dispatches recorded since the preceding presentation. Recording can run ahead of submission or reuse a command buffer. Verify actual shader work separately using the application's hit counters or GPU timestamps. These times include pacing and measure return from the presentation API. They cannot establish how many frames reached the panel.
+
+### Local X11 presentation on Linux
+
+The [X11 preview](x11_preview.h) lets a single-queue application display its own swapchain images on a local X server without DRI3. The layer uses a headless Vulkan surface internally and copies every completed frame to the application's visible drawable. The copy path now checks transfer support and requests transfer-source usage when the renderer requests only color attachment usage. Native window system integration is unchanged.
+
+Two optional switches overlap waits with useful work. Both default to off.
+
+* `COMMAND_QUERY_PREVIEW_PIPELINE=1` allows one pending GPU copy on a matching drawable. For ordinary single-swapchain presents the copy takes the original waits and signals a semaphore for the acquired image. A fence protects host access. The next presentation displays the previous image, adding one frame of display latency. Shutdown drains the last frame. GPU proof counters, temporal traversal and detailed copy timing keep their synchronous path.
+* `COMMAND_QUERY_PREVIEW_DEFER_CHECK=1` with `COMMAND_QUERY_PREVIEW_SHM=1` submits the checked shared-memory put and a following geometry request together. The layer waits for the reply and checks the put before writing that segment again or detaching it.
+
+Compare `preview_total` frames and matched copies with `summary` presents. Reject incomplete series and any driver or preview errors. Frame costs on the pipelined path include the wait for the previous copy. Use wall-clock intervals for comparisons. A fixed simulation step is useful for matched images only.
+
+For the Linux supervisor, `COMMAND_QUERY_MEMORY_GUARD=1` keeps a 1,536 MiB live reserve. `COMMAND_QUERY_WORKLOAD_MIB` sets the separate preflight estimate for measured workloads. The default is 3,328 MiB. The 2,560 MiB minimum leaves over 636 MiB above the peak measured draw across twelve smaller Studio runs. Require at least 4 GiB available before launching that profile. Keep the larger estimate for unmeasured workloads. This estimate has no effect on the live reserve, thermal limits or external stop files.
+
+[Studio One on Iris 5100](../../../../work/ray-query-1217/mac95/linux/iris60/studio1219/RESULTS.md) records the adaptive graph, matched lightmap captures and thermal stops on the private Studio player. The short automatic run averaged 59.98 FPS at 720p. Both longer attempts stopped at the thermal guard. Keep the preview options off by default.
+
+#### Direct shared images and frame pacing
+
+The [one-minute Studio One trial](../../../../work/ray-query-1217/mac95/linux/iris60/studio1219/power/RESULTS.md) averaged 38.62 FPS with fixed quality, a 79°C peak and no thermal intervention beyond voluntary pacing. The last ten seconds averaged 30.70 FPS. The [Studio graph patch](../../../../work/ray-query-1217/mac95/linux/iris60/studio1219/power/engine/graph-fixed-quality.patch) exposes the optional clock and separates the quality hold from the frame cap.
+
+Use these experiments only on the local, matching X11 shared-memory path. They are opt-in and independent.
+
+* `COMMAND_QUERY_PREVIEW_IMPORT=1` requests `VK_EXT_external_memory_host`. For a compatible BGRA surface, the GPU transfers into one aligned slice per swapchain image in the X11 segment. The X server has a read-only attachment. A repeated image must wait for the previous put to finish before that slice is overwritten. The layer retains the host copy when import is unavailable, memory is noncoherent, the buffer would exceed 64 MiB or channels need reordering. Confirm `preview_import=1` on the device.
+* `COMMAND_QUERY_GRAPH_PACING=1` with deferred checks looks up the player's optional Linux C function `uint32_t command_studio_present_hz_v1()`. The function returns the current graph-owned target in Hz, or zero to release the window clock. It must be safe on a rendering thread. A missing callback leaves the timing unchanged. The [deadline helper](preview_phase.h) carries fractions between frames, resets after long stalls and limits recovery to a quarter period. It sleeps once before the X11 request without spinning. The application's own frame cap and the thermal supervisor still apply.
+* With `COMMAND_QUERY_FRAME_COST=1`, `window_post` records monotonic time after the X11 flush, cumulative player CPU time and the current window clock. This measures request delivery to X11. It excludes scanout, compositor CPU time and energy. A CPU clock of -1 invalidates CPU comparisons.
+* Use `COMMAND_QUERY_PREVIEW_AUDIT=1` for deterministic image runs only. `window_rgb` reports a regression checksum of the visible RGB bytes immediately before each put. Reading back these bytes adds work. Keep this option off in timing trials and compare full matched captures with FLIP separately.
+
+For a player with its own frame cap, run the Linux supervisor with `COMMAND_QUERY_ADAPTIVE=1`, `COMMAND_QUERY_FRAME_PERIOD_MS=1` and `COMMAND_QUERY_THERMAL_TARGET_HZ` set to the cap (20–240 Hz). Leave ramp mode off. This setting leaves pacing to the player while cool. The supervisor adds idle time through the existing delay channel when at least half of a second's samples reach 76°C. A spike starting at 78°C can trigger immediate relief. Recovery starts if the peak stays at or below 76°C and fewer than a quarter of samples reach 76°C. The supervisor never alters the renderer's settings. Check the graph separately since the application can change its own quality in response to longer frame times. Report wall time including all waits.
+
+With a graph-owned display clock and the supervisor above, `COMMAND_QUERY_PACE_POST=1` moves the thermal floor to the X11 put. `COMMAND_QUERY_COALESCE_WAITS=1` also lets a previous GPU readback finish during the wait for that put. This requires imported slices, deferred checks and pipelined presentation with early copy disabled. An inactive or changing graph rate skips the advance wait. The layer still waits for the fence, acknowledges the X server read and checks the current thermal interval before the put. `preview_fence_sleeps` counts advance sleeps. The frame cost log counts their duration under sleep and excludes it from GPU wait. Compare actual window intervals and CPU time separately. The count alone does not establish power savings.
+
+#### Native window pacing on Linux
+
+On a working native Vulkan display connection, leave `COMMAND_QUERY_HEADLESS` and `COMMAND_QUERY_X11_PREVIEW` unset. In the single-queue Linux build with descriptor pages and X11 SHM support, enable `COMMAND_QUERY_NATIVE_PACING=1` and `COMMAND_QUERY_GRAPH_PACING=1` with the adaptive supervisor and 1 ms period above. This keeps the application's swapchain, present mode and semaphores. The layer avoids the preview readback and X11 image upload. After a successful present it sleeps only for the time remaining in the graph interval or the longer cooling interval. The first return, a missing or inactive graph callback, and multi-swapchain submissions retain ordinary supervisor pacing. The flag is off by default.
+
+Use `COMMAND_QUERY_FRAME_COST=1` to record up to 8,192 `native_return` rows with monotonic and process CPU nanoseconds and the requested rate. Check the actual `native_swapchain` extent, `native_total` frame and clock ownership counts, and the independent present timeline. Return timestamps measure submission cadence. They cannot establish physical scanout or power draw. Use matched captures and the same thermal limits for comparisons.
+
 [Iris 5100 compute and presentation timings](iris-compute-profile.md) covers masked step traversal, the shared X11 preview, GPU timestamps and repeated FLIP comparisons.
 
 [Iris 5100 temporal reuse and scheduling](temporal-reuse.md) covers the optional distance predictor, workgroup scheduling, matched Quake II RTX runs, FLIP comparisons and hit replay.

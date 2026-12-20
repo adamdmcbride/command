@@ -3,7 +3,7 @@
 # Expects ~/claude-perf/full/RUN/in/{prefix.tar.zst,kit-cl.tar.zst?,manifest/}. Builds F/kit (prefix, flat kit/ with
 # egl.json for the lanes' probes, icd.json, OpenCL vendor dir, Vulkan loader from ~/cts-combined/bin), the plan, a konsole
 # on the live screen following the progress (command-kde-run), and the systemd --user unit claude-perf-chainfull-RUN.
-set -eu
+set -euo pipefail
 RUN=${1:?}; F=$HOME/claude-perf/full/$RUN; B=$HOME/claude-perf/full/bin; K=$F/kit
 test -s "$F/in/prefix.tar.zst"; mkdir -p "$K" "$F/home" "$F/rt"; chmod 700 "$F/rt"
 if [ ! -d "$K/lib" ]; then
@@ -21,6 +21,7 @@ if [ -s "$F/in/kit-cl.tar.zst" ] && [ ! -d "$K/kit-cl" ]; then tar --zstd -xf "$
 [ -e "$K/kit-cl/libRusticlOpenCL.so.1" ] && echo "$K/kit-cl/libRusticlOpenCL.so.1" > "$K/icd/rusticl.icd"
 (cd "$L" && sha256sum libgallium-*.so libvulkan_broadcom.so libEGL_mesa.so.0* 2>/dev/null | cut -c1-16,65-) > "$F/kit.sha"
 [ -s "$F/plan.tsv" ] || python3 -I "$B/plan.py" "$F" | tee "$F/plan.out"
+python3 -I "$B/summary.py" "$F" --check-plan
 cp -n "$F/in/manifest/"* "$F/" 2>/dev/null || :
 { echo; echo "Pi run start $(date -u +%FT%TZ): kernel $(uname -r); kit $(tr '\n' ' ' < "$F/kit.sha")"; } >> "$F/MANIFEST.txt"
 u=claude-perf-chainfull-$RUN

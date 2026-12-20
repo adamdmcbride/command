@@ -1,0 +1,177 @@
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.c b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+index 4081196..71218f7 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.c
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.c
+@@ -854,7 +854,9 @@ v3dv_job_init(struct v3dv_job *job,
+        * FIXME: there may be some exceptions, in which case we could skip some
+        * bits.
+        */
+-      cmd_buffer->state.dirty = ~0;
++      /* A new job re-emits uniforms but may reuse an unchanged upload. */
++      const uint32_t upload = cmd_buffer->state.dirty & V3DV_CMD_DIRTY_PUSH_CONSTANTS_UBO;
++      cmd_buffer->state.dirty = (~V3DV_CMD_DIRTY_PUSH_CONSTANTS_UBO) | upload;
+       cmd_buffer->state.dirty_descriptor_stages = ~0;
+       vk_dynamic_graphics_state_dirty_all(&cmd_buffer->vk.dynamic_graphics_state);
+ 
+@@ -5577,6 +5579,7 @@ v3dv_cmd_buffer_create_internal_csd_groups(struct v3dv_cmd_buffer *cmd_buffer,
+ 
+    assert(push_size <= MAX_PUSH_CONSTANTS_SIZE);
+    memcpy(state->push_constants_data, push, push_size);
++   state->dirty |= V3DV_CMD_DIRTY_PUSH_CONSTANTS_UBO;
+    state->compute.pipeline = pipeline;
+ 
+    state->query.stats_off++;
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index cf7b2e1..c08a027 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -872,6 +872,7 @@ struct v3dv_cmd_buffer {
+ 
+    /* Buffer where we upload push constant data to resolve indirect indexing */
+    struct v3dv_cl_reloc push_constants_resource;
++   uint32_t push_constants_end; /* first free byte, across jobs */
+ 
+    /* Collection of Vulkan objects created internally by the driver (typically
+     * during recording of meta operations) that are part of the command buffer
+diff --git a/src/broadcom/vulkan/v3dv_uniforms.c b/src/broadcom/vulkan/v3dv_uniforms.c
+index 8ae2924..11bf025 100644
+--- a/src/broadcom/vulkan/v3dv_uniforms.c
++++ b/src/broadcom/vulkan/v3dv_uniforms.c
+@@ -58,81 +58,52 @@ state_bo_in_list(struct state_bo_list *list, struct v3dv_bo *bo)
+    return false;
+ }
+ 
+-static void
+-push_constants_bo_free(VkDevice _device,
+-                       uint64_t bo_ptr,
+-                       VkAllocationCallbacks *alloc)
+-{
+-   V3DV_FROM_HANDLE(v3dv_device, device, _device);
+-   v3dv_bo_free(device, (struct v3dv_bo *)(uintptr_t) bo_ptr, 0);
+-}
+-
+-/*
+- * This method checks if the ubo used for push constants is needed to be
+- * updated or not.
+- *
+- * push constants ubo is only used for push constants accessed by a non-const
+- * index.
++/* Dynamic push-constant loads use a command-buffer-owned upload. Previous
++ * jobs keep their original ranges until reset, even on a BO rollover.
+  */
+-static void
++static bool
+ check_push_constants_ubo(struct v3dv_cmd_buffer *cmd_buffer,
+                          struct v3dv_pipeline *pipeline)
+ {
+-   if (!(cmd_buffer->state.dirty & V3DV_CMD_DIRTY_PUSH_CONSTANTS_UBO) ||
+-       pipeline->layout->push_constant_size == 0)
+-      return;
++   struct v3dv_cl_reloc *resource = &cmd_buffer->push_constants_resource;
++   if (cmd_buffer->state.oom)
++      return false;
++   if (resource->bo && !(cmd_buffer->state.dirty & V3DV_CMD_DIRTY_PUSH_CONSTANTS_UBO))
++      return true;
++
++   assert(pipeline->layout->push_constant_size != 0);
++   const uint32_t size = cmd_buffer->state.push_constants_size;
++   assert(size <= MAX_PUSH_CONSTANTS_SIZE);
++   uint32_t start = cmd_buffer->push_constants_end;
++   if (!resource->bo || start > resource->bo->size ||
++       MAX2(size, 4u) > resource->bo->size - start) {
++      if (resource->bo) {
++         v3dv_cmd_buffer_add_private_obj(cmd_buffer, (uintptr_t) resource->bo,
++                                         v3dv_cmd_buffer_destroy_bo_cb);
++         if (cmd_buffer->state.oom)
++            return false;
++         resource->bo = NULL;
++      }
+ 
+-   if (cmd_buffer->push_constants_resource.bo == NULL) {
+-      cmd_buffer->push_constants_resource.bo =
++      struct v3dv_bo *bo =
+          v3dv_bo_alloc(cmd_buffer->device, 4096, "push constants", true,
+                        VK_OBJECT_TYPE_COMMAND_BUFFER,
+                        vk_object_to_u64_handle(&cmd_buffer->vk.base));
+-
+-      v3dv_job_add_bo(cmd_buffer->state.job,
+-                      cmd_buffer->push_constants_resource.bo);
+-
+-      if (!cmd_buffer->push_constants_resource.bo) {
+-         mesa_loge("Failed to allocate memory for push constants\n");
+-         abort();
+-      }
+-
+-      bool ok = v3dv_bo_map(cmd_buffer->device,
+-                            cmd_buffer->push_constants_resource.bo,
+-                            cmd_buffer->push_constants_resource.bo->size);
+-      if (!ok) {
+-         mesa_loge("failed to map push constants buffer\n");
+-         abort();
+-      }
+-   } else {
+-      if (cmd_buffer->push_constants_resource.offset +
+-          cmd_buffer->state.push_constants_size <=
+-          cmd_buffer->push_constants_resource.bo->size) {
+-         cmd_buffer->push_constants_resource.offset +=
+-            cmd_buffer->state.push_constants_size;
+-      } else {
+-         /* We ran out of space so we'll have to allocate a new buffer but we
+-          * need to ensure the old one is preserved until the end of the command
+-          * buffer life and make sure it is eventually freed. We use the
+-          * private object machinery in the command buffer for this.
+-          */
+-         v3dv_cmd_buffer_add_private_obj(
+-            cmd_buffer, (uintptr_t) cmd_buffer->push_constants_resource.bo,
+-            (v3dv_cmd_buffer_private_obj_destroy_cb) push_constants_bo_free);
+-
+-         /* Now call back so we create a new BO */
+-         cmd_buffer->push_constants_resource.bo = NULL;
+-         check_push_constants_ubo(cmd_buffer, pipeline);
+-         return;
++      if (!bo || !v3dv_bo_map(cmd_buffer->device, bo, bo->size)) {
++         if (bo)
++            v3dv_bo_free(cmd_buffer->device, bo, 0);
++         v3dv_flag_oom(cmd_buffer, NULL);
++         return false;
+       }
++      resource->bo = bo;
++      start = 0;
+    }
+ 
+-   assert(cmd_buffer->state.push_constants_size <= MAX_PUSH_CONSTANTS_SIZE);
+-   memcpy(cmd_buffer->push_constants_resource.bo->map +
+-          cmd_buffer->push_constants_resource.offset,
+-          cmd_buffer->state.push_constants_data,
+-          cmd_buffer->state.push_constants_size);
+-
++   resource->offset = start;
++   memcpy(resource->bo->map + start, cmd_buffer->state.push_constants_data, size);
++   cmd_buffer->push_constants_end = start + size;
+    cmd_buffer->state.dirty &= ~V3DV_CMD_DIRTY_PUSH_CONSTANTS_UBO;
++   return true;
+ }
+ 
+ /** V3D 4.x TMU configuration parameter 0 (texture) */
+@@ -275,14 +246,13 @@ write_ubo_ssbo_uniforms(struct v3dv_cmd_buffer *cmd_buffer,
+     */
+    uint32_t index = v3d_unit_data_get_unit(data);
+    if (content == QUNIFORM_UBO_ADDR && index == 0) {
+-      /* Ensure the push constants UBO is created and updated. This also
+-       * adds the BO to the job so we don't need to track it in buffer_bos.
+-       */
+-      check_push_constants_ubo(cmd_buffer, pipeline);
+-
+-      struct v3dv_cl_reloc *resource =
+-         &cmd_buffer->push_constants_resource;
+-      assert(resource->bo);
++      if (!check_push_constants_ubo(cmd_buffer, pipeline)) {
++         /* Keep the uniform stream well formed. EndCommandBuffer reports OOM. */
++         cl_aligned_u32(uniforms, 0);
++         return;
++      }
++      struct v3dv_cl_reloc *resource = &cmd_buffer->push_constants_resource;
++      v3dv_job_add_bo(cmd_buffer->state.job, resource->bo);
+ 
+       cl_aligned_u32(uniforms, resource->bo->offset +
+                                resource->offset +

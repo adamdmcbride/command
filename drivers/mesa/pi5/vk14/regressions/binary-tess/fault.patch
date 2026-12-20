@@ -1,0 +1,55 @@
+--- a/src/broadcom/vulkan/v3dv_bo.c
++++ b/src/broadcom/vulkan/v3dv_bo.c
+@@ -341,7 +341,9 @@
+       return false;
+    }
+ 
+-   bo->map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
++   const char *fault = getenv("COMMAND_TEST_BINARY_FAULT");
++   bo->map = fault && !strcmp(fault, "map") ? MAP_FAILED :
++      mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                   device->fd, map.offset);
+    if (bo->map == MAP_FAILED) {
+       bo->map = NULL;
+--- a/src/broadcom/vulkan/v3dv_pipeline_cache.c
++++ b/src/broadcom/vulkan/v3dv_pipeline_cache.c
+@@ -409,7 +409,8 @@
+    new_entry->owner_type = VK_OBJECT_TYPE_PIPELINE_CACHE;
+    new_entry->owner_handle = vk_object_to_u64_handle(&cache->base);
+ 
+-   struct v3dv_bo *bo = v3dv_bo_alloc(cache->device,
++   const char *fault = getenv("COMMAND_TEST_BINARY_FAULT");
++   struct v3dv_bo *bo = fault && !strcmp(fault, "alloc") ? NULL : v3dv_bo_alloc(cache->device,
+                                       total_assembly_size + V3D_QPU_PREFETCH_PAD,
+                                       "pipeline shader assembly", true,
+                                       new_entry->owner_type,
+@@ -420,7 +421,11 @@
+    }
+ 
+    new_entry->assembly_bo = bo;
++   if (fault && !strcmp(fault, "map") && bo->map)
++      v3dv_bo_unmap(cache->device, bo);
+    bool ok = v3dv_bo_map(cache->device, bo, total_assembly_size);
++   if (fault && !strcmp(fault, "after_map") && ok)
++      ok = false;
+    if (!ok) {
+       mesa_loge("failed to map source shader buffer\n");
+       goto fail;
+@@ -437,6 +442,17 @@
+    return new_entry;
+ 
+ fail:
++   if (fault) {
++      for (unsigned i = 0; i < BROADCOM_SHADER_STAGES; ++i)
++         if (new_entry->maps[i] || new_entry->variants[i])
++            abort();
++      if (new_entry->assembly_bo != bo ||
++          (!!bo != !!strcmp(fault, "alloc")) ||
++          (bo && (!!bo->map != !!strcmp(fault, "map"))))
++         abort();
++      fprintf(stderr, "IMPORT_CLEANUP %s owned_bo=%u mapped=%u\n",
++              fault, !!bo, bo && bo->map);
++   }
+    v3dv_pipeline_shared_data_unref(cache->device, new_entry);
+    return NULL;
+ }

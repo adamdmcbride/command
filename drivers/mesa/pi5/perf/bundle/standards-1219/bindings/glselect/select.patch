@@ -1,0 +1,38 @@
+--- a/src/broadcom/compiler/v3d_stencil_ref_test.cpp
++++ b/src/broadcom/compiler/v3d_stencil_ref_test.cpp
+@@ -87,6 +87,35 @@
+                         return false;
+                 value = 0u - a;
+                 return true;
++        case nir_op_ilt:
++        case nir_op_ige:
++        case nir_op_imin:
++        case nir_op_imax: {
++                const nir_op op = nir_scalar_alu_op(v);
++                const bool compare = op == nir_op_ilt || op == nir_op_ige;
++                if (v.def->bit_size != (compare ? 1 : 32) ||
++                    nir_scalar_chase_alu_src(v, 0).def->bit_size != 32 ||
++                    nir_scalar_chase_alu_src(v, 1).def->bit_size != 32 ||
++                    !child(0, a) || !child(1, b))
++                        return false;
++                /* Flip the sign bit to map signed order onto unsigned order. */
++                const bool less = (a ^ 0x80000000u) < (b ^ 0x80000000u);
++                if (compare)
++                        value = op == nir_op_ilt ? less : !less;
++                else
++                        value = (op == nir_op_imin) == less ? a : b;
++                return true;
++        }
++        case nir_op_ishr: {
++                if (v.def->bit_size != 32 || !child(0, a) || !child(1, b))
++                        return false;
++                /* Complement twice for sign fill without shifting signed
++                 * negatives or shifting by 32 when the count is zero.
++                 */
++                const uint32_t sign = 0u - (a >> 31);
++                value = ((a ^ sign) >> (b & 31u)) ^ sign;
++                return true;
++        }
+         case nir_op_iadd:
+         case nir_op_isub:
+         case nir_op_imul:

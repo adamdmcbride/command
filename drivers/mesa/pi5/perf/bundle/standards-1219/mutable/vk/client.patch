@@ -1,0 +1,180 @@
+--- a/lifetime.cpp
++++ b/lifetime.cpp
+@@ -69,10 +69,15 @@
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR);
+     auto di = init<VkPhysicalDeviceDescriptorIndexingFeatures>(
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES);
+-    di.pNext = &capture;
++    auto mutable_type = init<VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT>(
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT);
++    mutable_type.pNext = &capture;
++    di.pNext = &mutable_type;
+     auto features = init<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+     features.pNext = &di;
+     t.vkGetPhysicalDeviceFeatures2(t.pd, &features);
++    require(mutable_type.mutableDescriptorType && di.shaderUniformTexelBufferArrayDynamicIndexing,
++            "mutable descriptors and uniform texel indexing");
+     require(features.features.shaderUniformBufferArrayDynamicIndexing &&
+             features.features.shaderStorageBufferArrayDynamicIndexing &&
+             di.descriptorBindingUniformBufferUpdateAfterBind &&
+@@ -89,13 +94,14 @@
+     auto queue = init<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
+     queue.queueCount = 1;
+     queue.pQueuePriorities = &priority;
+-    const char *ext = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
++    const char *ext[] = {VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME,
++                         VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME};
+     auto info = init<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+     info.pNext = &features;
+     info.queueCreateInfoCount = 1;
+     info.pQueueCreateInfos = &queue;
+-    info.enabledExtensionCount = 1;
+-    info.ppEnabledExtensionNames = &ext;
++    info.enabledExtensionCount = 2;
++    info.ppEnabledExtensionNames = ext;
+     VK(t.vkCreateDevice(t.pd, &info, nullptr, &t.dev));
+ }
+ VkShaderModule shader(const vkt &t, const char *name) {
+@@ -144,11 +150,12 @@
+     return qpu;
+ }
+ 
+-void run(const vkt &t, unsigned kind, unsigned slot, unsigned mode) {
++void run(const vkt &t, unsigned kind, unsigned slot, unsigned mode, bool retag) {
+     constexpr auto stage = VK_SHADER_STAGE_COMPUTE_BIT;
+     constexpr VkDescriptorType types[] = {
+         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+-        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
++        VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
++        VK_DESCRIPTOR_TYPE_SAMPLER
+     };
+     constexpr VkBufferUsageFlags usage[] = {
+         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+@@ -158,10 +165,10 @@
+     const bool texel = kind >= 2;
+     const std::string name = "kind" + std::to_string(kind);
+     VkDescriptorSetLayoutBinding bindings[] = {
+-        {0, type, 3, stage, nullptr}, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stage, nullptr}
++        {0, VK_DESCRIPTOR_TYPE_MUTABLE_EXT, 3, stage, nullptr}, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stage, nullptr}
+     };
+     VkDescriptorBindingFlags flags[] = {mode, 0};
+-    printf("BUFFER kind=%u slot=%u flags=%u\n", kind, slot, mode);
++    printf("MUTABLE kind=%u slot=%u flags=%u\n", kind, slot, mode);
+     VkDescriptorBindingFlags combined = 0;
+     for (auto flag : flags) combined |= flag;
+     auto bf = init<VkDescriptorSetLayoutBindingFlagsCreateInfo>(
+@@ -172,7 +179,17 @@
+     ds.bindingCount = 2;
+     ds.pBindings = bindings;
+     if (combined & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) ds.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+-    if (combined) ds.pNext = &bf;
++    // The same four concrete types are legal in every input slot.
++    VkMutableDescriptorTypeListEXT lists[] = {{retag ? 5u : 4u, types}, {0, nullptr}};
++    auto allowed = init<VkMutableDescriptorTypeCreateInfoEXT>(
++        VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
++    allowed.mutableDescriptorTypeListCount = 2;
++    allowed.pMutableDescriptorTypeLists = lists;
++    bf.pNext = &allowed;
++    ds.pNext = &bf;
++    auto support = init<VkDescriptorSetLayoutSupport>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT);
++    load<PFN_vkGetDescriptorSetLayoutSupport>(t, "vkGetDescriptorSetLayoutSupport")(t.dev, &ds, &support);
++    require(support.supported, "mutable layout support");
+     VkDescriptorSetLayout set{};
+     VK(t.vkCreateDescriptorSetLayout(t.dev, &ds, nullptr, &set));
+     const VkPushConstantRange push{stage, 0, 8};
+@@ -227,10 +244,11 @@
+             VK(CALL(vkCreateBufferView)(t.dev, &vi, nullptr, &views[i]));
+         }
+     }
+-    VkDescriptorPoolSize sizes[] = {{type, 3}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
++    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_MUTABLE_EXT, 3}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+     auto pool_info = init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+     pool_info.flags = combined & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT ?
+         VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0;
++    pool_info.pNext = &allowed;
+     pool_info.maxSets = 1;
+     pool_info.pPoolSizes = sizes;
+     pool_info.poolSizeCount = 2;
+@@ -262,6 +280,43 @@
+     w.pBufferInfo = texel ? nullptr : b.data();
+     w.pTexelBufferView = texel ? v.data() : nullptr;
+     CALL(vkUpdateDescriptorSets)(t.dev, 1, &w, 0, nullptr);
++    // On a partially bound layout the other slot is never accessed. Keep
++    // its former allocation alive to distinguish stale and missing handles.
++    VkSampler sampler{};
++    if (retag && partial) {
++        auto si = init<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
++        VK(CALL(vkCreateSampler)(t.dev, &si, nullptr, &sampler));
++    }
++    auto rewrite_unused = [&](unsigned unused, bool via_template) {
++        if (!sampler) return;
++        auto u = w;
++        u.dstArrayElement = 2 - slot;
++        u.pBufferInfo = texel ? nullptr : &info[unused];
++        u.pTexelBufferView = texel ? &views[unused] : nullptr;
++        CALL(vkUpdateDescriptorSets)(t.dev, 1, &u, 0, nullptr);
++        const VkDescriptorImageInfo image{sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
++        if (!via_template) {
++            u.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
++            u.pImageInfo = &image;
++            u.pBufferInfo = nullptr;
++            u.pTexelBufferView = nullptr;
++            CALL(vkUpdateDescriptorSets)(t.dev, 1, &u, 0, nullptr);
++            return;
++        }
++        const VkDescriptorUpdateTemplateEntry entry{
++            0, u.dstArrayElement, 1, VK_DESCRIPTOR_TYPE_SAMPLER, 0, sizeof(image)};
++        auto ti = init<VkDescriptorUpdateTemplateCreateInfo>(
++            VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO);
++        ti.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
++        ti.descriptorSetLayout = set;
++        ti.descriptorUpdateEntryCount = 1;
++        ti.pDescriptorUpdateEntries = &entry;
++        VkDescriptorUpdateTemplate tpl{};
++        VK(CALL(vkCreateDescriptorUpdateTemplate)(t.dev, &ti, nullptr, &tpl));
++        CALL(vkUpdateDescriptorSetWithTemplate)(t.dev, descriptors, tpl, &image);
++        CALL(vkDestroyDescriptorUpdateTemplate)(t.dev, tpl, nullptr);
++    };
++    rewrite_unused(1, false);
+     auto pi = init<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+     VkCommandPool commands{};
+     VK(CALL(vkCreateCommandPool)(t.dev, &pi, nullptr, &commands));
+@@ -308,10 +363,12 @@
+         const void *data = texel ? static_cast<const void *>(v.data()) : b.data();
+         CALL(vkUpdateDescriptorSetWithTemplate)(t.dev, descriptors, tpl, data);
+         CALL(vkDestroyDescriptorUpdateTemplate)(t.dev, tpl, nullptr);
++        rewrite_unused(0, true);
+         submit_once();
+     }
+     CALL(vkDestroyCommandPool)(t.dev, commands, nullptr);
+     CALL(vkDestroyDescriptorPool)(t.dev, pool, nullptr);
++    if (sampler) CALL(vkDestroySampler)(t.dev, sampler, nullptr);
+     if (texel)
+         for (auto view : views) CALL(vkDestroyBufferView)(t.dev, view, nullptr);
+     for (unsigned i = 0; i < 3; ++i) {
+@@ -322,20 +379,21 @@
+     CALL(vkDestroyShaderModule)(t.dev, p.stage.module, nullptr);
+     CALL(vkDestroyPipelineLayout)(t.dev, layout, nullptr);
+     CALL(vkDestroyDescriptorSetLayout)(t.dev, set, nullptr);
+-    puts("BUFFER_END");
++    puts("MUTABLE_END");
+ }
+ } // namespace
+ 
+ int main(int argc, char **argv) {
+-    require(argc == 3, "client ICD SPV_DIR");
++    const bool retag = argc == 4 && std::string(argv[3]) == "--retag";
++    require(argc == 3 || retag, "client ICD SPV_DIR [--retag]");
+     vkt t{};
+     t.spv_dir = argv[2];
+     open_device(t, argv[1], true, true);
+     for (unsigned kind = 0; kind < 4; ++kind)
+         for (unsigned slot : {0u, 2u})
+             for (unsigned flags : {0u, 1u, 4u, 5u})
+-                run(t, kind, slot, flags);
++                run(t, kind, slot, flags, retag);
+     t.vkDestroyDevice(t.dev, nullptr);
+     CALL(vkDestroyInstance)(t.inst, nullptr);
+-    puts("BUFFER_END pipelines=32 submissions=48");
++    puts("MUTABLE_END pipelines=32 submissions=48");
+ }

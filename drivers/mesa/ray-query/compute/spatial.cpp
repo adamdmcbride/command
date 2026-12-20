@@ -348,6 +348,9 @@ void main(){
       // the final workgroup reuse the existing centroid scratch arrays.
       for(uint level=p.level;level!=0;level>>=1){
          vec3 mn=vec3(BIG),mx=vec3(-BIG);
+#ifdef COMMAND_UNARY_JUMP
+         uvec2 links=uvec2(0xffffffffu);
+#endif
          if(i<level){
             uint parent=level+i,off=boxWord(parent);
 #ifdef COMMAND_COMPACT_BVH
@@ -368,6 +371,21 @@ void main(){
                if(x.x<=y.x){
                   link=bottom?((leaf+idx*words)*4)|p.kind:(boxWord(child)*4)|1u;
 #if defined(COMMAND_SINGLETON_LEAVES) && defined(COMMAND_WIDE)
+#ifdef COMMAND_UNARY_JUMP
+                  // The sole survivor has exactly the same bounds and mask.
+                  // Keep the full heap for deferred paths. Within the final
+                  // workgroup use shared links, just like the shared bounds.
+                  if(!bottom){
+                     uvec2 next;
+                     if(level==p.level){
+                        uint j=boxWord(child);
+                        next=uvec2(b.w[j+12],b.w[j+13]);
+                     }else next=tile[i*2+k];
+                     if((next.x==0xffffffffu)!=(next.y==0xffffffffu))
+                        link=next.x&next.y;
+                  }
+                  links[k]=link;
+#else
                   // Only read child links written by the previous dispatch.
                   // Never collapse a binary split or skip a live sibling.
                   if(level==p.level && !bottom){
@@ -378,6 +396,7 @@ void main(){
                      if((a==0xffffffffu||c==0xffffffffu)&&only!=0xffffffffu&&(only&3u)!=1u)
                         link=only;
                   }
+#endif
 #endif
                   mn=min(mn,x);mx=max(mx,y);
                   // Match the regular triangle builder, without accumulating
@@ -423,6 +442,9 @@ void main(){
          // All lanes finish reading the previous row before overwriting it.
          barrier();
          if(i<level){lowers[i]=mn;uppers[i]=mx;}
+#ifdef COMMAND_UNARY_JUMP
+         if(i<level)tile[i]=links;
+#endif
          barrier();
       }
    }

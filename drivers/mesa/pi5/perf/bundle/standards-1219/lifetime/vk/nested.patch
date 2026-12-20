@@ -1,0 +1,119 @@
+--- a/draw.cpp
++++ b/draw.cpp
+@@ -1,4 +1,11 @@
++// SPDX-License-Identifier: MIT
+ #include "vkt-api.h"
++
++#ifndef DRAW_SECONDARY_DEPTH
++#define DRAW_SECONDARY_DEPTH 2
++#endif
++static constexpr uint32_t secondary_depth = DRAW_SECONDARY_DEPTH;
++static_assert(secondary_depth >= 1 && secondary_depth <= 4);
+ #include <array>
+ #include <fstream>
+ #include <string>
+@@ -69,6 +76,10 @@
+     auto di = init<VkPhysicalDeviceDescriptorIndexingFeatures>(
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES);
+     di.pNext = &capture;
++    auto nested = init<VkPhysicalDeviceNestedCommandBufferFeaturesEXT>(
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NESTED_COMMAND_BUFFER_FEATURES_EXT);
++    if constexpr (secondary_depth > 1)
++        capture.pNext = &nested;
+     auto features = init<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+     features.pNext = &di;
+     t.vkGetPhysicalDeviceFeatures2(t.pd, &features);
+@@ -80,17 +91,32 @@
+     if (sampled) require(di.descriptorBindingSampledImageUpdateAfterBind &&
+                          di.descriptorBindingUniformTexelBufferUpdateAfterBind,
+                          "sampled image and uniform texel buffer UAB");
++    if constexpr (secondary_depth > 1) {
++        require(nested.nestedCommandBuffer && nested.nestedCommandBufferRendering,
++                "nested rendering unavailable");
++        auto levels = init<VkPhysicalDeviceNestedCommandBufferPropertiesEXT>(
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_NESTED_COMMAND_BUFFER_PROPERTIES_EXT);
++        auto properties = init<VkPhysicalDeviceProperties2>(
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
++        properties.pNext = &levels;
++        load<PFN_vkGetPhysicalDeviceProperties2>(t, "vkGetPhysicalDeviceProperties2")(t.pd, &properties);
++        require(levels.maxCommandBufferNestingLevel >= secondary_depth, "insufficient nesting depth");
++        nested.nestedCommandBufferSimultaneousUse = VK_FALSE;
++    }
+     float priority = 1;
+     auto queue = init<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
+     queue.queueCount = 1;
+     queue.pQueuePriorities = &priority;
+-    const char *ext = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
++    const char *extensions[] = {
++        VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME,
++        VK_EXT_NESTED_COMMAND_BUFFER_EXTENSION_NAME,
++    };
+     auto info = init<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+     info.pNext = &features;
+     info.queueCreateInfoCount = 1;
+     info.pQueueCreateInfos = &queue;
+-    info.enabledExtensionCount = 1;
+-    info.ppEnabledExtensionNames = &ext;
++    info.enabledExtensionCount = secondary_depth > 1 ? 2 : 1;
++    info.ppEnabledExtensionNames = extensions;
+     VK(t.vkCreateDevice(t.pd, &info, nullptr, &t.dev));
+ }
+ VkShaderModule shader(const vkt &t, const char *name) {
+--- a/draw.hpp
++++ b/draw.hpp
+@@ -95,6 +95,35 @@
+     VkCommandBuffer cmd{};
+     VK(CALL(vkAllocateCommandBuffers)(t.dev, &ca, &cmd));
+     auto begin = init<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
++    // Only the leaf knows the descriptors. Every outer recording must carry
++    // its binding uses forward without resolving the image at record time.
++    std::array<VkCommandBuffer, secondary_depth> children{};
++    ca.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
++    ca.commandBufferCount = secondary_depth;
++    VK(CALL(vkAllocateCommandBuffers)(t.dev, &ca, children.data()));
++    auto inherit = init<VkCommandBufferInheritanceInfo>(
++        VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO);
++    inherit.renderPass = pass;
++    inherit.subpass = 0;
++    inherit.framebuffer = frame;
++    auto secondary = begin;
++    secondary.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
++    secondary.pInheritanceInfo = &inherit;
++    const auto leaf = children.front();
++    VK(CALL(vkBeginCommandBuffer)(leaf, &secondary));
++    CALL(vkCmdBindPipeline)(leaf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
++    CALL(vkCmdBindDescriptorSets)(leaf, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
++                                  0, 1, &descriptors, 0, nullptr);
++    const int params[] = {1, 0};
++    CALL(vkCmdPushConstants)(leaf, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(params), params);
++    CALL(vkCmdDraw)(leaf, 1, 1, 0, 0);
++    VK(CALL(vkEndCommandBuffer)(leaf));
++    for (uint32_t i = 1; i < secondary_depth; ++i) {
++        VK(CALL(vkBeginCommandBuffer)(children[i], &secondary));
++        CALL(vkCmdExecuteCommands)(children[i], 1, &children[i - 1]);
++        VK(CALL(vkEndCommandBuffer)(children[i]));
++    }
++
+     VK(CALL(vkBeginCommandBuffer)(cmd, &begin));
+     auto barrier = init<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+@@ -107,17 +136,12 @@
+     barrier.image = other;
+     CALL(vkCmdPipelineBarrier)(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+-    CALL(vkCmdBindPipeline)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+-    CALL(vkCmdBindDescriptorSets)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+-                                  0, 1, &descriptors, 0, nullptr);
+-    const int params[] = {1, 0};
+-    CALL(vkCmdPushConstants)(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(params), params);
+     auto rp = init<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
+     rp.renderPass = pass;
+     rp.framebuffer = frame;
+     rp.renderArea.extent = {16, 16};
+-    CALL(vkCmdBeginRenderPass)(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+-    CALL(vkCmdDraw)(cmd, 1, 1, 0, 0);
++    CALL(vkCmdBeginRenderPass)(cmd, &rp, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
++    CALL(vkCmdExecuteCommands)(cmd, 1, &children.back());
+     CALL(vkCmdEndRenderPass)(cmd);
+     VK(CALL(vkEndCommandBuffer)(cmd));
+     VkQueue queue{};

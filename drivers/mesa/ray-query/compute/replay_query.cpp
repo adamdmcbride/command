@@ -6,7 +6,7 @@
 int main(){
     return std::printf(R"glsl(#version 460
 #extension GL_EXT_ray_query : require
-#ifdef TILED
+#if defined(TILED) || defined(OFFSET_GRID)
 layout(local_size_x=8,local_size_y=8) in;
 #else
 layout(local_size_x=64) in;
@@ -15,7 +15,13 @@ layout(set=0,binding=0,std430) readonly buffer Rays { uvec4 rows[]; } rays;
 layout(set=0,binding=1,std430) writeonly buffer Hits { uvec4 rows[]; } hits;
 void main(){
     uint i=gl_GlobalInvocationID.x;
-#ifdef TILED
+#ifdef OFFSET_GRID
+    // The offset-dispatch test starts at group (1,0,0). Reject a group
+    // incorrectly moved across the boundary, leaving its output unwritten.
+    if(i<8u || i>=520u)return;
+    i-=8u;
+#endif
+#if defined(TILED) || defined(OFFSET_GRID)
     i+=(gl_GlobalInvocationID.y+gl_GlobalInvocationID.z*gl_NumWorkGroups.y*8)*gl_NumWorkGroups.x*8;
 #endif
     vec4 a=uintBitsToFloat(rays.rows[i*3]),b=uintBitsToFloat(rays.rows[i*3+1]);

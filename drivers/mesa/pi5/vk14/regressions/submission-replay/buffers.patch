@@ -1,0 +1,102 @@
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer.h b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+index 62711a2..d7a011e 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer.h
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer.h
+@@ -352,6 +352,9 @@ void v3dv_job_init(struct v3dv_job *job,
+                    int32_t subpass_idx);
+ void v3dv_job_destroy(struct v3dv_job *job);
+ 
++struct v3dv_device_memory;
++struct v3dv_descriptor;
++void v3dv_publish_buffer_memory(struct v3dv_descriptor *, const struct v3dv_device_memory *);
+ void v3dv_track_image_binding(struct v3dv_job *, struct v3dv_descriptor_set *, uint32_t);
+ void v3dv_merge_images(struct v3dv_job *, const struct v3dv_job *);
+ void v3dv_release_images(struct v3dv_job *);
+diff --git a/src/broadcom/vulkan/v3dv_cmd_buffer_nested.cpp b/src/broadcom/vulkan/v3dv_cmd_buffer_nested.cpp
+index 98a3118..e75b1cc 100644
+--- a/src/broadcom/vulkan/v3dv_cmd_buffer_nested.cpp
++++ b/src/broadcom/vulkan/v3dv_cmd_buffer_nested.cpp
+@@ -64,12 +64,30 @@ struct v3dv_image_use {
+    v3dv_image_use *next;
+ };
+ 
++/* A buffer view has one backing allocation. Clear all other plane IDs, even
++ * for a null write, so a mutable slot cannot carry over a previous image.
++ * The queue resolves the identity at each submit, never the view pointer.
++ */
++extern "C" void
++v3dv_publish_buffer_memory(v3dv_descriptor *slot, const v3dv_device_memory *memory)
++{
++   for (unsigned p = 0; p < V3DV_MAX_PLANE_COUNT; ++p) {
++      const uint64_t id = p == 0 && memory ? memory->image_id : 0;
++      __atomic_store_n(&slot->image_ids[p], id, __ATOMIC_RELEASE);
++   }
++}
++
+ extern "C" void
+ v3dv_track_image_binding(v3dv_job *job, v3dv_descriptor_set *set, uint32_t binding)
+ {
+    const auto type = set->layout->binding[binding].type;
+    if (type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+        type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
++       type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
++       type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER &&
++       type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
++       type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
++       type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+        type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+       return;
+ 
+diff --git a/src/broadcom/vulkan/v3dv_descriptor_set.c b/src/broadcom/vulkan/v3dv_descriptor_set.c
+index 7131f09..96af315 100644
+--- a/src/broadcom/vulkan/v3dv_descriptor_set.c
++++ b/src/broadcom/vulkan/v3dv_descriptor_set.c
+@@ -547,7 +547,7 @@ v3dv_CreateDescriptorPool(VkDevice _device,
+    if (!(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) {
+       uint64_t host_size =
+          pCreateInfo->maxSets * sizeof(struct v3dv_descriptor_set);
+-      host_size += sizeof(struct v3dv_descriptor) * descriptor_count;
++      host_size += sizeof(struct v3dv_descriptor) * (uint64_t)descriptor_count;
+       size += host_size;
+    } else {
+       size += sizeof(struct v3dv_descriptor_pool_entry) * pCreateInfo->maxSets;
+@@ -996,8 +996,10 @@ descriptor_set_create(struct v3dv_device *device,
+          var_array_size = variable_count;
+       }
+    }
+-   unsigned mem_size = sizeof(struct v3dv_descriptor_set) +
+-      sizeof(struct v3dv_descriptor) * descriptor_count;
++   const uint64_t mem_size = sizeof(struct v3dv_descriptor_set) +
++      sizeof(struct v3dv_descriptor) * (uint64_t)descriptor_count;
++   if (mem_size > SIZE_MAX)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    if (pool->host_memory_base) {
+       if (pool->host_memory_end - pool->host_memory_ptr < mem_size)
+@@ -1239,6 +1241,7 @@ write_buffer_descriptor(struct v3dv_device *device,
+ 
+    descriptor->type = desc_type;
+    descriptor->buffer = buffer;
++   v3dv_publish_buffer_memory(descriptor, buffer ? buffer->mem : NULL);
+ 
+    /* Uniform and storage buffers also keep their address and range in the
+     * descriptor BO, for shaders that index them at run time.
+@@ -1341,7 +1344,9 @@ write_image_descriptor(struct v3dv_device *device,
+    /* The image view itself can be gone by submission time for an unused
+     * slot. Publish only allocation identities, including disjoint planes.
+     */
+-   if (image_required) {
++   if (!image_required) {
++      v3dv_publish_buffer_memory(descriptor, NULL);
++   } else {
+       const struct v3dv_image *image = iview && (!sampler_required || sampler) ?
+          (const struct v3dv_image *)iview->vk.image : NULL;
+       for (unsigned p = 0; p < V3DV_MAX_PLANE_COUNT; ++p) {
+@@ -1417,6 +1422,7 @@ write_buffer_view_descriptor(struct v3dv_device *device,
+ 
+    descriptor->type = desc_type;
+    descriptor->buffer_view = bview;
++   v3dv_publish_buffer_memory(descriptor, bview ? bview->buffer->mem : NULL);
+ 
+    void *desc_map = descriptor_bo_map(device, set, binding_layout, array_index);
+ 

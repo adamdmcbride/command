@@ -14,6 +14,17 @@ int main() {
     static_assert(!leafShortcut(513,513,UINT32_MAX));
     static_assert(!leafShortcut(514,514,UINT32_MAX));
     static_assert(!leafShortcut(UINT32_MAX,UINT32_MAX,UINT32_MAX));
+    using command_order::orderedShortcut;
+    static_assert(!orderedShortcut(513,513,577));
+    static_assert(!orderedShortcut(513,577,UINT32_MAX));
+    static_assert(!orderedShortcut(517,517,UINT32_MAX));
+    static_assert(!orderedShortcut(1,UINT32_MAX,1));
+#ifdef COMMAND_UNARY_JUMP
+    static_assert(orderedShortcut(513,513,UINT32_MAX));
+    static_assert(orderedShortcut(513,UINT32_MAX,513));
+#else
+    static_assert(!orderedShortcut(513,513,UINT32_MAX));
+#endif
     static_assert(traceCapacity(4095,4096,2)==4096);
     static_assert(traceCapacity(4096,4096,1)==8192);
     static_assert(traceCapacity(21188,32768,2)==131072);

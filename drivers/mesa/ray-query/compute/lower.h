@@ -4,7 +4,8 @@
 #include <vector>
 #include <cstddef>
 std::vector<uint32_t> lowerQuery(const uint32_t *words, size_t count, uint64_t proofAddress, bool *traversal = nullptr, bool mixed = false, uint64_t history = 0);
-std::vector<uint32_t> coherentQueries(const uint32_t *words,size_t count,bool groups = false,bool vertical = false);
+enum class QueryTile { Lanes, Vertical, Groups, Nested };
+std::vector<uint32_t> coherentQueries(const uint32_t *words,size_t count,QueryTile layout);
 std::vector<uint32_t> stabilizeGroups(const uint32_t *words,size_t count);
 
 #ifdef COMMAND_QUERY_RELAY

@@ -496,23 +496,27 @@ void checkPreview(const fs::path &root, const string &log, unsigned presents) {
 // ordinary walker selected, or the history selector frozen by another queue.
 void checkScheduling(const string &log, const string &expected, unsigned modules,
                      unsigned frames, unsigned presents) {
-    const bool history=expected=="history"||expected=="lane-history"||expected=="group-history";
+    const bool history=expected=="history"||expected=="lane-history"||expected=="group-history"||expected=="nested-history";
     const bool vertical=expected=="vertical";
     const bool lane=expected=="lane"||expected=="lane-history"||vertical;
-    const bool groups=expected=="group"||expected=="group-history";
+    const bool nested=expected=="nested"||expected=="nested-history";
+    const bool pageGroups=expected=="page-group";
+    const bool groups=expected=="group"||expected=="group-history"||nested||pageGroups;
     need(history||lane||groups||expected=="control","invalid scheduling expectation");
     istringstream lines(log);
-    unsigned schedules=0,starts=0,rotations=0,producers=0,ends=0;
+    unsigned schedules=0,starts=0,rotations=0,producers=0,ends=0,pageFallbacks=0;
     string line;
     smatch state;
     const regex schedule(vertical ?
         R"(coherent_rays tile=2x4 (unit=(lane) )bytes=([0-9]+) output=([0-9]+))" :
-        R"(coherent_rays tile=4x2 (unit=(lane|group) )?bytes=([0-9]+) output=([0-9]+))");
+        R"(coherent_rays tile=4x2 (unit=(lane|group|nested) )?bytes=([0-9]+) output=([0-9]+))");
     const regex result(R"(temporal_end frames=([0-9]+) sampled=128 accepted=([0-9]+) retries=([0-9]+) stored=([0-9]+))");
     while(getline(lines,line)){
+        if(line=="group_fallback=descriptor_pages")++pageFallbacks;
         if(line.rfind("coherent_rays ",0)==0){
             need(regex_match(line,state,schedule)&&stoul(state[4])>stoul(state[3])&&
-                 (groups?state[2]=="group":lane&&state[2]!="group"),"unexpected ray permutation");
+                 (nested?state[2]=="nested":groups?state[2]=="group":lane&&(!state[2].matched||state[2]=="lane")),
+                 "unexpected ray permutation");
             ++schedules;
         }
         if(line.rfind("temporal_",0)!=0)continue;
@@ -527,6 +531,7 @@ void checkScheduling(const string &log, const string &expected, unsigned modules
         }else need(false,"frozen or unrecognized history state");
     }
     need(schedules==((lane||groups)?modules:0u),"incomplete scheduling coverage");
+    if(pageGroups)need(pageFallbacks==modules,"missing page scheduling fallback");
     if(history)need(starts==1&&rotations==1&&producers==1&&ends==1,"incomplete history receipts");
 }
 
@@ -607,6 +612,10 @@ int main(int argc, char **argv) try {
         nodeFixtures();
         checkScheduling("coherent_rays tile=2x4 unit=lane bytes=512 output=720\n","vertical",1,631,672);
         const string group="coherent_rays tile=4x2 unit=group bytes=512 output=720\n";
+        const string nested="coherent_rays tile=4x2 unit=nested bytes=512 output=720\n";
+        checkScheduling(nested,"nested",1,631,672);
+        const string fallback="group_fallback=descriptor_pages\n";
+        checkScheduling(fallback+group,"page-group",1,631,672);
         const string start="temporal_history slots=262144 banks=2 sample=128 direction_bits=9\n"
                            "temporal_producer=1\ntemporal_rotation=1\n";
         const string end="temporal_end frames=631 sampled=128 accepted=100 retries=20 stored=127\n";
@@ -620,6 +629,12 @@ int main(int argc, char **argv) try {
         reject(start+end,"group-history");
         reject(group,"lane");
         reject(group,"vertical");
+        reject(group,"nested");
+        reject(group,"page-group");
+        reject(fallback+nested,"page-group");
+        reject(fallback+fallback+group,"page-group");
+        reject(nested,"lane");
+        reject(nested,"group");
         reject("coherent_rays tile=2x4 unit=lane bytes=512 output=720\n","lane");
         reject(group+group,"group");
         reject(group+start+end+"temporal_frozen queues=multiple\n","group-history");

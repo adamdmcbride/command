@@ -1,0 +1,86 @@
+--- a/src/broadcom/vulkan/v3dv_pipeline.c
++++ b/src/broadcom/vulkan/v3dv_pipeline.c
+@@ -4386,7 +4386,26 @@
+    pipeline_check_spill_size(pipeline);
+ }
+ 
++/* Pipeline binaries carry the compiled stages, not the fixed-function
++ * tessellation state. Both creation paths need that state before VPM setup.
++ */
+ static VkResult
++pipeline_set_tess_state(struct v3dv_pipeline *pipeline,
++                        const VkPipelineTessellationStateCreateInfo *info)
++{
++   if (!info || !info->patchControlPoints || info->patchControlPoints > 32)
++      return vk_error(pipeline->device, VK_ERROR_INITIALIZATION_FAILED);
++
++   const VkPipelineTessellationDomainOriginStateCreateInfo *domain =
++      vk_find_struct_const(info->pNext,
++                           PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO);
++   pipeline->patch_control_points = info->patchControlPoints;
++   pipeline->tess_domain_origin =
++      domain ? domain->domainOrigin : VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT;
++   return VK_SUCCESS;
++}
++
++static VkResult
+ pipeline_compile_graphics(struct v3dv_pipeline *pipeline,
+                           struct v3dv_pipeline_cache *cache,
+                           const struct vk_graphics_pipeline_state *state,
+@@ -4407,6 +4426,24 @@
+       pipeline_setup_attachment_maps(pipeline, pCreateInfo, state);
+       pipeline_use_binary(pipeline, binary_info, pCreateInfo->pNext,
+                           pipeline_start);
++      /* A tessellated pipeline needs all four variants. Do not depend on
++       * pStages or dereference pTessellationState for a non-tess binary.
++       */
++      const struct v3dv_pipeline_shared_data *data = pipeline->shared_data;
++      const bool tcs = data->variants[BROADCOM_SHADER_TESS_CTRL] != NULL;
++      const bool tes = data->variants[BROADCOM_SHADER_TESS_EVAL] != NULL;
++      const bool tcs_bin = data->variants[BROADCOM_SHADER_TESS_CTRL_BIN] != NULL;
++      const bool tes_bin = data->variants[BROADCOM_SHADER_TESS_EVAL_BIN] != NULL;
++      if (tcs != tes || tcs != tcs_bin || tcs != tes_bin)
++         return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
++
++      pipeline->has_tess = tcs;
++      if (pipeline->has_tess) {
++         VkResult result =
++            pipeline_set_tess_state(pipeline, pCreateInfo->pTessellationState);
++         if (result != VK_SUCCESS)
++            return result;
++      }
+       return compute_vpm_config(pipeline);
+    }
+ 
+@@ -4506,27 +4543,10 @@
+ 
+ 
+    if (pipeline->has_tess) {
+-      const VkPipelineTessellationStateCreateInfo *tess_info =
+-         pCreateInfo->pTessellationState;
+-      assert(tess_info);
+-      assert(tess_info->patchControlPoints >= 1 &&
+-             tess_info->patchControlPoints <= 32);
+-      pipeline->patch_control_points = tess_info->patchControlPoints;
+-
+-      /* The Vulkan spec, Tessellation Pipeline State says:
+-       *
+-       *    "If this structure is not present, it is as if domainOrigin was
+-       *     VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT."
+-       *
+-       * so, set this implicit state.
+-       */
+-
+-      pipeline->tess_domain_origin = VK_TESSELLATION_DOMAIN_ORIGIN_UPPER_LEFT;
+-      const VkPipelineTessellationDomainOriginStateCreateInfo *domain_info =
+-         vk_find_struct_const(tess_info->pNext,
+-                              PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO);
+-      if (domain_info)
+-         pipeline->tess_domain_origin = domain_info->domainOrigin;
++      VkResult result =
++         pipeline_set_tess_state(pipeline, pCreateInfo->pTessellationState);
++      if (result != VK_SUCCESS)
++         return result;
+ 
+       assert(pipeline->stages[BROADCOM_SHADER_TESS_CTRL] &&
+              pipeline->stages[BROADCOM_SHADER_TESS_EVAL]);
