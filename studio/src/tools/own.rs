@@ -30,7 +30,13 @@ impl Real for std::path::Path {
 pub fn support() -> std::path::PathBuf {
     #[cfg(windows)]
     { std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir) }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
+    }
+    #[cfg(target_os = "macos")]
     { std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support") }
 }
 
@@ -71,9 +77,24 @@ fn text(name: &[u8]) -> Result<CString> {
     CString::new(name).map_err(Error::other)
 }
 
+#[cfg(target_os = "macos")]
 fn open(at: RawFd, name: &CStr, how: i32, mode: u32) -> Result<OwnedFd> {
     // Safe: the name outlives the call, and the number is no one else's yet.
     worked(unsafe { libc::openat(at, name.as_ptr(), how | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC, mode) }).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn open(at: RawFd, name: &CStr, how: i32, mode: u32) -> Result<OwnedFd> {
+    // O_NOFOLLOW alone only covers the last component. Reject links anywhere,
+    // including procfs magic links, and fail closed on kernels without openat2.
+    let mut options: libc::open_how = unsafe { std::mem::zeroed() };
+    options.flags = (how | libc::O_CLOEXEC) as u64;
+    options.mode = u64::from(mode);
+    options.resolve = libc::RESOLVE_NO_SYMLINKS;
+    let fd = unsafe {
+        libc::syscall(libc::SYS_openat2, at, name.as_ptr(), &options, std::mem::size_of_val(&options))
+    };
+    worked(fd as i32).map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// A folder; made, and those it is in, if `make`.
@@ -237,9 +258,19 @@ impl Bench {
             let (from, source) = parted(&self.0, false)?;
             let (parent, target) = parted(to, false)?;
             link(&parent, &target)?;
-            let flags = if replacing { libc::RENAME_SWAP } else { libc::RENAME_EXCL };
             // Both directories stay open across the rename. No intermediate missing world.
-            worked(unsafe { libc::renameatx_np(from.as_raw_fd(), source.as_ptr(), parent.as_raw_fd(), target.as_ptr(), flags) }).map(|_| ())
+            #[cfg(target_os = "macos")]
+            let result = unsafe {
+                let flags = if replacing { libc::RENAME_SWAP } else { libc::RENAME_EXCL };
+                libc::renameatx_np(from.as_raw_fd(), source.as_ptr(), parent.as_raw_fd(), target.as_ptr(), flags)
+            };
+            #[cfg(target_os = "linux")]
+            let result = unsafe {
+                let flags = if replacing { libc::RENAME_EXCHANGE } else { libc::RENAME_NOREPLACE };
+                libc::syscall(libc::SYS_renameat2, from.as_raw_fd(), source.as_ptr(),
+                              parent.as_raw_fd(), target.as_ptr(), flags) as i32
+            };
+            worked(result).map(|_| ())
         })())
     }
 

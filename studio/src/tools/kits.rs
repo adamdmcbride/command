@@ -20,7 +20,7 @@ fn kit_root() -> PathBuf {
     }).or_else(|| {
         // the Windows edition carries its kits beside ces.exe
         let beside = std::env::current_exe().ok()?.parent()?.join("kits");
-        (cfg!(windows) && beside.is_dir()).then_some(beside)
+        (cfg!(any(windows, target_os = "linux")) && beside.is_dir()).then_some(beside)
     }).unwrap_or_else(|| own::support().join("Command Engine/kits"))
 }
 
@@ -194,7 +194,16 @@ pub fn windows(project: &Path, prepared: Option<&Value>) -> Result<Value, String
         pack(project, &folder, &packed, &[], &mut problems)?;
     }
     let zip = out.join(format!("{name}.zip"));
+    #[cfg(target_os = "macos")]
     build::run("ditto", &["-c".as_ref(), "-k".as_ref(), "--keepParent".as_ref(), "--norsrc".as_ref(), game.as_os_str(), zip.as_os_str()])?;
+    #[cfg(windows)]
+    build::run("tar.exe", &["-a".as_ref(), "-cf".as_ref(), zip.as_os_str(), "-C".as_ref(), out.as_os_str(), "--".as_ref(), name.as_ref()])?;
+    #[cfg(target_os = "linux")]
+    {
+        let zipped = std::process::Command::new("zip").current_dir(&out)
+            .args(["-qr", "-X"]).arg(&zip).args(["--", name]).output().map_err(|e| e.to_string())?;
+        if !zipped.status.success() { return Err("Could not create the Windows ZIP".into()); }
+    }
     own::copy_all(&out, &end)?;
     Ok(json!({"folder": end.join(name), "zip": format!("{} ({})", end.join(format!("{name}.zip")).display(), size(&zip)), "problems": problems}))
 }

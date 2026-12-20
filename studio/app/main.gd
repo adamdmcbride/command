@@ -446,7 +446,7 @@ func _build() -> void:
 		_state.mouse_filter = MOUSE_FILTER_PASS
 	else:
 		_state.text = "It is in the game's build folder."
-		OS.shell_show_in_file_manager(at.path_join("build").path_join(_name(at) + ".app"))
+		OS.shell_show_in_file_manager(at.path_join("build"))
 
 
 func _ask() -> void:

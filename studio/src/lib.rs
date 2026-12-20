@@ -18,7 +18,7 @@ pub mod surface;
 pub mod script;
 #[cfg(not(target_family = "wasm"))]
 pub mod talk;
-#[cfg(any(target_os = "macos", windows))] // ces itself: macOS, and Windows; elsewhere there are only games
+#[cfg(any(target_os = "macos", windows, all(target_os = "linux", feature = "linux-studio")))]
 pub mod tools;
 pub mod vector;
 #[cfg(not(target_family = "wasm"))]
@@ -36,7 +36,7 @@ pub(crate) fn hash(all: impl IntoIterator<Item = u64>) -> u64 {
 }
 
 /// The engine's program starts here: runs a tool when it was asked for one. Below 0: it was not, so go on as the engine.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, all(target_os = "linux", feature = "linux-studio")))]
 #[no_mangle]
 pub extern "C" fn command_tools() -> i32 {
     tools::main().unwrap_or(-1)

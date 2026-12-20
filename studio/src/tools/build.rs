@@ -65,6 +65,8 @@ pub fn pack(project: &Path, folder: &Path, to: &Path, more: &[(&str, PathBuf)]) 
     let mut stale = std::collections::HashSet::new();
     for (path, _) in files {
         let place = path.strip_prefix(project).unwrap_or(&path).display().to_string();
+        #[cfg(windows)]
+        let place = place.replace('\\', "/");
         if place.starts_with("tests/") || game::ends(&path, &["blend", "blend1", "py"]) || ["AGENTS.md", "CLAUDE.md"].contains(&place.as_str()) {
             continue;
         }

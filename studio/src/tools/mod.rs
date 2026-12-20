@@ -10,7 +10,7 @@ mod keep;
 mod inference;
 mod kits;
 mod list;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 mod local;
 mod landmark;
 mod make;
@@ -40,7 +40,10 @@ pub fn main() -> Option<i32> {
         #[cfg(unix)]
         studio();
         // a game made with it is opened with no arguments; by itself it has nothing to open
-        let game = std::env::current_exe().is_ok_and(|me| me.to_string_lossy().contains(".app/Contents/MacOS/"));
+        let game = std::env::current_exe().is_ok_and(|me| {
+            me.to_string_lossy().contains(".app/Contents/MacOS/") ||
+                (cfg!(windows) && me.with_extension("pck").is_file())
+        });
         return (!game).then(|| help(None));
     };
     match first.as_str() {
@@ -53,13 +56,13 @@ pub fn main() -> Option<i32> {
         "keep" => Some(keep::main(&args[1..])),
         #[cfg(unix)]
         "ask" => Some(ask::main(&args[1..])),
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
         "local" => Some(local::main(&args[1..])),
         // not on Windows yet (sign-in to an AI, this machine's own AIs, a kept game): an empty answer, never the engine starting instead
         #[cfg(not(unix))]
         "ask" => { println!("[]"); Some(0) }
-        #[cfg(not(unix))]
-        "local" => { println!("{{}}"); Some(0) }
+        #[cfg(not(target_os = "macos"))]
+        "local" => { println!("{}", json!({"suits": []})); Some(0) }
         #[cfg(not(unix))]
         "keep" => { eprintln!("keep: not on Windows yet"); Some(1) }
         "help" => Some(help(args.get(1).map(String::as_str))),
@@ -74,6 +77,12 @@ pub fn main() -> Option<i32> {
 fn studio() {
     use std::os::unix::process::CommandExt;
     let Ok(me) = std::env::current_exe().and_then(|me| me.real()) else { return };
+    #[cfg(target_os = "linux")]
+    if let Some(window) = me.parent().map(|p| p.join("window")).filter(|p| p.join("project.godot").is_file()) {
+        let error = std::process::Command::new(&me).arg("--path").arg(window).exec();
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     let window = me.parent().and_then(|place| place.parent()).map(|place| place.join("Resources/studio.pck"));
     if let Some(window) = window.filter(|window| window.is_file()) {
         let error = std::process::Command::new(me).arg("--main-pack").arg(window).exec();

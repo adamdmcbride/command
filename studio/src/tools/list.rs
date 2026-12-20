@@ -7,6 +7,16 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const HOST_EXPORT: &str = if cfg!(windows) {
+    "windows"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "linux-arm"
+} else if cfg!(target_os = "linux") {
+    "linux"
+} else {
+    "app"
+};
+
 pub struct Answer {
     pub text: String,
     pub picture: Option<PathBuf>,
@@ -234,7 +244,7 @@ impl Tools {
             "lookup" => reference::find(args["about"].as_str().unwrap_or("")).map(|text| (Value::String(text), None, false)),
             "model" => model(args),
             "make" => make_one(args),
-            "build" => project(args).and_then(|project| match args["kind"].as_str().unwrap_or("app") {
+            "build" => project(args).and_then(|project| match args["kind"].as_str().unwrap_or(HOST_EXPORT) {
                 kind if kind != "windows" && args.get("windows_pack_sha256").is_some() =>
                     Err("windows_pack_sha256 requires kind windows".into()),
                 kind @ ("glb" | "gltf" | "tiles") => super::world_export::build(&project, args, kind),

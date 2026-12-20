@@ -44,9 +44,17 @@ pub fn main(args: &[String]) -> i32 {
 fn sign_in(who: &str) -> i32 {
     let words: &[&str] = if who == "claude" { &["auth", "login"] } else { &["login"] };
     let Some(program) = program(who).filter(|_| AIS.contains(&who)) else { return 1 };
+    #[cfg(target_os = "linux")]
+    {
+        return Command::new("x-terminal-emulator").arg("-e").arg(program).args(words)
+            .status().map_or(1, |status| i32::from(!status.success()));
+    }
+    #[cfg(target_os = "macos")]
+    {
     let line = format!("'{}' {}", program.display().to_string().replace('\'', "'\\''"), words.join(" "));
     let script = format!("tell application \"Terminal\"\nactivate\ndo script {}\nend tell", json!(line));
     Command::new("/usr/bin/osascript").args(["-e", &script]).status().map_or(1, |status| i32::from(!status.success()))
+    }
 }
 
 fn tell(line: &Value) {

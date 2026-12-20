@@ -71,7 +71,7 @@ fn freshness(studio: &Path, engine: &Path) -> Result<Value, String> {
     }
     if kit_pin.is_empty() {
         problems.push(format!("no record of which Godot the engine was built from: set STUDIO_GODOT_REVISION or write it to {}", beside.display()));
-    } else if !pin.starts_with(&kit_pin) && !kit_pin.starts_with(&pin) {
+    } else if pin.len() != 40 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) || pin != kit_pin {
         problems.push(format!("the engine kit was built from Godot {kit_pin}, the pin is {pin}"));
     }
     Ok(json!({ "head": head, "main": main, "contains_main": has_main, "dirty": dirty, "godot_pin": pin, "kit_godot": kit_pin, "problems": problems }))
@@ -110,9 +110,7 @@ fn run() -> Result<(), String> {
     copy(&engine, &stage.join("ces-engine.exe"))?;
     copy(&tools, &stage.join("ces.exe"))?;
     copy(&launcher, &stage.join("command-studio.exe"))?;
-    for file in ["project.godot", "main.tscn", "main.gd", "release.gd"] {
-        copy(&studio.join("app").join(file), &stage.join("window").join(file))?;
-    }
+    stage_window(&studio.join("app"), &stage.join("window"))?;
     for file in ["LICENSE", "THIRD_PARTY.md"] {
         copy(&studio.join(file), &stage.join(file))?;
     }
@@ -150,4 +148,30 @@ fn run() -> Result<(), String> {
     std::fs::remove_dir_all(&stage).map_err(|e| e.to_string())?;
     println!("{}", json!({ "out": out, "setup": setup_name, "zip": zip_name, "sha256": zip_sha, "test_build": !problems.is_empty(), "problems": problems }));
     Ok(())
+}
+
+fn stage_window(app: &Path, window: &Path) -> Result<(), String> {
+    for file in ["project.godot", "main.tscn", "main.gd", "release.gd"] {
+        copy(&app.join(file), &window.join(file))?;
+    }
+    // A release template never runs the editor's class scan. The window has no global classes.
+    let cache = window.join(".godot");
+    std::fs::create_dir(&cache).map_err(|e| e.to_string())?;
+    std::fs::write(cache.join("global_script_class_cache.cfg"), b"list=Array[Dictionary]([])\n")
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn packaged_window_has_its_own_class_cache() {
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app");
+    let root = std::env::temp_dir().join(format!("ces-window-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    stage_window(&app, &root).unwrap();
+    for name in ["main.gd", "release.gd"] {
+        let source = std::fs::read_to_string(root.join(name)).unwrap();
+        assert!(!source.lines().any(|line| line.starts_with("class_name ")));
+    }
+    assert_eq!(std::fs::read(root.join(".godot/global_script_class_cache.cfg")).unwrap(),
+               b"list=Array[Dictionary]([])\n");
+    std::fs::remove_dir_all(root).unwrap();
 }
