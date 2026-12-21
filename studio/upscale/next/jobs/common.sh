@@ -95,7 +95,9 @@ show_term() { # title command...
 # the raw lines and "sample checkerboard <impl> gpu=<ms> ..." (impls columns_bilinear,
 # columns_catmull, bilinear). N passes per timestamp pair, 5 timed repeats.
 cb_build() { # -> bin/vk_resolve (needs C++20); 1 if it does not build
-	[ bin/vk_resolve -nt checkerboard/vk_resolve.cpp ] && return 0
+	local binary=bin/vk_resolve
+	[[ $binary -nt checkerboard/vk_resolve.cpp && $binary -nt checkerboard/resolve_gpu.h &&
+	   $binary -nt checkerboard/resolve_ref.h && $binary -nt checkerboard/scene.h ]] && return 0
 	${CXX:-c++} -std=c++20 -O2 -pthread -o bin/vk_resolve checkerboard/vk_resolve.cpp -ldl 2> bin/vk_resolve.build.log ||
 		${CXX:-c++} -std=c++20 -O2 -pthread -o bin/vk_resolve checkerboard/vk_resolve.cpp 2>> bin/vk_resolve.build.log
 }

@@ -89,44 +89,74 @@ Game art and game data are not included. Scenarios in `sim/scenarios` name data 
 
 ## Building from source
 
-Start with a Git clone of this repository and a Rust toolchain. The kit
-builder needs an independent Git checkout at the exact fork commit.
-The source directory inside the Studio repository is the input. The
-following commands create a separate checkout from the local Git objects.
-The destination must be new.
+### Apple Silicon
+
+Start in an empty folder with a path that contains no spaces. Use a Git
+clone so the build can reconstruct and check the pinned Godot tree. A
+shallow clone works. The source ZIP lacks the Git objects.
+
+Install Xcode with its macOS SDK, Git, Python 3.11 or newer, SCons 4,
+CMake, Rust with Cargo and rustup, Bun and LLVM with the WebAssembly
+backend. Make sure `python3`, `scons`, `cmake`, `rustc`, `cargo` and
+`bun` are on PATH. The example uses Homebrew LLVM for WebAssembly and
+Xcode for native compilation. Set `CLANG` to your LLVM clang if you use
+another installation.
 
 ```sh
-# Requires Rust, Git, Python, SCons, CMake, Bun, Xcode and LLVM with wasm32.
+git clone --depth 1 https://github.com/adamdmcbride/command.git
+cd command
 rustup target add wasm32-unknown-unknown
-python3 -B scripts/verify-studio-release.py
-cargo fetch --locked --manifest-path studio/Cargo.toml
-cargo fetch --locked --manifest-path studio/engine/host/Cargo.toml
-git clone https://github.com/godotengine/godot-cpp.git ../studio-cpp
-git -C ../studio-cpp checkout --detach 7d69bf214ce5f4bd2a75ce9047f606bdd536e679
-export GODOT_CPP="$PWD/../studio-cpp"
-export GODOT_API="$GODOT_CPP/gdextension/extension_api-4-8.json"
 export CLANG="$(brew --prefix llvm)/bin/clang"
-rustc --edition 2021 tools/command-godot/checkout.rs -o ../checkout-godot
-../checkout-godot ../studio-godot
-root="$PWD"
-# The first Mac kit extracts the link command before the binding exists.
-export COMMAND_LIBS="$(mktemp -d)"
-for lib in command_binding command godot-cpp; do
-  ar rcs "$COMMAND_LIBS/lib$lib.a"
-done
-(cd ../studio-godot && "$root/studio/engine/kit.sh" mac)
-KIT="$root/../studio-godot/bin/kit" studio/build.sh mac
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+rustc --edition=2021 tools/command-godot/build-mac.rs -o ../build-mac
+../build-mac ../command-work
 ```
 
-Set up the compiler, godot-cpp, API file, Cargo dependencies and voxel
-checkout as described in [the engine guide](studio/engine/README.md)
-before running the build. Use the same kit prefix for other targets.
-Replace `mac` with `windows`, `linux` or `pi` in both build commands
-and supply the platform toolchain. See [the pin guide](studio/engine/pin-1219/README.md)
-for recovery and checks. Windows is cross-built on a Mac with llvm-mingw.
-See [Windows packaging](docs/STUDIO_WINDOWS_RELEASE.md). For the Mac kit, set
-`GRAPH="$PWD/godot/foundation/render_graph_v1.gd"` from the repository root.
-See the [desktop guide](studio/release/README.md) for installation and AI setup.
+Use a new directory for `command-work`. The helper checks the committed
+sources, fetches the locked crates and pinned public godot-cpp bindings,
+and recreates the Godot checkout from this repository. The kit builder
+fetches Zylann's public godot_voxel module. It extracts a link command
+before the Studio libraries exist, so that intermediate link can report
+missing Studio symbols. The final link must succeed and print the engine
+version. The executable is `studio/dist/ces`. It includes the native
+simulation, C++ bindings, Rust tools and web exporter.
+
+To rebuild after Studio-only edits, keep the same `CLANG` and run from
+the repository root with the generated dependencies:
+
+```sh
+work="$(cd ../command-work && pwd)"
+export GODOT_CPP="$work/studio-cpp"
+export GODOT_API="$GODOT_CPP/gdextension/extension_api-4-8.json"
+export KIT="$work/studio-godot/bin/kit"
+studio/build.sh mac
+```
+
+### Check the build
+
+Run these from the repository root. The starter path must be new.
+
+```sh
+cargo test --manifest-path studio/Cargo.toml --release --locked --offline --lib --test anim
+OUT="$(mktemp -d)" studio/upscale/checkerboard/run.sh cpu
+studio/dist/ces new_game '{"project":"../public-starter","kind":"3d"}'
+studio/dist/ces check '{"project":"../public-starter"}'
+```
+
+The internal `studio/gate.sh` also compares components to the separate
+Command game repository and checks a Quake II example with an external
+map. Neither is a build input. Optional AI models, game assets and
+installer signing credentials are separate from the engine source.
+
+### Other targets
+
+Use the platform toolchains and kit names in the [engine guide](studio/engine/README.md).
+Run `kit.sh` from a dedicated Godot checkout and `studio/build.sh` from
+this repository with the same target. For example, use `linux` for
+x86-64 and `pi` for ARM64. Windows uses LLVM-MinGW on a Mac.
+See the [pin guide](studio/engine/pin-1219/README.md) for the eight
+target trees and [Windows packaging](docs/STUDIO_WINDOWS_RELEASE.md)
+for installer steps.
 
 ## Changes since the 0.3.1 Windows installer
 

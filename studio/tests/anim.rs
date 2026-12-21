@@ -294,6 +294,38 @@ fn it_idles_walks_runs_jumps_and_lands_and_says_why() {
 }
 
 #[test]
+fn clip_events_keep_their_indices_across_loops_and_a_full_queue() {
+    use command::anim::clip::Event;
+    let mut kind = person();
+    for clip in &mut kind.clips {
+        clip.events.clear();
+    }
+    let mut overlay = kind.clips[0].clone();
+    overlay.loops = true;
+    for at in [0.125, 0.875, 0.0, 0.875] {
+        overlay.events.push(Event { at, name: "hit".into() });
+    }
+    let times = |to| overlay.passed(0.875, to).map(|e| e.at).collect::<Vec<_>>();
+    assert_eq!(times(1.125), [0.875, 0.0, 0.875]);
+    assert_eq!(times(1.25), [0.125, 0.875, 0.0, 0.875]);
+
+    overlay.events.resize(80, Event { at: 0.0, name: "hit".into() });
+    let index = kind.clips.len();
+    kind.clips.push(overlay);
+    let mut crowd = Crowd::new(kind);
+    let id = crowd.add(V::ZERO, FRONT);
+    let one = crowd.change(id).unwrap();
+    one.events.push((0, 0));
+    one.act(Some(index), 1.0);
+    crowd.update(DT, V::ZERO, None);
+    let events = &crowd.get(id).unwrap().events;
+    assert_eq!(events.len(), 64);
+    assert_eq!(events[0], (0, 0));
+    assert_eq!(events[1], (index as u16, 2));
+    assert_eq!(events[2..], (4..66).map(|i| (index as u16, i)).collect::<Vec<_>>());
+}
+
+#[test]
 fn it_steps_twice_a_stride() {
     let mut crowd = walked(660, |i| (if i < 60 { V::ZERO } else { FRONT * 1.4 }, 0.0), |_, _, _, _| {});
     let events = std::mem::take(&mut crowd.change(0).unwrap().events);

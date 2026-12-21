@@ -1,7 +1,8 @@
 # Upscale next: NIS, Catmull-Rom, edge and FSR 2 on the Pi 5 and the Iris 5100
 
-These are ready-to-run jobs for the upscaling measurements that are still missing. The input is
-1280x720 and the output 1920x1080. Each device needs one run, under 19 minutes.
+The CPU and Vulkan checkerboard tests can run locally. See the [standalone test](../checkerboard/README.md).
+The deployment jobs below are lab-specific. They depend on separate hardware, paths, drivers and captured frames.
+They are optional and are never run by the Studio build.
 
 | Measurement | Pi 5 | Iris 5100 |
 | --- | --- | --- |
@@ -91,15 +92,17 @@ Expected time (once the lock is held):
 
 Catmull-Rom and edge (`shaders/command_spatial.glsl`) come from Command's
 `godot/foundation/upscale_shaders_v1.gd` (game commit e46031da8), with the same push interface as `spatial.glsl`.
-`upchain_next.cpp`, `spatial.glsl`, `post.glsl` and `fullscreen.vert` are copied from the temporal branch
-(commit 70431511168e41bbd3108f7d2150f4560bf3ccd9). upchain_next adds `groups=`, `needs=`, `per N`, fp16 features and
-a caps line.
+The runner, `spatial.glsl`, `post.glsl` and `fullscreen.vert` originate in the temporal branch
+(commit 70431511168e41bbd3108f7d2150f4560bf3ccd9). `upchain.h` contains the shared implementation.
+Copy it alongside `upchain_next.cpp` for standalone builds. The classic `../bench/upchain.cpp`
+also needs this header at its relative path. The extended entry point enables `groups=`, `needs=`,
+`per N`, fp16 features and the caps line.
 
 ## Checkerboard prototype
 
-`checkerboard/` is copied from Command-Engine branch `claude/checkerboard-design` at commit 3ba33394b
-(`studio/upscale/checkerboard/`); see `checkerboard/SOURCE`. Only `vk_resolve.cpp` changed: with `CB_TIME_PATTERN=1`
-it times the columns pattern (upstream times only the checkerboard pattern), and its time lines name the pattern.
+Both benchmarks use the headers and shaders in `checkerboard/` (see `checkerboard/SOURCE`).
+Here `CB_TIME_PATTERN=1` times columns and time lines name the pattern. The classic entry point
+in `../checkerboard/` always times checkerboard and keeps its original output format.
 `build-next.sh` compiles its three shaders into `bin/cb/`. The start scripts build `bin/vk_resolve` (C++20) on the
 device; if that build fails, the job carries on without this step and logs `CB_NOT_BUILT`.
 

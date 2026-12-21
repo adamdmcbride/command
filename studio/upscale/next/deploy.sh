@@ -14,7 +14,7 @@ ssh m5 'export PATH=$HOME/VulkanSDK/1.4.363.1/macOS/bin:/usr/bin:/bin; cd ~/Deve
 rm -rf "$B"; mkdir -p "$B/bin"
 rsync -a m5:Developer/command-build/claude-upnext/bundle-out/ "$B/bin/"
 mv "$B/bin/SPV_SHA256" "$B/SPV_SHA256"
-cp "$H"/jobs/common.sh "$H"/jobs/$WHO-*.sh "$H"/jobs/start-$WHO.sh "$H/upchain_next.cpp" "$H/next.spec.in" "$B/"
+cp "$H"/jobs/common.sh "$H"/jobs/$WHO-*.sh "$H"/jobs/start-$WHO.sh "$H/upchain_next.cpp" "$H/upchain.h" "$H/next.spec.in" "$B/"
 cp -R "$H/checkerboard" "$B/checkerboard"
 [ $WHO = pi ] && cp -R "$H/godot" "$B/godot"
 [ $WHO = iris ] && cp "$IN" "$B/in720.rgba"

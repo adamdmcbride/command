@@ -3,7 +3,7 @@
 //   cb_test            the standard table and pass/fail line
 //   cb_test --sweep    also try the resolve's variants (history filter, clamp, mix)
 //   cb_test --images D write the last frame of each sequence as PPM into D
-#include "resolve_ref.h"
+#include "../next/checkerboard/resolve_ref.h"
 #include <cstdio>
 #include <cstring>
 #include <string>

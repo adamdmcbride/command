@@ -1,9 +1,9 @@
 # Studio fork bf7a302aab
 
-The source pin is `bf7a302aabfaa41db70fdedf4886caa06d63923c` from
-the private Godot mirror, branch `claude/pin-1219`. The integration
-branch is `codex/switch-bf7a-1219`. Building a kit, qualifying a
-signed Studio bundle, and selecting it on a machine are separate steps.
+The source pin is `bf7a302aabfaa41db70fdedf4886caa06d63923c`. The
+[public build instructions](../../../README.md#building-from-source) reconstruct
+the fork from the committed `godot-engine/` tree and `GodotCommit`. A
+second repository or access to the original mirror is unnecessary.
 
 ## Build
 

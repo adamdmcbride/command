@@ -1,9 +1,13 @@
 # Checkerboard reconstruction prototype
 
-A standalone test of the resolve described in
-`docs/render-plan/one-frame/CHECKERBOARD.md`. Each frame shades half of the 1080p
+A standalone test of checkerboard reconstruction. Each frame shades half of the 1080p
 pixels (checkerboard or alternating columns). One fragment pass fills the other half
 from the previous output, using motion and depth.
+
+Keep this directory beside `../next/checkerboard/` when copying the test.
+That directory supplies all shaders and headers, including the shared Vulkan
+runner in `resolve_gpu.h`. The local entry point keeps the original checkerboard
+timing labels. Run `./run.sh` here as before.
 
 | File | What |
 | --- | --- |
@@ -66,4 +70,4 @@ Not run yet: the Iris 5100 and the Pi 5 (both busy).
 
 Written after reading PorQue4K (Google, Apache-2.0), Intel's integrated-graphics
 checkerboard paper and sample (MIT), and mosaiikki (MIT). No code is taken from
-them. The doc lists every source and its licence.
+them.

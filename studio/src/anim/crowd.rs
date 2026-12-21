@@ -49,6 +49,11 @@ impl Kind {
         kind
     }
 
+    fn queue_events(&self, clip: usize, from: f32, to: f32, queue: &mut Vec<(u16, u16)>) {
+        let room = 64usize.saturating_sub(queue.len());
+        queue.extend(self.clips[clip].passed_indices(from, to).take(room).map(|i| (clip as u16, i as u16)));
+    }
+
     fn set(&mut self, machine: Machine) {
         let mut picks: Vec<usize> = machine.states.iter().flat_map(|state| state.picks.iter().copied()).collect();
         picks.sort_unstable();
@@ -419,12 +424,7 @@ impl Character {
             next = next.min(1.0);
             self.values[DONE] = f32::from(next >= 1.0);
         }
-        for (i, event) in kind.clips[heaviest].events.iter().enumerate() {
-            let passed = kind.clips[heaviest].passed(last, next).any(|e| std::ptr::eq(e, event));
-            if passed && self.events.len() < 64 {
-                self.events.push((heaviest as u16, i as u16));
-            }
-        }
+        kind.queue_events(heaviest, last, next, &mut self.events);
         for (clip, w) in parts {
             let part = kind.clips[*clip].moved(last, next);
             self.moved.at += part.at * *w;
@@ -543,17 +543,14 @@ impl Character {
         let Some(act) = &mut self.act else { return };
         let clip = &kind.clips[act.clip];
         let last = act.phase;
-        let next = last + dt * act.speed / clip.seconds;
-        act.phase = if clip.loops { next - next.floor() } else { next.min(1.0) };
-        {
+        let mut next = last + dt * act.speed / clip.seconds;
+        if !clip.loops {
+            next = next.min(1.0);
             let left = (1.0 - last) * clip.seconds / act.speed;
-            for event in clip.passed(last, if clip.loops { next } else { next.min(1.0) }) {
-                if let Some(i) = clip.events.iter().position(|one| std::ptr::eq(one, event)).filter(|_| self.events.len() < 64) {
-                    self.events.push((act.clip as u16, i as u16));
-                }
-            }
-            act.over |= !clip.loops && !clip.stays && left <= ACTED.min(clip.seconds / act.speed * 0.4);
+            act.over |= !clip.stays && left <= ACTED.min(clip.seconds / act.speed * 0.4);
         }
+        kind.queue_events(act.clip, last, next, &mut self.events);
+        act.phase = if clip.loops { next - next.floor() } else { next };
         act.shows = (act.shows + if act.over { -dt / ACTED } else { dt / ACT }).clamp(0.0, 1.0);
         let (clip, phase, shows, ended) = (act.clip, act.phase, ease(act.shows), act.over && act.shows <= 0.0);
         if ended {

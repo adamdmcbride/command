@@ -187,7 +187,13 @@ impl Clip {
 
     /// The events passed on the way from one time to another; `to` may be past 1, for a loop gone round.
     pub fn passed(&self, from: f32, to: f32) -> impl Iterator<Item = &Event> {
-        self.events.iter().filter(move |e| (e.at >= from && e.at < to) || (self.loops && e.at + 1.0 >= from && e.at + 1.0 < to))
+        self.passed_indices(from, to).map(|i| &self.events[i])
+    }
+
+    pub(super) fn passed_indices(&self, from: f32, to: f32) -> impl Iterator<Item = usize> + '_ {
+        self.events.iter().enumerate().filter_map(move |(i, e)| {
+            ((from..to).contains(&e.at) || (self.loops && (from..to).contains(&(e.at + 1.0)))).then_some(i)
+        })
     }
 
     fn rooted(&self, at: f32) -> Place {
