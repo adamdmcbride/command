@@ -3,11 +3,21 @@
 #include <string_view>
 
 namespace CommandAdapter {
+// An explicit discovery filter can bypass the system driver even when
+// neither of the single-manifest environment variables is present.
+template <class HasValue>
+constexpr bool use_system_manifest(HasValue set) {
+	return !set("VK_DRIVER_FILES") && !set("VK_ICD_FILENAMES") &&
+			!set("VK_ADD_DRIVER_FILES") && !set("VK_LOADER_DRIVERS_SELECT") &&
+			!set("VK_LOADER_DRIVERS_DISABLE");
+}
+
 // Command OS publishes the default via a symlink. A rollback driver must
 // remain a rollback even if the previous login used the Command prefix.
 constexpr bool command_mesa(std::string_view selection, std::string_view resolved_icd) {
-	return selection == "command" || ((selection.empty() || selection == "default") &&
-			resolved_icd == "/opt/command-os/mesa-command/share/vulkan/icd.d/broadcom_icd.aarch64.json");
+	const bool managed = resolved_icd == "/opt/command-os/mesa-command/share/vulkan/icd.d/broadcom_icd.aarch64.json" ||
+			resolved_icd == "/opt/command-os/mesa-next-de4ef02374f7/share/vulkan/icd.d/broadcom_icd.aarch64.json";
+	return selection == "command" || ((selection.empty() || selection == "default") && managed);
 }
 
 // Only consider a fresh automatic start. Never choose an index, alter the

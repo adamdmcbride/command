@@ -64,6 +64,14 @@ the V3D Vulkan device, `One mode: lean core`, clean exits and no shader or
 pipeline errors on both launches. An explicit Mobile selection should
 remain Mobile. The Studio window can use Mobile for its 2D interface.
 
+Automatic One selects the lean core with fewer than 48 sampled images
+per stage or at most 16 shader varying locations. Check both limits.
+V3DV with descriptor indexing can expose 1,048,576 sampled images while
+keeping 16 varying locations. The full clustered shader reserves 15.
+On Command OS, test the managed default with no ICD environment override,
+including the resolved `mesa-next-de4ef02374f7` provider. The managed
+driver requires One and preserves an explicit lean request.
+
 ## Composition and rollback
 
 The port reconciles the integrated RT fork with the fully patched old

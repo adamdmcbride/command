@@ -25,6 +25,11 @@ static bool command_os_mesa() {
 	const CharString selection = os->get_environment("COMMAND_OS_GRAPHICS_DRIVER").utf8();
 	String icd = os->get_environment("VK_DRIVER_FILES");
 	if (icd.is_empty()) icd = os->get_environment("VK_ICD_FILENAMES");
+	if (icd.is_empty() && CommandAdapter::use_system_manifest([os](const char *name) {
+			return !os->get_environment(name).is_empty();
+		})) {
+		icd = "/opt/command-os/graphics/current/share/vulkan/icd.d/broadcom_icd.aarch64.json";
+	}
 	char *path = icd.begins_with("/opt/command-os/") ? realpath(icd.utf8().get_data(), nullptr) : nullptr;
 	const bool selected = CommandAdapter::command_mesa(selection.get_data(), path ? path : "");
 	free(path);
@@ -106,7 +111,10 @@ void initialize_command_module(ModuleInitializationLevel p_level) {
 	if (p_level == MODULE_INITIALIZATION_LEVEL_CORE) {
 #if defined(__linux__) && defined(__aarch64__) && defined(VULKAN_ENABLED) && defined(RD_ENABLED)
 		if (command_os_mesa()) {
+			// The managed driver requires One. Keep a caller's stricter lean budget.
+			const bool lean = OS::get_singleton()->get_environment("GODOT_ONE_MODE") == "lean";
 			OneFrame::require_mesa();
+			if (lean) OS::get_singleton()->set_environment("GODOT_ONE_MODE", "lean");
 		}
 #endif
 #if defined(MACOS_ENABLED) && defined(VULKAN_ENABLED)

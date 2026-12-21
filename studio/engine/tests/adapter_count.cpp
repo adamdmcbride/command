@@ -25,7 +25,22 @@ constexpr bool matrix() {
 }
 static_assert(matrix());
 
+constexpr bool default_manifest_with(std::string_view variable) {
+	return CommandAdapter::use_system_manifest([variable](const char *name) { return variable == name; });
+}
+static_assert(default_manifest_with(""));
+static_assert(!default_manifest_with("VK_DRIVER_FILES"));
+static_assert(!default_manifest_with("VK_ICD_FILENAMES"));
+static_assert(!default_manifest_with("VK_ADD_DRIVER_FILES"));
+static_assert(!default_manifest_with("VK_LOADER_DRIVERS_SELECT"));
+static_assert(!default_manifest_with("VK_LOADER_DRIVERS_DISABLE"));
+
 constexpr auto command_icd = "/opt/command-os/mesa-command/share/vulkan/icd.d/broadcom_icd.aarch64.json";
+constexpr auto board_icd = "/opt/command-os/mesa-next-de4ef02374f7/share/vulkan/icd.d/broadcom_icd.aarch64.json";
+static_assert(CommandAdapter::command_mesa("", board_icd));
+static_assert(CommandAdapter::command_mesa("default", board_icd));
+static_assert(!CommandAdapter::command_mesa("27", board_icd));
+static_assert(!CommandAdapter::command_mesa("", "/opt/command-os/mesa-next-other/share/vulkan/icd.d/broadcom_icd.aarch64.json"));
 static_assert(CommandAdapter::command_mesa("", command_icd));
 static_assert(CommandAdapter::command_mesa("default", command_icd));
 static_assert(CommandAdapter::command_mesa("command", ""));

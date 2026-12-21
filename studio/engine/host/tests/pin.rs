@@ -72,6 +72,7 @@ fn switch_all_platforms() {
         assert_eq!(mode.contains("Iris(R) Graphics 5100 (HSW GT3)"), target == "linux");
         assert_eq!(main.contains("OneMode::allow_default_method()"), target == "linux");
         assert_eq!(main.contains("inferred_vulkan_method"), target == "pi");
+        assert_eq!(mode.contains("RD::LIMIT_MAX_SHADER_VARYINGS) <= 16"), target == "pi");
         if target == "pi" {
             // Driver validation needs a concrete method. Resolve the project's
             // One renderer only after active feature overrides are registered.
