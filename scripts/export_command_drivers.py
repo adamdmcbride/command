@@ -8,7 +8,10 @@ published: receipts and results (screenshots, host logs), ssh and network files,
 runtime material, old patch versions (pending/), agents' status notes. Machine paths become ~.
 OUT/MANIFEST.json says which commit every part came from, so the copy can be re-made as the lanes move.
 
-    python3 -I scripts/export_command_drivers.py OUT [--os ~/Developer/Command-OS] [--haswell ~/Developer/haswell-graphics]
+Use --replay PREVIOUS/MANIFEST.json to repeat a reviewed export without pulling in new experiments.
+Without it the result is a candidate for review, including private work from each selected branch.
+
+    python3 -I scripts/export_command_drivers.py OUT [--replay MANIFEST.json] [--os ~/Developer/Command-OS] [--haswell ~/Developer/haswell-graphics]
 """
 import argparse, io, json, os, re, subprocess, sys, tarfile
 from pathlib import Path
@@ -50,7 +53,7 @@ ENGINE_PARTS = [
 ]
 
 # never published: logs and pictures of runs, old versions, notes, keys, Valve's runtime
-LEAVE = re.compile(r"(^|/)(receipts|results[^/]*|pending|ssh|captures?|screens?|shots?)(/|$)|(^|/)(STATUS|CODEX_|CLAUDE_)[^/]*$"
+LEAVE = re.compile(r"(^|/)(logs|receipts|results[^/]*|pending|ssh|captures?|screens?|shots?|[^/]+-run\.root)(/|$)|(^|/)(STATUS|CODEX_|CLAUDE_)[^/]*$"
                    r"|\.(png|jpe?g|webp|log|bin|zst|xz|gz|tar|zip|dylib|so|exe|dll|bundle|pem|key|p12|cer|mobileprovision)$"
                    r"|(^|/)(probe-kit[^/]*|physical-progress\.json|source-check\.log|host-packages\.tsv|.*\.nmconnection|ssh\.service)$", re.I)
 PRIVATE = [(re.compile(r"/Users/adam/"), "~/"), (re.compile(r"/home/adam[a-z]*/"), "~/"), (re.compile(r"/home/deck/"), "~/"), (re.compile(r"C:\\\\?Users\\\\?adamd\\\\?"), "%USERPROFILE%\\\\"),
@@ -104,32 +107,72 @@ def main():
     ask.add_argument("--os", default=str(Path.home() / "Developer/Command-OS"))
     ask.add_argument("--haswell", default=str(Path.home() / "Developer/haswell-graphics"))
     ask.add_argument("--engine", default=str(Path(__file__).resolve().parent.parent))
+    ask.add_argument("--replay", type=Path, help="use the exact commits from a previous export")
     a = ask.parse_args()
     out, repo = Path(a.out), Path(a.os)
-    out.mkdir(parents=True, exist_ok=True)
+    if out.exists() and any(out.iterdir()):
+        ask.error("export to a new or empty directory to avoid keeping stale files")
+    engine, haswell = Path(a.engine), Path(a.haswell)
+    # Paths and repository choices come only from the export list above.
+    parts = [({"what": what, "branch": ref, "from": folder, "to": place}, repo, False)
+             for what, ref, folder, place in PARTS]
+    parts.extend(({"what": what, "repo": "Command Engine", "from": folder, "to": place}, engine, bundles)
+                 for what, folder, place, bundles in ENGINE_PARTS)
     manifest = {"schema": "command.drivers.v1", "from": "Command OS", "parts": [], "left_out": []}
-    for what, ref, folder, place in PARTS:
-        commit = git(repo, "rev-parse", ref)
+    pins = {}
+    if a.replay:
+        previous = json.loads(a.replay.read_text())
+        if previous.get("schema") != manifest["schema"]:
+            ask.error("unexpected export schema")
+        pins = {p["to"]: p for p in previous["parts"]}
+        if len(pins) != len(previous["parts"]):
+            ask.error("duplicate export destination")
+    include_haswell = "haswell-graphics" in pins if a.replay else (haswell / ".git").exists()
+    if include_haswell:
+        parts.append(({"what": "haswell-graphics: C++17 SPIR-V compatibility for Haswell GPUs (our own, BSD-2)",
+                       "repo": "haswell-graphics", "to": "haswell-graphics"}, haswell, False))
+    if a.replay and set(pins) != {part["to"] for part, _, _ in parts}:
+        ask.error("export destinations differ from this version of the exporter")
+
+    # Resolve each moving ref once before copying. A replay may intentionally
+    # use different revisions of the same branch for different destinations.
+    revisions = {}
+    for part, source, _ in parts:
+        place = part["to"]
+        ref = part.get("branch", "HEAD")
+        if a.replay:
+            pin = pins[place]
+            if any(part.get(key) != pin.get(key) for key in ("from", "repo", "branch")):
+                ask.error(f"source mismatch for {place}")
+            ref = pin["commit"]
+            if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                ask.error(f"expected a full Git commit for {place}")
+        if (source, ref) not in revisions:
+            revisions[source, ref] = git(source, "rev-parse", "--verify", ref + "^{commit}")
+        part["commit"] = revisions[source, ref]
+        if a.replay and part["commit"] != ref:
+            ask.error(f"revision is not a commit for {place}")
+
+    out.mkdir(parents=True, exist_ok=True)
+    for part, source, bundles in parts:
+        place, commit = part["to"], part["commit"]
         kept, left = [], []
-        copy_tree(repo, ref, folder, out / place, kept, left)
-        manifest["parts"].append({"what": what, "branch": ref, "commit": commit, "from": folder, "to": place, "files": len(kept)})
-        manifest["left_out"] += left
-        print(f"{place}: {len(kept)} files from {ref} {commit[:9]}")
-    engine = Path(a.engine)
-    for what, folder, place, bundles in ENGINE_PARTS:
-        kept, left = [], []
-        copy_tree(engine, "HEAD", folder, out / place, kept, left, bundles)
-        manifest["parts"].append({"what": what, "repo": "Command Engine", "commit": git(engine, "rev-parse", "HEAD"), "from": folder, "to": place, "files": len(kept)})
-        manifest["left_out"] += left
-        print(f"{place}: {len(kept)} files from Command Engine")
-    haswell = Path(a.haswell)
-    if (haswell / ".git").exists():
-        kept, left = [], []
-        copy_tree(haswell, "HEAD", "", out / "haswell-graphics", kept, left)
-        manifest["parts"].append({"what": "haswell-graphics: C++17 SPIR-V compatibility for Haswell GPUs (our own, BSD-2)",
-                                  "repo": "haswell-graphics", "commit": git(haswell, "rev-parse", "HEAD"), "to": "haswell-graphics", "files": len(kept)})
-        manifest["left_out"] += [f"haswell-graphics/{x}" for x in left]
-        print(f"haswell-graphics: {len(kept)} files")
+        copy_tree(source, commit, part.get("from", ""), out / place, kept, left, bundles)
+        if a.replay and len(kept) != pins[place]["files"]:
+            ask.error(f"export count changed for {place}")
+        part["files"] = len(kept)
+        manifest["parts"].append(part)
+        manifest["left_out"] += [f"{place}/{x}" for x in left] if place == "haswell-graphics" else left
+        print(f"{place}: {len(kept)} files from {commit[:9]}")
+    if a.replay:
+        # Earlier exports appended some groups in separate runs. Preserve their
+        # JSON ordering only after independently rebuilding all the entries.
+        if sorted(manifest["left_out"]) != sorted(previous["left_out"]):
+            ask.error("excluded files changed")
+        manifest["left_out"] = previous["left_out"]
+        if manifest != previous:
+            ask.error("replayed manifest differs from the reviewed export")
+        manifest = previous
     (out / "MANIFEST.json").write_text(json.dumps(manifest, indent=1) + "\n")
     print(f"left out: {len(manifest['left_out'])} files (MANIFEST.json lists them)")
 

@@ -121,6 +121,12 @@ missing Studio symbols. The final link must succeed and print the engine
 version. The executable is `studio/dist/ces`. It includes the native
 simulation, C++ bindings, Rust tools and web exporter.
 
+After the executable passes its version check, the helper removes intermediate
+`.o` and `.a` files in the new checkout's `studio-godot/bin/obj/`. The linked kit,
+source, build logs and Studio executable remain available. Set
+`KEEP_GODOT_OBJECTS=1` before running the helper to keep SCons objects for
+incremental Godot builds. Failed builds retain their intermediates for diagnosis.
+
 To rebuild after Studio-only edits, keep the same `CLANG` and run from
 the repository root with the generated dependencies:
 

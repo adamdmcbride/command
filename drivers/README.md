@@ -1,5 +1,16 @@
 # Graphics drivers and libraries
 
+These sources are included in the public checkout. Building Studio from the
+[project instructions](../README.md) does not require re-exporting them.
+
+Maintainers with the original source repositories can reproduce a reviewed
+snapshot from the project root with
+`python3 -IB scripts/export_command_drivers.py OUT --replay drivers/MANIFEST.json`.
+Use a new directory and supply `--os`, `--engine` and `--haswell` for the original
+Git checkouts containing the recorded commits. Replay checks the source mapping,
+file counts and exclusions. Compare file bytes and modes against the tracked
+tree separately. This README is maintained outside the export.
+
 The graphics drivers and libraries built for Command Engine Studio. They are shared with Command OS, our Linux for the Raspberry Pi 5 and older Intel Macs: kept in Command OS (and, for the Mac and Windows Mesa forks, in Command Engine) and copied here by `scripts/export_command_drivers.py` (in the Command Engine repository). `MANIFEST.json` names the branch and commit every folder came from, and lists what was left out.
 
 Most of this is our patches on upstream projects, each to be applied to the base its own README names. `haswell-graphics` is our own library.

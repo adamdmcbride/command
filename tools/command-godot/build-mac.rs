@@ -4,6 +4,49 @@ use std::{env, fs, io, path::Path, process::Command};
 
 const CPP: &str = "7d69bf214ce5f4bd2a75ce9047f606bdd536e679";
 
+// kit.sh combines these SCons objects into bin/kit/engine.o. A Studio-only
+// rebuild links that file directly. Never follow links or touch a shared cache.
+fn trim_objects(dir: &Path) -> io::Result<u64> {
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other("expected a generated object directory"));
+    }
+    let mut bytes = 0;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            bytes += trim_objects(&path)?;
+        } else if kind.is_file()
+            && matches!(path.extension().and_then(|s| s.to_str()), Some("o" | "a"))
+        {
+            let size = entry.metadata()?.len();
+            fs::remove_file(path)?;
+            bytes += size;
+        }
+    }
+    Ok(bytes)
+}
+
+fn finish_build(godot: &Path, keep: bool) -> io::Result<u64> {
+    if keep {
+        return Ok(0);
+    }
+    let bin = godot.join("bin");
+    for dir in [godot, &bin, &bin.join("kit")] {
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("unexpected build directory"));
+        }
+    }
+    for name in ["engine.o", "flags"] {
+        let info = bin.join("kit").join(name).symlink_metadata()?;
+        if !info.is_file() || info.len() == 0 {
+            return Err(io::Error::other("incomplete kit"));
+        }
+    }
+    trim_objects(&bin.join("obj"))
+}
+
 fn run(cmd: &mut Command) -> io::Result<()> {
     let status = cmd
         .status()
@@ -40,7 +83,9 @@ fn main() -> io::Result<()> {
             .iter()
             .any(u8::is_ascii_whitespace)
         {
-            return Err(io::Error::other("use paths without spaces for the native build"));
+            return Err(io::Error::other(
+                "use paths without spaces for the native build",
+            ));
         }
     }
     let jobs: usize = env::var("JOBS")
@@ -62,13 +107,20 @@ fn main() -> io::Result<()> {
     run(Command::new("python3").args(["-IB", "scripts/verify-studio-release.py"]))?;
     run(Command::new("bun").arg("--version"))?;
     let wasm = Command::new("rustc")
-        .args(["--print", "target-libdir", "--target", "wasm32-unknown-unknown"])
+        .args([
+            "--print",
+            "target-libdir",
+            "--target",
+            "wasm32-unknown-unknown",
+        ])
         .output()?;
     let libdir = std::str::from_utf8(&wasm.stdout)
         .map_err(io::Error::other)?
         .trim();
     if !wasm.status.success() || !Path::new(libdir).is_dir() {
-        return Err(io::Error::other("run rustup target add wasm32-unknown-unknown"));
+        return Err(io::Error::other(
+            "run rustup target add wasm32-unknown-unknown",
+        ));
     }
     fs::create_dir(&work)?;
     let godot = work.join("studio-godot");
@@ -109,9 +161,11 @@ fn main() -> io::Result<()> {
         "empty.o",
     ]))?;
     for name in ["command_binding", "command", "godot-cpp"] {
-        run(Command::new("ar")
-            .current_dir(&libs)
-            .args(["rcs", &format!("lib{name}.a"), "empty.o"]))?;
+        run(Command::new("ar").current_dir(&libs).args([
+            "rcs",
+            &format!("lib{name}.a"),
+            "empty.o",
+        ]))?;
     }
     run(Command::new(root.join("studio/engine/kit.sh"))
         .env("SDKROOT", sdk)
@@ -130,5 +184,44 @@ fn main() -> io::Result<()> {
         .env_remove("COMMAND_CESIUM_DEPS"))?;
     run(Command::new("studio/dist/ces").arg("--version"))?;
     println!("Built {}", root.join("studio/dist/ces").display());
+    match finish_build(&godot, env::var_os("KEEP_GODOT_OBJECTS").is_some()) {
+        Ok(bytes) if bytes > 0 => println!("Removed {bytes} bytes of intermediate objects"),
+        Ok(_) => (),
+        Err(e) => eprintln!("Build succeeded. Object cleanup incomplete: {e}"),
+    }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn only_successful_disposable_objects() -> io::Result<()> {
+        let root = env::temp_dir().join(format!("studio-objects-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let kit = root.join("bin/kit");
+        let obj = root.join("bin/obj");
+        fs::create_dir_all(&kit)?;
+        fs::create_dir_all(obj.join("core"))?;
+        for name in ["core/code.o", "archive.a", "log.txt"] {
+            fs::write(obj.join(name), b"abc")?;
+        }
+        fs::write(kit.join("engine.o"), b"linked")?;
+        symlink(&kit, obj.join("alias"))?;
+        symlink(kit.join("engine.o"), obj.join("alias.o"))?;
+        assert!(finish_build(&root, false).is_err());
+        fs::write(kit.join("flags"), b"-lc++")?;
+        assert_eq!(finish_build(&root, true)?, 0);
+        assert_eq!(finish_build(&root, false)?, 6);
+        assert_eq!(finish_build(&root, false)?, 0);
+        assert_eq!(fs::read(obj.join("log.txt"))?, b"abc");
+        assert_eq!(fs::read(obj.join("alias.o"))?, b"linked");
+        fs::rename(&obj, root.join("saved"))?;
+        symlink(&kit, &obj)?;
+        assert!(finish_build(&root, false).is_err());
+        assert_eq!(fs::read(kit.join("engine.o"))?, b"linked");
+        fs::remove_dir_all(root)
+    }
 }
