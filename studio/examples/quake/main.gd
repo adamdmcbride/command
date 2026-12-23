@@ -84,7 +84,7 @@ void fragment() {
 const METRES := 1.0 / 32.0 # a player is 56 units tall: 1.75 m
 const WARM := 8.0
 
-var camera := Camera3D.new()
+var camera: Camera3D
 var path: Array[Vector3] = []
 ## The map's player starts: the camera stands at each in turn, looking all the way round.
 var tour: Array = []
@@ -116,6 +116,7 @@ func _ready() -> void:
 	bsp = CommandBsp.new()
 	if pak.is_empty() or not bsp.open(pak, map, METRES):
 		push_error("Set COMMAND_Q2_PAK to your Quake II pak0.pak (the map %s was not found)." % map)
+		set_process(false)
 		get_tree().quit(2)
 		return
 	# Room in the shadow atlas for 148 lamps (4 + 16 + 64 + 64), the smallest 512 pixels square; Godot shows the nearest first.
@@ -208,6 +209,7 @@ func _ready() -> void:
 	var we := WorldEnvironment.new()
 	we.environment = env
 	add_child(we)
+	camera = Camera3D.new()
 	add_child(camera)
 	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
 	camera.fov = 90
