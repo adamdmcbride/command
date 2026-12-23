@@ -98,6 +98,10 @@ Copy it alongside `upchain_next.cpp` for standalone builds. The classic `../benc
 also needs this header at its relative path. The extended entry point enables `groups=`, `needs=`,
 `per N`, fp16 features and the caps line.
 
+The classic and extended benchmarks share `../spatial.glsl`, `../post.glsl` and `../fullscreen.vert`.
+For a standalone shader build, copy all three files into the parent of `next/` and run
+`./next/build-next.sh bundle-out`. The deployment script stages all three files automatically.
+
 ## Checkerboard prototype
 
 Both benchmarks use the headers and shaders in `checkerboard/` (see `checkerboard/SOURCE`).

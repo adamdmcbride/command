@@ -4,14 +4,20 @@
 # OUT_DIR gets every .spv the specs name, nis_coef_*.rgba16f, nis_push.txt, and SPV_SHA256.
 # Needs glslangValidator (and spirv-val if present) and a C++17 compiler.
 set -euo pipefail
-H=$(cd "$(dirname "$0")" && pwd); O=$(mkdir -p "$1" && cd "$1" && pwd)
-S=$O/src; rm -rf "$S"; mkdir -p "$S"; cp "$H"/shaders/*.glsl "$H"/shaders/*.vert "$H"/shaders/*.comp "$S"/
+H=$(cd "$(dirname "$0")" && pwd)
+shared=("$H"/../spatial.glsl "$H"/../post.glsl "$H"/../fullscreen.vert)
+for shader in "${shared[@]}"; do
+  [[ -f $shader && -r $shader ]] || { echo "Missing shared shader: $shader" >&2; exit 1; }
+done
+O=$(mkdir -p "$1" && cd "$1" && pwd)
+S=$O/src; rm -rf "$S"; mkdir -p "$S"
+cp "$H"/shaders/*.glsl "$H"/shaders/*.comp "${shared[@]}" "$S"/
 # NIS_Scaler.h with combined samplers (upchain binds sampler2D): only the NVTEX_* macro bodies change
 sed -e 's/sampler2D(x, samplerLinearClamp)/x/' -e 's/sampler2D(x, sampler)/x/g' "$H/shaders/nis/NIS_Scaler.h" > "$S/nis_scaler_combined.h"
 n=$(diff "$H/shaders/nis/NIS_Scaler.h" "$S/nis_scaler_combined.h" | grep -c '^>' || true)
 [ "$n" = 5 ] || { echo "BUILD_NEXT NIS_Scaler.h macro edit changed $n lines, want 5"; exit 1; }
-G="glslangValidator -V --target-env vulkan1.1 -I$S"
-o(){ $G "$@" >/dev/null 2>&1 || { $G "$@"; exit 1; }; }
+G=(glslangValidator -V --target-env vulkan1.1 "-I$S")
+o(){ "${G[@]}" "$@" >/dev/null 2>&1 || { "${G[@]}" "$@"; exit 1; }; }
 cd "$S"
 o -S vert fullscreen.vert -o "$O/fullscreen.vert.spv"
 for st in comp frag; do

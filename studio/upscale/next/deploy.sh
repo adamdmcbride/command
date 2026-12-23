@@ -10,7 +10,8 @@ H=$(cd "$(dirname "$0")" && pwd); WHO=${1:?pi or iris}; START=${2:-}
 CB=${CB:-$HOME/Developer/command-build/claude-upnext}; B=$CB/bundle-$WHO; IN=${IN720:-$CB/inputs/in720.rgba}
 case $WHO in pi) HOST=${HOST:-pi5-command} ;; iris) HOST=${HOST:-command-mbp} ;; *) echo "pi or iris"; exit 1 ;; esac
 rsync -a --delete "$H/" m5:Developer/command-build/claude-upnext/next/
-ssh m5 'export PATH=$HOME/VulkanSDK/1.4.363.1/macOS/bin:/usr/bin:/bin; cd ~/Developer/command-build/claude-upnext && rm -rf bundle-out && ./next/build-next.sh bundle-out | tail -1 && rm -rf bundle-out/src'
+rsync -ac "$H"/../spatial.glsl "$H"/../post.glsl "$H"/../fullscreen.vert m5:Developer/command-build/claude-upnext/
+ssh m5 'export PATH=$HOME/VulkanSDK/1.4.363.1/macOS/bin:/usr/bin:/bin; cd ~/Developer/command-build/claude-upnext && rm -rf bundle-out && ./next/build-next.sh bundle-out > build-next.log && tail -1 build-next.log && rm -rf bundle-out/src'
 rm -rf "$B"; mkdir -p "$B/bin"
 rsync -a m5:Developer/command-build/claude-upnext/bundle-out/ "$B/bin/"
 mv "$B/bin/SPV_SHA256" "$B/SPV_SHA256"
