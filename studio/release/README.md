@@ -1,4 +1,4 @@
-# Studio 0.5.1 desktop release
+# Studio 0.5.2 desktop release
 
 Download the package for your computer from [GitHub Releases](https://github.com/adamdmcbride/command/releases).
 Compare the file's SHA-256 with the release checksums before installing. Use trusted projects only.
@@ -8,8 +8,8 @@ The Windows and Linux editions run game code with your account's permissions.
 | --- | --- | --- |
 | Windows x64 | Run the Setup executable. The separate ZIP is the updater payload. | Start Command Engine Studio. The CLI is ces.exe in the version folder. |
 | Apple Silicon, macOS 27.2+ | Open the disk image and drag the app to Applications. | Open Command Engine Studio. Its executable in Contents/MacOS doubles as the CLI. |
-| Debian x86-64, Haswell or newer | Run `sudo apt install ./command-engine-studio_0.5.1_amd64.deb` | Open the desktop entry or run `ces`. |
-| Debian 13 ARM64, Cortex-A76 including Pi 5 | Run `sudo apt install ./command-engine-studio_0.5.1_arm64.deb` | Open the desktop entry or run `ces`. |
+| Debian x86-64, Haswell or newer | Run `sudo apt install ./command-engine-studio_0.5.2_amd64.deb` | Open the desktop entry or run `ces`. |
+| Debian 13 ARM64, Cortex-A76 including Pi 5 | Run `sudo apt install ./command-engine-studio_0.5.2_arm64.deb` | Open the desktop entry or run `ces`. |
 
 The Windows package is unsigned. The Mac package is ad hoc signed and lacks Apple notarization.
 Managed computers or operating system policy may prevent launching either package.
@@ -25,7 +25,7 @@ separate pi kit. The Pi window needs X11 or Xwayland and a working Vulkan driver
 app-local Mesa kit.
 
 On a Pi 5, start an exported ARM64 game with `./Game`. The default 3D starter uses
-One lean. With 0.5.1, `./Game --rendering-driver vulkan` also keeps the project's
+One lean. Since 0.5.1, `./Game --rendering-driver vulkan` also keeps the project's
 One renderer. Re-export games made with an earlier version to update the player.
 On a standard Debian installation, an explicit `--rendering-method` still takes precedence.
 A managed Command OS graphics configuration may require One and Vulkan.
@@ -176,5 +176,5 @@ release/launcher/target/release/studio-package \
   --engine "$COMMAND_KITS/windows/game.exe" \
   --tools "$PWD/target/x86_64-pc-windows-gnu/release/command-tools.exe" \
   --launcher "$PWD/release/launcher/target/x86_64-pc-windows-gnu/release/command-studio.exe" \
-  --out "$PWD/dist/0.5.1" --version 0.5.1 --kits "$COMMAND_KITS"
+  --out "$PWD/dist/0.5.2" --version 0.5.2 --kits "$COMMAND_KITS"
 ```
