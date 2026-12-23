@@ -32,6 +32,9 @@ A managed Command OS graphics configuration may require One and Vulkan.
 
 On Linux x86-64 with an Intel Iris 5100 and a
 working HasVK Vulkan driver, the default renderer automatically uses lean lighting.
+When Command OS selects its Joint V HasVK manifest and explicitly requests
+the Command driver, both Studio and exported games also use the managed
+Mesa frame timing path. Other x86-64 driver selections are unchanged.
 Re-export games to include the new player. The package does not install a custom driver.
 
 ## Set up AI

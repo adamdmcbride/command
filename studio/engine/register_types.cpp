@@ -12,9 +12,16 @@
 #if defined(VULKAN_ENABLED) && defined(RD_ENABLED)
 #include "servers/rendering/renderer_rd/one_frame.h"
 #endif
-#if defined(__linux__) && defined(__aarch64__) && defined(VULKAN_ENABLED) && defined(RD_ENABLED)
+#if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__)) && defined(VULKAN_ENABLED) && defined(RD_ENABLED)
 #include "adapter_count.h"
 #include "core/os/os.h"
+#if defined(__x86_64__)
+static bool command_os_mesa() {
+	OS *os = OS::get_singleton();
+	return CommandAdapter::managed_hasvk(os->get_environment("COMMAND_OS_GRAPHICS_DRIVER").utf8().get_data(),
+			os->get_environment("VK_DRIVER_FILES").utf8().get_data());
+}
+#else
 #include "servers/rendering/rendering_context_driver.h"
 #include "servers/rendering/rendering_device.h"
 
@@ -63,6 +70,7 @@ static void report_single_adapter() {
 	}
 }
 #endif
+#endif
 #if defined(MACOS_ENABLED) && defined(VULKAN_ENABLED)
 #include "core/io/file_access.h"
 #include "core/os/os.h"
@@ -109,7 +117,7 @@ void initialize_command_module(ModuleInitializationLevel p_level) {
 	}
 #endif
 	if (p_level == MODULE_INITIALIZATION_LEVEL_CORE) {
-#if defined(__linux__) && defined(__aarch64__) && defined(VULKAN_ENABLED) && defined(RD_ENABLED)
+#if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__)) && defined(VULKAN_ENABLED) && defined(RD_ENABLED)
 		if (command_os_mesa()) {
 			// The managed driver requires One. Keep a caller's stricter lean budget.
 			const bool lean = OS::get_singleton()->get_environment("GODOT_ONE_MODE") == "lean";

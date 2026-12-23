@@ -12,6 +12,12 @@ constexpr bool use_system_manifest(HasValue set) {
 			!set("VK_LOADER_DRIVERS_DISABLE");
 }
 
+// Only opt in on the managed Intel desktop when both selectors agree.
+// Ordinary Linux Vulkan installations keep their own renderer choice.
+constexpr bool managed_hasvk(std::string_view selection, std::string_view icd) {
+	return selection == "command" && icd == "/opt/command-os/desktop-mesa27-joint-v/hasvk.json";
+}
+
 // Command OS publishes the default via a symlink. A rollback driver must
 // remain a rollback even if the previous login used the Command prefix.
 constexpr bool command_mesa(std::string_view selection, std::string_view resolved_icd) {

@@ -48,3 +48,11 @@ static_assert(!CommandAdapter::command_mesa("27", command_icd));
 static_assert(!CommandAdapter::command_mesa("26.2.8", command_icd));
 static_assert(!CommandAdapter::command_mesa("default", "/opt/command-os/mesa27/share/vulkan/icd.d/broadcom_icd.aarch64.json"));
 static_assert(!CommandAdapter::command_mesa("", ""));
+
+constexpr auto intel_icd = "/opt/command-os/desktop-mesa27-joint-v/hasvk.json";
+static_assert(CommandAdapter::managed_hasvk("command", intel_icd));
+static_assert(!CommandAdapter::managed_hasvk("", intel_icd));
+static_assert(!CommandAdapter::managed_hasvk("default", intel_icd));
+static_assert(!CommandAdapter::managed_hasvk("command", ""));
+static_assert(!CommandAdapter::managed_hasvk("command", board_icd));
+static_assert(!CommandAdapter::managed_hasvk("command", "/opt/command-os/desktop-mesa27-joint-v/hasvk.json:other"));
