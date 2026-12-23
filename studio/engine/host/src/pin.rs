@@ -89,6 +89,9 @@ fn sources(engine: &Path, name: &str, action: &str) -> io::Result<()> {
         "windows" => stages.push("windows-launch"),
         _ => {}
     }
+    if matches!(key, "linux" | "pi") {
+        stages.push("x11");
+    }
     for stage in stages {
         let file = format!("{stage}.patch");
         let data = fs::read(engine.join("pin-1219").join(&file))?;

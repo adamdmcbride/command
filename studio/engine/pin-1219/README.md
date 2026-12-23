@@ -105,3 +105,15 @@ COMMAND_FORK_SOURCE=/path/to/git-checkout cargo test --locked --offline \
 The 13c17c4d7 overlay tools and test fixture remain available for old
 builds. For rollback, use the entire older Engine revision, matching
 Godot checkout, kit, signed bundle and receipt together.
+
+## Linux desktops without an active monitor
+
+On Linux and Pi, Xwayland can expose a screen while RandR reports no active
+monitor. The shared X11 patch returns Godot’s unknown refresh rate in that
+case. Studio already uses a 60 Hz timing budget when refresh is unknown.
+A connected display keeps its reported refresh rate.
+
+For a monitorless test, run the exported 3D starter through Xwayland with
+the adaptive graph enabled. Verify that the GPU renders frames and check
+both output streams for errors, including a null monitor list. Test again
+with a connected display to check the usual path.

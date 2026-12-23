@@ -69,6 +69,8 @@ fn switch_all_platforms() {
         // Keep the Pi and desktop kits on their own device policies.
         let mode = fs::read_to_string(rd.join("one_mode.h")).unwrap();
         let main = fs::read_to_string(root.join("main/main.cpp")).unwrap();
+        let x11 = fs::read_to_string(root.join("platform/linuxbsd/x11/display_server_x11.cpp")).unwrap();
+        assert_eq!(x11.contains("if (!monitors && count == 0)"), matches!(target, "linux" | "pi"));
         assert_eq!(mode.contains("Iris(R) Graphics 5100 (HSW GT3)"), target == "linux");
         assert_eq!(main.contains("OneMode::allow_default_method()"), target == "linux");
         assert_eq!(main.contains("inferred_vulkan_method"), target == "pi");
